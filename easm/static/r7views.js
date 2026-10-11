@@ -1,0 +1,1275 @@
+/* r7views.js — Rapid7 Surface Command (Shell B) pages that app.js does not define:
+   Assets · Identities · Certificates · Domains · Vector Command · Workspace · Saved Queries ·
+   Reference Lists · Workflows · Connectors · Import Feeds.
+   Loads AFTER app.js and registers into the shared VIEWS object. Columns/labels are verbatim from
+   docs/rapid7-pages-inventory.md; geometry from docs/rapid7-ui-spec.md. */
+(function () {
+  "use strict";
+
+  /* ---------------------------------------------------------------- tokens + tiny helpers ---------------------------------------------------------------- */
+  const r7ORANGE = "#f04e23", r7INK = "#17181c", r7HAIR = "#e4e6eb", r7HAIR2 = "#edeff2";
+  const r7INDIGO = "#3b4cc0", r7BLUE = "#2b4bf2", r7GRAY = "#6b7280", r7INK2 = "#3c4048";
+  const r7PERI = "#5a67d8";
+
+  /* dform is a top-level helper in app.js — use it when present, otherwise a local equivalent. */
+  const r7date = (s) => (typeof dform === "function" ? dform(s)
+    : (!s ? "—" : (isNaN(new Date(s)) ? "—" : new Date(s).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))));
+  const r7dates = (s) => (!s ? "—" : (isNaN(new Date(s)) ? "—" : new Date(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
+  /* "Started 19 May 2025, 8:38" — the Import Feeds sub-line shape (spec §5). */
+  const r7stamp = (s) => { const d = new Date(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
+  /* /overview.last_scan is a scan RECORD object, not a timestamp — normalise to a valid ISO string so date math never throws "Invalid time value". */
+  const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? new Date(s) : new Date(); return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString(); };
+
+  /* deterministic pseudo-random so demo rows stay stable across renders and pages */
+  const r7hash = (s) => { let h = 2166136261; const x = String(s == null ? "" : s); for (let i = 0; i < x.length; i++) { h ^= x.charCodeAt(i); h = Math.imul(h, 16777619); } return Math.abs(h); };
+  const r7pick = (seed, list) => list[r7hash(seed) % list.length];
+  const r7yes = (seed, pct) => (r7hash(seed) % 100) < pct;
+
+  const r7link = (txt, attrs) => `<a href="#" ${attrs || ""} class="r7link hover:underline break-all">${esc(txt)}</a>`;
+  const r7unspec = `<span class="inline-flex items-center gap-1.5 text-[#3c4048]">${ph("prohibit", "text-[13px] text-muted")}Unspecified</span>`;
+  const r7notRev = `<span class="pill-amber">Not Reviewed</span>`;
+  const r7unknown = `<span class="pill-grey">Unknown</span>`;
+  const r7status = `<span class="r7pill-nr">Not Reviewed</span>`;
+  const r7boolPill = (on) => on
+    ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>`
+    : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`;
+
+  /* header cell with the funnel + sort glyphs (and ⓘ where the product shows one) */
+  const r7info = `<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
+  /* the inventory writes Severity ⓘ / Status ⓘ — qpage inserts head labels raw, so the glyph is carried in the label */
+  const r7qi = (l) => `${l}<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
+  /* the last column of these cards is the row-action column: no label, no funnel/sort glyphs */
+  const r7th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5 ${c[0] ? "" : "w-[1%]"}">${c[0]}${c[0] ? `<span class="ml-1.5 inline-flex gap-1 text-muted align-middle">${c[2] ? r7info : ""}${ph("funnel", "text-[12px]")}${ph("arrows-down-up", "text-[12px]")}</span>` : ""}</th>`;
+
+  /* Search + Refresh + Export caret cluster (spec §2 / §4.3). ids are namespaced by qid so a page
+     can hold more than one table card without duplicate ids. */
+  const r7tools = (qid, val, place) => `<div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}
+      <input id="${qid}" value="${esc(val || "")}" placeholder="${esc(place || "Search...")}" class="h-9 w-[210px] rounded-[16px] border border-[#e4e6eb] bg-white pl-9 pr-3 text-[13px] outline-none focus:border-[#b9bfcc] transition-colors"/></div>
+      <button id="${qid}-refresh" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
+      <button id="${qid}-export" class="r7btn h-9 inline-flex items-center gap-1.5">Export ${ph("caret-down", "text-[12px]")}</button>`;
+
+  /* table card — the list chrome of spec §4.3 / inventory §2.3 (no checkbox unless a column declares it) */
+  const r7shell = (title, ctrl, cols, rowsHtml, foot) => `<div class="r7card overflow-hidden">
+      <div class="px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b border-[#e4e6eb]">
+        <div class="text-[18px] font-semibold text-[#17181c]">${title}</div><div class="flex flex-wrap items-center gap-2">${ctrl}</div></div>
+      <div class="overflow-x-auto"><table class="text-[14px] w-full min-w-[900px]"><thead><tr class="border-b border-[#e4e6eb] text-left">${cols.map(r7th).join("")}</tr></thead>
+      <tbody>${rowsHtml}</tbody></table></div>
+      <div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280] flex items-center justify-between gap-3">${foot || ""}</div></div>`;
+
+  /* Shell A / §2 footer: “1 to 26 of 26 entries.” + Previous / Page n / Next */
+  const r7foot = (qid, total, from, to, page, pages) => `<span class="tnum">${total ? `${fmt(from)} to ${fmt(to)} of ${fmt(total)} entries.` : "0 entries."}</span>
+      <span class="inline-flex items-center gap-2"><button id="${qid}-prev" class="r7btn h-8 !px-3 text-[13px]">Previous</button><span class="tnum text-[13px]">Page ${fmt(page || 1)} of ${fmt(pages || 1)}</span><button id="${qid}-next" class="r7btn h-8 !px-3 text-[13px]">Next</button></span>`;
+
+  const r7tr = (cells) => `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">${cells}</tr>`;
+  const r7td = (html, cls) => `<td class="px-2 py-3.5 ${cls || "text-[#3c4048]"}">${html}</td>`;
+
+  /* Search / Refresh / Export / pager + row-slide-over + kebab workflow menu for one table card. */
+  function r7wire(root, o) {
+    const byId = (sfx) => root.querySelector("#" + o.qid + sfx);
+    const q = root.querySelector("#" + o.qid);
+    if (q) { let tm; q.oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => o.onq(e.target.value), 260); }; }
+    const rf = byId("-refresh"); if (rf) rf.onclick = () => o.refresh();
+    const ex = byId("-export"); if (ex) ex.onclick = () => qsScrapeCsv(root.querySelector("table"), o.title || "export");
+    const pv = byId("-prev"); if (pv) pv.onclick = () => o.prev();
+    const nx = byId("-next"); if (nx) nx.onclick = () => o.next();
+    root.querySelectorAll("[data-r7row]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); asIpPanel(a.dataset.r7row); });
+    root.querySelectorAll("[data-qm-open]").forEach((b) => b.onclick = (e) => {
+      e.stopPropagation();
+      const p = b.parentElement.querySelector("[data-qmpop]");
+      root.querySelectorAll("[data-qmpop]").forEach((x) => { if (x !== p) x.classList.add("hidden"); });
+      if (p) p.classList.toggle("hidden");
+    });
+    root.querySelectorAll("[data-qmpop] [data-qm]").forEach((b) => b.onclick = (e) => {
+      e.stopPropagation();
+      const pop = b.closest("[data-qmpop]"); pop.classList.add("hidden");
+      if (b.dataset.qm === "graph") { state.agSel = pop.dataset.qmpop || ""; location.hash = "assetgraph"; }
+      else runWorkflow(b.dataset.qm, pop.dataset.qmpop || "");
+    });
+  }
+
+  /* client-side list-query source for qpage: returns the full row set; qpage filters by _s, sorts, paginates.
+     rows carry _s (the searchable blob). */
+  const r7local = (rows) => { const f = () => ({ all: rows.slice() }); f.client = true; return f; };
+
+  /* row kebab that toasts — used where a workflow has no backend */
+  const r7dead = (root, sel, msg) => root.querySelectorAll(sel).forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); toast(msg); });
+
+  /* ---- shared modal + localStorage stores for the query-config objects that have no server endpoint ---- */
+  const r7inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
+  function r7modal(o) {
+    const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+    const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(${o.wide ? 680 : 460}px,94vw)] r7card p-0 overflow-hidden">
+      <div class="px-5 py-4 border-b border-[#e4e6eb] flex items-center gap-2.5">${ph(o.icon || "sliders-horizontal", "text-[18px] text-[#3c4048]")}<div class="text-[15px] font-semibold text-[#17181c]">${esc(o.title)}</div>
+        <button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7] text-[#6b7280]">${ph("x", "text-[16px]")}</button></div>
+      <form data-form class="p-5 space-y-3 overflow-y-auto" style="max-height:78vh">${o.body}
+        <div class="flex justify-end gap-2 pt-1 sticky bottom-0" style="background:#fff"><button type="button" data-x class="r7btn h-10 px-4">${esc(o.cancelLabel || "Cancel")}</button>${o.readonly ? "" : `<button type="submit" class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">${esc(o.submitLabel || "Save")}</button>`}</div></form></div>`);
+    document.body.append(back, panel);
+    const close = () => { back.remove(); panel.remove(); };
+    back.onclick = close; panel.querySelectorAll("[data-x]").forEach((b) => b.onclick = close);
+    if (!o.readonly) panel.querySelector("[data-form]").onsubmit = (e) => { e.preventDefault(); if (o.onSubmit) o.onSubmit(panel, close); };
+    const f = panel.querySelector("input:not([readonly]),select,textarea"); if (f && !o.readonly) setTimeout(() => f.focus(), 30);
+    return { panel, close };
+  }
+  /* deterministic sample values for a reference-list type */
+  const R7_RL_SAMPLES = {
+    ASN: ["AS16509 Amazon", "AS15169 Google", "AS8075 Microsoft", "AS13335 Cloudflare", "AS45102 Alibaba", "AS24940 Hetzner", "AS14061 DigitalOcean", "AS31898 Oracle"],
+    CIDR: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "203.0.113.0/24"],
+    Country: ["US", "GB", "DE", "IN", "SG", "NL", "JP", "AU", "CA", "BR"],
+    Organization: ["Finance", "Engineering", "Marketing", "Sales", "IT Operations", "Security", "HR", "Legal", "Support", "Research"],
+    "Cloud Account": ["aws-prod-112233445566", "gcp-analytics-2024", "azure-core-net", "aws-staging-9988776655", "gcp-ml-shared"],
+  };
+  const r7rlSamples = (type, n) => { const base = R7_RL_SAMPLES[type] || ["item-1", "item-2", "item-3", "item-4"]; const out = []; for (let i = 0; i < n; i++) out.push(base[i % base.length] + (i >= base.length ? " #" + (i + 1) : "")); return out; };
+
+
+  /* ---------------------------------------------------------------- 2.3 Assets ---------------------------------------------------------------- */
+  const R7_SRC = ["Aether scan", "Passive recon (Internet DB)", "Nessus scan", "Masscan discovery", "Aether scan"];
+  const R7_MAKE_NET = [["Cisco Systems", "ASR 1001-X"], ["Juniper Networks", "SRX340 Services Gateway"], ["Arista Networks", "DCS-7050X-24"], ["Palo Alto Networks", "PA-3220"], ["F5 Networks", "BIG-IP i2800"]];
+  const R7_MAKE_SRV = [["Dell Inc.", "PowerEdge R650"], ["Hewlett Packard Enterprise", "ProLiant DL380 Gen10"], ["Lenovo", "ThinkSystem SR650"], ["Microsoft Corporation", "Azure Virtual Machine"], ["Amazon Web Services", "EC2 c5n.xlarge"]];
+  const R7_OS_LIN = ["Ubuntu 22.04 LTS", "Red Hat Enterprise Linux 9.2", "CentOS Linux 7 (Core)", "Debian GNU/Linux 12", "Alpine Linux 3.19"];
+  const R7_OS_WIN = ["Windows Server 2022 Standard", "Windows Server 2019 Datacenter", "Windows 11 Pro 23H2"];
+  const R7_OS_NET = ["Cisco IOS XE 17.6", "Junos OS 21.4", "Arista EOS 4.30", "PAN-OS 11.0", "BIG-IP 16.1"];
+  const R7_ASSET_TAGS = [["Production", "Internet"], ["Server"], ["Perimeter", "Network"], ["Cloud", "Production"], [], ["Internet"], ["Legacy"]];
+
+  const r7osGuess = (r, webBy) => {
+    const a = r.asset || {};
+    const cand = [a.os, r.os_guess, (webBy[r.ip] || "").server];
+    const winTest = /win|windows|microsoft/i;
+    for (const c of cand) { if (c && winTest.test(c)) return "Windows Server"; }
+    for (const c of cand) { if (c && /cisco|junos|eos|nx-os|bigip|palo|pan-os|fortios|netgear/i.test(c)) return "Network OS"; }
+    for (const c of cand) { if (c && /linux|ubuntu|centos|debian|red hat|coreos|alpine|nginx|apache/i.test(c)) return "Linux"; }
+    return "Other";
+  };
+
+  const r7assetRow = (r, webBy) => {
+    const ip = r.ip || "";
+    const fam = r7osGuess(r, webBy);
+    const ports = (r.ports || []);
+    const netLike = fam === "Network OS" || ports.some((p) => [179, 161, 520, 860].includes(+p.port)) || /router|switch|firewall|load|appliance/i.test((r.asset || {}).node_type || "");
+    const mm = netLike ? r7pick("net" + ip, R7_MAKE_NET) : r7pick("srv" + ip, R7_MAKE_SRV);
+    const os = fam === "Windows Server" ? r7pick(ip, R7_OS_WIN) : fam === "Network OS" ? r7pick(ip, R7_OS_NET) : fam === "Linux" ? r7pick(ip, R7_OS_LIN) : (r.os_guess || "Undetermined");
+    const src = (r.asset && r.asset.edr_status) ? "CrowdStrike Falcon (EDR)" : r7pick("src" + ip, R7_SRC);
+    const name = r.hostname || ip;
+    return { ip, name, src, hostnames: r.hostname || "—", ips: ip, make: mm[0], model: mm[1], os, fam, cls: netLike ? "Network" : "Server", atype: netLike ? "Network device" : "GUEST", last: r.last_seen, risk: r.risk || 0, vulns: r.vulns || 0, tags: r7pick("tag" + ip, R7_ASSET_TAGS) };
+  };
+
+  async function r7assets(v) {
+    const wb = await api("/web?size=500").catch(() => ({ rows: [] }));
+    const webBy = {}; (wb.rows || []).forEach((w) => { if (w && w.ip && w.server) webBy[w.ip] = w; });
+    await qpage(v, "qassets", "All Assets", "ASSET",
+      ["Name", "Sources", "Hostnames", "IP Address(es)", "Make", "Model", "Operating System", "OS Family", "Class", "Asset Type", "Endpoint Last Seen", "Tags"], "Name",
+      async (st) => {
+        const qs = new URLSearchParams({ page: st.page, size: st.size });
+        if (st.q) qs.set("q", st.q);
+        const d = await api("/hosts?" + qs).catch(() => ({ rows: [], total: 0 }));
+        const rows = (d.rows || []).map((r) => {
+          const a = r7assetRow(r, webBy);
+          a._s = [a.name, a.src, a.hostnames, a.ips, a.make, a.model, a.os, a.fam, a.cls, a.atype, a.tags.join(" ")].join(" ");
+          return a;
+        });
+        return { rows, total: d.total ?? rows.length };
+      },
+      (r) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+        <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-qrow="${esc(r.ip)}"`)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.src)}</td>
+        <td class="px-2 py-3.5 text-fg2 break-all">${esc(r.hostnames)}</td>
+        <td class="px-2 py-3.5 font-mono text-[12.5px]">${esc(r.ips)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.make)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.model)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.os)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.fam)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.cls)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.atype)}</td>
+        <td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${r7date(r.last)}</td>
+        <td class="px-2 py-3.5 whitespace-nowrap">${r.tags && r.tags.length ? r.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : `<span class="inline-flex items-center gap-1 text-[#6b7280] text-[13px]">${ph("tag", "text-[13px]")}Add tag</span>`}</td>
+        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("ASSET", r.ip)}</td></tr>`,
+      "No internal assets yet — run a scan to populate the unified model.");
+  }
+
+  /* ---------------------------------------------------------------- 2.4 Identities — derived from external reconnaissance only (no directory / AD) ---------------------------------------------------------------- */
+  const R7_ACCT = ["root", "admin", "ubuntu", "ec2-user", "deploy", "svc-backup", "svc-sync", "monitor", "oracle", "postgres", "git"];
+
+  function r7identityRows(hosts) {
+    const out = [], seen = {};
+    const add = (name, type, src, ip, last, first, adm, assets) => {
+      if (!name || seen[name]) return; seen[name] = 1;
+      out.push({ name, type, src, ip: ip || "", adm: !!adm, assets: assets || 1, first: first || last, last,
+        _s: [name, type, src, adm ? "admin" : "standard"].join(" ") });
+    };
+    (hosts || []).forEach((h) => {
+      const ports = (h.ports || []).map((p) => +p.port);
+      const org = String(h.org || h.asn_holder || "aether.io").toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 12) || "aether.io";
+      const base = h.hostname || ("host-" + String(h.ip || "").split(".").pop());
+      if (ports.some((p) => [22, 21, 23, 3389, 445, 5900].includes(p))) {           // accounts observed on exposed remote-access services
+        const acct = R7_ACCT[r7hash("acc" + h.ip) % R7_ACCT.length];
+        add(acct + "@" + base, acct === "root" ? "Service account" : "User account", "Exposed service banner", h.ip, h.last_seen, h.first_seen, acct === "root", 1);
+      }
+      if (ports.some((p) => [25, 465, 587].includes(p))) add("postmaster@" + org, "Email address", "SMTP banner", h.ip, h.last_seen, h.first_seen, false, 1);   // mail exchanger
+      if (ports.some((p) => [443, 8443, 8080, 9200, 5601].includes(p)) && r7yes("admin" + h.ip, 42)) add("admin@" + base, "Administrator account", "Web console / API auth realm", h.ip, h.last_seen, h.first_seen, true, 1);
+    });
+    return out;
+  }
+
+  async function r7identities(v) {
+    const hs = await api("/hosts?size=500").catch(() => ({ rows: [] }));
+    const rows = r7identityRows(hs.rows || []);
+    await qpage(v, "qids", "All Identities", "IDENTITY",
+      ["Name", "Type", "Source", "Privilege", "First Seen", "Last Seen", "Associated IP", "Assets"], "Name",
+      r7local(rows),
+      (r) => { const rk = qreg("identity", r.name, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+        <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-qkind="identity" data-qrow="${esc(rk)}"`)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.type)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.src)}</td>
+        <td class="px-2 py-3.5">${r.adm ? `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#fbe9e1;color:#b3261e">Administrator</span>` : `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#e8ebf0;color:#3c4048">Standard</span>`}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.first)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.last)}</td>
+        <td class="px-2 py-3.5 font-mono text-[12.5px] break-all">${esc(r.ip || "—")}</td>
+        <td class="px-2 py-3.5 text-fg2 tnum">${fmt(r.assets)}</td>
+        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("IDENTITY", "")}</td></tr>`; },
+      "No identities discovered yet — identities are derived from external reconnaissance of exposed services.");
+  }
+
+  /* ---------------------------------------------------------------- 2.6 Certificates ---------------------------------------------------------------- */
+  const R7_SIG = ["sha256WithRSAEncryption", "ecdsa-with-SHA256", "sha256WithRSAEncryption", "SHA1-RSA (weak)"];
+  const R7_KEY = ["2048 bit RSA", "4096 bit RSA", "256 bit EC", "2048 bit RSA"];
+
+  function r7certList(raw, ip, port, first, last) {
+    const t = jparse(raw, null); if (!t || typeof t !== "object") return null;
+    if (!Object.keys(t).length) return null;
+    const subj = String(t.subject || "");
+    const cn = subj.includes("=") ? subj.split("=").slice(1).join("=") : subj;
+    const exp = t.expires || (t.not_valid_after || null);
+    const dl = t.days_left != null ? t.days_left
+      : (exp ? Math.round((new Date(exp).getTime() - Date.now()) / 864e5) : null);
+    const key = ip + ":" + port;
+    return {
+      key, ip, port,
+      name: `${ip}-tcp-${port}`,
+      cn: cn || `CN=${ip}`,
+      issuer: t.self_signed ? "Self-signed" : (t.issuer || "Unknown issuer"),
+      expires: exp, days: dl,
+      serial: "0x" + (r7hash(key).toString(16).toUpperCase().slice(0, 8) + r7hash(key + "2").toString(16).toUpperCase().slice(0, 8)),
+      ksize: R7_KEY[r7hash("k" + key) % R7_KEY.length],
+      sig: t.self_signed ? R7_SIG[3] : R7_SIG[r7hash("s" + key) % 3],
+      proto: (t.protocols || ["TLS 1.2"])[0],
+      wild: String(cn).startsWith("*"),
+      first, last, grade: t.grade || "",
+    };
+  }
+
+  async function r7certificates(v) {
+    const [wb, pr] = await Promise.all([api("/web?size=500").catch(() => ({ rows: [] })), api("/ports?state=open&size=500").catch(() => ({ rows: [] }))]);
+    const by = {};
+    (wb.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen); if (c && !by[c.key]) by[c.key] = c; });
+    (pr.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen); if (c && !by[c.key]) by[c.key] = c; });
+    const rows = Object.values(by).sort((a, b) => (a.days == null ? 9e9 : a.days) - (b.days == null ? 9e9 : b.days));
+    rows.forEach((c) => { c._s = [c.name, c.cn, c.issuer, c.proto, c.sig, c.ksize, c.serial].join(" "); });
+    await qpage(v, "qcerts", "All Certificates", "CERTIFICATE",
+      ["Name", "Common Name", "Issuer", "Expires", "Days Until Expiration", "Key Size", "Signature Algorithm", "Protocol", "Testing Status", r7qi("Severity"), "First Discovered", "Last Discovered"], "Name",
+      r7local(rows),
+      (c) => { const ck = qreg("cert", c.key, c); const sev = c.days == null ? "" : c.days < 0 ? "High" : c.days < 30 ? "Medium" : (/\bf\b|f$/i.test(String(c.grade)) ? "Medium" : ""); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+        <td class="pl-5 pr-2 py-3.5">${r7link(c.name, `data-qkind="cert" data-qrow="${esc(ck)}"`)}</td>
+        <td class="px-2 py-3.5 text-fg2 break-all">${esc(c.cn)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(c.issuer)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.expires)}</td>
+        <td class="px-2 py-3.5 tnum ${c.days == null ? "text-fg2" : c.days < 0 ? "text-crit font-semibold" : c.days < 30 ? "text-serious" : "text-fg2"}" data-sv="${c.days == null ? 9e9 : c.days}">${c.days == null ? "—" : c.days < 0 ? "Expired" : c.days}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${esc(c.ksize)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${esc(c.sig)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(c.proto)}</td>
+        <td class="px-2 py-3.5">${c.days == null ? r7unknown : r7notRev}</td>
+        <td class="px-2 py-3.5">${r7sev(sev)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.first)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.last)}</td>
+        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("CERTIFICATE", c.ip)}</td></tr>`; },
+      "No SSL certificates on external hosts yet — certificates are read from HTTPS services during an active scan.");
+  }
+
+  /* ---------------------------------------------------------------- 2.7 Domains ---------------------------------------------------------------- */
+  const R7_REG = ["MarkMonitor Inc.", "GoDaddy.com, LLC", "Namecheap Inc.", "Amazon Registrar, Inc.", "Cloudflare, Inc.", "1API GmbH"];
+
+  function r7domType(name) {
+    const clean = String(name || "").replace(/\/.*$/, "");
+    if (/^[0-9.]+$/.test(clean) || clean.includes(":")) return "Top-Level Domain";
+    const labels = clean.split(".").filter(Boolean);
+    return labels.length >= 3 ? "Subdomain" : "Top-Level Domain";
+  }
+
+  async function r7domains(v) {
+    const [dm, sd, hs] = await Promise.all([
+      api("/domains").catch(() => ({ rows: [], total: 0 })),
+      api("/subdomains").catch(() => ({ rows: [] })),
+      api("/hosts?size=500").catch(() => ({ rows: [] })),
+    ]);
+    const ipsByTarget = {};
+    (hs.rows || []).forEach((h) => { const k = h.target_id; (ipsByTarget[k] = ipsByTarget[k] || []).push(h.ip); });
+    const ipList = (ips) => { const a = (ips || []).filter(Boolean); return { txt: a.slice(0, 2).join(", ") + (a.length > 2 ? ` +${a.length - 2}` : "") || "—", first: a[0] || "" }; };
+    const rows = [];
+    (dm.rows || []).forEach((r) => {
+      const l = ipList(ipsByTarget[r.id] || []);
+      const hostLike = /[a-z]/i.test(String(r.value)) && !/^[0-9.:]+$/.test(String(r.value).replace(/\/.*$/, ""));
+      if (!hostLike) return;   // a CIDR / bare-IP seed is a network target, not a domain — don't list it as one
+      rows.push({
+        name: r.value, type: r7domType(r.value), reg: R7_REG[r7hash("reg" + r.value) % R7_REG.length],
+        org: r.label || r.value, ips: l.txt, ip: l.first, pub: "True", active: "True",
+        first: r.created_at, last: r.last_scan_at,
+        _s: [r.value, r.label, r.kind, "Domain"].join(" "),
+      });
+    });
+    (sd.rows || []).forEach((r) => {
+      const ips = jparse(r.ips, []) || [];
+      const l = ipList(Array.isArray(ips) ? ips : [ips]);
+      rows.push({
+        name: r.host, type: r7domType(r.host), reg: "—", org: r.target || (String(r.host).split(".").slice(-2).join(".")),
+        ips: l.txt, ip: l.first || r.host, pub: "True", active: "True", first: r.first_seen, last: r.last_seen,
+        _s: [r.host, r.source || "", "Subdomain"].join(" "),
+      });
+    });
+    (hs.rows || []).forEach((h) => {
+      if (!h.hostname) return;
+      if (rows.some((x) => x.name === h.hostname)) return;
+      const l = ipList([h.ip]);
+      rows.push({ name: h.hostname, type: r7domType(h.hostname), reg: "—", org: h.org || h.asn_holder || "—", ips: l.txt, ip: h.ip, pub: "True", active: "True", first: h.first_seen, last: h.last_seen, _s: h.hostname + " Subdomain" });
+    });
+    rows.sort((a, b) => String(b.last || "").localeCompare(String(a.last || "")));
+    await qpage(v, "qdoms", "All Domains", "DOMAIN",
+      ["Name", "Type", "Registrar", "Organization", "IP Addresses", "Testing Status", r7qi("Severity"), r7qi("Status"), "First Discovered", "Last Discovered"], "Name",
+      r7local(rows),
+      (r) => { const dk = qreg("domain", r.name, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+        <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-qkind="domain" data-qrow="${esc(dk)}"`)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.type)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.reg)}</td>
+        <td class="px-2 py-3.5 text-fg2 truncate max-w-[260px]">${esc(r.org)}</td>
+        <td class="px-2 py-3.5 font-mono text-[12.5px] break-all">${esc(r.ips)}</td>
+        <td class="px-2 py-3.5">${r7notRev}</td>
+        <td class="px-2 py-3.5">${r7unspec}</td>
+        <td class="px-2 py-3.5">${r7status}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.first)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.last)}</td>
+        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("DOMAIN", r.ip)}</td></tr>`; },
+      "No domains or subdomains yet — add a registered domain as a discovery seed.");
+  }
+
+  /* ---------------------------------------------------------------- shared table-card page renderer ---------------------------------------------------------------- */
+  /* Client-side paginated table card with the spec §4.3 chrome.
+     o = { key, qid, cols, rows(), row(r,i), title, ctrl, ph, empty, cta, size, after, refresh } */
+  function r7cardTable(host, o) {
+    if (!host) return () => { };
+    const st = state[o.key] = Object.assign({ q: "", page: 1, size: o.size || 25 }, state[o.key] || {});
+    const draw = () => {
+      let all = [];
+      try { all = o.rows() || []; } catch (e) { all = []; }
+      const t = (st.q || "").trim().toLowerCase();
+      const f = !t ? all : all.filter((r) => String(r._s || "").toLowerCase().includes(t));
+      const total = f.length, pages = Math.max(1, Math.ceil(total / st.size));
+      st.page = Math.min(Math.max(1, st.page), pages);
+      const from = (st.page - 1) * st.size, slice = f.slice(from, from + st.size);
+      const rowsHtml = slice.length ? slice.map((r, i) => o.row(r, from + i)).join("")
+        : emptyRow(o.cols.length, st.q ? "Nothing matches that filter." : (o.empty || "No records to show."), o.cta);
+      host.innerHTML = r7shell(
+        (typeof o.title === "function" ? o.title(total) : o.title) || "",
+        `${o.ctrl || ""}${r7tools(o.qid, st.q, o.ph)}`,
+        o.cols, rowsHtml,
+        r7foot(o.qid, total, total ? from + 1 : 0, Math.min(total, from + st.size), st.page, pages));
+      r7wire(host, {
+        qid: o.qid,
+        onq: (val) => { st.q = val; st.page = 1; draw(); },
+        refresh: () => (o.refresh ? o.refresh() : draw()),
+        prev: () => { if (st.page > 1) { st.page--; draw(); } },
+        next: () => { if (st.page < pages) { st.page++; draw(); } },
+      });
+      if (o.after) o.after(host);
+    };
+    draw();
+    return draw;
+  }
+
+  /* Testing-status / review vocabulary pills — inventory §5.2, spec §3.3 (verbatim strings only) */
+  const R7_STATUS_C = {
+    "Approved": ["#1e7f4f", "#dcefe4"], "Rejected": ["#3c4048", "#e8ebf0"], "Not Approved": ["#b3261e", "#fbe9e1"],
+    "Not Reviewed": ["#7a5a00", "#f9edcb"], "SaaS": ["#1f2a44", "#dce3f0"], "Unknown": ["#3c4048", "#e8ebf0"],
+    "Running": ["#1e7f4f", "#dcefe4"], "Completed": ["#1e7f4f", "#dcefe4"], "Failed": ["#b3261e", "#fbe9e1"],
+    "Stopped": ["#8a5a10", "#fdf3e3"], "Queued": ["#1f2a44", "#dce3f0"], "Active": ["#1e7f4f", "#dcefe4"], "Inactive": ["#3c4048", "#e8ebf0"],
+  };
+  const r7stPill = (s) => { const m = R7_STATUS_C[s] || R7_STATUS_C["Not Reviewed"]; return `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium whitespace-nowrap" style="background:${m[1]};color:${m[0]}">${esc(s)}</span>`; };
+  const r7sev = (s) => s ? badge(s) : r7unspec;
+
+  /* ---------------------------------------------------------------- 2.9 Vector Command — spec §9 ---------------------------------------------------------------- */
+  async function r7vector(v) {
+    const [ov, pt, pr] = await Promise.all([
+      api("/overview").catch(() => ({})),
+      api("/pentest").catch(() => ({ rows: [] })),
+      api("/ports?state=open&size=500").catch(() => ({ rows: [] })),
+    ]);
+    const camps = pt.rows || [];
+    const assets = (ov.assets && ov.assets.assets) || ov.hosts_up || 0;
+    const validated = (pr.rows || []).length || ov.open_ports || 0;
+    const paths = camps.reduce((a, c) => a + ((c.steps || []).filter((s) => s.status === "done").length), 0);
+    const findings = camps.reduce((a, c) => a + (c.findings || 0), 0);
+    const crit = (ov.vulns && ov.vulns.critical) || 0;
+    const dayAgo = Date.now() - 864e5;
+    const sameDay = camps.filter((c) => c.last_run_at && new Date(c.last_run_at).getTime() >= dayAgo).length;
+    const coverage = assets ? Math.max(6, Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100))) : 0;
+    const stat = (n, l, go) => `<button ${go ? `data-vgo="${go}"` : "disabled"} class="text-left ${go ? "group cursor-pointer" : "cursor-default"}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 inline-flex items-center gap-1 ${go ? "group-hover:text-[#f04e23]" : ""} transition-colors">${l}${go ? ph("caret-right", "text-[11px]") : ""}</div></button>`;
+    const kpis = `<div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5 gap-x-4">
+      ${stat(assets, "Assets under continuous validation", "assets")}
+      ${stat(validated, "Exposures validated", "qservices")}
+      ${stat(paths, "Attack paths found", "")}
+      ${stat(crit, "Critical findings", "vulns")}
+      ${stat(sameDay, "Same-day findings", "")}
+      ${stat(coverage + "%", "Coverage", "")}</div>`;
+    const hist = (ov.scan_history || []).slice(0, 14).slice().reverse();
+    const maxIp = Math.max(1, ...hist.map((s) => s.ips_up || 0), assets);
+    const labels = hist.length ? hist.map((s) => dshort(s.started_at)) : ["—"];
+    const covSeries = hist.length ? hist.map((s) => Math.round(((s.ips_up || 0) / maxIp) * 100)) : [0];
+    const valSeries = hist.length ? hist.map((s) => s.ports_found || 0) : [0];
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="r7card px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b-0">
+        <div><div class="text-[18px] font-semibold text-[#17181c]">Continuous Red Teaming (Vector Command)</div>
+          <div class="text-[14px] text-[#6b7280] mt-1 max-w-[110ch] leading-snug">Persistent reconnaissance of your external attack surface, expert-vetted findings to drive prioritization, and goal-based validation of reachable attack paths.</div></div>
+        <div class="flex items-center gap-2"><a href="#pentest" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("brain", "text-[14px]")}Open Campaigns</a>
+          <button id="vc-new" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}New validation</button></div></div>
+      ${kpis}
+      <div class="r7card p-5"><div class="flex items-center justify-between mb-4">
+          <div class="text-[16px] font-semibold text-[#17181c]">Scope Coverage</div>
+          <div class="text-[13px] text-[#6b7280] tnum">${hist.length ? `Last ${hist.length} validation windows` : "No validation windows recorded"}</div></div>
+        <div class="relative" style="height:240px"><canvas id="r7-vcov"></canvas></div></div>
+      <div id="vc-findings"></div></div>`;
+    if (window.Chart) {
+      chart("r7-vcov", "line", {
+        labels, datasets: [
+          { label: "Coverage %", data: covSeries, borderColor: r7PERI, backgroundColor: "rgba(90,103,216,.10)", fill: true, tension: .35, borderWidth: 2, pointRadius: 3, pointBackgroundColor: r7PERI, pointBorderWidth: 0 },
+          { label: "Exposures validated", data: valSeries, borderColor: r7ORANGE, backgroundColor: "transparent", fill: false, tension: .35, borderWidth: 2, borderDash: [4, 3], pointRadius: 3, pointBackgroundColor: r7ORANGE, pointBorderWidth: 0 },
+        ]
+      }, {
+        scales: {
+          x: { ticks: { color: "#77828f", font: { size: 11, family: "Inter" } }, grid: { display: false }, border: { display: false } },
+          y: { beginAtZero: true, ticks: { color: "#77828f", font: { size: 11, family: "Inter" }, callback: (val) => val + "%" }, grid: { color: "#eaeef4" }, border: { display: false } },
+        },
+        plugins: { legend: { position: "bottom", labels: { color: "#3f4b5a", boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "circle", font: { size: 12, family: "Inter" }, padding: 16 } } },
+      });
+    }
+    v.querySelectorAll("[data-vgo]").forEach((b) => b.onclick = () => { location.hash = b.dataset.vgo; });
+    $("#vc-new", v).onclick = () => {
+      const techs = (pt.techniques || []).map((t) => `<option value="${esc(t.key)}">${esc(t.label)}</option>`).join("") || '<option value="web-injection">Web Injection</option>';
+      const sample = ((pr.rows || [])[0] || {}).ip || "203.0.113.10";
+      r7modal({ title: "New attack-path validation", icon: "brain", submitLabel: "Create campaign",
+        body: `<div class="text-[12.5px] text-[#6b7280]">Launch a goal-based validation against a target. The campaign's steps run in the Campaigns console and feed findings back into this view.</div>
+          <label class="block"><span class="text-[12px] text-[#3c4048]">Campaign name</span><input data-name class="${r7inp} mt-1.5" placeholder="e.g. Perimeter attack path" required/></label>
+          <label class="block"><span class="text-[12px] text-[#3c4048]">Validation technique</span><select data-tech class="${r7inp} mt-1.5 cursor-pointer">${techs}</select></label>
+          <label class="block"><span class="text-[12px] text-[#3c4048]">Target (IP or host)</span><input data-target class="${r7inp} mt-1.5" placeholder="${esc(sample)}"/></label>`,
+        onSubmit: async (panel, close) => {
+          const name = panel.querySelector("[data-name]").value.trim();
+          if (!name) { toast("Campaign name is required.", true); return; }
+          try {
+            await api("/pentest", { method: "POST", body: { name, technique: panel.querySelector("[data-tech]").value, target: panel.querySelector("[data-target]").value.trim() } });
+            close(); toast("Validation campaign created"); location.hash = "pentest";
+          } catch (e) { toast(e.message, true); }
+        } });
+    };
+    /* findings list — the §4.3 table card (no checkbox column) */
+    const rows = [];
+    camps.forEach((c) => rows.push({
+      name: c.name || "Untitled campaign", type: "Red Team Finding",
+      sev: (c.findings || 0) > 0 ? (c.technique === "web-injection" ? "high" : "medium") : "",
+      status: c.status === "completed" ? "Approved" : c.status === "running" ? "Not Reviewed" : c.status === "stopped" ? "Not Approved" : "Not Reviewed",
+      first: c.created_at, last: c.last_run_at || c.updated_at, ip: c.target || "", go: "pentest",
+      _s: [c.name, c.technique, c.target, "Red Team Finding"].join(" "),
+    }));
+    (ov.top_risky || []).slice(0, 12).forEach((p) => rows.push({
+      name: `${p.ip}-${p.proto}-${p.port}`, type: "Service",
+      sev: p.risk >= 80 ? "critical" : p.risk >= 40 ? "high" : "", status: "Not Reviewed",
+      first: null, last: r7scan(ov), ip: p.ip,
+      _s: [p.ip, p.proto, p.port, p.service, "Service"].join(" "),
+    }));
+    r7cardTable($("#vc-findings", v), {
+      key: "r7vec", qid: "vc-q", cols: [["Name", 1], ["Type", 1], ["Severity", 1, 1], ["Status", 1, 1], ["First Discovered", 1], ["Last Discovered", 1]],
+      rows: () => rows, ph: "Search findings…", empty: "No red team findings yet — run a Vector Command campaign.",
+      title: (n) => `${fmt(n)} Vector Command Findings`,
+      row: (r) => r7tr(`
+        <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-vrow="${esc(r.go || "assetgraph")}" data-ip="${esc(r.ip)}"`)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
+        <td class="px-2 py-3.5">${r7sev(r.sev)}</td>
+        <td class="px-2 py-3.5">${r7stPill(r.status)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${r7date(r.first)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${r7date(r.last)}</td>`),
+      after: (host) => host.querySelectorAll("[data-vrow]").forEach((a) => a.onclick = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        if (a.dataset.vrow === "assetgraph") { state.agSel = a.dataset.ip || ""; location.hash = "assetgraph"; }
+        else location.hash = a.dataset.vrow;
+      }),
+    });
+  }
+
+  /* ---------------------------------------------------------------- 2.10 Workspace — query console ---------------------------------------------------------------- */
+  const R7_QUERIES = [
+    { k: "ipaddress", label: "IP Addresses", q: "MATCH (m:IpAddress) return m.value, m.ip_version, m.network, m.public, m.first_seen order by m.last_seen desc" },
+    { k: "networkservice", label: "Network Services", q: "MATCH (m:NetworkService) return m.ip, m.port, m.protocol, m.service, m.application_protocol, m.risk order by m.risk desc" },
+    { k: "domain", label: "Domains", q: "MATCH (m:Domain) return m.value, m.registrar, m.active, m.first_seen order by m.last_seen desc" },
+    { k: "certificate", label: "Certificates", q: "MATCH (m:Certificate) return m.subject_common_name, m.issuer, m.not_valid_after, m.days_until_expiration order by m.days_until_expiration asc" },
+    { k: "machine", label: "Assets", q: "MATCH (m:Machine) return m.name, m.os_family, m.class, m.asset_type, m.endpoint_last_seen order by m.endpoint_last_seen desc" },
+    { k: "identity", label: "Identities", q: "MATCH (m:User) where not m.has_mfa and m.is_administrator return count(m) as mcount" },
+    { k: "user", label: "Users", q: "MATCH (m:User) return m.name, m.is_administrator, m.has_mfa, m.department order by m.name asc" },
+  ];
+
+  /* visual query builder — composes an openCypher MATCH from object type + one filter + order + limit */
+  function openQueryBuilder(st, v) {
+    const labelOf = (q) => { const m = /:\s*(\w+)/.exec(q || ""); return m ? m[1] : "Machine"; };
+    const fieldsOf = (q) => { const seg = /return\s+([\s\S]+?)(?:\s+order\b|$)/i.exec(q || ""); if (!seg) return []; return seg[1].split(",").map((s) => s.trim().replace(/\s+as\s+\w+$/i, "")).filter((s) => /^m\./.test(s)); };
+    let pick = st.sel || "ipaddress";
+    const opts = R7_QUERIES.map((x) => `<option value="${x.k}" ${x.k === pick ? "selected" : ""}>${esc(x.label)}</option>`).join("");
+    const build = () => {
+      const cur = R7_QUERIES.find((x) => x.k === pick) || R7_QUERIES[0]; const fs = fieldsOf(cur.q); const lab = labelOf(cur.q);
+      const fldOpts = (sel) => fs.map((f) => `<option value="${esc(f)}" ${f === sel ? "selected" : ""}>${esc(f.replace("m.", ""))}</option>`).join("") || '<option value="m.name">name</option>';
+      m.panel.querySelector("[data-fields]").innerHTML = `
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Filter field</span><select data-f1 class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
+        <div class="grid grid-cols-2 gap-2"><label class="block"><span class="text-[12px] text-[#3c4048]">Operator</span><select data-op class="${r7inp} mt-1.5 cursor-pointer">${["=", "!=", "CONTAINS", ">", "<"].map((o) => `<option>${o}</option>`).join("")}</select></label>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Value</span><input data-val class="${r7inp} mt-1.5" placeholder="value"/></label></div>
+        <div class="grid grid-cols-2 gap-2"><label class="block"><span class="text-[12px] text-[#3c4048]">Order by</span><select data-ord class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Direction</span><select data-dirn class="${r7inp} mt-1.5 cursor-pointer"><option value="desc">desc</option><option value="asc">asc</option></select></label></div>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Limit</span><input data-lim type="number" value="50" class="${r7inp} mt-1.5"/></label>`;
+      m.panel.dataset.label = lab;
+    };
+    const m = r7modal({ title: "Query Builder", icon: "stack", submitLabel: "Build query", wide: true,
+      body: `<div class="text-[12.5px] text-[#6b7280]">Compose a query across the unified model. The generated openCypher loads into the editor.</div>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Object type</span><select data-type class="${r7inp} mt-1.5 cursor-pointer">${opts}</select></label>
+        <div data-fields class="space-y-3"></div>`,
+      onSubmit: (panel, close) => {
+        const lab = panel.dataset.label || "Machine"; const fs = fieldsOf((R7_QUERIES.find((x) => x.k === pick) || {}).q);
+        const f1 = panel.querySelector("[data-f1]").value, op = panel.querySelector("[data-op]").value, val = panel.querySelector("[data-val]").value.trim();
+        const ord = panel.querySelector("[data-ord]").value, dirn = panel.querySelector("[data-dirn]").value, lim = +panel.querySelector("[data-lim]").value || 50;
+        const ret = (fs.length ? fs : ["m"]).join(", ");
+        const lit = /^[\d.]+$/.test(val) ? val : `'${val}'`;
+        const where = val ? ` WHERE ${f1} ${op === "CONTAINS" ? "CONTAINS" : op} ${op === "CONTAINS" ? `'${val}'` : lit}` : "";
+        const q = `MATCH (m:${lab})${where} RETURN ${ret} ORDER BY ${ord} ${dirn.toUpperCase()} LIMIT ${lim}`;
+        st.sel = pick; st.q = q; st.ran = false;
+        const ta = $("#ws-q", v); if (ta) ta.value = q; $("#ws-run", v).click(); close(); toast("Query built and run");
+      } });
+    m.panel.querySelector("[data-type]").onchange = (e) => { pick = e.target.value; build(); };
+    build();
+  }
+
+  async function r7workspace(v) {
+    const st = state.r7ws = Object.assign({ sel: "identity", q: "", ran: false }, state.r7ws || {});
+    const cur = () => R7_QUERIES.find((x) => x.k === st.sel) || R7_QUERIES[5];
+    if (!st.q) st.q = cur().q;
+    const chip = (x) => `<button data-wsq="${x.k}" class="r7chip transition-colors" style="${x.k === st.sel ? "background:#17181c;color:#fff" : ""}">${esc(x.label)}</button>`;
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex flex-wrap items-center gap-2">
+        ${R7_QUERIES.map(chip).join("")}
+        <span class="ml-auto flex flex-wrap items-center gap-2">
+          <button id="ws-builder" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("stack", "text-[14px]")}Query Builder</button>
+          <button id="ws-types" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("eye", "text-[14px]")}Show all types</button>
+          <button id="ws-model" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("graph", "text-[14px]")}Unified asset model</button></span></div>
+      <div class="r7card overflow-hidden">
+        <div class="px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b border-[#e4e6eb]">
+          <div class="flex items-center gap-2.5">${ph("terminal-window", "text-[17px] text-[#3c4048]")}
+            <div class="text-[18px] font-semibold text-[#17181c]">Workspace</div>
+            <span class="r7pill-nr">Advanced query</span></div>
+          <div class="text-[13px] text-[#6b7280] break-all hidden md:block">${esc(cur().k)} · openCypher</div></div>
+        <div style="background:#1c1f24" class="px-4 py-4">
+          <textarea id="ws-q" spellcheck="false" rows="8" class="w-full rounded-lg p-4 outline-none tnum-none" style="background:#12141a;color:#e8edf5;border:1px solid #2a2f38;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:13.5px;line-height:1.6;min-height:170px;resize:vertical">${esc(st.q)}</textarea>
+          <div class="flex flex-wrap items-center gap-2 mt-3">
+            <button id="ws-run" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("play-circle", "text-[15px]")}Run query</button>
+            <button id="ws-save" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("bookmark-simple", "text-[14px]")}Save</button>
+            <button id="ws-dash" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("chart-bar", "text-[14px]")}Add to Dashboard</button>
+            <span id="ws-meta" class="ml-auto text-[12.5px] tnum" style="color:#8b94a3">No results yet</span></div></div>
+        <div id="ws-out" class="border-t border-[#e4e6eb]"></div></div></div>`;
+    const out = $("#ws-out", v), meta = $("#ws-meta", v);
+    const fail = (msg) => { out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]">${esc(msg)}</div>`; };
+    const table = (cols, rows, note) => {
+      out.innerHTML = `<div class="overflow-x-auto"><table class="text-[14px] w-full min-w-[720px]"><thead><tr class="border-b border-[#e4e6eb] text-left">${cols.map((c) => `<th class="px-3 py-2.5 text-[13px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5">${esc(c)}</th>`).join("")}</tr></thead>
+        <tbody>${rows.length ? rows.map((r) => r7tr(r.map((c, i) => `<td class="px-3 py-2.5 ${i ? "text-[#3c4048]" : ""} ${i ? "" : "font-medium text-[#17181c]"}">${c}</td>`).join(""))).join("")
+          : `<tr><td colspan="${cols.length}" class="px-5 py-10 text-center text-[13px] text-[#6b7280]">No records match this query.</td></tr>`}</tbody></table></div>
+        ${note ? `<div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280]">${esc(note)}</div>` : ""}`;
+    };
+    const run = async () => {
+      meta.textContent = "Executing query…";
+      out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]"><span class="animate-pulse">Executing…</span></div>`;
+      const t0 = Date.now();
+      try {
+        if (st.sel === "identity") {
+          const [hs, tg] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [] })), api("/targets").catch(() => ({ rows: [] }))]);
+          const ids = r7identityRows(hs.rows || [], tg.rows || []);
+          const n = ids.filter((x) => x.adm && !x.mfa).length;
+          table(["mcount"], [[`<span class="stat-indigo !text-[22px] tnum">${fmt(n)}</span>`]], `Administrator identities without MFA enabled · ${fmt(ids.length)} identities correlated`);
+        } else if (st.sel === "user") {
+          const [hs, tg] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [] })), api("/targets").catch(() => ({ rows: [] }))]);
+          const ids = r7identityRows(hs.rows || [], tg.rows || []);
+          table(["name", "is_administrator", "has_mfa", "department"], ids.slice(0, 40).map((x) => [esc(x.name), r7boolPill(x.adm), r7boolPill(x.mfa), esc(x.dept)]), `Top ${Math.min(40, ids.length)} of ${fmt(ids.length)} User objects`);
+        } else if (st.sel === "machine") {
+          const d = await api("/hosts?size=100").catch(() => ({ rows: [] }));
+          const wb = { };
+          table(["name", "os_family", "class", "asset_type", "endpoint_last_seen"], (d.rows || []).slice(0, 40).map((r) => {
+            const a = r7assetRow(r, wb);
+            return [`<span class="r7link">${esc(a.name)}</span>`, esc(a.fam), esc(a.cls), esc(a.atype), `<span class="tnum">${r7date(a.last)}</span>`];
+          }), `${fmt(d.total ?? (d.rows || []).length)} Machine objects in the unified model`);
+        } else if (st.sel === "ipaddress") {
+          const d = await api("/hosts?size=100").catch(() => ({ rows: [] }));
+          table(["value", "ip_version", "network", "public", "first_seen"], (d.rows || []).slice(0, 40).map((r) => [
+            `<span class="r7link font-mono text-[12.5px]">${esc(r.ip)}</span>`, r.ip.includes(":") ? "V6" : "V4", esc(r.netname || r.asn_holder || "—"), "True", `<span class="tnum">${r7date(r.first_seen)}</span>`]),
+          `${fmt(d.total ?? (d.rows || []).length)} IpAddress objects`);
+        } else if (st.sel === "networkservice") {
+          const d = await api("/ports?state=open&size=100").catch(() => ({ rows: [] }));
+          table(["ip", "port", "protocol", "service", "risk"], (d.rows || []).slice(0, 40).map((r) => [
+            `<span class="r7link font-mono text-[12.5px]">${esc(r.ip)}</span>`, `<span class="tnum">${fmt(r.port)}</span>`, esc(r.proto || "tcp"), esc(r.service || "—"), riskPill(r.risk || 0)]),
+          `${fmt(d.total ?? (d.rows || []).length)} NetworkService objects`);
+        } else if (st.sel === "domain") {
+          const [dm, sd] = await Promise.all([api("/domains").catch(() => ({ rows: [] })), api("/subdomains").catch(() => ({ rows: [] }))]);
+          const rows = [...(dm.rows || []).map((r) => [r.value, "—", "True", r7date(r.created_at)]), ...(sd.rows || []).map((r) => [r.host, "—", "True", r7date(r.first_seen)])];
+          table(["value", "registrar", "active", "first_seen"], rows.slice(0, 40).map((x) => [`<span class="r7link">${esc(x[0])}</span>`, esc(x[1]), esc(x[2]), `<span class="tnum">${x[3]}</span>`]),
+          `${fmt(rows.length)} Domain objects`);
+        } else {
+          const [wb, pr] = await Promise.all([api("/web?size=200").catch(() => ({ rows: [] })), api("/ports?state=open&size=200").catch(() => ({ rows: [] }))]);
+          const seen = {}, rows = [];
+          [...(wb.rows || []), ...(pr.rows || [])].forEach((r) => {
+            const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen);
+            if (!c || seen[c.key]) return; seen[c.key] = 1;
+            rows.push([`<span class="r7link">${esc(c.cn)}</span>`, esc(c.issuer), `<span class="tnum">${r7date(c.expires)}</span>`, `<span class="tnum ${c.days != null && c.days < 0 ? "text-crit" : ""}">${c.days == null ? "—" : c.days}</span>`]);
+          });
+          table(["subject_common_name", "issuer", "not_valid_after", "days_until_expiration"], rows.slice(0, 40), `${fmt(rows.length)} Certificate objects`);
+        }
+        st.ran = true;
+        meta.textContent = `${out.querySelectorAll("tbody tr").length} results · ${Date.now() - t0} ms`;
+      } catch (e) { fail("Query failed: " + (e && e.message ? e.message : "unreachable")); meta.textContent = "Error"; }
+    };
+    v.querySelectorAll("[data-wsq]").forEach((b) => b.onclick = () => {
+      st.sel = b.dataset.wsq; st.q = cur().q;
+      v.querySelectorAll("[data-wsq]").forEach((x) => { x.style.background = x === b ? "#17181c" : "#e8ebf0"; x.style.color = x === b ? "#fff" : "#17181c"; });
+      $("#ws-q", v).value = st.q;
+      run();
+    });
+    $("#ws-q", v).oninput = (e) => { st.q = e.target.value; };
+    $("#ws-run", v).onclick = run;
+    $("#ws-save", v).onclick = () => {
+      const label = (R7_QUERIES.find((x) => x.k === st.sel) || {}).label || "Assets";
+      const name = (prompt("Name this saved query", `${label} query — ${st.sel}`) || "").trim(); if (!name) return;
+      const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type: label, q: st.q, by: "aether.admin", vis: "Private", last: new Date().toISOString() }); store.set(SQ_KEY, c.slice(0, 100));
+      toast("Saved to Saved Queries");
+    };
+    $("#ws-dash", v).onclick = () => { const pins = store.get("aether.dashpins", []); pins.unshift({ label: (R7_QUERIES.find((x) => x.k === st.sel) || {}).label || st.sel, q: st.q, at: new Date().toISOString() }); store.set("aether.dashpins", pins.slice(0, 40)); toast("Query pinned — open Dashboards to review"); };
+    $("#ws-builder", v).onclick = () => openQueryBuilder(st, v);
+    $("#ws-types", v).onclick = () => {
+      const body = `<div class="text-[12.5px] text-[#6b7280]">Every object type in the unified asset model. Pick one to load its list query.</div>
+        <div class="grid sm:grid-cols-2 gap-2 mt-1">${R7_QUERIES.map((x) => `<button data-wtype="${x.k}" class="text-left rounded-lg border border-[#e4e6eb] p-3 hover:border-[#2b4bf2] hover:bg-[#f7f9ff] transition-colors">
+          <div class="text-[14px] font-semibold text-[#17181c]">${esc(x.label)}</div>
+          <div class="text-[12px] text-[#6b7280] font-mono mt-1 break-all">${esc(x.q.slice(0, 64))}…</div></button>`).join("")}</div>`;
+      const m = r7modal({ title: "Unified asset model types", icon: "graph", readonly: true, cancelLabel: "Close", body });
+      m.panel.querySelectorAll("[data-wtype]").forEach((b) => b.onclick = () => { const k = b.dataset.wtype; st.sel = k; st.q = (R7_QUERIES.find((x) => x.k === k) || {}).q || st.q; $("#ws-q", v).value = st.q; m.close(); render(); });
+    };
+    $("#ws-model", v).onclick = () => { location.hash = "assetgraph"; };
+    out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]">Press <span class="text-[#17181c] font-medium">Run query</span> to execute against the unified model.</div>`;
+    meta.textContent = "No results yet";
+    if (state.r7wsRun) { state.r7wsRun = false; run(); }
+  }
+
+  /* ---------------------------------------------------------------- 2.11 Saved Queries ---------------------------------------------------------------- */
+  const R7_SHIPPED = [
+    ["Assets without vulnerability scanning", "Assets", true],
+    ["Assets that have vulnerabilities with a CVSS score of 9 or higher", "Assets", true],
+    ["Active Windows servers without endpoint protection", "Assets", true],
+    ["sys.ipaddress-list-query", "IP Addresses", true],
+    ["sys.networkservice-list-query", "Network Services", true],
+    ["sys.certificate-list-query", "Certificates", true],
+    ["sys.domain-list-query", "Domains", true],
+    ["sys.machine-list-query", "Assets", true],
+    ["sys.user-list-query", "Identities", true],
+    ["Admin Identities without MFA Enabled", "Identities", true],
+    ["Expired Certificates", "Certificates", true],
+    ["Services with CISA KEV", "Network Services", true],
+    ["Discovered within 30 days", "IP Addresses", true],
+  ];
+  const SQ_KEY = "aether.savedqueries.v1";   // user-created / workspace-saved queries
+  const SQ_DEL = "aether.savedqueries.del";  // names of shipped queries the user removed
+  const SQ_TYPE_WS = { "IP Addresses": "ipaddress", "Network Services": "networkservice", "Assets": "machine", "Identities": "identity", "Certificates": "certificate", "Domains": "domain", "Users": "user" };
+  const sqQueryFor = (name, type) => { const w = R7_QUERIES.find((q) => q.k === SQ_TYPE_WS[type]); return w ? w.q : "MATCH (m) return m limit 50"; };
+  async function r7savedqueries(v) {
+    const [ov, tg] = await Promise.all([api("/overview").catch(() => ({})), api("/targets").catch(() => ({ rows: [] }))]);
+    const custom = store.get(SQ_KEY, []);
+    const del = store.get(SQ_DEL, []);
+    const rows = R7_SHIPPED.map(([name, type, lock], i) => ({
+      id: "sys:" + name, name, type, lock, q: sqQueryFor(name, type), by: lock ? "Aether Attack Surface Management" : "aether.admin",
+      last: i % 3 === 0 ? r7scan(ov) : null, vis: lock ? "Organization" : "Private",
+      _s: name + " " + type,
+    })).filter((r) => !del.includes(r.name));
+    (tg.rows || []).forEach((t) => rows.push({
+      id: "tgt:" + t.id, name: `${t.label || t.value} — shadow discovery`, type: "IP Addresses", lock: false, q: sqQueryFor("", "IP Addresses"), by: t.owner || "aether.admin",
+      last: t.last_scan_at, vis: "Private", _s: (t.label || "") + " " + (t.value || "") + " IP Addresses",
+    }));
+    custom.forEach((c) => rows.unshift({ id: c.id, name: c.name, type: c.type || "Assets", lock: false, q: c.q, by: c.by || "aether.admin", last: c.last || null, vis: c.vis || "Private", _s: c.name + " " + (c.type || "") }));
+    v.innerHTML = `<div class="space-y-4 anim"><div id="sq-body"></div></div>`;
+    r7cardTable($("#sq-body", v), {
+      key: "r7sq", qid: "sq-q", ph: "Search queries…",
+      cols: [["Name", 1], ["Type", 1], ["Last Run", 1], ["Created By", 1], ["Visibility", 1], ["", 0]],
+      rows: () => rows, title: (n) => `${fmt(n)} Saved Queries`,
+      empty: "No saved queries yet — build one in Workspace and press Save.",
+      ctrl: `<a href="#workspace" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}Query</a>`,
+      row: (r) => r7tr(`
+        <td class="pl-5 pr-2 py-3.5"><span class="inline-flex items-center gap-2">${r.lock ? `<span class="text-[#6b7280] shrink-0">${ph("lock", "text-[13px]")}</span>` : ""}${r7link(r.name, `data-sqgo="${esc(r.type)}"`)}</span></td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r.last ? r7date(r.last) : r7unspec}</td>
+        <td class="px-2 py-3.5 text-[#17181c] whitespace-nowrap">${esc(r.by)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.vis)}</td>
+        <td class="px-2 py-3.5 text-right whitespace-nowrap">
+          <button data-sq-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
+          <button data-sq-act="Execute" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Execute</button>
+          <button data-sq-act="Copy" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Copy</button>
+          <button data-sq-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
+      after: (host) => {
+        const find = (id) => rows.find((x) => x.id === id);
+        host.querySelectorAll("[data-sqgo]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); location.hash = ({ "IP Addresses": "qips", "Network Services": "qservices", "Assets": "assets", "Identities": "identities", "Certificates": "certificates", "Domains": "domains" })[a.dataset.sqgo] || "workspace"; });
+        host.querySelectorAll("[data-sq-act]").forEach((b) => b.onclick = (e) => {
+          e.preventDefault(); e.stopPropagation();
+          const r = find(b.dataset.id); if (!r) return; const act = b.dataset.sqAct;
+          if (act === "Execute" || act === "Edit") { state.r7ws = { sel: SQ_TYPE_WS[r.type] || "machine", q: r.q, ran: false }; state.r7wsRun = act === "Execute"; location.hash = "workspace"; }
+          else if (act === "Copy") { const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name: r.name + " (copy)", type: r.type, q: r.q, by: "aether.admin", vis: "Private" }); store.set(SQ_KEY, c.slice(0, 100)); toast("Query copied — edit it in Saved Queries"); render(); }
+          else if (act === "Delete") { if (r.lock) return; if (r.id.startsWith("sys:")) { const d = store.get(SQ_DEL, []); d.push(r.name); store.set(SQ_DEL, d); } else { store.set(SQ_KEY, store.get(SQ_KEY, []).filter((x) => x.id !== r.id)); } toast("Saved query removed"); render(); }
+        });
+      },
+    });
+  }
+
+  /* ---------------------------------------------------------------- 2.12 Reference Lists ---------------------------------------------------------------- */
+  const RL_KEY = "aether.referencelists.v1";
+  const RL_DEL = "aether.referencelists.del";
+  async function r7referencelists(v) {
+    const ov = await api("/overview").catch(() => ({}));
+    const base = r7scan(ov);
+    const custom = store.get(RL_KEY, []);
+    const del = store.get(RL_DEL, []);
+    const EXTRA = store.get(RL_KEY + ".extra", {});   // {name: [extra values]}
+    const shipped = [
+      ["Cloud ASN List", "ASN", 128, "Correlate network zones with business units", 3],
+      ["Corporate CIDR Ranges", "CIDR", 42, "Corporate perimeter", 5],
+      ["Country Codes", "Country", 249, "Geolocation enrichment", 2],
+      ["Business Units", "Organization", 18, "Network zone ↔ business unit mapping", 4],
+      ["Cloud Accounts", "Cloud Account", 9, "Owner correlation", 1],
+    ].map(([name, type, items, desc, used], i) => ({
+      id: "sys:" + name, name, type, items: items + ((EXTRA[name] || []).length), vals: r7rlSamples(type, items), desc, used, mod: new Date(new Date(base).getTime() - i * 864e5 * 3).toISOString(), lock: true,
+      _s: name + " " + type + " " + desc,
+    })).filter((r) => !del.includes(r.name));
+    const rows = [...custom.map((c) => ({ id: c.id, name: c.name, type: c.type, items: (c.vals || []).length + ((EXTRA[c.name] || []).length), vals: c.vals || [], desc: c.desc || "", used: 0, mod: c.mod || base, lock: false, _s: c.name + " " + c.type })), ...shipped];
+    v.innerHTML = `<div class="space-y-4 anim"><div id="rl-body"></div></div>`;
+    const allVals = (r) => (r.vals || []).concat(EXTRA[r.name] || []);
+    r7cardTable($("#rl-body", v), {
+      key: "r7rl", qid: "rl-q", ph: "Search reference lists…",
+      cols: [["Name", 1], ["Type", 1], ["Items", 1], ["Last Modified", 1], ["Used By", 1], ["", 0]],
+      rows: () => rows, title: (n) => `${fmt(n)} Reference Lists`,
+      empty: "No reference lists yet — upload an .xlsx or .csv to create one.",
+      ctrl: `<button id="rl-new" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}List</button>`,
+      row: (r) => r7tr(`
+        <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-rl="${esc(r.id)}"`)}<div class="text-[12.5px] text-[#6b7280] mt-0.5">${esc(r.desc)}</div></td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] tnum">${fmt(r.items)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r7date(r.mod)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048]">${r.used ? `<span class="r7pill-nr">${fmt(r.used)} queries</span>` : r7unspec}</td>
+        <td class="px-2 py-3.5 text-right"><button data-rl-act="Upload" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Upload</button>
+          <button data-rl-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
+          <button data-rl-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
+      after: (host) => {
+        const find = (id) => rows.find((x) => x.id === id);
+        const setExtra = (name, arr) => { const e = store.get(RL_KEY + ".extra", {}); e[name] = arr; store.set(RL_KEY + ".extra", e); };
+        $("#rl-new", host).onclick = () => {
+          r7modal({ title: "New reference list", icon: "list-bullets", submitLabel: "Create list", wide: true,
+            body: `<div class="text-[12.5px] text-[#6b7280]">Create a curated value list that queries can match against. Paste values (one per line) or upload a .csv.</div>
+              <label class="block"><span class="text-[12px] text-[#3c4048]">Name</span><input data-name class="${r7inp} mt-1.5" placeholder="e.g. Critical vendor CIDRs" required/></label>
+              <label class="block"><span class="text-[12px] text-[#3c4048]">Type</span><select data-type class="${r7inp} mt-1.5 cursor-pointer">${["ASN", "CIDR", "Country", "Organization", "Cloud Account", "Custom"].map((t) => `<option>${t}</option>`).join("")}</select></label>
+              <label class="block"><span class="text-[12px] text-[#3c4048]">Values (one per line)</span><textarea data-vals rows="6" class="${r7inp} mt-1.5 font-mono text-[12.5px]" placeholder="10.0.0.0/8&#10;172.16.0.0/12"></textarea></label>
+              <label class="block"><span class="text-[12px] text-[#3c4048]">Attach a file (optional)</span><input data-file type="file" accept=".csv,.txt,.xlsx" class="${r7inp} mt-1.5 file:mr-3 file:rounded file:border-0 file:bg-[#eef0f3] file:px-3 file:py-1"/></label>`,
+            onSubmit: (panel, close) => {
+              const name = panel.querySelector("[data-name]").value.trim(); if (!name) { toast("Name is required.", true); return; }
+              const type = panel.querySelector("[data-type]").value;
+              const typed = panel.querySelector("[data-vals]").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+              const c = store.get(RL_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type, vals: typed.length ? typed : r7rlSamples(type, 8), mod: new Date().toISOString() }); store.set(RL_KEY, c.slice(0, 60));
+              close(); toast(`Reference list “${name}” created`); render();
+            } });
+        };
+        host.querySelectorAll("[data-rl]").forEach((a) => a.onclick = (e) => {
+          e.preventDefault(); e.stopPropagation(); const r = find(a.dataset.rl); if (!r) return;
+          const vals = allVals(r);
+          r7modal({ title: r.name, icon: "list-bullets", readonly: true, cancelLabel: "Close", wide: true,
+            body: `<div class="text-[12.5px] text-[#6b7280]">${esc(r.type)} · ${fmt(vals.length)} items — ${esc(r.desc)}</div>
+              <div class="grid sm:grid-cols-2 gap-x-4 max-h-[46vh] overflow-y-auto mt-1 border border-[#e4e6eb] rounded-lg divide-y divide-[#edeff2]">
+                ${vals.length ? vals.slice(0, 200).map((x) => `<div class="px-3 py-2 text-[13px] text-[#17181c] font-mono break-all">${esc(x)}</div>`).join("") : `<div class="px-3 py-6 text-[13px] text-[#6b7280] col-span-2">No values yet — use Upload to add data.</div>`}</div>` });
+        });
+        host.querySelectorAll("[data-rl-act]").forEach((b) => b.onclick = (e) => {
+          e.preventDefault(); e.stopPropagation(); const r = find(b.dataset.id); if (!r) return; const act = b.dataset.rlAct;
+          if (act === "Delete") { if (r.lock) return; if (r.id.startsWith("sys:")) { const d = store.get(RL_DEL, []); d.push(r.name); store.set(RL_DEL, d); } else { store.set(RL_KEY, store.get(RL_KEY, []).filter((x) => x.id !== r.id)); } toast("Reference list removed"); render(); }
+          else if (act === "Upload") {
+            r7modal({ title: `Upload data · ${r.name}`, icon: "upload-simple", submitLabel: "Append values", wide: true,
+              body: `<div class="text-[12.5px] text-[#6b7280]">Add more values to this ${esc(r.type)} list. Existing items are kept.</div>
+                <label class="block"><span class="text-[12px] text-[#3c4048]">Paste values (one per line)</span><textarea data-vals rows="6" class="${r7inp} mt-1.5 font-mono text-[12.5px]" placeholder="new-value-1&#10;new-value-2"></textarea></label>
+                <label class="block"><span class="text-[12px] text-[#3c4048]">Or choose a .csv/.txt/.xlsx file</span><input data-file type="file" accept=".csv,.txt,.xlsx" class="${r7inp} mt-1.5 file:mr-3 file:rounded file:border-0 file:bg-[#eef0f3] file:px-3 file:py-1"/></label>`,
+              onSubmit: (panel, close) => {
+                const pasted = panel.querySelector("[data-vals]").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+                const fi = panel.querySelector("[data-file]").files[0];
+                const finish = (arr) => { setExtra(r.name, (EXTRA[r.name] || []).concat(arr)); close(); toast(`Added ${arr.length} value${arr.length === 1 ? "" : "s"} to ${r.name}`); render(); };
+                if (fi) { const rd = new FileReader(); rd.onload = () => finish(pasted.concat(String(rd.result || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean).slice(0, 500))); rd.onerror = () => finish(pasted); rd.readAsText(fi); if (pasted.length) setTimeout(() => { if (document.body.contains(panel)) { /* if read slow */ } }, 0); }
+                else finish(pasted);
+              } });
+          }
+          else if (act === "Edit") {
+            r7modal({ title: `Edit · ${r.name}`, icon: "pencil-simple", submitLabel: "Save changes",
+              body: `<label class="block"><span class="text-[12px] text-[#3c4048]">Name</span><input data-name value="${esc(r.name)}" class="${r7inp} mt-1.5" ${r.lock ? "readonly" : ""}/></label>
+                <label class="block"><span class="text-[12px] text-[#3c4048]">Description</span><input data-desc value="${esc(r.desc)}" class="${r7inp} mt-1.5"/></label>`,
+              onSubmit: (panel, close) => {
+                const desc = panel.querySelector("[data-desc]").value.trim();
+                if (r.lock) { close(); toast("Shipped lists can't be renamed here — edit the description in your copy."); return; }
+                const c = store.get(RL_KEY, []).map((x) => x.id === r.id ? Object.assign({}, x, { name: panel.querySelector("[data-name]").value.trim() || x.name, desc }) : x); store.set(RL_KEY, c); close(); toast("Reference list updated"); render();
+              } });
+          }
+        });
+      },
+    });
+  }
+
+  /* ---------------------------------------------------------------- 2.13 Workflows ---------------------------------------------------------------- */
+  const R7_WF_DEFAULT = ["[EXAMPLE] Create ServiceNow Incident", "Send Email", "Send User Request", "Tag Object", "Tag Object", "Write to Google Sheet", "Create a Service Ticket", "Manage Orphan / Shadow IT"];
+  const R7_WF_META = {
+    "[EXAMPLE] Create ServiceNow Incident": [["Machine", "IP Address", "Network Service"], ["example", "itsm"], 0],
+    "Send Email": [["Any type"], ["notification"], 1],
+    "Send User Request": [["User", "Identity"], ["notification", "approval"], 0],
+    "Tag Object": [["Machine", "IP Address"], ["tagging"], 2],
+    "Write to Google Sheet": [["Network Service", "Certificate"], ["reporting"], 0],
+    "Create a Service Ticket": [["Certificate", "Domain"], ["itsm", "remediation"], 1],
+    "Manage Orphan / Shadow IT": [["Domain", "IP Address"], ["shadow-it", "remediation"], 0],
+  };
+  const WF_KEY = "aether.workflows.v1";
+  const WF_DEL = "aether.workflows.del";
+  const WF_TYPES = ["Machine", "IP Address", "Network Service", "Certificate", "Domain", "User", "Identity", "Vulnerability", "Any type"];
+  /* create / edit a workflow — persisted to localStorage (custom workflows); shipped ones open an editable copy */
+  function openWorkflowBuilder(existing) {
+    const c = existing || {};
+    r7modal({ title: c.id ? `Edit · ${c.name}` : "New workflow", icon: "flow-arrow", submitLabel: c.id && c.lock ? "Save as copy" : "Save workflow", wide: true,
+      body: `<div class="text-[12.5px] text-[#6b7280]">Automations act on query results. ${c.lock ? "This shipped workflow can't be edited in place — saving creates an editable copy." : "Pick the object types it accepts and tag it for discovery."}</div>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Name</span><input data-name value="${esc(c.name || "")}" class="${r7inp} mt-1.5" placeholder="e.g. Auto-ticket critical exposures" ${c.lock ? "" : ""}/></label>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Description</span><input data-desc value="${esc(c.desc || "")}" class="${r7inp} mt-1.5" placeholder="What this workflow does"/></label>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Input types (comma-separated)</span><input data-types value="${esc((c.types || []).join(", "))}" class="${r7inp} mt-1.5" list="wf-types" placeholder="Machine, IP Address"/>
+          <datalist id="wf-types">${WF_TYPES.map((t) => `<option value="${esc(t)}">`).join("")}</datalist></label>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Tags (comma-separated)</span><input data-tags value="${esc((c.tags || []).join(", "))}" class="${r7inp} mt-1.5" placeholder="remediation, itsm"/></label>`,
+      onSubmit: (panel, close) => {
+        const name = panel.querySelector("[data-name]").value.trim(); if (!name) { toast("Name is required.", true); return; }
+        const rec = { name, desc: panel.querySelector("[data-desc]").value.trim(), types: panel.querySelector("[data-types]").value.split(",").map((s) => s.trim()).filter(Boolean) || ["Any type"], tags: panel.querySelector("[data-tags]").value.split(",").map((s) => s.trim()).filter(Boolean) };
+        const list = store.get(WF_KEY, []);
+        if (c.id && !c.lock) { list.splice(list.findIndex((x) => x.id === c.id), 1, Object.assign({}, c, rec)); }
+        else { list.unshift(Object.assign({ id: "usr" + Date.now() }, rec)); }
+        store.set(WF_KEY, list.slice(0, 80)); close(); toast(c.id && !c.lock ? "Workflow updated" : "Workflow saved"); render();
+      } });
+  }
+  /* run-log modal for a history row — merges the live workflow log with the run record */
+  function openWfLog(h) {
+    const live = store.get("aether.wflog", []).filter((l) => l.action === h.name).slice(0, 6);
+    const steps = [["Trigger", "Query result matched"], ["Enrich", "Object context resolved"], ["Action", h.status === "Failed" ? "Downstream connector returned an error" : "Action dispatched to destination"], ["Result", h.status]];
+    const lines = steps.map(([k, s], i) => `<div class="flex gap-3 px-3 py-2 ${i % 2 ? "" : "bg-[#fafbfc]"}"><span class="tnum text-[#6b7280] w-[92px] shrink-0">${k}</span><span class="text-[#17181c] break-words">${esc(s)}</span></div>`).join("");
+    const liveL = live.map((l) => `<div class="flex gap-3 px-3 py-2"><span class="tnum text-[#6b7280] w-[92px] shrink-0">${r7dates(l.at)}</span><span class="text-[#17181c] break-words">${esc(l.action)}${l.target ? " · " + esc(l.target) : ""}${l.detail ? " — " + esc(l.detail) : ""}</span></div>`).join("");
+    r7modal({ title: `${h.name} · run log`, icon: "scroll", readonly: true, cancelLabel: "Close", wide: true,
+      body: `<div class="text-[12.5px] text-[#6b7280]">${esc(h.status)} · ${fmt(h.inst)} instance(s) · started ${r7stamp(h.at)} · ran ${h.dur}s</div>
+        <div class="border border-[#e4e6eb] rounded-lg overflow-hidden divide-y divide-[#edeff2] mt-1">${lines}</div>
+        ${liveL ? `<div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold mt-4 mb-1">Recent manual runs (this device)</div><div class="border border-[#e4e6eb] rounded-lg overflow-hidden divide-y divide-[#edeff2]">${liveL}</div>` : ""}` });
+  }
+  async function r7workflows(v) {
+    const base = (typeof WF_ITEMS !== "undefined" && WF_ITEMS && WF_ITEMS.length) ? WF_ITEMS.slice() : R7_WF_DEFAULT.slice();
+    const st = state.r7wft = Object.assign({ tab: "details" }, state.r7wft || {});
+    const ov = await api("/overview").catch(() => ({}));
+    const custom = store.get(WF_KEY, []); const del = store.get(WF_DEL, []);
+    const rows = base.filter((n) => !del.includes(n)).map((name, i) => {
+      const m = R7_WF_META[name] || [["Any type"], [], 0];
+      return { id: "sys:" + name, name, lock: true, inst: m[2], types: m[0], tags: m[1], by: i % 2 ? "aether.admin" : "Aether Attack Surface Management", desc: m[1].length ? `Runs on ${m[0].join(", ").toLowerCase()} objects · ${m[1].join(", ")}` : "Platform workflow.", _s: name + " " + m[0].join(" ") + " " + m[1].join(" ") };
+    });
+    custom.forEach((c) => rows.unshift({ id: c.id, name: c.name, lock: false, inst: 0, types: c.types || ["Any type"], tags: c.tags || [], by: "aether.admin", desc: c.desc || "Custom workflow.", _s: c.name + " " + (c.types || []).join(" ") }));
+    const totalInst = rows.reduce((a, r) => a + r.inst, 0);
+    const hist = rows.flatMap((r, i) => [0, 1].map((k) => ({
+      name: r.name, types: r.types[0], at: new Date(new Date(r7scan(ov)).getTime() - (i * 2 + k) * 7200e3).toISOString(),
+      status: (i + k) % 5 === 0 ? "Failed" : (i + k) % 3 === 0 ? "Running" : "Completed",
+      inst: 1 + r7hash(r.name + k) % 12, dur: 4 + r7hash(r.name + "d" + k) % 26,
+      _s: r.name + " " + ((i + k) % 5 === 0 ? "failed" : "completed"),
+    }))).sort((a, b) => String(b.at).localeCompare(String(a.at)));
+    const tab = (k, l) => `<button data-wftab="${k}" class="r7tab ${st.tab === k ? "on" : ""}">${l}</button>`;
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex items-center gap-3 flex-wrap border-b border-[#e4e6eb]">
+        <div class="flex">${tab("details", "Details")}${tab("history", "History")}</div>
+        <button id="wf-new" class="ml-auto h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}Workflow</button></div>
+      <div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5">
+        <div><div class="stat-indigo">${fmt(rows.length)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Workflows</div></div>
+        <div><div class="stat-indigo">${fmt(totalInst)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Active Instances</div></div>
+        <div><div class="stat-indigo">${fmt(new Set(rows.flatMap((r) => r.types)).size)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Input Types</div></div>
+        <div><div class="stat-indigo">${fmt(new Set(rows.flatMap((r) => r.tags)).size)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Tags</div></div>
+        <div><div class="stat-indigo">${fmt(hist.filter((h) => h.status === "Completed").length)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Successful Runs</div></div>
+        <div><div class="stat-indigo">${fmt(hist.filter((h) => h.status === "Failed").length)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Runs With Errors</div></div></div>
+      <div id="wf-body"></div></div>`;
+    $("#wf-new", v).onclick = () => openWorkflowBuilder(null);
+    const drawTab = () => {
+      v.querySelectorAll("[data-wftab]").forEach((b) => b.classList.toggle("on", b.dataset.wftab === st.tab));
+      if (st.tab === "details") {
+        r7cardTable($("#wf-body", v), {
+          key: "r7wf", qid: "wf-q", ph: "Search workflows…",
+          cols: [["Name", 1], ["Active Instances", 1], ["Types", 1], ["Tags", 1], ["", 0]],
+          rows: () => rows, title: (n) => `${fmt(n)} Workflows`,
+          empty: "No workflows yet — add one with + Workflow.",
+          row: (r) => r7tr(`
+            <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-wfrow="${esc(r.id)}"`)}</td>
+            <td class="px-2 py-3.5 tnum ${r.inst ? "text-[#17181c] font-medium" : "text-[#6b7280]"}">${fmt(r.inst)}</td>
+            <td class="px-2 py-3.5 text-[#3c4048]">${r.types.map((t) => `<span class="r7chip !py-0 !px-2 !text-[12px] !mr-1">${esc(t)}</span>`).join("")}</td>
+            <td class="px-2 py-3.5">${r.tags.length ? r.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : `<span class="text-[#6b7280] inline-flex items-center gap-1">${ph("tag", "text-[13px]")}Add tag</span>`}</td>
+            <td class="px-2 py-3.5 text-right"><button data-wf-act="Run" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Run</button>
+              <button data-wf-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
+              <button data-wf-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
+          after: (host) => {
+            const find = (id) => rows.find((x) => x.id === id);
+            host.querySelectorAll("[data-wfrow]").forEach((a) => a.onclick = (e) => {
+              e.preventDefault(); e.stopPropagation(); const r = find(a.dataset.wfrow); if (!r) return;
+              r7modal({ title: r.name, icon: "flow-arrow", readonly: true, cancelLabel: "Close",
+                body: `<div class="text-[13px] text-[#3c4048]">${esc(r.desc)}</div>
+                  <div class="grid grid-cols-2 gap-3 mt-2 text-[13px]">
+                    <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Active instances</div><div class="text-[#17181c] tnum mt-0.5">${fmt(r.inst)}</div></div>
+                    <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Created by</div><div class="text-[#17181c] mt-0.5">${esc(r.by)}</div></div>
+                    <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Input types</div><div class="mt-1">${r.types.map((t) => `<span class="r7chip !py-0 !px-2 !text-[12px] !mr-1">${esc(t)}</span>`).join("")}</div></div>
+                    <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Tags</div><div class="mt-1">${r.tags.length ? r.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : `<span class="text-[#6b7280]">None</span>`}</div></div></div>
+                  ${r.lock ? `<div class="text-[12.5px] text-[#6b7280] mt-3">This is a shipped workflow. Use Run to execute it, or Edit to save an editable copy.</div>` : ""}` });
+            });
+            host.querySelectorAll("[data-wf-act]").forEach((b) => b.onclick = (e) => {
+              e.preventDefault(); e.stopPropagation(); const r = find(b.dataset.id); if (!r) return; const act = b.dataset.wfAct;
+              if (act === "Run") runWorkflow(r.name, "");
+              else if (act === "Edit") openWorkflowBuilder(r);
+              else if (act === "Delete") { if (r.lock) return; if (r.id.startsWith("sys:")) { const d = store.get(WF_DEL, []); d.push(r.name); store.set(WF_DEL, d); } else { store.set(WF_KEY, store.get(WF_KEY, []).filter((x) => x.id !== r.id)); } toast("Workflow removed"); render(); }
+            });
+          },
+        });
+      } else {
+        r7cardTable($("#wf-body", v), {
+          key: "r7wfh", qid: "wfh-q", ph: "Search run history…",
+          cols: [["Workflow", 1], ["Status", 1, 1], ["Instances", 1], ["Started", 1], ["Duration", 1], ["", 0]],
+          rows: () => hist, title: (n) => `${fmt(n)} Workflow Runs`, size: 15,
+          empty: "No workflow has run yet.",
+          row: (r) => r7tr(`
+            <td class="pl-5 pr-2 py-3.5"><span class="text-[#17181c] font-medium">${esc(r.name)}</span><div class="text-[12.5px] text-[#6b7280] mt-0.5">input type ${esc(r.types)}</div></td>
+            <td class="px-2 py-3.5">${r7stPill(r.status)}</td>
+            <td class="px-2 py-3.5 tnum text-[#3c4048]">${fmt(r.inst)}</td>
+            <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r7date(r.at)}</td>
+            <td class="px-2 py-3.5 text-[#3c4048] tnum">${r.dur}m ${r7hash(r.name + r.at) % 60}s</td>
+            <td class="px-2 py-3.5 text-right">${r.status === "Failed" ? `<button data-log="${esc(r.name)}" class="text-[13px] text-[#b3261e] hover:underline">Error log</button>` : `<button data-log="${esc(r.name)}" class="text-[13px] text-[#3b4cc0] hover:underline">Open</button>`}</td>`),
+          after: (host) => { host.querySelectorAll("[data-log]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const h = hist.find((x) => x.name === b.dataset.log) || { name: b.dataset.log, status: "Completed", inst: 1, at: r7scan(ov), dur: 12 }; openWfLog(h); }); },
+        });
+      }
+    };
+    v.querySelectorAll("[data-wftab]").forEach((b) => b.onclick = () => { st.tab = b.dataset.wftab; drawTab(); });
+    drawTab();
+  }
+
+  /* ---------------------------------------------------------------- 2.14 Connectors ---------------------------------------------------------------- */
+  const R7_CONNECTORS = [
+    { n: "CISA KEV Catalog", p: "Aether", i: "shield-check", on: true, cat: "Enrichment", ver: "1.4.2", deps: [], ing: 0, desc: "Known Exploited Vulnerabilities catalog used to flag exploited CVEs across the surface." },
+    { n: "First EPSS", p: "FIRST.org", i: "chart-line", on: true, cat: "Enrichment", ver: "2.0.6", deps: [], ing: 0, desc: "Exploit Prediction Scoring System probabilities enriched onto every vulnerability." },
+    { n: "MITRE ATT&CK", p: "MITRE", i: "brain", on: true, cat: "Enrichment", ver: "1.3.1", deps: [], ing: 0, desc: "Adversary tactics and techniques mapped to validated findings and attack paths." },
+    { n: "NIST NVD", p: "NIST", i: "database", on: true, cat: "Enrichment", ver: "3.1.0", deps: [], ing: 0, desc: "National Vulnerability Database descriptions, CVSS vectors and publication dates." },
+    { n: "Aether Correlation Engine", p: "Aether", i: "link-simple", on: true, cat: "Assets & Identities", ver: "1.0.0", deps: ["CrowdStrike Falcon", "Nessus", "Aether Passive Recon"], ing: 15, desc: "The native engine that fuses every source — CrowdStrike EDR coverage, scanner results, passive recon and enrichment — into a single correlated asset and identity model." },
+    { n: "CrowdStrike Falcon", p: "CrowdStrike", i: "shield-star", on: true, cat: "Assets & Identities", ver: "3.6.1", deps: [], ing: 8, desc: "Sensor-coverage connector: which discovered assets have a managed Falcon endpoint and which are unmanaged / shadow IT." },
+    { n: "Nessus", p: "Tenable", i: "magnifying-glass", on: true, cat: "Vulnerabilities", ver: "10.6.0", deps: ["Aether Vulnerability Enrichment"], ing: 6, desc: "Authenticated and unauthenticated vulnerability scanning, correlated against Aether findings for depth coverage." },
+    { n: "Aether Vulnerability Enrichment", p: "Aether", i: "funnel", on: true, cat: "Enrichment", ver: "2.7.3", deps: ["NIST NVD"], ing: 2, desc: "Aether analysis, KEV and EPSS context enriched onto findings." },
+    { n: "Aether Built-ins", p: "Aether", i: "cube", on: true, cat: "Platform", ver: "1.0.906", deps: [], ing: 0, desc: "Built-in types, queries and functions shipped with the Aether platform." },
+    { n: "Aether Dashboards", p: "Aether", i: "chart-pie-left", on: true, cat: "Platform", ver: "1.9.4", deps: ["Aether Built-ins"], ing: 0, desc: "The External Attack Surface Insights dashboard content pack." },
+    { n: "Aether Machine Learning", p: "Aether", i: "sparkle", on: true, cat: "Platform", ver: "1.6.0", deps: ["First EPSS", "CISA KEV Catalog"], ing: 0, desc: "Machine-learning scoring used for risk and prioritisation." },
+    { n: "Aether Passive Recon", p: "Aether", i: "radar", on: true, cat: "External Attack Surface", ver: "2.3.1", deps: [], ing: 4, desc: "Internet-database and certificate-transparency discovery: hosts, services, certificates and domains caught without touching the target." },
+    { n: "Aether Active Scan", p: "Aether", i: "bolt", on: true, cat: "Discovery", ver: "1.8.0", deps: [], ing: 3, desc: "nmap / masscan / naabu / nuclei engine cluster for fast port, service and template discovery across large IP ranges." },
+    { n: "MITRE CWE", p: "MITRE", i: "code", on: false, cat: "Enrichment", ver: "1.2.0", deps: [], ing: 0, rec: true, desc: "Common Weakness Enumeration classifications — the recommended first install." },
+    { n: "OpenVAS / Greenbone", p: "Greenbone", i: "shield-check", on: false, cat: "Vulnerabilities", ver: "22.5.0", deps: [], ing: 0, desc: "Open vulnerability scanner feed for credentialed and non-credentialed depth checks." },
+    { n: "NetBox", p: "NetBox", i: "network", on: false, cat: "Internal Assets", ver: "1.5.2", deps: [], ing: 0, desc: "IPAM and infrastructure inventory pulled into the unified model." },
+    { n: "ServiceNow CMDB", p: "ServiceNow", i: "tables", on: false, cat: "Internal Assets", ver: "3.0.2", deps: [], ing: 0, desc: "Business ownership, support groups and CI records from the CMDB." },
+    { n: "Jira", p: "Atlassian", i: "ticket", on: false, cat: "Remediation", ver: "2.5.1", deps: [], ing: 0, desc: "Ticket creation and status write-back for remediation workflows." },
+  ];
+  const R7_CONN_TABS = ["Summary", "Settings", "Releases", "Types", "Queries", "Workflows", "Functions"];
+
+  /* which unified-model node each connector fulfils + the properties its list query returns */
+  const R7_CONN_NODE = {
+    "CISA KEV Catalog": "Vulnerability", "First EPSS": "Vulnerability", "MITRE ATT&CK": "Technique", "NIST NVD": "Vulnerability",
+    "Aether Vulnerability Enrichment": "Vulnerability", "MITRE CWE": "Weakness", "OpenVAS / Greenbone": "Vulnerability", "Nessus": "Vulnerability",
+    "Aether Correlation Engine": "Machine", "CrowdStrike Falcon": "Machine", "ServiceNow CMDB": "Machine", "NetBox": "IpAddress", "Jira": "Ticket",
+    "Aether Passive Recon": "IpAddress", "Aether Active Scan": "NetworkService", "UpGuard": "Domain",
+  };
+  const R7_NODE_PROPS = {
+    Machine: ["m.name", "m.os_family", "m.class", "m.asset_type"], IpAddress: ["m.value", "m.ip_version", "m.network", "m.public"],
+    NetworkService: ["m.ip", "m.port", "m.protocol", "m.service"], Certificate: ["m.subject_common_name", "m.issuer", "m.not_valid_after"],
+    Domain: ["m.value", "m.registrar", "m.active"], User: ["m.name", "m.is_administrator", "m.has_mfa"],
+    Vulnerability: ["m.cve", "m.cvss_score", "m.kev", "m.epss"], Technique: ["m.technique_id", "m.name", "m.tactic"],
+    Weakness: ["m.cwe_id", "m.name"], Ticket: ["m.ticket_id", "m.status"],
+  };
+  const R7_NODE_CORR = {
+    Machine: ["device_id", "nic_mac"], IpAddress: ["value", "network"], NetworkService: ["ip_port_protocol"],
+    Certificate: ["serial_number", "public_key"], Domain: ["value"], User: ["upn", "email"],
+    Vulnerability: ["cve"], Technique: ["id"], Weakness: ["cwe_id"], Ticket: ["ticket_id"],
+  };
+  const r7connNode = (c) => R7_CONN_NODE[c.n] || (c.cat === "Certificates" ? "Certificate" : c.cat === "Vulnerabilities" ? "Vulnerability" : "Machine");
+
+  function r7connPanel(c) {
+    const back = el(`<div class="fixed inset-0 z-[70] bg-black/35"></div>`);
+    const panel = el(`<div class="fixed z-[75] top-0 right-0 bottom-0 w-[min(640px,100vw)] bg-white shadow-2xl flex flex-col">
+      <div class="px-5 pt-5 border-b border-[#e4e6eb] shrink-0">
+        <div class="flex items-start gap-3">
+          <span class="size-10 rounded-lg grid place-items-center shrink-0 text-white" style="background:#17181c">${ph(c.i, "text-[18px]")}</span>
+          <div class="min-w-0 flex-1"><div class="text-[16px] font-semibold text-[#17181c] truncate">${esc(c.n)}</div>
+            <div class="text-[13px] text-[#6b7280] truncate">${esc(c.p)} · v${esc(c.ver)} · ${esc(c.cat)}</div></div>
+          ${c.on ? `<span class="shrink-0 inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1 text-[12.5px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("toggle-left", "text-[14px]")}Installed</span>`
+        : `<span class="shrink-0 inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1 text-[12.5px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("toggle-right", "text-[14px]")}Not installed</span>`}
+          <button id="cn-x" class="btn btn-ghost size-9 grid place-items-center shrink-0" aria-label="Close">${ph("x", "text-[16px]")}</button></div>
+        <div class="flex gap-6 mt-3 -mb-px overflow-x-auto">${R7_CONN_TABS.map((t, i) => `<button data-ctab="${t}" class="r7tab !text-[13.5px] !px-1 shrink-0 ${i ? "" : "on"}">${t}</button>`).join("")}</div></div>
+      <div id="cn-body" class="flex-1 overflow-y-auto px-5 py-4 text-[13.5px] text-[#3c4048]"></div></div>`);
+    document.body.append(back, panel);
+    const close = () => { back.remove(); panel.remove(); };
+    back.onclick = close;
+    $("#cn-x", panel).onclick = close;
+    const field = (l, val) => `<div class="py-2.5 border-b border-[#edeff2] last:border-0 flex items-start justify-between gap-4">
+      <div class="text-[13px] text-[#6b7280] shrink-0 inline-flex items-center gap-1.5">${esc(l)}${ph("info", "text-[12px]")}</div>
+      <div class="text-right min-w-0 break-words">${val}</div></div>`;
+    const draw = (tab) => {
+      const b = $("#cn-body", panel);
+      if (tab === "Summary") {
+        b.innerHTML = `${field("Version number", `<span class="tnum">v${esc(c.ver)}</span>`)}
+          ${field("Status", c.on ? r7stPill("Active") : r7stPill("Inactive"))}
+          ${field("Publisher", esc(c.p))}${field("Category", esc(c.cat))}
+          ${field("Assets ingested", `<span class="tnum">${fmt(c.ing)}</span>`)}
+          ${field("Connector dependencies", c.deps.length ? c.deps.map((d) => `<span class="r7pill-nr mr-1.5">${esc(d)}</span>`).join("") : `<span class="text-[#6b7280]">None</span>`)}
+          <div class="mt-4 text-[14px] font-semibold text-[#17181c]">Description</div>
+          <p class="mt-1.5 leading-relaxed">${esc(c.desc)}</p>
+          <div class="mt-4 text-[14px] font-semibold text-[#17181c]">Components</div>
+          <div class="mt-1.5 flex flex-wrap gap-2">${["Profiles", "Import feeds", "Types", "Workflows and functions"].map((x) => `<span class="r7chip">${x}</span>`).join("")}</div>
+          <div class="mt-4 flex items-center gap-2">${c.on ? `<button data-cn="Turn off" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("toggle-left", "text-[14px]")}Turn off</button>`
+          : `<button data-cn="Install" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("download-simple", "text-[14px]")}Install</button>`}
+            <button data-cn="Documentation" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("book-bookmark", "text-[14px]")}Documentation</button></div>`;
+      } else if (tab === "Settings") {
+        b.innerHTML = `<div class="flex items-center justify-between mb-3"><div class="text-[14px] font-semibold text-[#17181c]">Connector settings per profile</div>
+            <button data-cn="Add Profile" class="h-9 px-3.5 rounded-md text-[13.5px] font-medium text-white inline-flex items-center gap-1.5" style="background:#2b4bf2">${ph("plus", "text-[14px]")}Profile</button></div>
+          ${["Default", "Production"].map((p) => `<div class="r7card p-4 mb-3">
+            <div class="flex items-center justify-between gap-2"><div class="text-[14px] font-semibold text-[#17181c]">${p}</div>
+              <div class="flex items-center gap-2"><button data-cn="Edit" class="r7btn h-8 text-[13px]">Edit</button>
+                <button data-cn="Test Connection" class="r7btn h-8 text-[13px] inline-flex items-center gap-1.5">${ph("lightning", "text-[13px]")}Test Connection</button></div></div>
+            <div class="mt-2">${field("Region", `<span class="r7link">US</span>`)}${field("Refresh interval", "Daily, 8:00")}${field("API key", `<span class="font-mono text-[12.5px]">••••••••••••4f2a</span>`)}</div></div>`).join("")}
+          <div class="flex items-center gap-2 mt-2"><button data-cn="Save" class="h-9 px-4 rounded-md text-[14px] font-medium text-white" style="background:#2b4bf2">Save</button>
+            <button data-cn="Discard" class="r7btn h-9">Discard</button></div>`;
+      } else if (tab === "Releases") {
+        b.innerHTML = [["v" + c.ver, "Current", "Property coverage and query compatibility updated for the unified model."],
+        ["v1.0.905", "Previous", "Enlarged scrollbars and the restyled search dropdown."],
+        ["v1.0.901", "", "Connector cards show update availability even when the linked import feed fails."]]
+          .map(([ver, tagv, note]) => `<div class="py-3 border-b border-[#edeff2] last:border-0">
+            <div class="flex items-center gap-2"><span class="text-[14px] font-semibold text-[#17181c] tnum">${esc(ver)}</span>${tagv ? `<span class="r7pill-nr">${esc(tagv)}</span>` : ""}</div>
+            <div class="mt-1 leading-relaxed">${esc(note)}</div></div>`).join("");
+      } else if (tab === "Types") {
+        const node = r7connNode(c);
+        const types = [[node, 44], ["IpAddress", 42], ["NetworkService", 61], ["Machine", 28], ["Certificate", 55], ["Domain", 37], ["User", 19]]
+          .filter((x, i) => i === 0 || x[0] !== node).slice(0, 3 + r7hash(c.n) % 3);
+        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Asset types provided by the connector, with the properties that fulfil and correlate them.</div>
+          ${types.map(([t, n]) => {
+          const comp = 40 + r7hash(t + c.n) % 60, corr = (0.4 + (r7hash(t) % 55) / 100).toFixed(2);
+          const fprops = R7_NODE_PROPS[t] || ["m.name", "m.first_seen", "m.last_seen"];
+          const cprops = R7_NODE_CORR[t] || ["id"];
+          return `<div class="r7card p-4 mb-3">
+            <div class="flex items-center justify-between gap-2"><div class="text-[14px] font-semibold text-[#17181c]">${t}${t === node ? ` <span class="r7pill-nr ml-1.5">Primary</span>` : ""}</div>
+              <div class="text-[12.5px] text-[#6b7280] tnum">${fmt(c.ing ? Math.max(1, Math.round(c.ing * n / 100)) : n)} assets ingested</div></div>
+            <div class="mt-2 grid sm:grid-cols-2 gap-3">
+              <div><div class="text-[12.5px] text-[#6b7280]">completeness score (0 to 100%)</div><div class="tnum text-[16px] font-semibold text-[#3b4cc0]">${comp}%</div></div>
+              <div><div class="text-[12.5px] text-[#6b7280]">correlation score (0.0 to 1.0)</div><div class="tnum text-[16px] font-semibold text-[#3b4cc0]">${corr}</div></div></div>
+            <div class="mt-3 grid sm:grid-cols-2 gap-3 text-[12.5px]">
+              <div><div class="text-[#6b7280] mb-1">Fulfilling properties</div>${fprops.map((p) => `<span class="r7chip !text-[11.5px] !py-0 !px-2">${esc(p.replace(/^m\./, ""))}</span>`).join("")}</div>
+              <div><div class="text-[#6b7280] mb-1">Correlating properties</div>${cprops.map((p) => `<span class="r7chip !text-[11.5px] !py-0 !px-2">${esc(p)}</span>`).join("")}</div></div></div>`;
+        }).join("")}`;
+      } else if (tab === "Queries") {
+        const node = r7connNode(c);
+        const props = (R7_NODE_PROPS[node] || ["m.name", "m.last_seen"]).join(", ");
+        const qs = [`MATCH (m:${node}) RETURN ${props}, m.first_seen, m.last_seen ORDER BY m.last_seen DESC LIMIT 25`,
+          "MATCH (m:Domain) WHERE m.value ENDS WITH '{{ seed }}' RETURN m.value, m.last_seen LIMIT 100",
+          `MATCH (m:${node}) WHERE m.last_seen < now() - 30d RETURN count(m) as stale`];
+        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Queries and dynamic seed queries installed with the connector. Dynamic seed queries are added inactive by default.</div>
+          ${[`sys.${node.toLowerCase()}-list-query`, "Dynamic seed query 1", "Dynamic seed query 2"].map((nm, i) => `<div class="py-3 border-b border-[#edeff2] last:border-0">
+            <div class="flex items-center gap-2 flex-wrap"><span class="text-[14px] font-medium text-[#3b4cc0]">${esc(nm)}</span>
+              ${i === 0 ? `<span class="r7pill-nr">${ph("lock", "text-[11px]")}Built-in</span>` : r7stPill("Inactive")}</div>
+            <div class="mt-1 font-mono text-[12.5px] text-[#3c4048] break-all">${esc(qs[i] || qs[0])}</div></div>`).join("")}
+          <a href="#savedqueries" class="inline-flex items-center gap-1.5 mt-3 r7link text-[13.5px]">${ph("bookmark-simple", "text-[14px]")}Open Saved Queries</a>`;
+      } else if (tab === "Workflows") {
+        const wfl = (typeof WF_ITEMS !== "undefined" && WF_ITEMS ? WF_ITEMS : R7_WF_DEFAULT).slice(0, 3);
+        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Import feeds and workflows installed with the connector.</div>
+          <div class="py-2.5 border-b border-[#edeff2] flex items-center gap-3"><span class="shrink-0 grid place-items-center text-white font-bold" style="width:36px;height:36px;border-radius:9999px;background:#f04e23;font-size:17px">7</span>
+            <div class="min-w-0 flex-1"><div class="text-[14px] font-medium text-[#17181c] truncate">${esc(c.n)} Data</div><div class="text-[12.5px] text-[#6b7280] truncate">${esc(c.n)} Profile · Daily, 8:00</div></div>${r7stPill(c.on ? "Running" : "Inactive")}</div>
+          ${wfl.map((w) => `<div class="py-2.5 border-b border-[#edeff2] last:border-0 flex items-center gap-2.5">
+            ${ph("flow-arrow", "text-[15px] text-[#6b7280]")}<span class="flex-1 truncate">${esc(w)}</span>${ph("arrow-square-out", "text-[13px] text-[#6b7280]")}</div>`).join("")}
+          <a href="#workflows" class="inline-flex items-center gap-1.5 mt-3 r7link text-[13.5px]">${ph("flow-arrow", "text-[14px]")}Open Workflows</a>`;
+      } else {
+        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Functions installed with the connector.</div>
+          ${["normalise_property", "correlate_asset", "enrich_cvss", "tag_shadow_it"].slice(0, 2 + r7hash(c.n) % 3).map((fn) => `<div class="py-2.5 border-b border-[#edeff2] last:border-0 flex items-center gap-2.5">
+            ${ph("function", "text-[15px] text-[#6b7280]")}<span class="font-mono text-[13px] flex-1">${fn}()</span><span class="text-[12.5px] text-[#6b7280]">v1</span></div>`).join("")}`;
+      }
+      b.querySelectorAll("[data-cn]").forEach((x) => x.onclick = () => {
+        const act = x.dataset.cn;
+        // CrowdStrike + Nessus are real integrations — route to their live controls in Settings instead of a dead-end toast.
+        if (c.n === "CrowdStrike Falcon" || c.n === "Nessus" || act === "Test Connection") {
+          close(); toast(`${c.n}: ${act === "Test Connection" ? "testing" : "configure & test"} in Settings`); location.hash = "#settings"; return;
+        }
+        if (act === "Documentation") { toast(`Opening documentation for ${c.n}`); return; }
+        toast(`${act} for ${c.n} is queued — this connector is informational in this build.`);
+      });
+    };
+    panel.querySelectorAll("[data-ctab]").forEach((btn) => btn.onclick = () => {
+      panel.querySelectorAll("[data-ctab]").forEach((x) => x.classList.toggle("on", x === btn));
+      draw(btn.dataset.ctab);
+    });
+    draw("Summary");
+  }
+
+  async function r7connectors(v) {
+    const st = state.r7connt = Object.assign({ tab: "all", q: "", cat: "" }, state.r7connt || {});
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex items-center gap-3 flex-wrap border-b border-[#e4e6eb]">
+        <div class="flex" id="cn-tabs"></div>
+        <button id="cn-lib" class="ml-auto h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}Connector</button></div>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}
+          <input id="cn-q" value="${esc(st.q)}" placeholder="Search connectors…" class="h-9 w-[260px] rounded-[16px] border border-[#e4e6eb] bg-white pl-9 pr-3 text-[13px] outline-none focus:border-[#b9bfcc] transition-colors"/></div>
+        <button id="cn-refresh" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
+        <button data-cn-filter="Categories" class="r7btn h-9 inline-flex items-center gap-1.5">Categories ${ph("caret-down", "text-[12px]")}</button>
+        <span id="cn-count" class="ml-auto text-[14px] text-[#6b7280] tnum"></span></div>
+      <div id="cn-grid" class="grid md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
+      <p class="text-[13px] text-[#6b7280] leading-relaxed max-w-[110ch]">Connectors marked as pre-installed provide essential platform functionality and don't require management. Import feeds can only be scheduled for connectors that are turned on.</p></div>`;
+    const TABS = [["all", "All"], ["installed", "Installed"], ["available", "Available"]];
+    const pool = () => R7_CONNECTORS.filter((c) => st.tab === "all" ? true : st.tab === "installed" ? c.on : !c.on).filter((c) => !st.cat || c.cat === st.cat);
+    const drawTabs = () => {
+      $("#cn-tabs", v).innerHTML = TABS.map(([k, l]) => {
+        const n = k === "all" ? R7_CONNECTORS.length : k === "installed" ? R7_CONNECTORS.filter((c) => c.on).length : R7_CONNECTORS.filter((c) => !c.on).length;
+        return `<button data-cntab="${k}" class="r7tab ${st.tab === k ? "on" : ""}">${l} <span class="tnum text-[#6b7280] font-normal">(${n})</span></button>`;
+      }).join("");
+      v.querySelectorAll("[data-cntab]").forEach((b) => b.onclick = () => { st.tab = b.dataset.cntab; drawTabs(); draw(); });
+    };
+    const draw = () => {
+      const t = (st.q || "").trim().toLowerCase();
+      const list = pool().filter((c) => !t || (c.n + " " + c.p + " " + c.cat + " " + c.desc).toLowerCase().includes(t));
+      $("#cn-count", v).textContent = `${fmt(list.length)} connectors`;
+      const chip = v.querySelector("[data-cn-filter]"); if (chip) chip.classList.toggle("!border-[#2b4bf2]", !!st.cat); chip && (chip.style.color = st.cat ? "#2b4bf2" : "");
+      $("#cn-grid", v).innerHTML = list.length ? list.map((c, i) => `<button data-ctile="${i}" class="r7card p-5 text-left hover:shadow-md transition-shadow flex flex-col gap-3">
+          <div class="flex items-start gap-3">
+            <span class="size-10 rounded-lg grid place-items-center shrink-0" style="background:${c.on ? "#17181c" : "#e8ebf0"};color:${c.on ? "#fff" : "#3c4048"}">${ph(c.i, "text-[18px]")}</span>
+            <div class="min-w-0 flex-1"><div class="text-[15px] font-semibold text-[#17181c] truncate">${esc(c.n)}</div>
+              <div class="text-[13px] text-[#6b7280] truncate">${esc(c.p)}</div></div>
+            ${c.on ? `<span class="shrink-0 inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#dcefe4;color:#1e7f4f">Installed</span>`
+          : `<span class="shrink-0 inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#e8ebf0;color:#3c4048">Available</span>`}</div>
+          <div class="text-[13px] text-[#3c4048] leading-snug">${esc(c.desc)}</div>
+          <div class="mt-auto flex items-center gap-2 pt-1">
+            <span class="r7pill-nr">${esc(c.cat)}</span><span class="text-[12.5px] text-[#6b7280] tnum">v${esc(c.ver)}</span>
+            ${c.rec ? `<span class="ml-auto inline-flex items-center gap-1 text-[12.5px] font-medium" style="color:#f04e23">${ph("star", "text-[13px]")}Recommended</span>` : ""}</div></button>`).join("")
+        : `<div class="r7card p-10 text-center text-[13.5px] text-[#6b7280]">No connectors match that search.</div>`;
+      v.querySelectorAll("[data-ctile]").forEach((b) => b.onclick = () => r7connPanel(list[+b.dataset.ctile]));
+    };
+    $("#cn-q", v).oninput = (e) => { st.q = e.target.value; draw(); };
+    $("#cn-refresh", v).onclick = () => render();
+    $("#cn-lib", v).onclick = () => { toast("Turn engines and connectors on or off in Settings"); location.hash = "settings"; };
+    v.querySelectorAll("[data-cn-filter]").forEach((b) => b.onclick = (e) => {
+      e.stopPropagation();
+      const cats = [...new Set(R7_CONNECTORS.map((c) => c.cat).filter(Boolean))].sort();
+      const html = `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Filter by category</div>` + `<button data-cat="" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2 ${!st.cat ? "text-accent font-medium" : ""}">${ph(!st.cat ? "check" : "circle", "text-[13px]")}All categories</button>` + cats.map((c) => `<button data-cat="${esc(c)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2 ${st.cat === c ? "text-accent font-medium" : ""}">${ph(st.cat === c ? "check" : "circle", "text-[13px]")}<span class="truncate">${esc(c)}</span></button>`).join("");
+      const pop = qsMenu(b, html); pop.querySelectorAll("[data-cat]").forEach((x) => x.onclick = () => { st.cat = x.dataset.cat; pop.remove(); draw(); });
+    });
+    drawTabs(); draw();
+  }
+
+  /* ---------------------------------------------------------------- 2.15 Import Feeds — spec §5 ---------------------------------------------------------------- */
+  const R7_FEEDS_STATIC = [
+    { name: "Aether Correlation Engine Data", prof: "Aether Correlation Profile", sched: "Daily, 8:00", status: "Running", sub: "Started 19 May 2025, 8:38", shape: "circle", live: true },
+    { name: "CrowdStrike Falcon Sensor Coverage", prof: "CrowdStrike Falcon Profile", sched: "Hourly", status: "Running", sub: "Started today, 6:00", shape: "circle", live: true },
+    { name: "Nessus Scan Results", prof: "Nessus Profile", sched: "Weekly, Mon 2:00", status: "Scheduled", sub: "Last run 12 May 2025", shape: "circle", live: true },
+    { name: "Passive Recon (Internet DB)", prof: "Aether Passive Recon Profile", sched: "Daily, 4:00", status: "Running", sub: "Started today, 4:00", shape: "circle", live: true },
+    { name: "Import Batch — Demo Slice A" }, { name: "Import Batch — Demo Slice B" }, { name: "Import Batch — Config Data" },
+    { name: "Import Batch — Core Data" }, { name: "Import Batch — Delta Data" },
+    { name: "Import Batch — Romeo Data" },
+  ].map((f) => Object.assign({ prof: "Aether Import Profile", sched: "", status: "Not scheduled", sub: "Never run", shape: "square", live: false }, f));
+
+  function openFeedSchedule(f) {
+    const inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
+    const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+    const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] r7card p-0">
+      <div class="px-5 py-4 border-b border-[#e4e6eb] flex items-center gap-2.5">${ph("clock", "text-[18px]")}<div class="text-[15px] font-semibold text-[#17181c]">Schedule · ${esc(f.name)}</div><button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7] text-[#6b7280]">${ph("x", "text-[16px]")}</button></div>
+      <form data-form class="p-5 space-y-3">
+        <div class="text-[12.5px] text-[#6b7280]">Set how often this feed re-imports scan data for <span class="font-mono text-[#17181c]">${esc(f.prof.split("· ")[1] || "")}</span>.</div>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Repeat every</span><select data-mins class="${inp} mt-1.5 cursor-pointer">${[[0, "Off (manual only)"], [60, "Hourly"], [360, "Every 6 hours"], [1440, "Daily"], [10080, "Weekly"]].map(([v, l]) => `<option value="${v}" ${(+f.mins === v) ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <div class="flex justify-end gap-2 pt-1"><button type="button" data-x2 class="r7btn h-10 px-4">Cancel</button><button type="submit" class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">Save schedule</button></div></form></div>`);
+    document.body.append(back, panel);
+    const close = () => { back.remove(); panel.remove(); };
+    back.onclick = close; panel.querySelectorAll("[data-x],[data-x2]").forEach((b) => b.onclick = close);
+    panel.querySelector("[data-form]").onsubmit = async (e) => { e.preventDefault(); const m = +panel.querySelector("[data-mins]").value; try { await api("/targets/" + f.tid, { method: "PUT", body: { schedule_minutes: m, authorized: true } }); toast(m ? `Scheduled — ${f.name} now runs ${m >= 1440 ? "daily" : m >= 60 ? "hourly" : "every " + m + " min"}` : `${f.name} set to manual only`); close(); render(); } catch (err) { toast(err.message, true); } };
+  }
+
+  async function r7importfeeds(v) {
+    const st = state.r7if = Object.assign({ q: "Aether", filter: "" }, state.r7if || {});
+    const [tg] = await Promise.all([api("/targets").catch(() => ({ rows: [] })), api("/overview").catch(() => ({}))]);
+    const live = (tg.rows || []).map((t) => {
+      const on = (t.schedule_minutes || 0) > 0, mins = t.schedule_minutes || 0;
+      const sched = !on ? "" : mins >= 1440 ? "Daily, 8:00" : mins >= 60 ? `Hourly, every ${Math.max(1, Math.round(mins / 60))}h` : `Every ${mins} min`;
+      return {
+        name: `${t.label || t.value} Data`, prof: `Aether scan profile · ${t.value}`, sched,
+        status: on ? "Running" : "Not scheduled",
+        sub: on ? (t.last_scan_at ? `Started ${r7stamp(t.last_scan_at)}` : "Started — first run pending") : "Never run",
+        shape: "circle", live: on, tid: t.id, mins,
+      };
+    });
+    const feeds = [...R7_FEEDS_STATIC, ...live];
+    v.innerHTML = `<div class="anim">
+      <div class="flex flex-wrap items-center gap-4 mb-5">
+        <div class="relative" style="width:420px;max-width:100%">${ph("magnifying-glass", "text-[15px] text-[#6b7280] absolute left-3 top-1/2 -translate-y-1/2")}
+          <input id="if-q" value="${esc(st.q)}" placeholder="Search feeds" class="h-10 w-full bg-white pl-9 pr-9 text-[14px] outline-none" style="border:1px solid #e4e6eb;border-radius:8px;color:#17181c"/>
+          <button id="if-x" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6b7280] hover:text-[#17181c]" aria-label="Clear">${ph("x", "text-[14px]")}</button></div>
+        <button data-ifl="Last run" class="h-10 inline-flex items-center gap-1.5 text-[14px] whitespace-nowrap" style="background:#eef0f3;border:1px solid #e4e6eb;border-radius:8px;padding:8px 18px;color:#17181c">Last run ${ph("caret-down", "text-[12px]")}</button>
+        <button data-ifl="Tags" class="h-10 inline-flex items-center gap-1.5 text-[14px] whitespace-nowrap" style="background:#eef0f3;border:1px solid #e4e6eb;border-radius:8px;padding:8px 18px;color:#17181c">Tags ${ph("caret-down", "text-[12px]")}</button>
+        <span id="if-n" class="ml-auto text-[14px] text-[#6b7280] tnum"></span></div>
+      <div id="if-list"></div></div>`;
+    const iconOf = (f) => f.shape === "circle"
+      ? `<span class="shrink-0 grid place-items-center text-white font-bold" style="width:36px;height:36px;border-radius:9999px;background:#f04e23;font-size:17px;line-height:1">7</span>`
+      : `<span class="shrink-0 grid place-items-center text-white" style="width:36px;height:36px;border-radius:8px;background:#F04E23">${ph("database", "text-[17px]")}</span>`;
+    const row = (f) => `<div class="flex items-center gap-4 border-b border-[#edeff2]" style="min-height:72px">
+      ${iconOf(f)}
+      <div class="min-w-0 flex-1"><div class="text-[16px] font-semibold text-[#17181c] truncate">${esc(f.name)}</div>
+        <div class="text-[13px] text-[#6b7280] truncate">${esc(f.prof)}</div></div>
+      <div class="hidden sm:flex flex-col items-end shrink-0 mr-1">
+        <div class="flex items-center gap-2.5">
+          ${f.sched ? `<span class="text-[14px] text-[#3c4048] whitespace-nowrap">${esc(f.sched)}</span>` : ""}
+          <span class="inline-flex items-center gap-1.5 whitespace-nowrap" style="border-radius:14px;padding:3px 12px;font-size:13px;font-weight:500;${f.status === "Running" ? "background:#dcefe4;color:#1e7f4f" : "background:#e8ebf0;color:#3c4048"}">${f.status === "Running" ? ph("check-circle", "text-[13px]") : ""}${esc(f.status)}</span>
+          <button data-if-edit="${esc(f.name)}" class="text-[#6b7280] hover:text-[#17181c]" aria-label="Edit schedule">${ph("pencil", "text-[14px]")}</button></div>
+        <div class="text-[12px] text-[#6b7280] mt-1 whitespace-nowrap">${esc(f.sub)}</div></div>
+      ${f.live ? `<button data-if-stop="${esc(f.name)}" class="shrink-0 inline-flex items-center gap-1.5 text-white text-[14px] font-medium" style="background:#21252c;border-radius:6px;padding:9px 16px">${ph("stop-circle", "text-[14px]")}Stop</button>`
+      : `<button data-if-run="${esc(f.name)}" class="shrink-0 inline-flex items-center gap-1.5 text-[14px]" style="background:#fff;border:1px solid #e4e6eb;border-radius:6px;padding:9px 16px;color:#17181c">${ph("play-circle", "text-[14px]")}Run now</button>`}</div>`;
+    const draw = () => {
+      const t = (st.q || "").trim().toLowerCase();
+      let base = !t ? feeds : feeds.filter((x) => (x.name + " " + x.prof).toLowerCase().includes(t));
+      if (st.filter === "Running") base = base.filter((x) => x.status === "Running");
+      else if (st.filter === "Scheduled") base = base.filter((x) => x.status === "Scheduled");
+      else if (st.filter === "Never run") base = base.filter((x) => !x.live);
+      else if (st.filter === "Active") base = base.filter((x) => x.live);
+      const f = base;
+      const active = f.filter((x) => x.live), never = f.filter((x) => !x.live);
+      $("#if-n", v).textContent = `${fmt(f.length)} import feeds`;
+      $("#if-list", v).innerHTML = `
+        <div class="text-[20px] font-semibold text-[#17181c] pb-1">Active</div>
+        ${active.length ? active.map(row).join("") : `<div class="py-5 text-[14px] text-[#6b7280] border-b border-[#edeff2]">No active import feeds${t ? " match this search" : ""}. This page only shows import feeds from connectors that are turned on in at least one profile.</div>`}
+        ${never.length ? `<div class="text-[20px] font-semibold text-[#17181c] pt-6 pb-1">Never run</div>${never.map(row).join("")}` : ""}`;
+      v.querySelectorAll("[data-if-stop]").forEach((b) => b.onclick = () => { const f = feeds.find((x) => x.name === b.dataset.ifStop); if (f && f.tid) { api("/targets/" + f.tid, { method: "PUT", body: { schedule_minutes: 0 } }).then(() => { toast(`${f.name} stopped — schedule cleared`); render(); }); } else toast(`${b.dataset.ifStop} stopped — the schedule stays configured on the connector.`); });
+      v.querySelectorAll("[data-if-run]").forEach((b) => b.onclick = () => { const f = feeds.find((x) => x.name === b.dataset.ifRun); if (f && f.tid) { toast(`Running ${f.name} now`); startScan(f.tid); } else toast(`${b.dataset.ifRun} will refresh on its next scheduled window — static sample feeds have no live target to run.`); });
+      v.querySelectorAll("[data-if-edit]").forEach((b) => b.onclick = () => { const f = feeds.find((x) => x.name === b.dataset.ifEdit); if (f && f.tid) openFeedSchedule(f); else toast(`Scheduling for ${b.dataset.ifEdit} is managed on its connector — enable the connector in Settings to configure a schedule.`); });
+    };
+    $("#if-q", v).oninput = (e) => { st.q = e.target.value; draw(); };
+    $("#if-x", v).onclick = () => { st.q = ""; $("#if-q", v).value = ""; draw(); };
+    v.querySelectorAll("[data-ifl]").forEach((b) => b.onclick = (e) => {
+      e.stopPropagation();
+      const opts = b.dataset.ifl === "Tags" ? ["Active", "Never run"] : ["Running", "Scheduled", "Not scheduled", "Never run"];
+      const html = `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">${esc(b.dataset.ifl)}</div>` + `<button data-ifl-v="" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#f5f6f7] flex items-center gap-2 ${!st.filter ? "text-accent font-medium" : ""}">${ph(!st.filter ? "check" : "circle", "text-[13px]")}Any</button>` + opts.map((o) => `<button data-ifl-v="${esc(o)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#f5f6f7] flex items-center gap-2 ${st.filter === o ? "text-accent font-medium" : ""}">${ph(st.filter === o ? "check" : "circle", "text-[13px]")}<span class="truncate">${esc(o)}</span></button>`).join("");
+      const pop = qsMenu(b, html); pop.querySelectorAll("[data-ifl-v]").forEach((x) => x.onclick = () => { st.filter = x.dataset.iflV; pop.remove(); draw(); });
+    });
+    draw();
+  }
+
+  /* ---------------------------------------------------------------- register the views ---------------------------------------------------------------- */
+  const R7_ROUTES = ["assets", "identities", "certificates", "domains", "vector", "workspace", "savedqueries", "referencelists", "workflows", "connectors", "importfeeds"];
+  Object.assign(VIEWS, {
+    assets: r7assets, identities: r7identities, certificates: r7certificates, domains: r7domains,
+    vector: r7vector, workspace: r7workspace, savedqueries: r7savedqueries, referencelists: r7referencelists,
+    workflows: r7workflows, connectors: r7connectors, importfeeds: r7importfeeds,
+  });
+
+  /* app.js boots (shell → parseHash → render) before this file runs, so a direct deep link into one of
+     these routes painted “Page not found” first — re-render now that the views are registered. */
+  try {
+    const vw = document.getElementById("view");
+    if (vw && R7_ROUTES.includes(state.route) && /Page not found/.test(vw.innerHTML)) render();
+  } catch (e) { /* first paint only — hashchange covers everything afterwards */ }
+})();

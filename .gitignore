@@ -28,3 +28,10 @@ frontend/next-env.d.ts
 .claude/
 .idea/
 .vscode/
+
+# Agent / skill scaffolding and local scratch (not part of the app)
+.agents/
+agent/
+.research/
+_shots/
+skills-lock.json
