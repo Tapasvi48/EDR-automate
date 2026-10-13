@@ -76,7 +76,7 @@ const NAV: { section?: string; items: { href: string; label: string; icon: React
     { href: "/mbss/", label: "MBSS compliance", icon: ClipboardCheck },
   ] },
   { section: "System", items: [
-    { href: "/connectors/", label: "Integrations", icon: Plug },
+    { href: "/connectors/", label: "Connectors", icon: Plug },
     { href: "/upload/", label: "Upload center", icon: Upload },
     { href: "/reports/", label: "Reports", icon: FileSpreadsheet },
     { href: "/settings/", label: "Sync & settings", icon: Settings },

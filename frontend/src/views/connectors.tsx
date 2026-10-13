@@ -1,178 +1,303 @@
 "use client";
-import { VirusTotalCard } from "@/components/intel-panel";
 import * as React from "react";
 import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Activity, Database, FileText, Network, Radio, Save, ScanSearch, Server, ShieldCheck, Upload } from "lucide-react";
+import { ArrowUpRight, Check, RefreshCw, Save } from "lucide-react";
 import { api } from "@/lib/api";
-import { fmtDt } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { Badge, Button, Card, Checkbox, Field, Input, Loading, PageHeader } from "@/components/ui";
-import { SatelliteCard } from "@/views/settings";
-import { useSyncStatus } from "@/components/sync-progress";
+import { Badge, Button, Callout, Checkbox, Field, Input, Loading, Modal, PageHeader } from "@/components/ui";
 
-type Tone = "good" | "warn" | "neutral" | "crit" | "info";
+/** One Connectors page for every integration: configure CrowdStrike, Splunk, ServiceNow, Tenable and the rest
+ *  over MCP or API, from branded cards. Credentials are entered here and never shown back. */
 
-function Tile({ icon: Icon, name, status, tone, children, needs, action }: {
-  icon: React.ElementType; name: string; status: string; tone: Tone; children?: React.ReactNode; needs?: string[]; action?: React.ReactNode;
-}) {
+type Method = "MCP" | "API" | "Webhook";
+type FieldDef = { name: string; label: string; type?: "text" | "password" | "number" | "select" | "checkbox"; hint?: string; placeholder?: string; options?: [string, string][] };
+type Connector = {
+  key: string; name: string; vendor: string; category: string; color: string; logo: string; methods: Method[]; blurb: string;
+  link?: { href: string; label: string }; fields?: FieldDef[];
+  load?: () => Promise<any>;           // current values (secrets reported as *_set booleans)
+  save?: (v: any) => Promise<any>;
+  test?: () => Promise<any>;
+  custom?: "seceon";                    // connectors with a non-form config body
+};
+
+const CATEGORIES = ["Endpoint / EDR", "SIEM & logging", "ITSM / CMDB", "Vulnerability", "Network / NDR", "Threat intel", "Patch & compliance"];
+
+const CONNECTORS: Connector[] = [
+  {
+    key: "crowdstrike", name: "Falcon", vendor: "CrowdStrike", category: "Endpoint / EDR", color: "#FC0000", logo: "/logos/crowdstrike.svg", methods: ["API"],
+    blurb: "The EDR source of truth: hosts, detections, Spotlight vulnerabilities, prevention policies and sensor builds.",
+    fields: [
+      { name: "client_id", label: "API client ID" },
+      { name: "client_secret", label: "API client secret", type: "password" },
+      { name: "base_url", label: "Cloud region", type: "select", options: [["us-1", "US-1"], ["us-2", "US-2"], ["eu-1", "EU-1"], ["us-gov-1", "US-GOV-1"], ["us-gov-2", "US-GOV-2"]] },
+      { name: "member_cid", label: "Member CID (MSSP, optional)" },
+    ],
+    load: () => api("/api/connection"), save: (v) => api("/api/connection", { method: "PUT", body: v }), test: () => api("/api/connection/test", { method: "POST", body: {} }),
+  },
+  {
+    key: "falcon_mcp", name: "Falcon MCP", vendor: "CrowdStrike", category: "Endpoint / EDR", color: "#FC0000", logo: "/logos/crowdstrike.svg", methods: ["MCP"],
+    blurb: "The console as an MCP client to falcon-mcp: hosts, detections, Spotlight, NG-SIEM, intel and IOCs as tools. Read-only by default.",
+    link: { href: "/falcon-mcp/", label: "Open Falcon MCP" },
+    fields: [
+      { name: "mode", label: "Mode", type: "select", options: [["managed", "Managed (run locally)"], ["external", "External server"], ["off", "Off"]] },
+      { name: "url", label: "Server URL (external mode)", placeholder: "http://127.0.0.1:8781/mcp" },
+      { name: "api_key", label: "API key (external mode)", type: "password" },
+      { name: "read_only", label: "Read-only (block write tools)", type: "checkbox" },
+    ],
+    load: () => api("/api/mcp/status"), save: (v) => api("/api/mcp/config", { method: "PUT", body: v }),
+  },
+  {
+    key: "splunk", name: "", vendor: "Splunk", category: "SIEM & logging", color: "#65A637", logo: "/logos/splunk.svg", methods: ["API"],
+    blurb: "SIEM logging coverage per host and LOB, ES notables, indexes, forwarders and license usage. Read-only REST.",
+    link: { href: "/splunk/", label: "Open Splunk section" },
+    fields: [
+      { name: "url", label: "Splunk REST URL", placeholder: "https://splunk-sh.example.com:8089" },
+      { name: "token", label: "Authentication token", type: "password" },
+      { name: "index", label: "Index filter", placeholder: "* or index=wineventlog OR index=linux" },
+      { name: "days", label: "Look back (days)", type: "number" },
+      { name: "verify", label: "Verify the TLS certificate", type: "checkbox" },
+    ],
+    load: () => api("/api/splunk/config"), save: (v) => api("/api/splunk/config", { method: "PUT", body: v }), test: () => api("/api/splunk/test", { method: "POST" }),
+  },
+  {
+    key: "splunk_mcp", name: "MCP Server", vendor: "Splunk", category: "SIEM & logging", color: "#65A637", logo: "/logos/splunk.svg", methods: ["MCP"],
+    blurb: "The console as an MCP client to the Splunk MCP Server app (Splunkbase 7931), bearer-token auth. Needs Splunk 9.2+.",
+    link: { href: "/splunk-mcp/", label: "Open Splunk MCP" },
+    fields: [
+      { name: "mode", label: "Mode", type: "select", options: [["external", "External (in Splunk)"], ["off", "Off"]] },
+      { name: "url", label: "Splunk MCP URL", placeholder: "https://splunk-sh.example.com:8089" },
+      { name: "token", label: "User bearer token", type: "password", hint: "Settings → Tokens, or the app's /services/mcp_token" },
+      { name: "read_only", label: "Read-only (block write tools)", type: "checkbox" },
+      { name: "verify_ssl", label: "Verify the TLS certificate", type: "checkbox" },
+    ],
+    load: () => api("/api/splunk-mcp/status"), save: (v) => api("/api/splunk-mcp/config", { method: "PUT", body: v }), test: () => api("/api/splunk-mcp/test", { method: "POST" }),
+  },
+  {
+    key: "servicenow", name: "CMDB", vendor: "ServiceNow", category: "ITSM / CMDB", color: "#62D84E", logo: "/logos/servicenow.svg", methods: ["API"],
+    blurb: "Pull CI records from the CMDB into the LOB inventories on a schedule; each record shows ServiceNow as its source.",
+    fields: [
+      { name: "url", label: "Instance URL", placeholder: "https://<instance>.service-now.com" },
+      { name: "table", label: "CMDB table", placeholder: "cmdb_ci_server" },
+      { name: "user", label: "Integration user" },
+      { name: "token", label: "Password / OAuth token", type: "password" },
+    ],
+    load: async () => (await api<any>("/api/connectors/overview")).servicenow, save: (v) => api("/api/connectors/servicenow", { method: "PUT", body: v }),
+    test: () => api("/api/connectors/servicenow/test", { method: "POST" }),
+  },
+  {
+    key: "tenable", name: "", vendor: "Tenable", category: "Vulnerability", color: "#17B0A7", logo: "/logos/tenable.svg", methods: ["API"],
+    blurb: "Tenable.io / Tenable.sc vulnerability findings and scan coverage, joined to assets by IP and hostname.",
+    fields: [
+      { name: "url", label: "Tenable URL", placeholder: "https://cloud.tenable.com or https://tsc.example.com" },
+      { name: "access_key", label: "Access key", type: "password" },
+      { name: "secret_key", label: "Secret key", type: "password" },
+      { name: "verify_ssl", label: "Verify the TLS certificate", type: "checkbox" },
+    ],
+    load: async () => (await api<any>("/api/connectors/overview")).tenable, save: (v) => api("/api/connectors/tenable", { method: "PUT", body: v }),
+    test: () => api("/api/connectors/tenable/test", { method: "POST" }),
+  },
+  {
+    key: "satellite", name: "Satellite", vendor: "Red Hat", category: "Patch & compliance", color: "#EE0000", logo: "/logos/redhat.svg", methods: ["API"],
+    blurb: "Red Hat Satellite errata, installable fixes and MBSS / OpenSCAP compliance per host. Read-only basic auth.",
+    fields: [
+      { name: "url", label: "Satellite URL", placeholder: "https://satellite.example.com" },
+      { name: "user", label: "User" },
+      { name: "token", label: "Password / personal access token", type: "password" },
+      { name: "verify", label: "Verify the TLS certificate", type: "checkbox" },
+    ],
+    load: () => api("/api/satellite/config"), save: (v) => api("/api/satellite/config", { method: "PUT", body: v }), test: () => api("/api/satellite/test", { method: "POST" }),
+  },
+  {
+    key: "virustotal", name: "", vendor: "VirusTotal", category: "Threat intel", color: "#4A4AF4", logo: "/logos/virustotal.svg", methods: ["API"],
+    blurb: "Reputation and detections for public IPs on Asset 360 and the IOC check. A free API key is enough.",
+    fields: [{ name: "virustotal_key", label: "API key", type: "password", hint: "free VirusTotal account → API key" }],
+    load: async () => { const r = await api<any>("/api/intel/config"); return { virustotal_key_set: r.virustotal_key_set }; },
+    save: (v) => api("/api/intel/config", { method: "PUT", body: v }),
+  },
+  {
+    key: "seceon", name: "aiXDR / OTM", vendor: "Seceon", category: "Network / NDR", color: "#2DB3A0", logo: "/logos/seceon.svg", methods: ["Webhook"],
+    blurb: "Network detections per IP under Recent detections. Point Seceon's webhook at this console, or upload an export.",
+    custom: "seceon",
+  },
+];
+
+const STATUS: Record<string, (ov: any) => { tone: any; label: string }> = {
+  crowdstrike: (o) => o.demo ? { tone: "good", label: "Sample data" } : o.crowdstrike?.connected ? { tone: "good", label: "Connected" } : { tone: "warn", label: "Not configured" },
+  falcon_mcp: (o) => o.falcon_mcp?.connected ? { tone: "good", label: "Connected" } : o.falcon_mcp?.mode === "off" ? { tone: "neutral", label: "Off" } : { tone: "warn", label: "Not connected" },
+  splunk: (o) => o.demo ? { tone: "good", label: "Sample data" } : o.splunk?.connected ? { tone: "good", label: "Configured" } : { tone: "warn", label: "Not connected" },
+  splunk_mcp: (o) => o.splunk_mcp?.connected ? { tone: "good", label: "Connected" } : o.splunk_mcp?.mode === "off" ? { tone: "neutral", label: "Off" } : { tone: "warn", label: "Not connected" },
+  servicenow: (o) => o.servicenow?.configured ? { tone: "good", label: "Configured" } : { tone: "neutral", label: "Not configured" },
+  tenable: (o) => o.tenable?.configured ? { tone: "good", label: "Configured" } : { tone: "neutral", label: "Not configured" },
+  satellite: (o) => o.satellite?.configured ? { tone: "good", label: "Configured" } : { tone: "neutral", label: "Not configured" },
+  virustotal: (o) => o.demo ? { tone: "good", label: "Sample data" } : o.virustotal?.connected ? { tone: "good", label: "Key saved" } : { tone: "neutral", label: "No key" },
+  seceon: (o) => o.seceon?.configured ? { tone: "good", label: "Webhook ready" } : { tone: "neutral", label: "Not configured" },
+};
+
+const METHOD_TONE: Record<Method, string> = { MCP: "bg-[#7c5cff]/15 text-[#a78bfa]", API: "bg-accent-soft text-accent-fg", Webhook: "bg-[#2DB3A0]/15 text-[#2DB3A0]" };
+
+export default function Connectors() {
+  const { data: ov } = useQuery({ queryKey: ["connectors-overview"], queryFn: () => api<any>("/api/connectors/overview"), refetchInterval: 20_000 });
+  const [open, setOpen] = React.useState<Connector | null>(null);
+  if (!ov) return <Loading />;
+  const connected = CONNECTORS.filter((c) => ["Connected", "Configured", "Sample data", "Key saved", "Webhook ready"].includes(STATUS[c.key](ov).label)).length;
   return (
-    <Card className={cn("flex flex-col p-5", tone === "neutral" && "border-dashed")}>
-      <div className="flex items-center gap-2">
-        <span className="grid size-9 place-items-center rounded-lg bg-surface-2"><Icon className="size-4.5" /></span>
-        <div className="text-[15px] font-semibold">{name}</div>
-        <Badge tone={tone} className="ml-auto">{status}</Badge>
-      </div>
-      <div className="mt-3 flex-1 text-[13px] text-fg-2">{children}</div>
-      {needs && (
-        <div className="mt-3 rounded-lg bg-surface-2 p-3">
-          <div className="mb-1 text-[11.5px] font-semibold uppercase tracking-wider text-muted">What it needs</div>
-          <ul className="list-disc space-y-0.5 pl-4 text-[12px] text-fg-2">{needs.map((n) => <li key={n}>{n}</li>)}</ul>
-        </div>
-      )}
-      {action && <div className="mt-4">{action}</div>}
-    </Card>
+    <div>
+      <PageHeader title="Connectors"
+        sub={`One place to connect every source the console joins — over MCP or API. ${connected} of ${CONNECTORS.length} configured. Credentials are entered here and never shown back.`} />
+      {CATEGORIES.map((cat) => {
+        const items = CONNECTORS.filter((c) => c.category === cat);
+        if (!items.length) return null;
+        return (
+          <section key={cat} className="mb-7">
+            <h2 className="mb-3 text-[12px] font-semibold uppercase tracking-wider text-muted">{cat}</h2>
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              {items.map((c) => <ConnectorCard key={c.key} c={c} ov={ov} onConfigure={() => setOpen(c)} />)}
+            </div>
+          </section>
+        );
+      })}
+      {open && (open.custom === "seceon"
+        ? <SeceonModal onClose={() => setOpen(null)} />
+        : <ConfigModal c={open} onClose={() => setOpen(null)} />)}
+    </div>
   );
 }
 
-/** Every data source the console joins, its status and exactly what each integration needs. */
-export default function Connectors() {
-  const { data: conn } = useQuery({ queryKey: ["connection"], queryFn: () => api<any>("/api/connection") });
-  const { data: st } = useSyncStatus() as { data?: any };
-  const { data: sat } = useQuery({ queryKey: ["satellite-config"], queryFn: () => api<any>("/api/satellite/config") });
-  const { data: src } = useQuery({ queryKey: ["inventory-sources"], queryFn: () => api<any>("/api/inventory-sources") });
-  if (!conn || !sat || !src) return <Loading />;
-  const manual = src.sources.find((s: any) => s.key === "manual");
-  const demo = !!st?.demo;
-  const csOk = conn.configured || demo;
+function ConnectorCard({ c, ov, onConfigure }: { c: Connector; ov: any; onConfigure: () => void }) {
+  const st = STATUS[c.key](ov);
+  const ok = ["good"].includes(st.tone);
   return (
-    <div>
-      <PageHeader title="Integrations" sub="Every source the console joins on IP and hostname: what is connected, what each one feeds, and what the planned ones need. Credentials are entered here by you and never shown back." />
-      <div className="mb-2 text-[12px] font-semibold uppercase tracking-wider text-muted">Connected</div>
-      <div className="grid gap-4 lg:grid-cols-3">
-        <Tile icon={ShieldCheck} name="CrowdStrike Falcon" status={demo ? "Sample data" : csOk ? "Connected" : "Not connected"} tone={csOk ? "good" : "warn"}
-          needs={["Hosts: Read (required) - agents, online state, NIC history", "Alerts: Read - recent detections on Asset 360",
-            "Vulnerabilities: Read - Spotlight", "Prevention policies: Read - policy per agent", "Sensor update policies: Read - N / N-1 / N-2 builds"]}
-          action={<Link href="/settings/"><Button size="sm">Connection & sync</Button></Link>}>
-          The EDR source of truth: every sync pulls hosts, detections, Spotlight vulnerabilities, prevention policies and sensor builds. Optional permissions are skipped with a warning when missing.
-        </Tile>
-        <Tile icon={Upload} name="Inventory - manual upload" status={manual?.status === "connected" ? "Connected" : "No uploads"} tone={manual?.status === "connected" ? "good" : "warn"}
-          action={<Link href="/inventory-sources/"><Button size="sm">Inventory sources</Button></Link>}>{manual?.detail}</Tile>
-        <Tile icon={Radio} name="NIAM dump" status="Upload" tone="info" action={<Link href="/integrations/"><Button size="sm">Open NIAM</Button></Link>}>
-          Host IP → NE ID from the NIAM export; drives NIAM integration coverage.
-        </Tile>
-        <Tile icon={ScanSearch} name="VA scans, communication matrix, SOD" status="Upload" tone="info" action={<Link href="/upload/"><Button size="sm">Upload center</Button></Link>}>
-          Nessus exports (findings, open ports, OS), firewall / ISP rules (internet exposure), and the SOD exception register.
-        </Tile>
+    <div className="group flex flex-col rounded-xl border border-border bg-surface p-5 transition-colors hover:border-border-strong">
+      <div className="flex items-start gap-3">
+        <span className="grid size-11 shrink-0 place-items-center rounded-xl ring-1 ring-inset ring-border" style={{ backgroundColor: c.color + "14" }}>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={c.logo} alt={`${c.vendor} logo`} className="size-6" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <div className="truncate text-[15px] font-semibold leading-tight">{c.vendor}{c.name && <span className="text-fg-2"> {c.name}</span>}</div>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            {c.methods.map((m) => <span key={m} className={cn("rounded px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide", METHOD_TONE[m])}>{m}</span>)}
+          </div>
+        </div>
+        <Badge tone={st.tone} className="shrink-0">{ok && <Check className="mr-0.5 size-3" />}{st.label}</Badge>
       </div>
-
-      <div className="mb-2 mt-6 text-[12px] font-semibold uppercase tracking-wider text-muted">Connect</div>
-      <SatelliteCard />
-      <SplunkCard />
-      <VirusTotalCard />
-      <SeceonCard />
-
-      <div className="mb-2 mt-6 text-[12px] font-semibold uppercase tracking-wider text-muted">Planned</div>
-      <div className="grid gap-4 lg:grid-cols-3">
-        <Tile icon={Database} name="ServiceNow CMDB" status="Planned" tone="neutral"
-          needs={["Instance URL (https://<instance>.service-now.com)", "Read-only integration user with the cmdb_read role (or OAuth client)",
-            "CI class to pull, e.g. cmdb_ci_server / cmdb_ci_computer, and the fields: IP, name, class, OS, support group, install status",
-            "Mapping of assignment group / business service to LOB and MSP"]}>
-          Pull CI records on a schedule into the LOB inventories; each record shows ServiceNow CMDB as its source on Asset 360.
-        </Tile>
-        <Tile icon={FileText} name="Jaspersoft reports" status="Planned" tone="neutral"
-          needs={["JasperReports Server URL and a read-only user", "The report (or ad hoc view) path that lists the inventory",
-            "Export format CSV and a schedule, or REST v2 report execution (/rest_v2/reports/...csv)"]}>
-          Load a scheduled report export exactly like a manual inventory upload.
-        </Tile>
-
+      <p className="mt-3 flex-1 text-[12.5px] leading-relaxed text-fg-2">{c.blurb}</p>
+      <div className="mt-4 flex items-center gap-2">
+        <Button size="sm" onClick={onConfigure}>Configure</Button>
+        {c.link && <Link href={c.link.href}><Button size="sm" variant="ghost">{c.link.label} <ArrowUpRight className="size-3.5" /></Button></Link>}
       </div>
     </div>
   );
 }
 
-/** Seceon NDR: alerts pushed by webhook (or uploaded); REST pull once Seceon's API docs are available. */
-function SeceonCard() {
+function ConfigModal({ c, onClose }: { c: Connector; onClose: () => void }) {
   const qc = useQueryClient();
-  const { data: cfg } = useQuery({ queryKey: ["seceon-config"], queryFn: () => api<any>("/api/seceon/config") });
-  const [tok, setTok] = React.useState<string | null>(null);
-  if (!cfg) return null;
-  const url = typeof window !== "undefined" ? `${window.location.origin}${cfg.path}` : cfg.path;
-  const gen = async () => {
-    const r = await api<any>("/api/seceon/token", { method: "POST" });
-    setTok(r.token);
-    qc.invalidateQueries({ queryKey: ["seceon-config"] });
+  const [vals, setVals] = React.useState<any>(null);
+  const [cur, setCur] = React.useState<any>({});
+  const [busy, setBusy] = React.useState(false);
+  const [test, setTest] = React.useState<any>(null);
+  React.useEffect(() => { (async () => {
+    try { const d = c.load ? await c.load() : {}; setCur(d || {}); setVals(initVals(c.fields || [], d || {})); }
+    catch { setCur({}); setVals(initVals(c.fields || [], {})); }
+  })(); }, [c]);
+  const save = async (thenTest?: boolean) => {
+    setBusy(true);
+    try {
+      const body = buildBody(c.fields || [], vals);
+      await c.save?.(body);
+      toast.success(`${c.vendor} ${c.name} saved`);
+      setVals(initVals(c.fields || [], { ...cur, ...clearedSecrets(c.fields || []) }));  // blank secrets after save
+      qc.invalidateQueries({ queryKey: ["connectors-overview"] });
+      if (thenTest && c.test) { const r = await c.test(); setTest(r); r.ok ? toast.success(r.detail) : toast.error(r.detail); }
+    } catch (e: any) { toast.error(e.message); } finally { setBusy(false); }
   };
   return (
-    <Card className="mt-4">
-      <div className="flex items-center gap-2 px-4 pt-4">
-        <Activity className="size-4" /><span className="text-[14px] font-semibold">Seceon NDR (aiXDR / OTM)</span>
-        <Badge tone={cfg.alerts ? "good" : "warn"}>{cfg.alerts ? `${cfg.alerts.toLocaleString()} alerts received` : "No alerts yet"}</Badge>
-        {cfg.last && <span className="text-[12px] text-muted">last {fmtDt(cfg.last)}</span>}
+    <Modal open onOpenChange={(o) => !o && onClose()} wide
+      title={<span className="flex items-center gap-2">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={c.logo} alt="" className="size-5" />{c.vendor}{c.name ? " " + c.name : ""}</span>}>
+      <p className="text-[12.5px] text-fg-2">{c.blurb}</p>
+      <div className="mt-1 flex gap-1.5">{c.methods.map((m) => <span key={m} className={cn("rounded px-1.5 py-0.5 text-[10.5px] font-semibold uppercase", METHOD_TONE[m])}>{m}</span>)}</div>
+      {!vals ? <div className="py-6"><Loading /></div> : (
+        <div className="my-4 grid gap-3 md:grid-cols-2">
+          {(c.fields || []).map((f) => <FieldInput key={f.name} f={f} vals={vals} setVals={setVals} cur={cur} />)}
+        </div>
+      )}
+      <div className="flex items-center gap-2">
+        <Button onClick={() => save(false)} disabled={busy || !vals}><Save /> Save</Button>
+        {c.test && <Button variant="ghost" onClick={() => save(true)} disabled={busy || !vals}><RefreshCw /> Save & test</Button>}
+        {c.link && <Link href={c.link.href}><Button variant="ghost">Open full page <ArrowUpRight className="size-3.5" /></Button></Link>}
       </div>
-      <p className="px-4 pt-1 text-[12.5px] text-fg-2">
-        Network detections per IP, shown under Recent detections in Asset 360 next to CrowdStrike and Splunk. Seceon sends alert notifications by syslog, email or
-        <b> webhook</b>: point its webhook at this console. Or upload an alert export in the <Link className="text-accent-fg hover:underline" href="/upload/">Upload center</Link>.
-      </p>
-      <div className="grid gap-3 px-4 py-3 md:grid-cols-2">
-        <Field label="Webhook URL (POST, JSON: one alert or a list)"><Input readOnly value={url} onFocus={(e) => e.target.select()} /></Field>
-        <Field label="Header X-Webhook-Token" hint={cfg.token_set && !tok ? "a token is set - generate a new one to rotate it (the old one stops working)" : undefined}>
-          <div className="flex gap-2">
-            <Input readOnly value={tok || (cfg.token_set ? "•••••••• (hidden)" : "")} placeholder="not set" onFocus={(e) => e.target.select()} />
-            <Button size="sm" onClick={gen}>{cfg.token_set ? "Rotate" : "Generate"}</Button>
-          </div>
-        </Field>
-      </div>
-      {tok && <div className="px-4 pb-2 text-[12px] text-warn-fg">Copy the token now and paste it into Seceon's webhook settings - it is not shown again.</div>}
-      <div className="border-t border-border px-4 py-2.5 text-[11.5px] text-muted">
-        Needs: Seceon able to reach this server over HTTPS · the token in the webhook's X-Webhook-Token header (or ?token=) · common field names are recognised
-        (alert id, time, severity or score, alert name, category, source / destination IP, host). A scheduled REST pull can be added with Seceon's API documentation for your version.
-      </div>
-    </Card>
+      {test && <Callout tone={test.ok ? "good" : "crit"} className="mt-3">{test.detail}</Callout>}
+    </Modal>
   );
 }
 
-/** Splunk: log-source presence per host (is this host logging to the SIEM?). */
-function SplunkCard() {
+function FieldInput({ f, vals, setVals, cur }: { f: FieldDef; vals: any; setVals: (v: any) => void; cur: any }) {
+  const set = (v: any) => setVals({ ...vals, [f.name]: v });
+  const secretSaved = f.type === "password" && (cur[`${f.name}_set`] || !!cur[f.name] || cur.configured
+    || cur.token_set || cur.external_key_set || cur.access_key_set || cur.secret_key_set || cur.virustotal_key_set);
+  if (f.type === "checkbox")
+    return <div className="flex items-end pb-1"><Checkbox checked={!!vals[f.name]} onChange={set} label={f.label} /></div>;
+  if (f.type === "select")
+    return <Field label={f.label} hint={f.hint}>
+      <select value={vals[f.name] ?? ""} onChange={(e) => set(e.target.value)} className="h-9 w-full rounded-lg border border-border-strong bg-surface px-2.5 text-[13px]">
+        {(f.options || []).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </select></Field>;
+  return <Field label={f.label} hint={f.type === "password" && secretSaved ? "saved — leave blank to keep it" : f.hint}>
+    <Input type={f.type === "password" ? "password" : f.type === "number" ? "number" : "text"} value={vals[f.name] ?? ""}
+      autoComplete={f.type === "password" ? "new-password" : undefined}
+      placeholder={f.type === "password" && secretSaved ? "••••••••" : f.placeholder}
+      onChange={(e) => set(e.target.value)} /></Field>;
+}
+
+function SeceonModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
-  const { data: cfg } = useQuery({ queryKey: ["splunk-config"], queryFn: () => api<any>("/api/splunk/config") });
-  const [f, setF] = React.useState<any>(null);
-  const [test, setTest] = React.useState<any>(null);
-  React.useEffect(() => { if (cfg && !f) setF({ url: cfg.url, token: "", index: cfg.index, days: cfg.days, verify_ssl: cfg.verify_ssl }); }, [cfg, f]);
-  if (!cfg || !f) return null;
-  const save = async () => {
-    try { await api("/api/splunk/config", { method: "PUT", body: f }); toast.success("Splunk settings saved"); setF({ ...f, token: "" }); qc.invalidateQueries({ queryKey: ["splunk-config"] }); }
-    catch (e: any) { toast.error(e.message); }
-  };
+  const { data: cfg } = useQuery({ queryKey: ["seceon-config"], queryFn: () => api<any>("/api/seceon/config") });
+  const [tok, setTok] = React.useState<string | null>(null);
+  const url = typeof window !== "undefined" && cfg ? `${window.location.origin}${cfg.path}` : cfg?.path || "";
+  const gen = async () => { const r = await api<any>("/api/seceon/token", { method: "POST" }); setTok(r.token); qc.invalidateQueries({ queryKey: ["seceon-config"] }); qc.invalidateQueries({ queryKey: ["connectors-overview"] }); };
   return (
-    <Card className="mt-4">
-      <div className="flex items-center gap-2 px-4 pt-4">
-        <Server className="size-4" /><span className="text-[14px] font-semibold">Splunk (SIEM logging)</span>
-        <Badge tone={cfg.url || cfg.demo ? "good" : "warn"}>{cfg.demo ? "Simulated (sample data)" : cfg.url ? "Configured" : "Not connected"}</Badge>
-      </div>
-      <p className="px-4 pt-1 text-[12.5px] text-fg-2">
-        The <Link className="text-accent-fg hover:underline" href="/splunk/">Splunk section</Link> syncs hosts and their last event, log sources, EPS, ES notables,
-        indexes, forwarders and license usage on a schedule (incremental: each sync reads only what changed) and matches every Splunk host to an asset —
-        logging coverage per LOB, EDR-but-no-logs, silent hosts. Asset 360 reads the synced data, or asks Splunk live when nothing is synced yet.
-        Optional: read access to <code className="text-[11.5px]">_internal</code> for forwarders and license usage.
-      </p>
-      <div className="grid gap-3 px-4 py-3 md:grid-cols-2 xl:grid-cols-5">
-        <Field label="Splunk REST URL"><Input value={f.url} onChange={(e) => setF({ ...f, url: e.target.value })} placeholder="https://splunk-sh.example.com:8089" /></Field>
-        <Field label="Authentication token" hint={cfg.token_set ? "saved - leave blank to keep it" : undefined}>
-          <Input type="password" value={f.token} onChange={(e) => setF({ ...f, token: e.target.value })} autoComplete="new-password" placeholder={cfg.token_set ? "••••••••" : ""} /></Field>
-        <Field label="Index filter"><Input value={f.index} onChange={(e) => setF({ ...f, index: e.target.value })} placeholder="* or index=wineventlog OR index=linux" /></Field>
-        <Field label="Look back (days)"><Input type="number" min={1} max={90} value={f.days} onChange={(e) => setF({ ...f, days: e.target.value })} /></Field>
-        <div className="flex flex-col justify-end gap-2">
-          <Checkbox checked={f.verify_ssl} onChange={(v) => setF({ ...f, verify_ssl: v })} label="Verify the TLS certificate" />
-          <div className="flex gap-2"><Button size="sm" onClick={save}><Save /> Save</Button>
-            <Button size="sm" variant="ghost" disabled={!cfg.url} onClick={async () => setTest(await api<any>("/api/splunk/test", { method: "POST" }))}>Test</Button></div>
+    <Modal open onOpenChange={(o) => !o && onClose()} wide title={<span className="flex items-center gap-2">{/* eslint-disable-next-line @next/next/no-img-element */}<img src="/logos/seceon.svg" alt="" className="size-5" />Seceon aiXDR / OTM</span>}>
+      <p className="text-[12.5px] text-fg-2">Seceon sends alert notifications by syslog, email or webhook. Point its webhook at this console, or upload an export in the Upload center.</p>
+      {!cfg ? <div className="py-6"><Loading /></div> : (
+        <div className="my-4 grid gap-3">
+          <Field label="Webhook URL (POST, JSON: one alert or a list)"><Input readOnly value={url} onFocus={(e) => e.target.select()} /></Field>
+          <Field label="Header X-Webhook-Token" hint={cfg.token_set && !tok ? "a token is set — generate a new one to rotate it" : undefined}>
+            <div className="flex gap-2">
+              <Input readOnly value={tok || (cfg.token_set ? "•••••••• (hidden)" : "")} placeholder="not set" onFocus={(e) => e.target.select()} />
+              <Button size="sm" onClick={gen}>{cfg.token_set ? "Rotate" : "Generate"}</Button>
+            </div>
+          </Field>
+          {tok && <Callout tone="warn">Copy the token now and paste it into Seceon's webhook settings — it is not shown again.</Callout>}
         </div>
-      </div>
-      {test && <div className={cn("px-4 pb-2 text-[12.5px]", test.ok ? "text-good-fg" : "text-crit-fg")}>{test.detail}</div>}
-      <div className="border-t border-border px-4 py-2.5 text-[11.5px] text-muted">
-        Needs: the search head's management port (8089) reachable from this server · a token (Settings → Tokens) for a user whose role has the <b>search</b> capability on the host-log indexes and on <code>index=notable</code> (Enterprise Security notable events, shown as Splunk detections on Asset 360) · read only, nothing is written to Splunk.
-      </div>
-    </Card>
+      )}
+    </Modal>
   );
+}
+
+function initVals(fields: FieldDef[], d: any) {
+  const v: any = {};
+  for (const f of fields) {
+    if (f.type === "checkbox") v[f.name] = d[f.name] ?? (f.name.includes("verify") || f.name === "read_only");
+    else if (f.type === "password") v[f.name] = "";
+    else v[f.name] = d[f.name] ?? "";
+  }
+  return v;
+}
+function buildBody(fields: FieldDef[], vals: any) {
+  const b: any = {};
+  for (const f of fields) {
+    if (f.type === "password") { if (vals[f.name]) b[f.name] = vals[f.name]; }   // only send a secret when typed
+    else if (f.type === "number") b[f.name] = Number(vals[f.name]);
+    else b[f.name] = vals[f.name];
+  }
+  return b;
+}
+function clearedSecrets(fields: FieldDef[]) {
+  const c: any = {};
+  for (const f of fields) if (f.type === "password") c[`${f.name}_set`] = true;
+  return c;
 }

@@ -40,6 +40,15 @@ DEFAULT_SETTINGS = {
     # Falcon MCP connector: managed (the console runs falcon-mcp) | external | off; read-only by default
     "ai_provider": "ollama", "ai_url": "http://127.0.0.1:11434", "ai_model": "qwen3:4b-instruct", "ai_threads": "", "ai_api_key": "", "ai_summarize": "1", "ai_eval_last": "",
     "mcp_mode": "managed", "mcp_url": "", "mcp_api_key": "", "mcp_modules": "", "mcp_read_only": "1", "mcp_port": "8781",
+    # Splunk MCP Server connector (external only): the console is an MCP client to the Splunk MCP Server app, bearer-token auth, read-only by default
+    "splunk_mcp_mode": "off", "splunk_mcp_url": "", "splunk_mcp_token": "", "splunk_mcp_read_only": "1", "splunk_mcp_verify_ssl": "1",
+    # What to fetch over Splunk MCP, and how. Window is fixed at 1 day; alerts pull once at connect then every 24h delta.
+    "splunk_mcp_fetch_alerts": "1",        # pull ES notable events (index=notable) on a 24h cadence
+    "splunk_mcp_fetch_telemetry": "1",     # on-demand "does this host log to Splunk?" check from Asset 360
+    "splunk_mcp_window_hours": "24",       # search window for every Splunk MCP call (fixed at 1 day)
+    "splunk_mcp_alert_index": "notable",   # which index holds the alerts (ES notables by default)
+    "splunk_mcp_search_tool": "",          # override the MCP search tool name; blank = auto-detect
+    "splunk_mcp_last_alert_sync": "",      # timestamp of the last successful alert collection
     # MSP scorecard targets
     "target_coverage": "95", "target_offline_pct": "5", "target_scan_days": "30", "target_scan_coverage": "90",
     "target_max_critical": "0", "target_max_risk_critical": "0",
@@ -84,11 +93,19 @@ DEFAULT_SETTINGS = {
     "splunk_last": "{}",
     # Seceon NDR webhook token (generated on the Integrations page)
     "seceon_webhook_token": "",
-    # ServiceNow CMDB inventory source (planned) - entered in Inventory sources
+    # ServiceNow CMDB inventory source - configured on the Connectors page (API)
     "servicenow_url": "",
     "servicenow_table": "cmdb_ci_server",
+    "servicenow_user": "",
+    "servicenow_token": "",   # password or OAuth bearer
+    # Tenable (Tenable.io / Tenable.sc) vulnerability source - configured on the Connectors page (API)
+    "tenable_url": "",
+    "tenable_access_key": "",
+    "tenable_secret_key": "",
+    "tenable_verify_ssl": "1",
 }
-SECRET_SETTINGS = {"falcon_client_secret", "satellite_token", "splunk_token", "seceon_webhook_token", "virustotal_api_key", "mcp_api_key", "ai_api_key"}
+SECRET_SETTINGS = {"falcon_client_secret", "satellite_token", "splunk_token", "seceon_webhook_token", "virustotal_api_key", "mcp_api_key", "ai_api_key",
+                   "splunk_mcp_token", "servicenow_token", "tenable_access_key", "tenable_secret_key"}
 
 # Standard inventory template fields: key -> label
 INVENTORY_FIELDS = [

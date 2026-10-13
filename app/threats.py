@@ -415,6 +415,22 @@ def asset_posture(ips: str = "", names: str = "", aids: str = ""):
             r = db.one(c, f"""SELECT COUNT(*) n, SUM(severity IN ('Critical','High')) high FROM ndr_alerts WHERE (src_ip IN ({ph}) OR dst_ip IN ({ph}))
                               AND substr(created_at,1,10) BETWEEN ? AND ?""", ip_l + ip_l + [d_from, d_to])
             ndr = {"n": r["n"] or 0, "high": r["high"] or 0}
+        # Splunk Enterprise Security notable events synced from Splunk (works on any Splunk version via REST)
+        splunk = {"n": 0, "high": 0}
+        try:
+            sw2, sp2 = [], []
+            if hn_l:
+                sw2.append(f"LOWER(host) IN ({','.join('?' * len(hn_l))})"); sp2 += hn_l
+            if ip_l:
+                ph2 = ",".join("?" * len(ip_l))
+                sw2.append(f"src IN ({ph2})"); sp2 += ip_l
+                sw2.append(f"dest IN ({ph2})"); sp2 += ip_l
+            if sw2 and c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='splunk_notables'").fetchone():
+                r = db.one(c, f"""SELECT COUNT(*) n, SUM(LOWER(urgency) IN ('critical','high')) high FROM splunk_notables
+                                  WHERE ({' OR '.join(sw2)}) AND substr(created_at,1,10) BETWEEN ? AND ?""", sp2 + [d_from, d_to])
+                splunk = {"n": r["n"] or 0, "high": r["high"] or 0}
+        except Exception:  # noqa: BLE001 - the notables table is optional (only after a Splunk sync)
+            splunk = {"n": 0, "high": 0}
         sat = None
         sw, sp = [], []
         if ip_l:
@@ -440,10 +456,10 @@ def asset_posture(ips: str = "", names: str = "", aids: str = ""):
             pubs = [x for x in (a["public_ips"] or "").split(", ") if x] + ([a["ip"]] if exposed_by_itself(a["ip"]) else [])
             shadow = sum(sum(1 for q in shadow_ports(c, pub, [a["ip"]])[0] if q["shadow"] and q["open"]) for pub in pubs[:3])
     if not a:
-        return {"score": None, "det": det, "ndr": ndr, "sat": sat, "blast": blast}
+        return {"score": None, "det": det, "ndr": ndr, "splunk": splunk, "sat": sat, "blast": blast}
     ext = {"det": det, "ndr": ndr, "sat": sat, "exploitable": expl, "shadow": shadow, "weak_reach": (blast or {}).get("weak", 0)}
     pts, f, act = score(a, ext)
-    return {"score": pts, "factors": f, "action": act, "det": det, "ndr": ndr, "sat": sat, "blast": blast, "shadow": shadow,
+    return {"score": pts, "factors": f, "action": act, "det": det, "ndr": ndr, "splunk": splunk, "sat": sat, "blast": blast, "shadow": shadow,
             "level": "Critical" if pts >= 80 else "High" if pts >= 60 else "Medium" if pts >= 35 else "Low"}
 
 
