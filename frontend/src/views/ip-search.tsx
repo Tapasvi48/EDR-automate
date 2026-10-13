@@ -148,7 +148,27 @@ function EdrView({ s, r }: { s: any; r: any }) {
     <div className="space-y-4">
       <Card><CardHeader title="CrowdStrike agents" hint={`${r.agents.length} agent(s) seen for this asset`} /><AgentsTable rows={r.agents} /></Card>
       <Card><CardHeader title="Prevention policy & Spotlight" hint="CrowdStrike's own view of this host" /><CrowdStrikePanel agents={r.agents} ips={s.ips} /></Card>
-      <Card><CardHeader title="SIEM logging (Splunk)" hint="is this host sending logs?" /><SplunkPanel names={s.hostnames} ips={s.ips} /></Card>
+      <Card><CardHeader title="SIEM logging (Splunk)" hint="is this host sending logs?" />
+        <SplunkMcpTelemetry names={s.hostnames} ips={s.ips} />
+        <SplunkPanel names={s.hostnames} ips={s.ips} /></Card>
+    </div>
+  );
+}
+
+/** Live "does this host's telemetry reach Splunk?" check via the Splunk MCP connector (last 24h). */
+function SplunkMcpTelemetry({ names, ips }: { names: string[]; ips: string[] }) {
+  const { data } = useQuery({ queryKey: ["smcp-telemetry", names, ips],
+    queryFn: () => api<any>("/api/splunk-mcp/telemetry", { params: { names: names.join(","), ips: ips.join(",") } }) });
+  if (!data || data.enabled === false) return null;  // Splunk MCP off or telemetry check disabled
+  const yes = data.logging === true;
+  return (
+    <div className="mx-4 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface-2 px-3 py-2 text-[12.5px]">
+      <span className="font-semibold">Telemetry → Splunk (MCP, 24h)</span>
+      {data.logging == null ? <Badge tone="neutral">unknown</Badge> : <Badge tone={yes ? "good" : "crit"}>{yes ? "Yes" : "No"}</Badge>}
+      {data.error ? <span className="text-crit-fg">{data.error}</span>
+        : yes ? <span className="text-fg-2">{fmtN(data.events)} events · {data.sources} source(s) · last {data.last_seen ? fmtRel(data.last_seen) : "–"}</span>
+        : <span className="text-fg-2">no events from this host in the last {data.window_hours || 24}h — a logging blind spot</span>}
+      <Link className="ml-auto text-[11.5px] text-accent-fg hover:underline" href="/splunk-mcp/">checked via Splunk MCP</Link>
     </div>
   );
 }
@@ -620,7 +640,7 @@ function PostureTiles({ s, r, go }: { s: any; r: any; go: (v: string) => void })
   const { data: p } = usePosture(s, r);
   const { data: pv } = useQuery({ queryKey: ["asset-passive", s.ips.join(",")], queryFn: () => api<any>("/api/asset/passive", { params: { ips: s.ips.join(",") } }) });
   const spl = useQuery({ queryKey: ["asset-splunk", s.hostnames, s.ips], queryFn: () => api<any>("/api/asset/splunk", { params: { hosts: s.hostnames.join(","), ips: s.ips.join(",") } }) });
-  const v = s.vulns, a = s.edr_agent, i = r.internet, sat = p?.sat, det = p?.det, ndr = p?.ndr, b = p?.blast;
+  const v = s.vulns, a = s.edr_agent, i = r.internet, sat = p?.sat, det = p?.det, ndr = p?.ndr, splk = p?.splunk, b = p?.blast;
   const mbssTot = sat ? (sat.compliance_passed || 0) + (sat.compliance_failed || 0) : 0;
   const mbss = mbssTot ? Math.round((100 * (sat.compliance_passed || 0)) / mbssTot) : null;
   const tiles: TileT[] = [
@@ -631,14 +651,15 @@ function PostureTiles({ s, r, go }: { s: any; r: any; go: (v: string) => void })
       tone: i?.verdict === "exposed" ? "crit" : i?.verdict === "cgnat" ? "warn" : "good", go: () => go("exposure") },
     { key: "vulns", icon: ShieldAlert, label: "Vulnerabilities", value: <span className="flex items-baseline gap-1.5">{v.Critical}<span className="text-[11px] font-normal">crit</span>{v.High}<span className="text-[11px] font-normal">high</span></span>,
       sub: s.last_scan ? `scanned ${fmtRel(s.last_scan)}` : "never scanned", tone: v.Critical ? "crit" : v.High ? "warn" : s.last_scan ? "good" : "neutral", go: () => go("vulns") },
-    { key: "det", icon: Activity, label: "Detections · 7 days", value: det ? `${fmtN(det.n + (ndr?.n || 0))}` : "…",
-      sub: det ? `${det.n} CrowdStrike · ${ndr?.n || 0} NDR${det.high ? ` · ${det.high} crit/high` : ""}` : "", tone: det?.high || ndr?.high ? "crit" : det?.n || ndr?.n ? "warn" : "good", go: () => go("detections") },
+    { key: "det", icon: Activity, label: "Detections · 7 days", value: det ? `${fmtN(det.n + (ndr?.n || 0) + (splk?.n || 0))}` : "…",
+      sub: det ? `${det.n} CrowdStrike · ${splk?.n || 0} Splunk · ${ndr?.n || 0} NDR` : "",
+      tone: det?.high || ndr?.high || splk?.high ? "crit" : det?.n || ndr?.n || splk?.n ? "warn" : "good", go: () => go("detections") },
     { key: "patch", icon: PackageCheck, label: "Patches", value: !p ? "…" : sat ? (sat.installable_security ? `${sat.installable_security} to install` : "Up to date") : "Not in Satellite",
       sub: sat ? `${sat.errata_security || 0} security errata · ${sat.upgradable || 0} upgradable` : "Linux via Red Hat Satellite", tone: !sat ? "neutral" : sat.installable_security ? "crit" : "good", go: () => go("patching") },
     { key: "mbss", icon: ClipboardCheck, label: "MBSS", value: mbss == null ? "No report" : `${mbss}%`, sub: mbss == null ? "OpenSCAP via Satellite" : `${sat.compliance_failed} failed rule(s)`,
       tone: mbss == null ? "neutral" : mbss >= 90 ? "good" : mbss >= 75 ? "warn" : "crit", go: () => go("patching") },
     { key: "siem", icon: Logs, label: "SIEM logging", value: !spl.data ? "…" : !spl.data.configured ? "Not connected" : spl.data.rows?.length ? "Logging" : "No logs",
-      sub: spl.data?.rows?.[0] ? `last event ${fmtRel(spl.data.rows[0].last_seen)}` : spl.data?.configured ? `nothing in ${spl.data.days || 7} days` : "Splunk",
+      sub: spl.data?.rows?.length ? `${spl.data.rows.length} source${spl.data.rows.length > 1 ? "s" : ""} · last ${fmtRel(spl.data.rows[0].last_seen)}` : spl.data?.configured ? `nothing in ${spl.data.days || 7} days` : "Connect Splunk",
       tone: !spl.data?.configured ? "neutral" : spl.data.rows?.length ? "good" : "crit", go: () => go("edr") },
     { key: "inv", icon: Server, label: "Inventory", value: r.inventory?.length ? (s.lobs.join(", ") || "In inventory") : "Not in inventory",
       sub: r.inventory?.length ? `${r.inventory.length} record(s) · ${r.inventory[0].inventory_name || ""}` : "no LOB inventory lists it", tone: r.inventory?.length ? "info" : "warn", go: () => go("inventory") },

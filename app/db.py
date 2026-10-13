@@ -543,6 +543,11 @@ CREATE TABLE IF NOT EXISTS mcp_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, tool TEXT, args TEXT, ok INTEGER, error TEXT, seconds REAL, result TEXT, size INTEGER,
     user TEXT, read_only INTEGER
 );
+-- Splunk MCP Server calls (the console as an MCP client to the Splunk MCP Server app; mirrors mcp_runs for Falcon)
+CREATE TABLE IF NOT EXISTS splunk_mcp_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, tool TEXT, args TEXT, ok INTEGER, error TEXT, seconds REAL, result TEXT, size INTEGER,
+    user TEXT, read_only INTEGER
+);
 -- Ask Falcon: every plain-English question, how it was routed (local model or keywords), the hunt run and analyst feedback
 CREATE TABLE IF NOT EXISTS ai_asks (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, question TEXT, router TEXT, model TEXT, template TEXT, slots TEXT, days INTEGER,

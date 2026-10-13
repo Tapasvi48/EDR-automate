@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import asset360, commatrix, config, cs_posture, db, detections, satellite, seceon, splunk, falcon, feasibility, sensor_support, filetemplates, sod, inventory, legacy, niam, posture, queries, registry, sync, threats, passive, surface, alerts, intel, spotlight, subnets, whois, falconmcp, ai_hunt, fabric, kb, briefs, ioc, chat, vulns, cql, ontology, cqlhub, learn, splunk_sync
+from . import asset360, commatrix, config, cs_posture, db, detections, satellite, seceon, splunk, falcon, feasibility, sensor_support, filetemplates, sod, inventory, legacy, niam, posture, queries, registry, sync, threats, passive, surface, alerts, intel, spotlight, subnets, whois, falconmcp, splunkmcp, connectorhub, ai_hunt, fabric, kb, briefs, ioc, chat, vulns, cql, ontology, cqlhub, learn, splunk_sync
 from .exporter import xlsx_response
 from .extra import router as extra_router
 
@@ -51,8 +51,11 @@ async def lifespan(app):
         sync.start_scheduler()
     ai_hunt.warmup()  # load the on-prem model now, not on the first question
     splunk_sync.start_scheduler()
+    if (db.get_settings().get("splunk_mcp_mode") or "off") == "external":
+        splunkmcp.start_scheduler()  # resume the 24h Splunk MCP alert fetch after a restart
     yield
     falconmcp.shutdown()  # stop the managed falcon-mcp process with the console
+    splunkmcp.shutdown()  # close the Splunk MCP client session
 
 
 app = FastAPI(title="EDR Asset Dashboard", lifespan=lifespan)
@@ -1635,6 +1638,8 @@ app.include_router(extra_router)
 app.include_router(vulns.router)
 app.include_router(legacy.router)
 app.include_router(asset360.router)
+app.include_router(splunkmcp.router)
+app.include_router(connectorhub.router)
 app.include_router(niam.router)
 app.include_router(posture.router)
 app.include_router(registry.router)
