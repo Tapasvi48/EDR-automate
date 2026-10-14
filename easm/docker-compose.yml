@@ -1,0 +1,25 @@
+# Aether EASM — run the app with its full scan tool chain, sandboxed in a container.
+#   docker compose -f easm/docker-compose.yml up -d --build
+# The build context is the repo root so the image can copy easm/ and requirements.txt.
+services:
+  aether-easm:
+    image: ${EASM_IMAGE:-aether-easm:latest}
+    build:
+      context: ..
+      dockerfile: easm/Dockerfile
+    container_name: aether-easm
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8770:8770"     # bind to localhost; put a reverse proxy in front for remote access
+    volumes:
+      - easm-data:/data           # SQLite DB + captured screenshots live here
+    # raw-socket capabilities so nmap SYN scans and masscan work inside the sandbox
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      EASM_PORT: "8770"
+      TZ: ${TZ:-UTC}
+
+volumes:
+  easm-data:

@@ -4,7 +4,7 @@
             missing security headers (HSTS / CSP / X-Frame-Options) are derived.
   tlsx      certificate facts (expiry, self-signed, TLS version, cipher) for every TLS port.
   sslscan   protocol and cipher audit: SSLv2/3 and TLS 1.0/1.1, weak ciphers, Heartbleed.
-  nikto     web-server misconfiguration scan — only in the "thorough" profile, capped, and with the DoS / injection /
+  nikto     web-server misconfiguration scan — bounded in the standard pipeline, with the DoS / injection /
             command-execution tuning classes left out.
   subfinder + dnsx   passive sub-domain discovery for domain targets (recorded as intelligence; never scanned automatically,
             because a discovered name is not an authorised target).
@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from . import sources
+from .cache import cached_call
 
 SEC_HEADERS = [  # httpx key (snake_case), display name, finding id, https only
     ("strict_transport_security", "Strict-Transport-Security", "http-missing-hsts", True),
@@ -123,7 +124,7 @@ def httpx_probe(ip, targets):
         cdn = d.get("cdn_name") or ""
         web.append({"port": port, "scheme": scheme, "status": status, "title": (d.get("title") or "")[:120], "server": d.get("webserver") or "",
                     "tech": list(d.get("tech") or [])[:12], "headers": hdr, "missing_headers": missing, "tls_grade": None,
-                    "cdn": cdn, "waf": cdn if (d.get("cdn_type") or "").lower() == "waf" else ""})
+                    "cdn": cdn, "waf": cdn if (d.get("cdn_type") or "").lower() == "waf" else "", "source": "httpx"})
     return web, vulns
 
 
@@ -212,6 +213,50 @@ def sslscan_probe(ip, port):
     return res
 
 
+def testssl_probe(ip, port, timeout=45):
+    """Run testssl.sh's fast checks for one TLS endpoint and retain actionable results."""
+    exe = sources.tool_exe("testssl")
+    if not exe:
+        return []
+    fd, path = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    try:
+        try:
+            subprocess.run([exe, "--fast", "--quiet", "--warnings", "off", "--jsonfile-pretty", path, f"{ip}:{port}"],
+                           capture_output=True, text=True, timeout=timeout)
+        except (subprocess.TimeoutExpired, OSError):
+            return []
+        try:
+            data = json.load(open(path))
+        except (OSError, ValueError):
+            return []
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    data = data if isinstance(data, list) else (data.get("scanResult") or data.get("results") or []) if isinstance(data, dict) else []
+    out = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get("severity") or "").lower()
+        finding = str(item.get("finding") or item.get("cve") or "").strip()
+        test_id = str(item.get("id") or "tls-check")
+        if severity not in ("low", "medium", "high", "critical") or not finding:
+            continue
+        if re.search(r"not vulnerable|not offered|not present|not supported|no vulnerability", finding, re.I):
+            continue
+        vid = "testssl-" + re.sub(r"[^a-z0-9]+", "-", test_id.lower()).strip("-")[:60]
+        out.append({"port": port, "vuln_id": vid, "name": finding[:160], "severity": severity, "cvss": 0,
+                    "source": "testssl", "category": "TLS configuration", "kev": 0, "epss": 0,
+                    "remediation": "Review the TLS setting reported by testssl.sh and disable obsolete protocols or weak cryptography.",
+                    "info": {"test": test_id, "ip": ip, "port": port}})
+        if len(out) >= 30:
+            break
+    return out
+
+
 def _grade(expired, self_signed, ssl23, heartbleed, tls10, weak):
     if expired or ssl23 or heartbleed:
         return "F"
@@ -222,10 +267,12 @@ def _grade(expired, self_signed, ssl23, heartbleed, tls10, weak):
     return "A"
 
 
-def tls_probe(ip, port):
+def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False):
     """Combine tlsx + sslscan for one TLS port. Returns (tls dict for the port, [findings]) or (None, [])."""
-    t, ss = tlsx_probe(ip, port), sslscan_probe(ip, port)
-    if not t and not ss:
+    t = tlsx_probe(ip, port) if use_tlsx else None
+    ss = sslscan_probe(ip, port) if use_sslscan else None
+    testssl_vulns = testssl_probe(ip, port) if include_testssl else []
+    if not t and not ss and not testssl_vulns:
         return None, []
     vulns, days, expired, self_signed = [], None, False, False
     na = (t or {}).get("not_after")
@@ -253,6 +300,7 @@ def tls_probe(ip, port):
         vulns.append(_rec("ssl-weak-cipher", port, "sslscan", info={"ciphers": weak[:8]}))
     if heart:
         vulns.append(_rec("CVE-2014-0160", port, "sslscan", severity="critical", kev=1, epss=0.94))
+    vulns += testssl_vulns
     enabled = [k.upper().replace("SSL ", "SSLv").replace("TLS ", "TLS ") for k, v in protos.items() if v]
     tls = {"subject": (t or {}).get("subject_cn") or "", "issuer": (t or {}).get("issuer_cn") or "", "expires": na, "days_left": days,
            "grade": _grade(expired, self_signed, ssl23, heart, tls10, weak), "protocols": enabled or ([str((t or {}).get("tls_version"))] if t else []),
@@ -260,8 +308,8 @@ def tls_probe(ip, port):
     return tls, vulns
 
 
-# ------------------------------------------------------------------ nikto (thorough only)
-def nikto_probe(ip, port, scheme, maxtime=90):
+# ------------------------------------------------------------------ nikto (bounded safe checks)
+def nikto_probe(ip, port, scheme, maxtime=25):
     exe = sources.tool_exe("nikto")
     if not exe:
         return []
@@ -321,10 +369,12 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
             if w["port"] in shots:
                 w["screenshot"] = shots[w["port"]]
     tl = tls_ports(ports, web_t)
-    if tl and (s.get("tlsx_enabled", "1") == "1" or s.get("sslscan_enabled", "1") == "1"):
-        for port in tl[:6]:
+    if tl and (s.get("tlsx_enabled", "1") == "1" or s.get("sslscan_enabled", "1") == "1" or s.get("testssl_enabled", "1") == "1"):
+        for idx, port in enumerate(tl[:6]):
             phase(f"tls {ip}:{port}")
-            tls, tv = tls_probe(ip, port)
+            tls, tv = tls_probe(ip, port, use_tlsx=s.get("tlsx_enabled", "1") == "1",
+                                use_sslscan=s.get("sslscan_enabled", "1") == "1",
+                                include_testssl=(idx == 0 and s.get("testssl_enabled", "1") == "1"))
             if tls:
                 out["ports"].append({"port": port, "proto": "tcp", "service": "", "product": "", "version": "", "tls": tls, "source": "tlsx"})
                 out["vulns"] += tv
@@ -332,11 +382,61 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                     if w["port"] == port:
                         w["tls_grade"] = tls["grade"]
                         w["tls"] = tls
-    if profile == "thorough" and s.get("nikto_enabled", "1") == "1" and web_t:
-        for port, scheme in web_t[:4]:
+    if s.get("nikto_enabled", "1") == "1" and web_t:
+        for port, scheme in web_t[:2]:
             phase(f"nikto {ip}:{port}")
             out["vulns"] += nikto_probe(ip, port, scheme)
+    if out["web"]:
+        _augment_web_fingerprint(ip, out["web"], s, phase)
     return out
+
+
+def _stamp_web_source(w, engine):
+    srcs = {x for x in str(w.get("source") or "").split("+") if x}
+    srcs.add(engine)
+    w["source"] = "+".join(sorted(srcs))
+
+
+def _augment_web_fingerprint(ip, web_rows, s, phase):
+    """Use-if-installed extras on the primary web service: wafw00f (WAF), whatweb (tech), cdncheck (CDN)."""
+    primary = web_rows[0]
+    url = f"{primary.get('scheme', 'https')}://{ip}:{primary.get('port')}"
+    if s.get("wafw00f_enabled", "1") == "1" and sources.tool_exe("wafw00f"):
+        phase(f"wafw00f {ip}")
+        o = _run([sources.tool_exe("wafw00f"), "-a", "-o", "-", url], timeout=40)
+        m = re.search(r"is behind (.+?)(?: WAF| \()", o) or re.search(r"is behind (.+)", o)
+        if m:
+            waf = m.group(1).strip().rstrip(".")
+            for w in web_rows:
+                w["waf"] = w.get("waf") or waf
+                _stamp_web_source(w, "wafw00f")
+    if s.get("whatweb_enabled", "1") == "1" and sources.tool_exe("whatweb"):
+        phase(f"whatweb {ip}")
+        o = _run([sources.tool_exe("whatweb"), "--log-json=-", "--no-errors", "-a", "1", url], timeout=40)
+        techs = set()
+        for line in o.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            techs |= set((d.get("plugins") or {}).keys())
+        drop = {"HTTPServer", "Title", "IP", "Country", "RedirectLocation", "UncommonHeaders", "Strict-Transport-Security"}
+        techs = [t for t in sorted(techs) if t not in drop]
+        if techs:
+            cur = list(primary.get("tech") or [])
+            primary["tech"] = list(dict.fromkeys(cur + techs))[:20]
+            _stamp_web_source(primary, "whatweb")
+    if s.get("cdncheck_enabled", "1") == "1" and sources.tool_exe("cdncheck"):
+        phase(f"cdncheck {ip}")
+        o = _run([sources.tool_exe("cdncheck"), "-silent", "-resp", "-i", ip], timeout=20)
+        m = re.search(r"\[(cdn|waf|cloud)\]\s*\[([^\]]+)\]", o)
+        if m:
+            for w in web_rows:
+                if m.group(1) == "waf":
+                    w["waf"] = w.get("waf") or m.group(2)
+                else:
+                    w["cdn"] = w.get("cdn") or m.group(2)
+                _stamp_web_source(w, "cdncheck")
 
 
 # ------------------------------------------------------------------ sub-domain recon (domain targets only)
@@ -366,6 +466,8 @@ def subdomains(domain, s, phase=lambda m: None):
     sf = sources.tool_exe("subfinder")
     sf_on = bool(sf) and s.get("subfinder_enabled", "1") == "1"
     am_on = bool(sources.tool_exe("amass")) and s.get("amass_enabled", "1") == "1"
+    passive_sources = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",")}
+    ct_on = "crtsh" in passive_sources
 
     def _sf():
         acc = {}
@@ -378,25 +480,43 @@ def subdomains(domain, s, phase=lambda m: None):
     def _am():
         return {n: "amass" for n in amass_passive(domain)}
 
+    def _ct():
+        return {n: "crt.sh" for n in cached_call("crtsh-subdomains", domain, 86400, lambda: sources.crtsh_names(domain, limit=500))}
+
     # Run both enumerators concurrently — their source lists overlap heavily, so serialising them just
     # doubles the wall-clock. max(subfinder, amass) instead of subfinder + amass keeps recon under ~2 min.
-    if sf_on and am_on:
-        phase(f"subfinder + amass {domain}")
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            f_sf, f_am = ex.submit(_sf), ex.submit(_am)
-            parts = [f_sf.result(), f_am.result()]
-    elif sf_on:
-        phase(f"subfinder {domain}")
-        parts = [_sf()]
-    elif am_on:
-        phase(f"amass passive {domain}")
-        parts = [_am()]
+    jobs = []
+    if sf_on:
+        jobs.append(("subfinder", _sf))
+    if am_on:
+        jobs.append(("amass", _am))
+    if ct_on:
+        jobs.append(("crt.sh", _ct))
+    if jobs:
+        phase("passive sub-domain discovery · " + " + ".join(name for name, _fn in jobs))
+        with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+            parts = [f.result() for f in [ex.submit(fn) for _name, fn in jobs]]
     else:
         parts = []
     for part in parts:
         for n, src in part.items():
             found.setdefault(n, src)
-    names = sorted(found)[:500]
+    # free passive OSINT sources (hackertarget, wayback, certspotter, anubis, OTX, + free-key ones) widen breadth
+    try:
+        from . import osint
+        for n, src in osint.gather_subdomains(domain, s, phase).items():
+            found.setdefault(n, src)
+        if s.get("theharvester_enabled", "1") == "1":
+            phase("theHarvester OSINT")
+            th_hosts, _emails = osint.theharvester(domain)
+            for n in th_hosts:
+                found.setdefault(n, "theHarvester")
+        if s.get("reconng_enabled", "0") == "1":
+            for n in osint.recon_ng(domain):
+                found.setdefault(n, "recon-ng")
+    except Exception:  # noqa: BLE001 - OSINT breadth is best-effort, never break the scan
+        pass
+    names = sorted(found)[:2000]
     if not names:
         return []
     ips = {}
@@ -436,3 +556,65 @@ def dns_records(hosts, s, phase=lambda m: None, cap=400):
             for val in (d.get(key) or []):
                 out.append({"host": host, "type": typ, "value": str(val)[:300]})
     return out
+
+
+def _ripestat_prefixes(asn):
+    """Announced IPv4 prefixes for an AS number via RIPEstat (keyless, reliable). Returns [cidr, ...]."""
+    data, _ = sources._get(f"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{asn}", timeout=25, retries=2)
+    pref = ((data or {}).get("data") or {}).get("prefixes") or []
+    return [p["prefix"] for p in pref if p.get("prefix") and ":" not in p["prefix"]]
+
+
+def _asn_of_ip(ip):
+    data, _ = sources._get(f"https://stat.ripe.net/data/prefix-overview/data.json?resource={ip}", timeout=20, retries=2)
+    asns = ((data or {}).get("data") or {}).get("asns") or []
+    return str(asns[0]["asn"]) if asns else None
+
+
+def asn_cidrs(seed, s):
+    """Expand an ASN (AS9498), an IP, or an org name to its announced CIDRs. Returns [cidr, ...].
+    Primary source is RIPEstat (keyless); asnmap is used for org lookups only when a PDCP key is configured."""
+    seed = (seed or "").strip()
+    if not seed or s.get("asnmap_enabled", "1") != "1":
+        return []
+
+    def _compute():
+        asn = None
+        m = re.fullmatch(r"(?i)as(\d+)", seed)
+        if m:
+            asn = m.group(1)
+        elif re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", seed):
+            asn = _asn_of_ip(seed)
+        if asn:
+            return _ripestat_prefixes(asn)
+        # org-name seed → asnmap (needs a free PDCP key); without a key we cannot resolve an org to an ASN
+        exe, key = sources.tool_exe("asnmap"), s.get("pdcp_key", "")
+        if exe and key:
+            env = {**os.environ, "PDCP_API_KEY": key}
+            try:
+                p = subprocess.run([exe, "-org", seed, "-silent", "-duc"], capture_output=True, text=True, timeout=60, env=env)
+                return [ln.strip() for ln in p.stdout.splitlines() if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}/\d+", ln.strip())]
+            except (subprocess.TimeoutExpired, OSError):
+                return []
+        return []
+    cidrs = cached_call("asn-cidrs", seed.lower(), 86400, _compute) or []
+    return sorted({c for c in cidrs if not c.startswith(("0.", "127."))})
+
+
+def katana_crawl(base_urls, s, timeout=180, cap=1000):
+    """Crawl live web services for endpoints with katana. Returns a de-duped list of discovered URLs."""
+    exe = sources.tool_exe("katana")
+    if not exe or s.get("katana_enabled", "1") != "1" or not base_urls:
+        return []
+    tf = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+    try:
+        tf.write("\n".join(base_urls))
+        tf.close()
+        out = _run([exe, "-list", tf.name, "-silent", "-jc", "-d", "2", "-c", "10", "-timeout", "10", "-rl", "80"], timeout=timeout)
+        urls = [l.strip() for l in out.splitlines() if l.strip().lower().startswith("http")]
+        return list(dict.fromkeys(urls))[:cap]
+    finally:
+        try:
+            os.remove(tf.name)
+        except OSError:
+            pass

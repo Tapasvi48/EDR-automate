@@ -208,7 +208,8 @@ def host_identity(ip):
     whois = whois or {}
     ident = {"asn": route.get("origin", ""), "asn_holder": route.get("holder", ""),
              "netname": whois.get("name", ""), "country": whois.get("country", ""),
-             "org": whois.get("org", "") or route.get("holder", "")}
+             "org": whois.get("org", "") or route.get("holder", ""),
+             "whois": {"rdap": whois, "routing": route}}
     with _IDENT_LOCK:
         _IDENT_CACHE[key] = ident
     return ident

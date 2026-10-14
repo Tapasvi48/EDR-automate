@@ -35,3 +35,6 @@ agent/
 .research/
 _shots/
 skills-lock.json
+
+# vendored scanner binaries (pulled by easm/scripts/vendor-pd-tools.sh, not committed)
+easm/vendor/
