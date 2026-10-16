@@ -1,0 +1,34 @@
+# Optional OpenVAS / Greenbone deep-vulnerability scanner for Aether EASM.
+#
+# The app bundles the python-gvm CLIENT, but OpenVAS itself is always a separate SERVER. This overlay runs an
+# all-in-one Greenbone (immauss/openvas) that exposes GMP over TLS on 9390 — exactly what the app connects to.
+#
+#   docker compose -f easm/docker-compose.yml -f easm/docker-compose.openvas.yml up -d
+#
+# The FIRST start downloads the vulnerability feed (NVTs/CVE/CERT) and can take 30–60 min before scans return
+# findings — watch `docker logs -f aether-openvas` until it reports the feed is current.
+#
+# Then, in the app → Settings → Connectors / Scan pipeline, set:
+#   deep_scan_engine = openvas,  openvas_enabled = 1
+#   openvas_host = openvas   (the service name below — both containers share this compose network)
+#   openvas_port = 9390,  openvas_user = admin,  openvas_pass = <OPENVAS_PASSWORD, default "admin">
+# The deep phase then runs on each target's first scan and every two weeks (same cadence as Nessus).
+
+services:
+  openvas:
+    image: immauss/openvas:latest
+    container_name: aether-openvas
+    restart: unless-stopped
+    environment:
+      - USERNAME=admin
+      - PASSWORD=${OPENVAS_PASSWORD:-admin}
+      - GMP=9390            # expose GMP over TLS on TCP 9390 (the app's TLSConnection target)
+      - RELABON=true
+    ports:
+      - "127.0.0.1:9390:9390"   # GMP (TLS) — used by the app
+      - "127.0.0.1:9392:9392"   # Greenbone Security Assistant web UI (optional, for manual use)
+    volumes:
+      - openvas-data:/data
+
+volumes:
+  openvas-data:

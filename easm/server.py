@@ -18,7 +18,8 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import db, intel, ml, notify, scanner, sources
+from . import db, evidence, intel, ml, notify, scanner, sources
+from .cache import cached_call
 
 app = FastAPI(title="External ASM")
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -125,10 +126,31 @@ def _context_summary():
 
 def _paged(sql, params, p, order):
     page = max(1, int(p.get("page") or 1))
-    size = min(500, max(1, int(p.get("size") or 50)))
+    # default page size stays small; callers that need the full set (client-side tables) may request up to 10000
+    size = min(10000, max(1, int(p.get("size") or 50)))
     total = db.get_conn().execute(f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0]
     rows = db.rows(f"{sql} ORDER BY {order} LIMIT ? OFFSET ?", list(params) + [size, (page - 1) * size])
     return {"total": total, "rows": rows, "page": page, "size": size}
+
+
+# ------------------------------------------------------------------ evidence
+def _annotate_evidence(rows):
+    """Tag every record with its evidence class so the UI can separate what we measured from what a
+    third-party database claims about us. `engines` is the normalized token list, `evidence` is
+    active | passive | unverified. Returns the same row dicts, mutated."""
+    for r in rows:
+        r["engines"] = evidence.tokens(r.get("source"))
+        r["evidence"] = evidence.classify(r.get("source"))
+    return rows
+
+
+def _evidence_clause(p, column):
+    """Optional `?evidence=active|passive|unverified` filter for a `source` column."""
+    kind = str(p.get("evidence") or "").strip().lower()
+    if kind in ("active", "passive", "unverified"):
+        sql, params = evidence.clause(column, kind)
+        return sql, params
+    return None, []
 
 
 # ------------------------------------------------------------------ dashboard
@@ -226,25 +248,92 @@ def _delta_stats():
     }
 
 
+def _surface_split():
+    # external vs internal attack surface, same shape so the overview can render both cards identically
+    def part(surf):
+        like = "external" if surf == "external" else "internal"
+        return {
+            "targets": db.one("SELECT COUNT(*) n FROM targets WHERE enabled=1 AND surface=?", (like,))["n"],
+            "hosts": db.one(f"""SELECT COUNT(*) n FROM hosts h LEFT JOIN targets t ON t.id=h.target_id
+                                WHERE h.up=1 AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
+            "open_ports": db.one(f"""SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip
+                                     LEFT JOIN targets t ON t.id=h.target_id
+                                     WHERE p.state='open' AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
+            "vulns": db.one(f"""SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip
+                               LEFT JOIN targets t ON t.id=h.target_id
+                               WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%'
+                               AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
+        }
+    return {"external": part("external"), "internal": part("internal")}
+
+
+_EDR_ACTIVE = ("active", "online", "installed", "connected", "healthy")
+
+
+def _edr_summary(cap=500):
+    """EDR coverage of the discovered surface from the console inventory: which up hosts have no (or an offline) agent.
+    {configured, total, protected, missing, rows:[{ip,hostname,risk,edr_status}]} — rows powers the 'EDR missing' section."""
+    out = {"configured": False, "total": 0, "protected": 0, "missing": 0, "rows": []}
+    s = db.get_settings()
+    path = s.get("console_db") or os.environ.get("EASM_CONSOLE_DB", "")
+    if not path or not os.path.exists(path):
+        return out
+    hosts = db.rows("SELECT ip, hostname, risk FROM hosts WHERE up=1 ORDER BY risk DESC, ip LIMIT ?", (cap,))
+    if not hosts:
+        return out
+    out.update(total=len(hosts), configured=True)
+    known = {}
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        c.row_factory = sqlite3.Row
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "asset_registry" not in tables:
+            c.close()
+            return out
+        qs = ",".join("?" * len(hosts))
+        for r in c.execute(f"SELECT ip, name, edr_status FROM asset_registry WHERE ip IN ({qs})", [h["ip"] for h in hosts]):
+            known[r["ip"]] = r["edr_status"] or ""
+        c.close()
+    except sqlite3.Error:
+        return out
+    for h in hosts:
+        st = str(known.get(h["ip"], "")).lower()
+        if st in _EDR_ACTIVE:
+            out["protected"] += 1
+        else:
+            out["missing"] += 1
+            if len(out["rows"]) < 50:
+                out["rows"].append({"ip": h["ip"], "hostname": h["hostname"], "risk": h["risk"],
+                                    "edr_status": known.get(h["ip"], "not in inventory")})
+    return out
+
+
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
     running = {j.get("target_id"): j for j in scanner.JOBS.values() if j.get("running") and j.get("target_id")}
-    rows = db.rows("SELECT id, label, value, profile, authorized, enabled, schedule_minutes, last_scan_at FROM targets ORDER BY id DESC")
+    rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.authorized, t.enabled, t.schedule_minutes, t.last_scan_at,
+                      (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
+                      (SELECT s.id FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_id
+                      FROM targets t ORDER BY t.id DESC""")
     out = []
     for t in rows:
         job = running.get(t["id"])
         if job:
-            st, phase = "running", (job.get("phase") or "")
-        elif not t["authorized"]:
-            st, phase = "blocked", "not authorised"
+            st, phase = "running", (job.get("phase") or "scanning")
         elif not t["last_scan_at"]:
             st, phase = "pending", "never scanned"
-        elif t["schedule_minutes"]:
+        elif t["schedule_minutes"] and t["enabled"]:
             st, phase = "scheduled", "recurring"
         else:
             st, phase = "idle", "manual"
-        out.append({"id": t["id"], "label": t["label"], "value": t["value"], "profile": t["profile"],
-                    "status": st, "phase": phase, "last_scan_at": t["last_scan_at"]})
+        row = {**{k: t[k] for k in ("id", "label", "value", "profile", "enabled", "schedule_minutes",
+                                    "last_scan_at", "last_scan_status", "last_scan_id")},
+               "status": st, "phase": phase,
+               "recurring": bool(t["schedule_minutes"] and t["enabled"])}
+        if job:
+            row.update({"overall": job.get("overall"), "eta": job.get("eta"),
+                        "mode": job.get("mode"), "started_at": job.get("started_at"), "job_id": job.get("job_id")})
+        out.append(row)
     counts = {"running": 0, "pending": 0, "scheduled": 0, "idle": 0, "blocked": 0}
     for r in out:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -262,6 +351,24 @@ def overview():
     return o
 
 
+def _evidence_rollup():
+    """Surface size split by evidence class: what an active scan measured versus what a third-party
+    database merely claims. Drives the 'confirmed / unverified' framing across the UI."""
+    out = {}
+    for key, sql in (("ports", "SELECT source FROM ports WHERE state='open'"),
+                     ("vulns", "SELECT source FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"),
+                     ("web", "SELECT source FROM web")):
+        out[key] = evidence.summary(db.rows(sql))
+    act_sql, act_prm = evidence.clause("p.source", "active")
+    pas_sql, pas_prm = evidence.clause("p.source", "passive")
+    confirmed = db.one(f"SELECT COUNT(DISTINCT p.ip) n FROM ports p WHERE p.state='open' AND ({act_sql})", act_prm)["n"]
+    intel_only = db.one(f"""SELECT COUNT(DISTINCT p.ip) n FROM ports p WHERE p.state='open' AND ({pas_sql})
+                            AND p.ip NOT IN (SELECT DISTINCT p2.ip FROM ports p2 WHERE p2.state='open' AND ({act_sql}))""",
+                        pas_prm + act_prm)["n"]
+    out["hosts"] = {"active": confirmed, "passive": intel_only, "unverified": 0}
+    return out
+
+
 def _overview_build():
     cut7 = db.iso(db.now() - timedelta(days=7))
     o = {
@@ -270,8 +377,9 @@ def _overview_build():
         "open_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"],
         "risky_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80")["n"],
         "vulns": db.one("""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high,
-                           SUM(severity='medium') medium, SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status='open'"""),
+                           SUM(severity='medium') medium, SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"""),
         "web": db.one("SELECT COUNT(*) n FROM web")["n"],
+        "evidence": _evidence_rollup(),
         "tls_stats": _tls_stats(),
         "demo": bool(os.environ.get("EASM_DEMO")),
         "by_target": db.rows("""SELECT t.label, t.value, COUNT(h.ip) hosts, COALESCE(MAX(h.risk),0) top_risk, COALESCE(SUM(h.open_ports),0) ports
@@ -282,7 +390,7 @@ def _overview_build():
         "by_owner": db.rows("""SELECT COALESCE(NULLIF(org,''),COALESCE(NULLIF(asn_holder,''),'Unknown')) org,
                               COALESCE(NULLIF(country,''),'') country, COUNT(*) hosts, COALESCE(MAX(risk),0) top_risk
                               FROM hosts WHERE up=1 GROUP BY org ORDER BY hosts DESC LIMIT 10"""),
-        "categories": db.rows("""SELECT COALESCE(NULLIF(category,''),'Other') category, COUNT(*) n FROM vulns WHERE status='open' GROUP BY 1 ORDER BY n DESC"""),
+        "categories": db.rows("""SELECT COALESCE(NULLIF(category,''),'Other') category, COUNT(*) n FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY 1 ORDER BY n DESC"""),
         "top_cves": db.rows("""SELECT vuln_id, name, severity, cvss, kev, epss, COUNT(*) hosts FROM vulns WHERE status='open' AND vuln_id LIKE 'CVE-%'
                                GROUP BY vuln_id ORDER BY kev DESC, CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 ELSE 1 END DESC LIMIT 8"""),
         "tls_grades": db.rows("SELECT COALESCE(tls_grade,'?') grade, COUNT(*) n FROM web WHERE tls_grade IS NOT NULL GROUP BY tls_grade"),
@@ -292,9 +400,11 @@ def _overview_build():
         "assets": _asset_totals(),
         "posture": _posture_trend(),
         "critical_feed": db.rows("""SELECT v.ip, v.port, v.name, v.severity, v.category, v.kev, v.first_seen FROM vulns v
-                             WHERE v.status='open' AND (v.severity='critical' OR v.kev=1) ORDER BY v.first_seen DESC LIMIT 6"""),
+                             WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND (v.severity='critical' OR v.kev=1) ORDER BY v.first_seen DESC LIMIT 6"""),
         "changes_7d": db.one("SELECT COUNT(*) n FROM changes WHERE at>=?", (cut7,))["n"],
         "delta": _delta_stats(),
+        "surfaces": _surface_split(),
+        "edr": _edr_summary(),
         "scan_queue": _scan_queue(),
         "last_scan": db.one("SELECT * FROM scans ORDER BY id DESC LIMIT 1"),
         "scanning": scanner.any_running(),
@@ -311,7 +421,10 @@ def _overview_build():
 @app.get("/api/easm/targets")
 def targets():
     rows = db.rows("""SELECT t.*, (SELECT COUNT(*) FROM hosts h WHERE h.target_id=t.id AND h.up=1) hosts_up,
-                      (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=t.id AND p.state='open') open_ports
+                      (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.target_id=t.id AND h.asn IS NOT NULL AND h.asn!='') asns,
+                      (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=t.id AND p.state='open') open_ports,
+                      (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
+                      (SELECT s.finished_at FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_finished
                       FROM targets t ORDER BY t.id DESC""")
     for r in rows:
         _, _, n = db.parse_scope(r["value"])
@@ -322,27 +435,63 @@ def targets():
 @app.post("/api/easm/targets")
 def add_target(data: dict = Body(...)):
     value = str(data.get("value") or "").strip()
+    s = db.get_settings()
     kind, _, size = db.parse_scope(value)
+    # ASN (AS9498) or org-name seed → expand to announced CIDRs with asnmap; each becomes a CIDR target
+    is_asn = bool(re.fullmatch(r"(?i)as\d+", value))
+    if value and (is_asn or kind is None) and s.get("asnmap_enabled", "1") == "1":
+        from . import enrich
+        cidrs = [c for c in enrich.asn_cidrs(value, s) if db.parse_scope(c)[0] == "cidr"]
+        if cidrs:
+            created = []
+            for cidr in cidrs[:256]:
+                try:
+                    cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                  (f"{value} · {cidr}", "cidr", cidr, data.get("owner", ""), data.get("tags", ""), data.get("lob", ""),
+                                   1, 1, max(0, int(data.get("schedule_minutes", 1440))), int(data.get("max_ips") or 1024),
+                                   "standard", f"Expanded from {value} via asnmap", db.iso(),
+                                   "internal" if data.get("surface") == "internal" else "external",
+                                   str(data.get("created_by") or "aether.admin")))
+                    created.append(cur.lastrowid)
+                except sqlite3.IntegrityError:
+                    pass
+            db.get_conn().commit()
+            started = 0
+            if data.get("autoscan", True):
+                for tid in created:
+                    if scanner.run_scan(tid, None, trigger="seed-added", mode="full"):
+                        started += 1
+            return {"ok": True, "expanded_from": value, "cidrs": len(created), "scan_started": started > 0}
+        if is_asn:
+            raise HTTPException(400, f"asnmap found no announced ranges for {value} (is asnmap installed and the ASN valid?)")
     if not kind:
-        raise HTTPException(400, "Not a valid IP, CIDR, range or host name")
+        raise HTTPException(400, "Not a valid IP, CIDR, range, host name or ASN")
     max_scope = int(db.get_settings().get("max_scope") or 1048576)
     if size > max_scope:
         raise HTTPException(400, f"Scope too large ({size:,} addresses, limit {max_scope:,}). Split it or raise max_scope in Settings.")
     try:
-        db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at)
-                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                              (data.get("label") or value, kind, value, data.get("owner", ""), data.get("tags", ""),
-                               1 if data.get("authorized") else 0, 1, int(data.get("schedule_minutes") or 0), int(data.get("max_ips") or 1024),
-                               data.get("profile") or "standard", data.get("note", ""), db.iso()))
+        cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
+                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                              (data.get("label") or value, kind, value, data.get("owner", ""), data.get("tags", ""), data.get("lob", ""),
+                               1, 1, max(0, int(data.get("schedule_minutes", 1440))), int(data.get("max_ips") or 1024),
+                               "standard", data.get("note", ""), db.iso(), "internal" if data.get("surface") == "internal" else "external",
+                               str(data.get("created_by") or "aether.admin")))
+        tid = cur.lastrowid
         db.get_conn().commit()
     except sqlite3.IntegrityError:
         raise HTTPException(400, "That target is already added")
-    return {"ok": True}
+    # Begin the normal pipeline for a new seed: passive discovery, fast reachability,
+    # service identification and safe targeted checks. Nessus remains a separate on-demand action.
+    job_id = None
+    if data.get("autoscan", True):
+        job_id = scanner.run_scan(tid, None, trigger="seed-added", mode="full")
+    return {"ok": True, "id": tid, "scan_started": bool(job_id)}
 
 
 @app.put("/api/easm/targets/{tid}")
 def edit_target(tid: int, data: dict = Body(...)):
-    fields = {k: data[k] for k in ("label", "owner", "tags", "authorized", "enabled", "schedule_minutes", "max_ips", "profile", "note") if k in data}
+    fields = {k: data[k] for k in ("label", "owner", "tags", "lob", "authorized", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface") if k in data}
     if not fields:
         return {"ok": True}
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -362,18 +511,33 @@ def del_target(tid: int):
 @app.post("/api/easm/scan")
 def start_scan(data: dict = Body(default={})):
     tid = data.get("target_id")
+    asset_ips = sorted({str(ip).strip() for ip in (data.get("ips") or ([data.get("ip")] if data.get("ip") else [])) if str(ip).strip()})
+    if not tid and asset_ips:   # asset-level scan resolves the host(s) to their authorized scope
+        hosts = [db.one("SELECT target_id FROM hosts WHERE ip=?", (ip,)) for ip in asset_ips]
+        targets_found = {h["target_id"] for h in hosts if h and h["target_id"] is not None}
+        if len(targets_found) != 1 or any(h is None for h in hosts):
+            raise HTTPException(400, "Selected assets must belong to one known scan scope")
+        tid = next(iter(targets_found))
+        if not tid:
+            raise HTTPException(404, "That asset is not part of any scope")
     if tid:
         t = db.one("SELECT * FROM targets WHERE id=?", (tid,))
         if not t:
             raise HTTPException(404, "No such target")
-        if not t["authorized"]:
-            raise HTTPException(400, "This target is not marked authorized — tick authorization before scanning")
-    elif not db.rows("SELECT 1 FROM targets WHERE authorized=1 AND enabled=1"):
-        raise HTTPException(400, "No authorized target to scan")
+    elif not db.rows("SELECT 1 FROM targets WHERE enabled=1"):
+        raise HTTPException(400, "No target to scan")
     mode = data.get("mode") or "full"
-    if mode not in ("passive", "fast", "full"):
+    if mode not in ("passive", "fast", "full", "nessus"):
         mode = "full"
-    job_id = scanner.run_scan(tid, data.get("profile"), trigger="manual", mode=mode)
+    nessus_settings = db.get_settings()
+    if mode == "nessus" and (nessus_settings.get("nessus_enabled") != "1" or not nessus_settings.get("nessus_url")):
+        raise HTTPException(400, "Nessus is not connected — add its URL and API keys in Settings → Connectors first")
+    if asset_ips:
+        for ip in asset_ips:
+            h = db.one("SELECT target_id FROM hosts WHERE ip=? AND up=1", (ip,))
+            if not h or h["target_id"] != tid:
+                raise HTTPException(400, f"{ip} is not a live host in the selected scope")
+    job_id = scanner.run_scan(tid, data.get("profile"), trigger="manual", mode=mode, asset_ips=asset_ips or None)
     if job_id is None:
         cap = db.get_settings().get("max_concurrent_scans") or 3
         running = scanner.any_running()
@@ -415,7 +579,10 @@ def _job_progress(job):
 
 def _job_view(job):
     overall, eta, elapsed = _job_progress(job)
-    out = {**job, "overall": round(overall, 4), "eta": eta, "elapsed": elapsed, "live": {}}
+    # Only copy JSON-serialisable fields: the live job dict also holds a threading.Event
+    # ("cancel_event") and may hold other runtime objects, which FastAPI cannot encode.
+    safe = {k: v for k, v in job.items() if isinstance(v, (str, int, float, bool, list, dict, type(None)))}
+    out = {**safe, "overall": round(overall, 4), "eta": eta, "elapsed": elapsed, "live": {}}
     sid = job.get("scan_id")
     if job.get("running") and sid:
         out["live"] = {
@@ -436,6 +603,48 @@ def scan_status():
             "runs": db.rows("SELECT * FROM scans ORDER BY id DESC LIMIT 20")}
 
 
+@app.post("/api/easm/scan/{job_id}/cancel")
+def cancel_scan(job_id: int):
+    if not scanner.cancel_scan(job_id):
+        raise HTTPException(409, "Scan is no longer running")
+    return {"ok": True, "message": "Cancellation requested; the scan will stop at its next safe checkpoint"}
+
+
+@app.get("/api/easm/scan/{sid}/targets")
+def scan_targets_breakdown(sid: int):
+    """Per-target breakdown for one scan run — which seeds were covered and whether each passed or had failures."""
+    run = db.one("SELECT * FROM scans WHERE id=?", (sid,))
+    if not run:
+        raise HTTPException(404, "No such scan")
+    tgts = db.rows("SELECT id, label, value, kind FROM targets WHERE last_scan_id=?", (sid,))
+    if not tgts and run["target_id"]:
+        tgts = db.rows("SELECT id, label, value, kind FROM targets WHERE id=?", (run["target_id"],))
+    out = []
+    for t in tgts:
+        up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND target_id=? AND up=1", (sid, t["id"]))["n"]
+        ports = db.one("SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.last_scan_id=? AND h.target_id=? AND p.state='open'", (sid, t["id"]))["n"]
+        vulns = db.one("SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.last_scan_id=? AND h.target_id=?", (sid, t["id"]))["n"]
+        fails = db.one("SELECT COUNT(*) n FROM scan_engine_failures WHERE scan_id=? AND target_id=? AND status='failed'", (sid, t["id"]))["n"]
+        status = "error" if (run["status"] or "").lower() == "error" else ("partial" if fails else "ok")
+        out.append({"id": t["id"], "label": t["label"], "value": t["value"], "kind": t["kind"],
+                    "hosts_up": up, "ports": ports, "vulns": vulns, "failures": fails, "status": status})
+    return {"scan_id": sid, "run_status": run["status"], "scope": run["scope"], "targets": out}
+
+
+@app.get("/api/easm/scan/engine-failures")
+def scan_engine_failures():
+    return {"rows": db.rows("""SELECT f.*, t.label scope FROM scan_engine_failures f
+                               LEFT JOIN targets t ON t.id=f.target_id
+                               WHERE f.status='failed' ORDER BY f.updated_at DESC LIMIT 100""")}
+
+
+@app.post("/api/easm/scan/engine-failures/{failure_id}/retry")
+def retry_engine_failure(failure_id: int):
+    if not scanner.retry_passive_source(failure_id):
+        raise HTTPException(409, "This failure is no longer retryable or its target is disabled")
+    return {"ok": True, "message": "Retrying the failed passive source for this asset"}
+
+
 @app.post("/api/easm/baseline/accept")
 def baseline_accept():
     scanner.accept_baseline()
@@ -454,13 +663,23 @@ def ports(request: Request):
         w.append("p.risk>=80")
     if p.get("new") == "1":
         w.append("p.baselined=0")
+    if p.get("port"):
+        w.append("p.port=?")
+        prm.append(int(p["port"]))
+    eq, ep = _evidence_clause(p, "p.source")
+    if eq:
+        w.append(eq)
+        prm += ep
     sort = {"ip": "p.ip", "port": "p.port", "risk": "p.risk", "last_seen": "p.last_seen"}.get(p.get("sort"), "p.risk")
     d = "ASC" if p.get("dir") == "asc" else "DESC"
-    out = _paged(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.risk, p.baselined, p.tls, p.source, p.first_seen, p.last_seen,
-                     h.hostname, h.os_guess FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, f"{sort} {d}, p.port")
+    out = _paged(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.http, p.risk, p.baselined, p.tls, p.source, p.first_seen, p.last_seen, p.last_scan_id,
+                     h.hostname, h.os_guess, h.asn, h.asn_holder, h.country, h.org, (SELECT COUNT(*) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') findings,
+                     (SELECT GROUP_CONCAT(DISTINCT v.source) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') finding_sources
+                     FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, f"{sort} {d}, p.port")
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
+    _annotate_evidence(out["rows"])
     return out
 
 
@@ -468,7 +687,8 @@ def ports(request: Request):
 @app.get("/api/easm/vulns")
 def vulns(request: Request):
     p = dict(request.query_params)
-    w, prm = ["v.status=?"], [p.get("status", "open")]
+    # Telecom exposure classifications are useful inventory context, not vulnerability findings.
+    w, prm = ["v.status=?", "v.vuln_id NOT LIKE 'telco-exposure-%'"], [p.get("status", "open")]
     if p.get("severity"):
         sevs = p["severity"].split("|")
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
@@ -476,36 +696,72 @@ def vulns(request: Request):
     if p.get("q"):
         w.append("(v.ip LIKE ? OR v.name LIKE ? OR v.vuln_id LIKE ?)")
         prm += [f"%{p['q']}%"] * 3
+    if p.get("ip"):
+        w.append("v.ip=?")
+        prm.append(p["ip"])
+    if p.get("port"):
+        w.append("v.port=?")
+        prm.append(int(p["port"]))
     if p.get("new") == "1":
         w.append("v.baselined=0")
     if p.get("source"):
         srcs = p["source"].split("|")
-        w.append(f"v.source IN ({','.join('?' * len(srcs))})")
+        w.append("(" + " OR ".join("instr('+'||replace(COALESCE(v.source,''),',','+')||'+','+'||?||'+')>0" for _ in srcs) + ")")
         prm += srcs
     if p.get("category"):
         w.append("v.category=?")
         prm.append(p["category"])
     if p.get("kev") == "1":
         w.append("v.kev=1")
-    out = _paged(f"""SELECT v.*, h.hostname FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
+    # counts on the same slice without the evidence filter, so the filter chips show real totals
+    base_where, base_prm = list(w), list(prm)
+    eq, ep = _evidence_clause(p, "v.source")
+    if eq:
+        w.append(eq)
+        prm += ep
+    out = _paged(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
                  "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC")
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
+    _annotate_evidence(out["rows"])
+    out["evidence"] = evidence.summary(db.rows(f"SELECT v.source FROM vulns v WHERE {' AND '.join(base_where)}", base_prm))
     st = p.get("status", "open")
     out["counts"] = db.one("""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high, SUM(severity='medium') medium,
-                              SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status=?""", (st,))
-    out["sources"] = [r["source"] for r in db.rows("SELECT DISTINCT source FROM vulns WHERE COALESCE(source,'')<>'' ORDER BY source")]
-    out["categories"] = [r["category"] for r in db.rows("SELECT DISTINCT category FROM vulns WHERE COALESCE(category,'')<>'' ORDER BY category")]
+                              SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status=? AND vuln_id NOT LIKE 'telco-exposure-%'""", (st,))
+    out["sources"] = sorted({src for r in db.rows("SELECT source FROM vulns WHERE COALESCE(source,'')<>'' AND vuln_id NOT LIKE 'telco-exposure-%'") for src in re.split(r"[+,]", str(r["source"])) if src})
+    out["categories"] = [r["category"] for r in db.rows("SELECT DISTINCT category FROM vulns WHERE COALESCE(category,'')<>'' AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY category")]
     return out
+
+
+_VULN_STATUSES = ("open", "in-progress", "fixed", "accepted")
 
 
 @app.put("/api/easm/vulns/{vid}")
 def vuln_status(vid: int, data: dict = Body(...)):
-    if data.get("status") in ("open", "accepted", "fixed"):
-        db.get_conn().execute("UPDATE vulns SET status=? WHERE id=?", (data["status"], vid))
+    st = data.get("status")
+    if st in _VULN_STATUSES:
+        remark = str(data.get("remark") or "").strip()
+        db.get_conn().execute("UPDATE vulns SET status=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                              (st, remark, remark, vid))
         db.get_conn().commit()
     return {"ok": True}
+
+
+@app.post("/api/easm/vulns/bulk")
+def vuln_bulk(data: dict = Body(...)):
+    """Bulk-update the status (and optional remark) of many findings at once."""
+    st = data.get("status")
+    ids = [int(i) for i in (data.get("ids") or []) if str(i).isdigit()]
+    if st not in _VULN_STATUSES:
+        raise HTTPException(400, f"status must be one of {', '.join(_VULN_STATUSES)}")
+    if not ids:
+        raise HTTPException(400, "no finding ids given")
+    remark = str(data.get("remark") or "").strip()
+    q = f"UPDATE vulns SET status=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id IN ({','.join('?' * len(ids))})"
+    n = db.get_conn().execute(q, [st, remark, remark, *ids]).rowcount
+    db.get_conn().commit()
+    return {"ok": True, "updated": n}
 
 
 # ------------------------------------------------------------------ hosts
@@ -516,6 +772,14 @@ def hosts(request: Request):
     if p.get("q"):
         w.append("(h.ip LIKE ? OR h.hostname LIKE ? OR h.asn LIKE ? OR h.asn_holder LIKE ? OR h.org LIKE ?)")
         prm += [f"%{p['q']}%"] * 5
+    if p.get("ip"):
+        w.append("h.ip=?")
+        prm.append(p["ip"])
+    if p.get("ips"):
+        ips = [x.strip() for x in p["ips"].split(",") if x.strip()]
+        if ips:
+            w.append(f"h.ip IN ({','.join('?' * len(ips))})")
+            prm += ips
     if p.get("asn"):
         w.append("h.asn=?")
         prm.append(p["asn"])
@@ -524,13 +788,86 @@ def hosts(request: Request):
         prm.append(p["org"])
     if p.get("risky") == "1":
         w.append("h.risk>=80")
-    out = _paged(f"""SELECT h.*, (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open') vulns FROM hosts h WHERE {' AND '.join(w)}""",
+    if p.get("netname"):
+        w.append("(h.netname=? OR h.netname LIKE ?)")
+        prm += [p["netname"], f"%{p['netname']}%"]
+    if p.get("country"):
+        w.append("h.country=?")
+        prm.append(p["country"])
+    if p.get("os"):
+        w.append("h.os_guess LIKE ?")
+        prm.append(f"%{p['os']}%")
+    if p.get("attribution"):
+        w.append("COALESCE(h.attribution,'unverified')=?")
+        prm.append(p["attribution"])
+    if p.get("target"):  # assets discovered under one seed/scope
+        w.append("h.target_id=?")
+        prm.append(int(p["target"]))
+    if p.get("domain"):  # assets whose hostname belongs to a domain seed
+        w.append("LOWER(h.hostname) LIKE ?")
+        prm.append(f"%{p['domain'].strip().lower()}")
+    if p.get("cidr"):  # subnet filter via the stored integer ip_num range
+        import ipaddress as _ip
+        try:
+            net = _ip.ip_network(p["cidr"].strip(), strict=False)
+            if net.version == 4:
+                w.append("h.ip_num BETWEEN ? AND ?")
+                prm += [int(net.network_address), int(net.broadcast_address)]
+        except ValueError:
+            pass
+    out = _paged(f"""SELECT h.*, (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns FROM hosts h WHERE {' AND '.join(w)}""",
                  prm, p, "h.risk DESC, h.ip_num")
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
         r["ports"] = db.rows("SELECT port, proto, service, risk FROM ports WHERE ip=? AND state='open' ORDER BY port", (r["ip"],))
+        r["nessus_status"] = _nessus_status(r["ip"], r.get("target_id"))
     return out
+
+
+def _nessus_status(ip, target_id=None):
+    import json as _json
+    settings = db.get_settings()
+    configured = settings.get("nessus_enabled") == "1" and bool(settings.get("nessus_url"))
+    rows = db.rows("SELECT id, target_id, status, started_at, finished_at, message, asset_ips FROM scans WHERE kind='nessus' ORDER BY id DESC LIMIT 500")
+    for row in rows:
+        try:
+            targeted = ip in (_json.loads(row.get("asset_ips") or "[]") if row.get("asset_ips") else [])
+        except (ValueError, TypeError):
+            targeted = False
+        if targeted or (not row.get("asset_ips") and target_id is not None and row.get("target_id") == target_id):
+            return row
+    return {"status": "pending" if configured else "not_configured", "message": "No Nessus scan recorded for this asset"}
+
+
+def _host_identity(h, ports=None):
+    """Where each identity fact about a host came from. An address registry and a BGP table are authoritative
+    for ownership; a hostname or OS from a scanner is what we observed; a passive database only claims it."""
+    w = h.get("whois") or {}
+    if isinstance(w, str):
+        try:
+            w = json.loads(w or "{}")
+        except (ValueError, TypeError):
+            w = {}
+    rdap, route = (w.get("rdap") or {}), (w.get("routing") or {})
+    measured = any(evidence.classify(p.get("source")) == "active" for p in (ports or []))
+    facts = []
+
+    def add(label, value, source, kind):
+        if value:
+            facts.append({"label": label, "value": str(value), "source": source, "kind": kind})
+
+    add("ASN", h.get("asn"), "BGP routing table (RIPEstat)" if route.get("origin") else "RDAP (address registry)", "registry")
+    add("Announced by", h.get("asn_holder"), "BGP routing table (RIPEstat)", "registry")
+    add("Registrant", h.get("org"), "RDAP (address registry)" if rdap.get("org") else "BGP routing table (RIPEstat)", "registry")
+    add("Allocation", h.get("netname"), "RDAP (address registry)", "registry")
+    add("Country", h.get("country"), "RDAP (address registry)", "registry")
+    add("Reverse DNS", h.get("hostname"),
+        "Pointer record read during the active scan" if measured else "Passive intelligence (never confirmed by us)",
+        "measured" if measured else "claimed")
+    add("Device / OS", h.get("os_guess"), "Nmap OS fingerprint", "measured")
+    add("Attribution", h.get("attribution"), "Set by an operator during review", "operator")
+    return facts
 
 
 @app.get("/api/easm/host/{ip}")
@@ -539,12 +876,119 @@ def host_detail(ip: str):
     if not h:
         raise HTTPException(404, "Unknown host")
     h["ports"] = db.rows("SELECT * FROM ports WHERE ip=? ORDER BY state, port", (ip,))
-    h["vulns"] = db.rows("""SELECT * FROM vulns WHERE ip=? ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
+    h["vulns"] = db.rows("""SELECT * FROM vulns WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
                             WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, last_seen DESC""", (ip,))
     h["web"] = db.rows("SELECT * FROM web WHERE ip=? ORDER BY port", (ip,))
     h["changes"] = db.rows("SELECT * FROM changes WHERE ip=? ORDER BY id DESC LIMIT 50", (ip,))
+    lookup = _source_lookup()
+    for ch in h["changes"]:
+        ch["evidence"], ch["engines"] = _event_evidence(ch, lookup)
     h["asset"] = _console_assets({ip}).get(ip)
+    try:
+        h["whois"] = json.loads(h.get("whois") or "{}")
+    except (ValueError, TypeError):
+        h["whois"] = {}
+    try:
+        h["tags"] = [x for x in str(h.get("tags") or "").split(",") if x.strip()]
+    except AttributeError:
+        h["tags"] = []
+    # Scan rows retain their actual engine and targeted asset scope. Combine these with
+    # per-port/per-finding sources so the host panel can show provenance without guessing.
+    scans = db.rows("SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans WHERE target_id=? ORDER BY id DESC LIMIT 100", (h.get("target_id"),)) if h.get("target_id") else []
+    try:
+        import json as _json
+        scans += [r for r in db.rows("SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans WHERE asset_ips IS NOT NULL AND asset_ips<>'' ORDER BY id DESC LIMIT 100")
+                  if ip in (_json.loads(r.get("asset_ips") or "[]") if isinstance(r.get("asset_ips"), str) else [])]
+    except (ValueError, TypeError):
+        pass
+    h["scan_history"] = sorted({r["id"]: r for r in scans}.values(), key=lambda r: r["id"], reverse=True)[:20]
+    # seed context (owner / LOB / tags / surface) so the asset view never shows blanks for what the operator typed
+    if h.get("target_id"):
+        t = db.one("SELECT label, value, owner, lob, tags, surface, profile FROM targets WHERE id=?", (h["target_id"],))
+        h["seed"] = t
+        for k in ("label", "value", "owner", "lob", "surface", "profile"):
+            if t and t.get(k) and not h.get(k):
+                h[k] = t[k]
+    sources = set()
+    for row in h["ports"]:
+        sources.update(x.strip() for x in re.split(r"[+,]", str(row.get("source") or "")) if x.strip())
+    for row in h["vulns"]:
+        sources.update(x.strip() for x in re.split(r"[+,]", str(row.get("source") or "")) if x.strip() and not str(row.get("vuln_id", "")).startswith("telco-exposure-"))
+    sources.update(str(r.get("tool") or r.get("kind") or "").strip() for r in h["scan_history"] if r.get("tool") or r.get("kind"))
+    h["scan_sources"] = sorted(sources, key=str.casefold)
+    _annotate_evidence(h["ports"])
+    _annotate_evidence(h["vulns"])
+    _annotate_evidence(h["web"])
+    h["evidence"] = {
+        "ports": evidence.summary(h["ports"]),
+        "vulns": evidence.summary([r for r in h["vulns"] if not str(r.get("vuln_id", "")).startswith("telco-exposure-")]),
+        "web": evidence.summary(h["web"]),
+    }
+    h["identity"] = _host_identity(h, h["ports"])
+    # A host with no Nessus run is explicitly pending when Nessus is configured.
+    h["nessus_last_scan"] = _nessus_status(ip, h.get("target_id"))
+    h["nessus_status"] = h["nessus_last_scan"].get("status", "unknown")
     return h
+
+
+# ------------------------------------------------------------------ tag library (custom tags for seeds and assets)
+def _tag_library():
+    try:
+        lib = json.loads(db.get_settings().get("tag_library") or "[]")
+    except (ValueError, TypeError):
+        lib = []
+    return [str(t).strip() for t in lib if str(t).strip()]
+
+
+def _save_tag_library(tags):
+    conn = db.get_conn()
+    conn.execute("UPDATE settings SET value=? WHERE key='tag_library'", (json.dumps(sorted(set(tags), key=str.casefold)),))
+    conn.commit()
+
+
+@app.get("/api/easm/tags")
+def tags_list():
+    use = {}
+    for r in db.rows("SELECT COALESCE(tags,'') tags FROM targets"):
+        for t in r["tags"].split(","):
+            if t.strip():
+                use[t.strip()] = use.get(t.strip(), 0) + 1
+    for r in db.rows("SELECT COALESCE(tags,'') tags FROM hosts"):
+        for t in r["tags"].split(","):
+            if t.strip():
+                use[t.strip()] = use.get(t.strip(), 0) + 1
+    return {"library": _tag_library(), "usage": use}
+
+
+@app.post("/api/easm/tags")
+def tags_add(data: dict = Body(...)):
+    name = str(data.get("name") or "").strip()[:40]
+    if not name:
+        raise HTTPException(400, "Tag name required")
+    lib = _tag_library()
+    if name not in lib:
+        _save_tag_library(lib + [name])
+    return {"library": _tag_library()}
+
+
+@app.delete("/api/easm/tags/{name}")
+def tags_delete(name: str):
+    _save_tag_library([t for t in _tag_library() if t.casefold() != name.casefold()])
+    return {"library": _tag_library()}
+
+
+@app.put("/api/easm/host/{ip}/tags")
+def host_tags(ip: str, data: dict = Body(...)):
+    tags = data.get("tags")
+    if isinstance(tags, str):
+        tags = tags.split(",")
+    joined = ",".join(dict.fromkeys(str(t).strip()[:40] for t in (tags or []) if str(t).strip()))
+    conn = db.get_conn()
+    changed = conn.execute("UPDATE hosts SET tags=? WHERE ip=?", (joined, ip)).rowcount
+    conn.commit()
+    if not changed:
+        raise HTTPException(404, "Unknown host")
+    return {"ok": True, "tags": joined}
 
 
 # ------------------------------------------------------------------ web apps
@@ -553,15 +997,28 @@ def web(request: Request):
     p = dict(request.query_params)
     w, prm = ["1=1"], []
     if p.get("q"):
-        w.append("(ip LIKE ? OR title LIKE ? OR server LIKE ? OR tech LIKE ?)")
+        w.append("(web.ip LIKE ? OR web.title LIKE ? OR web.server LIKE ? OR web.tech LIKE ?)")
         prm += [f"%{p['q']}%"] * 4
+    if p.get("ip"):
+        w.append("web.ip=?")
+        prm.append(p["ip"])
+    if p.get("ips"):
+        ips = [x.strip() for x in p["ips"].split(",") if x.strip()]
+        if ips:
+            w.append(f"web.ip IN ({','.join('?' * len(ips))})")
+            prm += ips
     if p.get("grade"):
-        w.append("tls_grade=?")
+        w.append("web.tls_grade=?")
         prm.append(p["grade"])
-    out = _paged(f"SELECT * FROM web WHERE {' AND '.join(w)}", prm, p, "ip, port")
+    eq, ep = _evidence_clause(p, "web.source")
+    if eq:
+        w.append(eq)
+        prm += ep
+    out = _paged(f"SELECT web.*, h.asn, h.asn_holder, h.country FROM web LEFT JOIN hosts h ON h.ip=web.ip WHERE {' AND '.join(w)}", prm, p, "web.ip, web.port")
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
+    _annotate_evidence(out["rows"])
     return out
 
 
@@ -571,29 +1028,29 @@ def findings():
     return {
         "by_category": db.rows("""SELECT COALESCE(NULLIF(category,''),'Other') category, COUNT(*) n,
             SUM(severity='critical') critical, SUM(severity='high') high, SUM(severity='medium') medium, SUM(severity='low') low
-            FROM vulns WHERE status='open' GROUP BY 1 ORDER BY n DESC"""),
+            FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY 1 ORDER BY n DESC"""),
         "kev": db.rows("""SELECT vuln_id, name, severity, cvss, epss, COUNT(*) hosts, GROUP_CONCAT(DISTINCT ip) ips
-                          FROM vulns WHERE status='open' AND kev=1 GROUP BY vuln_id ORDER BY cvss DESC"""),
+                          FROM vulns WHERE status='open' AND kev=1 AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY vuln_id ORDER BY cvss DESC"""),
         "remediation": db.rows("""SELECT COALESCE(NULLIF(remediation,''),'Review the finding') remediation, severity, COUNT(*) hosts,
-            GROUP_CONCAT(DISTINCT vuln_id) ids FROM vulns WHERE status='open' AND severity IN ('critical','high')
+            GROUP_CONCAT(DISTINCT vuln_id) ids FROM vulns WHERE status='open' AND severity IN ('critical','high') AND vuln_id NOT LIKE 'telco-exposure-%'
             GROUP BY remediation ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 ELSE 1 END DESC, hosts DESC LIMIT 20"""),
         "exposed_services": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports WHERE state='open' AND risk>=75 ORDER BY risk DESC, ip LIMIT 40"""),
         "totals": db.one("""SELECT (SELECT COUNT(*) FROM hosts WHERE up=1) hosts, (SELECT COUNT(*) FROM ports WHERE state='open') ports,
-            (SELECT COUNT(*) FROM web) web, (SELECT COUNT(*) FROM vulns WHERE status='open') vulns,
-            (SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1) kev"""),
+            (SELECT COUNT(*) FROM web) web, (SELECT COUNT(*) FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%') vulns,
+            (SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1 AND vuln_id NOT LIKE 'telco-exposure-%') kev"""),
     }
 
 
 # ------------------------------------------------------------------ export (CSV / JSON)
 _EXPORTS = {
-    "vulns": ("SELECT ip, port, vuln_id, name, severity, cvss, epss, kev, category, source, status, remediation, first_seen, last_seen FROM vulns WHERE status!='fixed' ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC",
-              ["ip", "port", "vuln_id", "name", "severity", "cvss", "epss", "kev", "category", "source", "status", "remediation", "first_seen", "last_seen"]),
+    "vulns": ("SELECT ip, port, vuln_id, name, severity, cvss, epss, kev, category, source, status, remediation, first_seen, last_seen FROM vulns WHERE status!='fixed' AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC",
+              ["ip", "port", "vuln_id", "name", "severity", "cvss", "epss", "kev", "category", "source", "evidence", "status", "remediation", "first_seen", "last_seen"]),
     "hosts": ("SELECT ip, hostname, os_guess, open_ports, risk, first_seen, last_seen FROM hosts WHERE up=1 ORDER BY risk DESC",
               ["ip", "hostname", "os_guess", "open_ports", "risk", "first_seen", "last_seen"]),
     "ports": ("SELECT ip, port, proto, service, product, version, risk, source, state, first_seen, last_seen FROM ports WHERE state='open' ORDER BY risk DESC",
-              ["ip", "port", "proto", "service", "product", "version", "risk", "source", "state", "first_seen", "last_seen"]),
-    "web": ("SELECT ip, port, scheme, url, status, title, server, tls_grade, cdn, waf FROM web ORDER BY ip, port",
-            ["ip", "port", "scheme", "url", "status", "title", "server", "tls_grade", "cdn", "waf"]),
+              ["ip", "port", "proto", "service", "product", "version", "risk", "source", "evidence", "state", "first_seen", "last_seen"]),
+    "web": ("SELECT ip, port, scheme, url, status, title, server, tls_grade, cdn, waf, source FROM web ORDER BY ip, port",
+            ["ip", "port", "scheme", "url", "status", "title", "server", "tls_grade", "cdn", "waf", "source", "evidence"]),
 }
 
 
@@ -603,7 +1060,7 @@ def export(kind: str, fmt: str = "csv"):
     if kind not in _EXPORTS:
         raise HTTPException(404, "Unknown export")
     sql, cols = _EXPORTS[kind]
-    rows = db.rows(sql)
+    rows = _annotate_evidence(db.rows(sql))
     stamp = db.iso()[:10]
     if fmt == "json":
         return JSONResponse({"generated": db.iso(), "kind": kind, "count": len(rows), "rows": rows},
@@ -650,7 +1107,8 @@ def domains():
     import json as _j
     rows = db.rows("""SELECT t.id, t.label, t.value, t.kind, t.created_at, t.last_scan_at,
                       (SELECT COUNT(*) FROM subdomains s WHERE s.target_id=t.id) subdomains,
-                      (SELECT COUNT(*) FROM hosts h WHERE h.target_id=t.id AND h.up=1) hosts
+                      (SELECT COUNT(*) FROM hosts h WHERE h.target_id=t.id AND h.up=1) hosts,
+                      (SELECT GROUP_CONCAT(h.ip, ', ') FROM hosts h WHERE h.target_id=t.id AND h.up=1) ips
                       FROM targets t WHERE t.enabled=1 ORDER BY subdomains DESC, t.id DESC""")
     # soonest cert expiry per target (from stored TLS on its hosts' ports)
     for r in rows:
@@ -680,7 +1138,8 @@ def domains():
 def whois_domain(domain: str = ""):
     """Best-effort RDAP registration record for one registered domain (registrar, expiry, status, nameservers).
     Passive + cached ~24h in intel; returns an `error` field instead of raising so the UI can degrade to '—'."""
-    data, err = intel.rdap_domain(domain)
+    result = cached_call("rdap-domain", domain.lower().strip(), 86400, lambda: intel.rdap_domain(domain))
+    data, err = result if isinstance(result, (list, tuple)) and len(result) == 2 else (None, "Cache returned invalid response")
     return {"domain": domain, "error": err or "", "whois": data or {}}
 
 
@@ -700,6 +1159,119 @@ def dns_records(request: Request):
     return out
 
 
+@app.get("/api/easm/takeovers")
+def takeovers(request: Request):
+    """Subdomain-takeover candidates: dangling CNAMEs pointing at claimable third-party services."""
+    p = dict(request.query_params)
+    w, prm = ["1=1"], []
+    if p.get("state"):
+        w.append("state=?"); prm.append(p["state"])
+    if p.get("q"):
+        w.append("(host LIKE ? OR cname LIKE ? OR service LIKE ?)"); prm += [f"%{p['q']}%"] * 3
+    rows = db.rows(f"""SELECT id, target_id, host, cname, service, severity, status, confidence, state, evidence,
+                       first_seen, last_seen, last_scan_id FROM takeovers WHERE {' AND '.join(w)}
+                       ORDER BY CASE confidence WHEN 'confirmed' THEN 0 ELSE 1 END,
+                       CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, last_seen DESC""", prm)
+    counts = {r["k"]: r["n"] for r in db.rows("SELECT COALESCE(state,'open') k, COUNT(*) n FROM takeovers GROUP BY state")}
+    summary = db.one("""SELECT COUNT(*) total,
+                        SUM(CASE WHEN confidence='confirmed' THEN 1 ELSE 0 END) confirmed,
+                        SUM(CASE WHEN severity='high' THEN 1 ELSE 0 END) high
+                        FROM takeovers WHERE state='open'""")
+    return {"rows": rows, "total": len(rows), "counts": counts, "summary": summary}
+
+
+@app.post("/api/easm/takeovers/{tid}")
+def update_takeover(tid: int, data: dict = Body(default={})):
+    """Change a takeover candidate's triage state: open | acknowledged | resolved | ignored."""
+    state = str(data.get("state") or "").strip().lower()
+    if state not in ("open", "acknowledged", "resolved", "ignored"):
+        raise HTTPException(400, "state must be one of open, acknowledged, resolved, ignored")
+    n = db.get_conn().execute("UPDATE takeovers SET state=? WHERE id=?", (state, tid)).rowcount
+    db.get_conn().commit()
+    if not n:
+        raise HTTPException(404, "No such takeover candidate")
+    return {"ok": True, "state": state}
+
+
+@app.post("/api/easm/attribution")
+def set_attribution(data: dict = Body(default={})):
+    """Discovery attribution review — mark a host (or sub-domain) owned | third-party | out-of-scope | unverified."""
+    value = str(data.get("attribution") or "").strip().lower()
+    if value not in ("unverified", "owned", "third-party", "out-of-scope"):
+        raise HTTPException(400, "attribution must be unverified, owned, third-party or out-of-scope")
+    ip, host = data.get("ip"), data.get("host")
+    if ip:
+        n = db.get_conn().execute("UPDATE hosts SET attribution=? WHERE ip=?", (value, ip)).rowcount
+    elif host:
+        n = db.get_conn().execute("UPDATE subdomains SET attribution=? WHERE host=?", (value, host)).rowcount
+    else:
+        raise HTTPException(400, "provide ip or host")
+    db.get_conn().commit()
+    return {"ok": True, "attribution": value, "updated": n}
+
+
+_SLA_DAYS = {"critical": 7, "high": 14, "medium": 30, "low": 90, "info": 90}
+
+
+@app.get("/api/easm/remediation")
+def remediation(request: Request):
+    """Remediation hub: open findings grouped into prioritised remediation actions with owner / SLA / status."""
+    p = dict(request.query_params)
+    # group open vulns by a stable signature (remediation text, else name) + severity
+    grouped = db.rows("""SELECT COALESCE(NULLIF(remediation,''), name) AS title, severity, category,
+                         COUNT(DISTINCT ip) AS hosts, COUNT(*) AS findings,
+                         GROUP_CONCAT(DISTINCT vuln_id) AS ids, MAX(kev) AS kev, MAX(cvss) AS cvss, MIN(first_seen) AS first_seen
+                         FROM vulns WHERE status='open' GROUP BY title, severity ORDER BY
+                         CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
+                         hosts DESC""")
+    import hashlib
+    stored = {r["sig"]: r for r in db.rows("SELECT * FROM remediation")}
+    out = []
+    for g in grouped:
+        sig = hashlib.sha1(f"{g['severity']}|{g['title']}".encode()).hexdigest()[:16]
+        st = stored.get(sig) or {}
+        sla = _SLA_DAYS.get((g["severity"] or "").lower(), 30)
+        due = st.get("due_at") or (db.iso(db.now() + timedelta(days=sla)) if g.get("first_seen") else "")
+        status = st.get("status") or "open"
+        overdue = bool(due and status not in ("resolved", "accepted") and db.iso() > due)
+        out.append({"sig": sig, "title": g["title"], "severity": g["severity"], "category": g["category"],
+                    "hosts": g["hosts"], "findings": g["findings"], "ids": g["ids"], "kev": g["kev"], "cvss": g["cvss"],
+                    "owner": st.get("owner") or "", "status": status, "due_at": due, "sla_days": sla,
+                    "note": st.get("note") or "", "overdue": overdue, "first_seen": g.get("first_seen")})
+    if p.get("status"):
+        out = [o for o in out if o["status"] == p["status"]]
+    if p.get("owner"):
+        out = [o for o in out if o["owner"] == p["owner"]]
+    counts = {"open": 0, "in-progress": 0, "resolved": 0, "accepted": 0, "overdue": 0}
+    for o in out:
+        counts[o["status"]] = counts.get(o["status"], 0) + 1
+        if o["overdue"]:
+            counts["overdue"] += 1
+    owners = sorted({o["owner"] for o in out if o["owner"]})
+    return {"rows": out, "total": len(out), "counts": counts, "owners": owners}
+
+
+@app.post("/api/easm/remediation/{sig}")
+def update_remediation(sig: str, data: dict = Body(default={})):
+    """Assign owner / status / due-date / note to a remediation item (persisted by its signature)."""
+    now = db.iso()
+    row = db.one("SELECT sig FROM remediation WHERE sig=?", (sig,))
+    fields = {k: str(data.get(k)) for k in ("owner", "status", "due_at", "note", "title", "severity", "category") if k in data}
+    valid_status = ("open", "in-progress", "resolved", "accepted")
+    if "status" in fields and fields["status"] not in valid_status:
+        raise HTTPException(400, f"status must be one of {', '.join(valid_status)}")
+    c = db.get_conn()
+    if not row:
+        c.execute("INSERT INTO remediation(sig, title, severity, category, owner, status, due_at, note, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                  (sig, fields.get("title", ""), fields.get("severity", ""), fields.get("category", ""),
+                   fields.get("owner", ""), fields.get("status", "open"), fields.get("due_at", ""), fields.get("note", ""), now, now))
+    else:
+        sets = ", ".join(f"{k}=?" for k in fields) + (", " if fields else "") + "updated_at=?"
+        c.execute(f"UPDATE remediation SET {sets} WHERE sig=?", list(fields.values()) + [now, sig])
+    c.commit()
+    return {"ok": True}
+
+
 @app.get("/api/easm/leaked")
 def leaked(request: Request):
     """Leaked / breached credentials for the organisation's accounts (from a breach feed or CSV import)."""
@@ -711,6 +1283,67 @@ def leaked(request: Request):
     out = _paged(f"SELECT id, account, domain, source, password_hint, breach_date, first_seen FROM leaked_creds WHERE {' AND '.join(w)}", prm, p, "breach_date DESC, id DESC")
     out["configured"] = bool(db.get_settings().get("hibp_key"))
     return out
+
+
+@app.post("/api/easm/import/nessus")
+def import_nessus(data: dict = Body(...)):
+    """Import an existing Nessus scan export (CSV). Creates/updates hosts + findings (source=nessus).
+    `target_id` attaches the imported hosts to a current seed; otherwise they land on the external surface."""
+    import csv
+    import io
+    text = str(data.get("csv") or "")
+    if not text.strip():
+        raise HTTPException(400, "No CSV content — export your Nessus scan as CSV and paste/upload it.")
+    tid = data.get("target_id")
+    tid = int(tid) if str(tid or "").isdigit() else None
+    now = db.iso()
+    c = db.get_conn()
+
+    def pick(row, *names):
+        for nm in names:
+            for k in row:
+                if k and k.strip().lower() == nm.lower():
+                    return (row[k] or "").strip()
+        return ""
+    sevmap = {"critical": "critical", "high": "high", "medium": "medium", "low": "low",
+              "none": "info", "": "info", "info": "info", "informational": "info"}
+    hosts, nv = set(), 0
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+    except csv.Error:
+        raise HTTPException(400, "Could not parse the CSV")
+    for row in reader:
+        ip = pick(row, "Host", "IP Address", "IP", "ip")
+        if not ip or db.ip_to_num(ip) is None:
+            continue
+        name = pick(row, "Name", "Plugin Name", "Vulnerability") or "Nessus finding"
+        sev = sevmap.get(pick(row, "Risk", "Severity").lower(), "info")
+        try:
+            port = int(pick(row, "Port") or 0)
+        except ValueError:
+            port = 0
+        cve = pick(row, "CVE").split(",")[0].strip().upper()
+        pid = pick(row, "Plugin ID", "PluginID", "Plugin")
+        vid = cve if cve.startswith("CVE-") else (f"nessus-{pid}" if pid else "nessus-" + name[:40])
+        try:
+            cvss = float(pick(row, "CVSS v3.0 Base Score", "CVSS3 Base Score", "CVSS", "CVSS Base Score") or 0)
+        except ValueError:
+            cvss = 0
+        sol = pick(row, "Solution", "Steps to Remediate", "Remediation")
+        if ip not in hosts:
+            hosts.add(ip)
+            c.execute("""INSERT INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen) VALUES (?,?,?,1,?,?)
+                         ON CONFLICT(ip) DO UPDATE SET up=1, last_seen=excluded.last_seen,
+                           target_id=COALESCE(hosts.target_id, excluded.target_id)""",
+                      (ip, db.ip_to_num(ip), tid, now, now))
+        c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
+                     VALUES (?,?,?,?,?,?, 'nessus', 'open', ?,?, 'Nessus', ?)
+                     ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
+                       cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open'""",
+                  (ip, port, vid, name, sev, cvss, now, now, sol))
+        nv += 1
+    c.commit()
+    return {"ok": True, "hosts": len(hosts), "findings": nv}
 
 
 @app.post("/api/easm/leaked/import")
@@ -769,7 +1402,7 @@ def ip_intel(ip: str):
                             "holder": "Example Telecom (sample)", "asns": [{"asn": "AS64500", "holder": "Example Telecom"}],
                             "rir_block": "SAMPLE (Status: ALLOCATED)"},
                 "passive": {"ports": [80, 443], "vulns": [], "hostnames": [], "cpes": [], "tags": ["cdn"]}, "errors": {}}
-    return intel.passive_profile(ip, db.get_settings())
+    return cached_call("ip-intel", ip.lower(), 1800, lambda: intel.passive_profile(ip, db.get_settings()))
 
 
 @app.post("/api/easm/asn/resolve")
@@ -847,7 +1480,22 @@ def changes(request: Request):
     if p.get("q"):
         w.append("(ip LIKE ? OR detail LIKE ?)")
         prm += [f"%{p['q']}%"] * 2
-    return _paged(f"SELECT * FROM changes WHERE {' AND '.join(w)}", prm, p, "id DESC")
+    out = _paged(f"SELECT c.*, h.asn, h.asn_holder FROM changes c LEFT JOIN hosts h ON h.ip=c.ip WHERE {' AND '.join(w)}", prm, p, "c.id DESC")
+    lookup = _source_lookup()
+    for r in out["rows"]:
+        r["evidence"], r["engines"] = _event_evidence(r, lookup)
+    return out
+
+
+def _source_lookup():
+    """(ip, port) -> engine source string for ports and for open findings, so a deviation can be labelled
+    measured vs claimed without a query per row."""
+    ports, vulns = {}, {}
+    for r in db.rows("SELECT ip, port, source FROM ports"):
+        ports[(r["ip"], r["port"])] = r["source"]
+    for r in db.rows("SELECT ip, port, source FROM vulns WHERE status='open'"):
+        vulns.setdefault((r["ip"], r["port"]), r["source"])
+    return {"port": ports, "vuln": vulns}
 
 
 @app.get("/api/easm/alerts")
@@ -861,7 +1509,9 @@ def alerts(request: Request):
         sevs = p["severity"].split("|")
         w.append(f"severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
-    out = _paged(f"SELECT * FROM alerts WHERE {' AND '.join(w)}", prm, p, "id DESC")
+    out = _paged(f"SELECT a.*, h.asn, h.asn_holder FROM alerts a LEFT JOIN hosts h ON h.ip=a.ip WHERE {' AND '.join(w)}", prm, p, "a.id DESC")
+    for row in out["rows"]:
+        row["delivery"] = db.rows("SELECT channel, status, detail, updated_at FROM alert_delivery WHERE alert_id=? ORDER BY channel", (row["id"],))
     out["counts"] = db.one("""SELECT SUM(status='open') open, SUM(severity='critical' AND status='open') critical,
                               SUM(severity='high' AND status='open') high FROM alerts""")
     return out
@@ -871,7 +1521,11 @@ def alerts(request: Request):
 def alert_status(aid: int, data: dict = Body(...)):
     st = data.get("status")
     if st in ("open", "ack", "closed"):
-        db.get_conn().execute("UPDATE alerts SET status=?, acked_at=? WHERE id=?", (st, db.iso() if st != "open" else None, aid))
+        remark = str(data.get("remark") or "").strip()
+        if st == "closed" and not remark:
+            raise HTTPException(400, "Add a closure remark to record why this alert was closed")
+        db.get_conn().execute("UPDATE alerts SET status=?, acked_at=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                              (st, db.iso() if st != "open" else None, remark, remark, aid))
         db.get_conn().commit()
     return {"ok": True}
 
@@ -896,7 +1550,7 @@ def integrations():
     """Everything the Settings → integrations area needs: tool detection, passive sources, Nessus status,
     Sn1per status and the console-context preview."""
     s = db.get_settings()
-    want = {x.strip() for x in (s.get("passive_sources") or "").split(",") if x.strip()}
+    want = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",") if x.strip()}
     return {
         "tools": sources.tool_status(),
         "sources": {
@@ -908,6 +1562,10 @@ def integrations():
                        "what": "Host/services search — needs API id + secret"},
             "crtsh": {"label": "crt.sh (CT log)", "on": "crtsh" in want, "keyless": True,
                       "what": "Certificate-transparency names for host targets — keyless"},
+            "virustotal": {"label": "VirusTotal", "on": "virustotal" in want, "key_set": bool(s.get("vt_key")),
+                           "what": "Passive IP reputation: which vendors flag the address — needs a free API key"},
+            "alienvault": {"label": "AlienVault OTX", "on": "alienvault" in want, "keyless": True,
+                           "what": "OTX passive DNS for the IP (hostnames that pointed at it) — works keyless, higher limits with a free key"},
         },
         "nessus": sources.nessus_status(s),
         "sn1per": {"enabled": s.get("sn1per_enabled") == "1", "found": bool(sources.sn1per_path(s)),
@@ -1063,31 +1721,274 @@ def dashboards():
 
 
 # ------------------------------------------------------------------ events (unified alert + change stream)
+def _event_type(kind):
+    k = (kind or "").lower()
+    if k.startswith("new_vuln"):
+        return "Network Vulnerability"
+    if "takeover" in k:
+        return "Subdomain Takeover"
+    if "host_down" in k or "offline" in k or "unreachable" in k:
+        return "Host Unreachable"
+    if "host_back_up" in k or "back_up" in k or "new_host" in k:
+        return "Host Reachability"
+    if "subdomain" in k:
+        return "New Asset"
+    if "cert" in k:
+        return "Certificate"
+    if "new_port" in k or "port" in k:
+        return "New Exposure"
+    return "Configuration Change"
+
+
+@app.post("/api/easm/events/{eid}/state")
+def event_state(eid: str, data: dict = Body(default={})):
+    """Open or close any event (alert or change). Closing requires a remark, which is stored and shown."""
+    st = str(data.get("state") or "").lower()
+    remark = str(data.get("remark") or "").strip()
+    if st not in ("open", "closed"):
+        raise HTTPException(400, "state must be open or closed")
+    if st == "closed" and not remark:
+        raise HTTPException(400, "A closure remark is required")
+    kind, rid = eid[:1].upper(), eid[1:]
+    if not rid.isdigit():
+        raise HTTPException(400, "bad event id")
+    c = db.get_conn()
+    if kind == "A":
+        c.execute("UPDATE alerts SET status=?, acked_at=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                  ("closed" if st == "closed" else "open", db.iso() if st == "closed" else None, remark, remark, int(rid)))
+    elif kind == "C":
+        c.execute("UPDATE changes SET acknowledged=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                  (1 if st == "closed" else 0, remark, remark, int(rid)))
+    else:
+        raise HTTPException(400, "unknown event id")
+    c.commit()
+    return {"ok": True, "state": st}
+
+
+def _event_rows(status="any"):
+    """Unified event records: alerts (deviations that carry triage state) + baseline changes.
+    An alert is the triage view of a change, so a change with an alert for the same (kind, ip, port)
+    is not returned twice in the feed."""
+    rows = []
+    awhere, aparams = [], []
+    if status in ("open", "ack", "closed"):
+        awhere.append("status=?"); aparams.append(status)
+    for r in db.rows("SELECT a.id, a.at, a.kind, a.severity, a.ip, a.port, a.title, a.detail, a.status, a.acked_at, a.remark, a.change_id, h.asn FROM alerts a LEFT JOIN hosts h ON h.ip=a.ip" + (" WHERE " + " AND ".join(awhere) if awhere else ""), aparams):
+        rows.append({"id": "A" + str(r["id"]), "src": "alert", "at": r["at"], "updated_at": r["acked_at"] or r["at"], "kind": r["kind"] or "deviation",
+                     "title": r["title"] or r["detail"] or "", "detail": r["detail"] or "", "severity": (r["severity"] or "info"),
+                     "ip": r["ip"], "asn": r["asn"], "port": r["port"], "status": r["status"], "remark": r["remark"], "change_id": r["change_id"],
+                     "delivery": db.rows("SELECT channel, status, detail FROM alert_delivery WHERE alert_id=? ORDER BY channel", (r["id"],)),
+                     "triaged": 1 if r["status"] != "open" else 0, "event_type": _event_type(r["kind"])})
+    if status not in ("ack",):  # change-type events have only open/closed
+        for r in db.rows("SELECT c.id, c.at, c.ip, c.port, c.kind, c.severity, c.detail, c.acknowledged, c.remark, c.scan_id, h.asn FROM changes c LEFT JOIN hosts h ON h.ip=c.ip"):
+            cst = "closed" if r["acknowledged"] else "open"
+            if status in ("open", "closed") and cst != status:
+                continue
+            rows.append({"id": "C" + str(r["id"]), "src": "change", "at": r["at"], "updated_at": r["at"], "kind": r["kind"] or "change",
+                         "title": r["detail"] or r["kind"] or "", "detail": r["detail"] or "", "severity": (r["severity"] or "info"),
+                         "ip": r["ip"], "asn": r["asn"], "port": r["port"], "status": cst, "remark": r["remark"], "scan_id": r["scan_id"],
+                         "triaged": r["acknowledged"] or 0, "event_type": _event_type(r["kind"])})
+    seen_alert = {(r["kind"], r["ip"], r["port"]) for r in rows if r["src"] == "alert"}
+    rows = [r for r in rows if not (r["src"] == "change" and (r["kind"], r["ip"], r["port"]) in seen_alert)]
+    lookup = _source_lookup()
+    for r in rows:
+        r["evidence"], r["engines"] = _event_evidence(r, lookup)
+    return rows
+
+
+_VULN_KINDS = ("vuln", "kev", "exposure", "auth", "misconfig", "weak")
+
+
+def _event_evidence(ev, lookup=None):
+    """Whether the record behind this event was measured by an engine we ran, or only claimed by a database.
+    A 'new port' raised from a Shodan match is a lead, not a fact — the feed has to say which it is."""
+    ip, port = ev.get("ip"), ev.get("port")
+    if not ip:
+        return "unverified", []
+    kind = str(ev.get("kind") or "")
+    if lookup is not None:
+        tables = ("vuln", "port") if any(k in kind for k in _VULN_KINDS) else ("port", "vuln")
+        for t in tables:
+            source = lookup[t].get((ip, port))
+            if source is not None:
+                return evidence.classify(source), evidence.tokens(source)
+        return "unverified", []
+    rec = None
+    if any(k in kind for k in _VULN_KINDS):
+        rec = db.one("SELECT source FROM vulns WHERE ip=? AND status='open'" + (" AND port=?" if port else "") + " ORDER BY last_seen DESC LIMIT 1",
+                     (ip, port) if port else (ip,))
+    if rec is None and port:
+        rec = db.one("SELECT source FROM ports WHERE ip=? AND port=? ORDER BY last_seen DESC LIMIT 1", (ip, port))
+    if rec is None and port:
+        rec = db.one("SELECT source FROM web WHERE ip=? AND port=? ORDER BY last_seen DESC LIMIT 1", (ip, port))
+    source = (rec or {}).get("source")
+    return evidence.classify(source), evidence.tokens(source)
+
+
+def _event_asset(ip):
+    """Identity + ownership facts for the asset an event points at, for the drawer's diff header."""
+    if not ip:
+        return None
+    h = db.one("SELECT * FROM hosts WHERE ip=?", (ip,))
+    if not h:
+        return {"ip": ip, "missing": True}
+    seed = db.one("SELECT id, label, value, owner, lob, tags, surface, profile FROM targets WHERE id=?", (h.get("target_id"),)) if h.get("target_id") else None
+    try:
+        whois = json.loads(h.get("whois") or "{}")
+    except (ValueError, TypeError):
+        whois = {}
+    return {"ip": ip, "hostname": h.get("hostname"), "os_guess": h.get("os_guess"), "up": h.get("up"),
+            "asn": h.get("asn"), "asn_holder": h.get("asn_holder"), "netname": h.get("netname"),
+            "org": h.get("org") or whois.get("org"), "country": h.get("country") or whois.get("country"),
+            "attribution": h.get("attribution"), "risk": h.get("risk"), "open_ports": h.get("open_ports"),
+            "tags": [x for x in str(h.get("tags") or "").split(",") if x.strip()],
+            "first_seen": h.get("first_seen"), "last_seen": h.get("last_seen"), "last_scan_id": h.get("last_scan_id"),
+            "seed": seed}
+
+
+def _event_provenance(ev):
+    """The scan run that produced this event, with the engine that saw the change."""
+    sid = ev.get("scan_id")
+    if not sid and ev.get("change_id"):
+        sid = (db.one("SELECT scan_id FROM changes WHERE id=?", (ev["change_id"],)) or {}).get("scan_id")
+    if not sid and ev.get("at"):
+        sid = (db.one("SELECT MAX(id) i FROM scans WHERE started_at<=?", (ev["at"],)) or {}).get("i")
+    if not sid:
+        return None
+    s = db.one("SELECT id, kind, status, tool, profile, started_at, finished_at, message, ips_total, ips_up, ports_found, vulns_found, asset_ips FROM scans WHERE id=?", (int(sid),))
+    if not s:
+        return None
+    try:
+        s["asset_scope"] = len(json.loads(s.get("asset_ips") or "[]")) if s.get("asset_ips") else s.get("ips_total")
+    except (ValueError, TypeError):
+        s["asset_scope"] = s.get("ips_total")
+    return s
+
+
+def _event_diff(ev):
+    """Before / after view of the changed item, built from the live tables plus the event's own record."""
+    ip, port = ev.get("ip"), ev.get("port")
+    k = (ev.get("kind") or "").lower()
+    txt = f"{ev.get('title') or ''} {ev.get('detail') or ''}"
+    if "vuln" in k:
+        family = "vuln"
+    elif "port" in k:
+        family = "port_closed" if any(x in k for x in ("clos", "gone", "remov", "filter", "down")) else "port_open"
+    elif any(x in k for x in ("host_down", "offline", "unreachable")):
+        family = "host_down"
+    elif any(x in k for x in ("back_up", "online", "new_host")):
+        family = "host_up"
+    elif "subdomain" in k or "domain" in k:
+        family = "subdomain"
+    elif "cert" in k or "expir" in k:
+        family = "cert"
+    elif "takeover" in k:
+        family = "takeover"
+    else:
+        family = "change"
+
+    pr = db.one("SELECT * FROM ports WHERE ip=? AND port=? ORDER BY CASE proto WHEN 'tcp' THEN 0 ELSE 1 END LIMIT 1",
+                (ip, port)) if ip and port else None
+    vr = None
+    if ip and family == "vuln":
+        vr = db.one("""SELECT * FROM vulns WHERE ip=? AND instr(?, vuln_id)>0 AND vuln_id NOT LIKE 'telco-exposure-%'
+                       ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, last_seen DESC LIMIT 1""",
+                    (ip, txt)) or db.one("""SELECT * FROM vulns WHERE ip=? AND (? IS NULL OR port IN (?, 0)) AND vuln_id NOT LIKE 'telco-exposure-%'
+                       ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, last_seen DESC LIMIT 1""",
+                                         (ip, port, port))
+    wr = db.one("SELECT * FROM web WHERE ip=? AND port=?", (ip, port)) if ip and port else None
+    tls = {}
+    for src in (pr or {}).get("tls"), (wr or {}).get("tls"):
+        try:
+            tls = json.loads(src) if src else tls
+        except (ValueError, TypeError):
+            pass
+
+    def pvals(p):
+        if not p:
+            return []
+        out = [{"label": "State", "value": p.get("state")}, {"label": "Protocol", "value": f"{p.get('port')}/{p.get('proto')}"}]
+        for lab, key in (("Service", "service"), ("Product", "product"), ("Version", "version"), ("Found by", "source")):
+            if p.get(key):
+                out.append({"label": lab, "value": p[key]})
+        if tls.get("subject") or tls.get("issuer"):
+            out.append({"label": "Certificate", "value": f"{tls.get('subject') or tls.get('cn') or ''} · issued by {tls.get('issuer') or '—'}"})
+        out.append({"label": "First seen", "value": p.get("first_seen")})
+        out.append({"label": "Last seen", "value": p.get("last_seen")})
+        return out
+
+    vvals = []
+    if vr:
+        vvals = [{"label": "Finding", "value": vr.get("name")}, {"label": "Identifier", "value": vr.get("vuln_id")},
+                 {"label": "Severity", "value": vr.get("severity")}, {"label": "CVSS", "value": vr.get("cvss")},
+                 {"label": "EPSS", "value": vr.get("epss")}, {"label": "CISA KEV", "value": "listed" if vr.get("kev") else "not listed"},
+                 {"label": "Port", "value": vr.get("port")}, {"label": "Found by", "value": vr.get("source")},
+                 {"label": "Status", "value": vr.get("status")}, {"label": "First seen", "value": vr.get("first_seen")}]
+    hvals = [{"label": "Reachable", "value": "yes" if (db.one("SELECT up FROM hosts WHERE ip=?", (ip,)) or {}).get("up") else "no"}] if ip else []
+
+    before, after = [], []
+    if family == "port_open":
+        before = [{"label": "Exposure", "value": "Not listening in the accepted baseline"}]
+        after = pvals(pr) or [{"label": "Exposure", "value": txt}]
+    elif family == "port_closed":
+        before = pvals(pr) or [{"label": "Exposure", "value": "Previously announced on this port"}]
+        after = [{"label": "Exposure", "value": f"Port {port} no longer answers"}]
+    elif family == "vuln":
+        before = [{"label": "Findings", "value": "Not observed on this asset"}]
+        after = vvals or [{"label": "Findings", "value": txt}]
+    elif family in ("host_down", "host_up"):
+        before = [{"label": "Reachability", "value": "unreachable" if family == "host_down" else "responding"}]
+        after = hvals + [{"label": "Recorded", "value": txt}]
+    else:
+        before = [{"label": "Baseline", "value": "Not present when the baseline was accepted"}]
+        after = [{"label": "Now", "value": txt}]
+        if pr:
+            after += pvals(pr)
+    subject = f"{port}/tcp" if port else (ip or ev.get("title") or "asset")
+    return {"family": family, "subject": subject, "before": before, "after": after,
+            "port": pr, "vuln": vr, "web": wr, "tls": tls}
+
+
+@app.get("/api/easm/events/{eid}")
+def event_detail(eid: str):
+    """One event with the asset diff behind it: what the item looked like before and after, the live
+    port/finding/web records it touches, the scan that produced it, and this asset's triage remarks."""
+    key = eid[:1].upper() + eid[1:]
+    allrows = _event_rows()
+    ev = next((r for r in allrows if r["id"] == key), None)
+    if not ev:
+        raise HTTPException(404, "Unknown event")
+    prov = _event_provenance(ev)
+    same = sorted((r for r in allrows if ev.get("ip") and r.get("ip") == ev["ip"]), key=lambda r: r["at"] or "", reverse=True)
+    diff = _event_diff(ev)
+    for k in ("change_id", "scan_id"):
+        ev.pop(k, None)
+    return {"event": ev, "asset": _event_asset(ev.get("ip")), "diff": diff, "provenance": prov,
+            "asset_events": [{k: r.get(k) for k in ("id", "at", "updated_at", "kind", "title", "severity", "port", "status", "remark", "src", "evidence", "engines")} for r in same[:40]],
+            "remarks": [{k: r.get(k) for k in ("id", "at", "updated_at", "kind", "title", "severity", "port", "ip", "status", "remark")}
+                        for r in same if (r.get("remark") or "").strip()][:40]}
+
+
 @app.get("/api/easm/events")
 def events(request: Request):
     """Unified event stream: alerts (deviations that need triage) + baseline changes, with severity counts and a
     weekly severity timeline for the stacked chart."""
     p = request.query_params
-    status = p.get("status") or "any"
     sev_rank = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1, "unknown": 1, "": 0, None: 0}
-    rows = []
-    awhere, aparams = [], []
-    if status in ("open", "ack", "closed"):
-        awhere.append("status=?"); aparams.append(status)
-    for r in db.rows("SELECT id, at, kind, severity, ip, port, title, detail, status, acked_at FROM alerts" + (" WHERE " + " AND ".join(awhere) if awhere else ""), aparams):
-        rows.append({"id": "A" + str(r["id"]), "src": "alert", "at": r["at"], "updated_at": r["acked_at"] or r["at"], "kind": r["kind"] or "deviation",
-                     "title": r["title"] or r["detail"] or "", "detail": r["detail"] or "", "severity": (r["severity"] or "info"),
-                     "ip": r["ip"], "port": r["port"], "triaged": 1 if r["status"] != "open" else 0, "event_type": "Network Vulnerability" if (r["kind"] or "").startswith("new_vuln") else "Configuration Change"})
-    for r in db.rows("SELECT id, at, ip, port, kind, severity, detail, acknowledged FROM changes"):
-        rows.append({"id": "C" + str(r["id"]), "src": "change", "at": r["at"], "updated_at": r["at"], "kind": r["kind"] or "change",
-                     "title": r["detail"] or r["kind"] or "", "detail": r["detail"] or "", "severity": (r["severity"] or "info"),
-                     "ip": r["ip"], "port": r["port"], "triaged": r["acknowledged"] or 0, "event_type": "Configuration Change"})
+    rows = _event_rows(p.get("status") or "any")
+    if p.get("ip"):
+        rows = [r for r in rows if r["ip"] == p["ip"]]
     q = (p.get("q") or "").lower()
     if q:
         rows = [r for r in rows if q in (str(r["title"]) + str(r["detail"]) + str(r["ip"]) + str(r["kind"])).lower()]
     if p.get("severity"):
         want = set(p["severity"].split("|"))
         rows = [r for r in rows if r["severity"] in want]
+    evidence_counts = {k: sum(1 for r in rows if r["evidence"] == k) for k in ("active", "passive", "unverified")}
+    # a delta we measured and a delta a third-party database merely claims are different work items — filter them apart
+    ev_kind = str(p.get("evidence") or "").strip().lower()
+    if ev_kind in evidence_counts:
+        rows = [r for r in rows if r["evidence"] == ev_kind]
     rows.sort(key=lambda r: (sev_rank.get(r["severity"], 0), r["updated_at"] or ""), reverse=True)
     counts = {s: sum(1 for r in rows if r["severity"] == s) for s in ("critical", "high", "medium", "low", "info")}
     # weekly stacked timeline (last 12 weeks)
@@ -1100,7 +2001,15 @@ def events(request: Request):
         for s in wseries:
             wseries[s].append(sum(1 for r in rows if r["severity"] == s and lo <= (r["at"] or "") < hi))
     page = max(1, int(p.get("page") or 1)); size = min(200, max(1, int(p.get("size") or 50)))
-    return {"total": len(rows), "counts": counts, "timeline": {"weeks": weeks, "series": wseries},
+    # per-event-type breakdown with severity split (for the "by event type" dashboard on the Events page)
+    tc = {}
+    for r in rows:
+        et = r["event_type"]
+        b = tc.setdefault(et, {"event_type": et, "total": 0, "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0})
+        b["total"] += 1
+        b[r["severity"] if r["severity"] in b else "info"] += 1
+    type_counts = sorted(tc.values(), key=lambda x: (x["critical"] + x["high"], x["total"]), reverse=True)
+    return {"total": len(rows), "counts": counts, "evidence": evidence_counts, "type_counts": type_counts, "timeline": {"weeks": weeks, "series": wseries},
             "rows": rows[(page - 1) * size: page * size], "page": page, "size": size}
 
 

@@ -33,6 +33,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import db
+from .cache import cached_call
 
 # ------------------------------------------------------------------ tool catalogue
 TOOLS = [
@@ -43,17 +44,19 @@ TOOLS = [
     {"key": "httpx", "label": "httpx", "bins": ["httpx"], "cat": "web", "what": "Web probe, tech and header fingerprinting", "must_match": "current version", "wired": "Web apps"},
     {"key": "amass", "label": "OWASP Amass", "bins": ["amass"], "cat": "recon", "what": "Passive subdomain enumeration (OWASP)", "wired": "Domain targets"},
     {"key": "subfinder", "label": "subfinder", "bins": ["subfinder"], "cat": "recon", "what": "Passive subdomain discovery", "wired": "Domain targets"},
-    {"key": "theharvester", "label": "theHarvester", "bins": ["theHarvester", "theharvester"], "cat": "recon", "what": "OSINT harvest: mail, domains, hosts"},
-    {"key": "recon-ng", "label": "recon-ng", "bins": ["recon-ng"], "cat": "recon", "what": "Recon framework"},
+    {"key": "theharvester", "label": "theHarvester", "bins": ["theHarvester", "theharvester"], "cat": "recon", "what": "OSINT harvest: mail, domains, hosts", "wired": "Domain targets"},
+    {"key": "recon-ng", "label": "recon-ng", "bins": ["recon-ng"], "cat": "recon", "what": "Recon framework", "wired": "Domain targets (opt-in)"},
     {"key": "sn1per", "label": "Sn1per", "bins": ["sn1per"], "cat": "recon", "what": "Automated reconnaissance — github.com/1N3/Sn1per"},
-    {"key": "testssl", "label": "testssl.sh", "bins": ["testssl.sh", "testssl"], "cat": "web", "what": "Deep TLS/cipher check", "wired": ""},
+    {"key": "testssl", "label": "testssl.sh", "bins": ["testssl.sh", "testssl"], "cat": "web", "what": "Fast TLS protocol and cipher checks", "wired": "TLS audit"},
     {"key": "sslscan", "label": "sslscan", "bins": ["sslscan"], "cat": "web", "what": "Protocol and cipher audit, Heartbleed", "wired": "TLS grade"},
-    {"key": "nikto", "label": "nikto", "bins": ["nikto"], "cat": "active", "what": "Web-server misconfiguration (thorough profile)", "wired": "Thorough profile"},
+    {"key": "nikto", "label": "nikto", "bins": ["nikto"], "cat": "active", "what": "Bounded web-server misconfiguration checks", "wired": "Web & TLS phase"},
     {"key": "tlsx", "label": "tlsx", "bins": ["tlsx"], "cat": "web", "what": "Certificate and TLS-version grabber", "wired": "TLS grade"},
     {"key": "dnsx", "label": "dnsx", "bins": ["dnsx"], "cat": "recon", "what": "Fast DNS resolution", "must_match": "current version", "wired": "Domain targets"},
-    {"key": "asnmap", "label": "asnmap", "bins": ["asnmap"], "cat": "recon", "what": "Map an ASN to its network ranges", "wired": ""},
-    {"key": "katana", "label": "katana", "bins": ["katana"], "cat": "web", "what": "Web crawler and endpoint discovery", "wired": ""},
-    {"key": "whatweb", "label": "WhatWeb", "bins": ["whatweb"], "cat": "web", "what": "Web technology fingerprinting"},
+    {"key": "asnmap", "label": "asnmap", "bins": ["asnmap"], "cat": "recon", "what": "Map an ASN / org to its network ranges", "wired": "Seed expansion"},
+    {"key": "katana", "label": "katana", "bins": ["katana"], "cat": "web", "what": "Web crawler and endpoint discovery", "wired": "Crawl phase"},
+    {"key": "whatweb", "label": "WhatWeb", "bins": ["whatweb"], "cat": "web", "what": "Web technology fingerprinting", "wired": "Web enrich (if installed)"},
+    {"key": "wafw00f", "label": "wafw00f", "bins": ["wafw00f"], "cat": "web", "what": "WAF fingerprinting", "wired": "Web enrich (if installed)"},
+    {"key": "cdncheck", "label": "cdncheck", "bins": ["cdncheck"], "cat": "recon", "what": "CDN / WAF / cloud classification", "wired": "Web enrich (if installed)"},
 ]
 _TOOL_CACHE = {"at": 0, "data": None}
 _TOOL_LOCK = threading.Lock()
@@ -238,20 +241,38 @@ def crtsh_names(host, limit=5):
     return sorted(names)[:limit]
 
 
+def virustotal_ip(ip, key):
+    """VirusTotal IP report (v3 API, needs a free key). Returns ({detection stats, vendors}, err) — passive only."""
+    data, err = _get(f"https://www.virustotal.com/api/v3/ip_addresses/{ip}", timeout=15, retries=2,
+                     headers={"x-apikey": key})
+    if err or not isinstance(data, dict):
+        return None, err or "no data"
+    a = (data.get("data") or {}).get("attributes") or {}
+    stats = a.get("last_analysis_stats") or {}
+    malicious = int(stats.get("malicious") or 0)
+    suspicious = int(stats.get("suspicious") or 0)
+    flagged = [f"{eng}: {res}" for eng, res in (a.get("last_analysis_results") or {}).items()
+               if isinstance(res, dict) and res.get("category") in ("malicious", "suspicious")][:8]
+    return {"malicious": malicious, "suspicious": suspicious, "harmless": int(stats.get("harmless") or 0),
+            "reputation": a.get("reputation") or 0, "total_votes": a.get("total_votes") or {},
+            "tags": a.get("tags") or [], "last_modseen": a.get("last_modification_date") or "",
+            "country": a.get("country") or "", "asn": a.get("as_owner") or "", "flagged": flagged}, None
+
+
 def _demo_passive(ip):
     """Deterministic sample answers for demo mode (offline, documentation ranges)."""
     h = int(hashlib.md5(ip.encode()).hexdigest(), 16)
     if h % 4 == 0:
-        return {"ports": [], "vulns": [], "hostnames": [], "source": "passive"}
+        return {"ports": [], "vulns": [], "hostnames": [], "source": "demo"}
     pool = [22, 25, 53, 80, 443, 3389, 8080, 8443, 6379, 161]
     picks = sorted({pool[(h >> (k * 4)) % len(pool)] for k in range(1 + h % 4)})
-    ports = [{"port": p, "proto": "tcp", "service": "", "product": "", "version": "", "source": "passive"} for p in picks]
+    ports = [{"port": p, "proto": "tcp", "service": "", "product": "", "version": "", "source": "demo"} for p in picks]
     cves = ["CVE-2023-48795", "CVE-2021-44228", "CVE-2024-6387", "CVE-2019-0708"]
-    vulns = [{"port": 0, "vuln_id": c, "name": c, "severity": "unknown", "cvss": 0, "source": "passive",
+    vulns = [{"port": 0, "vuln_id": c, "name": c, "severity": "unknown", "cvss": 0, "source": "demo",
               "category": "Known CVE (passive intel)", "kev": 0, "epss": 0, "remediation": "",
-              "info": {"found_by": "passive internet DB"}}
+              "info": {"found_by": "demo data"}}
              for c in sorted({cves[(h >> (k * 3)) % len(cves)] for k in range((h >> 9) % 3)})]
-    return {"ports": ports, "vulns": vulns, "hostnames": [], "source": "passive"}
+    return {"ports": ports, "vulns": vulns, "hostnames": [], "source": "demo"}
 
 
 def passive_lookup(ip, s, sources=None):
@@ -259,54 +280,97 @@ def passive_lookup(ip, s, sources=None):
     {"ports": [...], "vulns": [...], "hostnames": [...], "errors": {...}}. Never touches the target."""
     if os.environ.get("EASM_DEMO"):
         return _demo_passive(ip)
-    want = set(sources if sources is not None else
-               [x.strip() for x in (s.get("passive_sources") or "internetdb").split(",") if x.strip()])
+    want = {str(x).strip().lower() for x in sources} if sources is not None else \
+           {x.strip().lower() for x in (s.get("passive_sources") or "internetdb").split(",") if x.strip()}
     out = {"ports": [], "vulns": [], "hostnames": [], "source": "passive", "errors": {}}
     seen_ports, seen_cves = set(), set()
 
-    def add_ports(plist):
+    def add_ports(plist, via):
         for p in plist or []:
             key = (p.get("port"), p.get("proto", "tcp"))
-            if p.get("port") and key not in seen_ports:
-                seen_ports.add(key)
-                p.setdefault("source", "passive")
-                out["ports"].append(p)
+            if not p.get("port"):
+                continue
+            if key in seen_ports:
+                old = next((x for x in out["ports"] if (x.get("port"), x.get("proto", "tcp")) == key), None)
+                if old:
+                    tags = set(str(old.get("source") or "").split("+")) | {via}
+                    old["source"] = "+".join(sorted(x for x in tags if x))
+                continue
+            seen_ports.add(key)
+            p["source"] = p.get("source") or via
+            out["ports"].append(p)
 
     def add_cves(cves, port=0, via=""):
         for c in cves or []:
             c = str(c).upper()
-            if not re.fullmatch(r"CVE-\d{4}-\d{4,7}", c) or c in seen_cves:
+            if not re.fullmatch(r"CVE-\d{4}-\d{4,7}", c):
+                continue
+            source_name = via or "internetdb"
+            if c in seen_cves:
+                old = next((x for x in out["vulns"] if x["vuln_id"] == c and x["port"] == port), None)
+                if old:
+                    old["source"] = "+".join(sorted(set(str(old.get("source") or "").split("+")) | {source_name}))
                 continue
             seen_cves.add(c)
             out["vulns"].append({"port": port, "vuln_id": c, "name": c, "severity": "unknown", "cvss": 0,
-                                 "source": via or "passive", "category": "Known CVE (passive intel)",
+                                 "source": source_name, "category": "Known CVE (passive intel)",
                                  "kev": 0, "epss": 0, "remediation": "",
                                  "info": {"found_by": "passive internet DB", "port": port}})
 
     if "internetdb" in want:
-        data, err = internetdb(ip)
+        data, err = cached_call("provider-internetdb", ip, 1800, lambda: internetdb(ip))
         if err:
             out["errors"]["internetdb"] = err
         elif data:
-            add_ports([{"port": int(p), "proto": "tcp", "service": "", "product": "", "version": "", "source": "passive"}
-                       for p in data.get("ports") or []])
-            add_cves(data.get("vulns"), via="passive")
+            add_ports([{"port": int(p), "proto": "tcp", "service": "", "product": "", "version": ""}
+                       for p in data.get("ports") or []], "internetdb")
+            add_cves(data.get("vulns"), via="internetdb")
             out["hostnames"] = list(data.get("hostnames") or [])[:2]
     if "shodan" in want and s.get("shodan_key"):
-        data, err = shodan_host(ip, s["shodan_key"])
+        cache_id = hashlib.sha256(str(s["shodan_key"]).encode()).hexdigest()[:12]
+        data, err = cached_call("provider-shodan", f"{ip}:{cache_id}", 1800, lambda: shodan_host(ip, s["shodan_key"]))
         if err:
             out["errors"]["shodan"] = err
         elif data:
-            add_ports(data.get("ports"))
+            add_ports(data.get("ports"), "shodan")
             add_cves(data.get("vulns"), via="shodan")
             out["hostnames"] = out["hostnames"] or list(data.get("hostnames") or [])[:2]
     if "censys" in want and s.get("censys_id") and s.get("censys_secret"):
-        data, err = censys_host(ip, s["censys_id"], s["censys_secret"])
+        cache_id = hashlib.sha256(f"{s['censys_id']}:{s['censys_secret']}".encode()).hexdigest()[:12]
+        data, err = cached_call("provider-censys", f"{ip}:{cache_id}", 1800, lambda: censys_host(ip, s["censys_id"], s["censys_secret"]))
         if err:
             out["errors"]["censys"] = err
         elif data:
-            add_ports(data.get("ports"))
+            add_ports(data.get("ports"), "censys")
             out["hostnames"] = out["hostnames"] or list(data.get("hostnames") or [])[:2]
+    if "virustotal" in want and s.get("vt_key"):
+        cache_id = hashlib.sha256(str(s["vt_key"]).encode()).hexdigest()[:12]
+        data, err = cached_call("provider-virustotal", f"{ip}:{cache_id}", 1800, lambda: virustotal_ip(ip, s["vt_key"]))
+        if err:
+            out["errors"]["virustotal"] = err
+        elif data and (data.get("malicious") or data.get("suspicious")):
+            hits = data.get("malicious", 0) + data.get("suspicious", 0)
+            out["vulns"].append({"port": 0, "vuln_id": f"VT-{ip.replace('.', '-')}", "name":
+                                 f"VirusTotal: {hits} vendor(s) flag this IP" + (f" · {', '.join(data.get('tags')[:3])}" if data.get("tags") else ""),
+                                 "severity": "high" if data.get("malicious") else "medium", "cvss": 0,
+                                 "source": "virustotal", "category": "Threat intelligence (passive)",
+                                 "kev": 0, "epss": 0, "remediation": "Review why VirusTotal vendors flag this address; verify it is genuinely yours and expected.",
+                                 "info": {"malicious": data.get("malicious"), "suspicious": data.get("suspicious"),
+                                          "flagged_by": data.get("flagged"), "country": data.get("country"), "asn": data.get("asn")}})
+    if "alienvault" in want:
+        data, err = cached_call("provider-otx-ip", ip, 1800,
+                                lambda: _get(f"https://otx.alienvault.com/api/v1/indicators/IPv4/{ip}/passive_dns",
+                                             timeout=15, retries=2,
+                                             headers=(({"X-OTX-API-KEY": s["otx_key"]} if s.get("otx_key") else None))))
+        if err:
+            out["errors"]["alienvault"] = err
+        elif data:
+            pd = (data.get("data") or {}).get("passive_dns") or []
+            names = sorted({r.get("hostname") for r in pd if r.get("hostname")})
+            out["hostnames"] = out["hostnames"] or names[:2]
+            for n in names:
+                if re.fullmatch(r"CVE-\d{4}-\d{4,7}", str(n).upper()):
+                    add_cves([n], via="alienvault")
     return out
 
 
@@ -509,6 +573,99 @@ def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
                                  "remediation": "", "info": {"plugin_id": v.get("plugin_id"), "engine": "nessus",
                                                              "cves": cves[:5]}})
     return out, ""
+
+
+def _openvas_sev(threat):
+    return {"high": "high", "medium": "medium", "low": "low", "log": "info", "critical": "critical"}.get(str(threat or "").lower(), "info")
+
+
+def openvas_run(s, ips, phase=lambda m: None, timeout=7200):
+    """Launch a Greenbone/OpenVAS (GVM) scan over GMP and import results. Returns ({ip:{ports,vulns}}, err).
+    Free alternative to Nessus. Requires a reachable GVM and `python-gvm` (pip install python-gvm)."""
+    import xml.etree.ElementTree as ET
+    ips = [i for i in ips if i][:4096]
+    if not ips:
+        return {}, "no IPs"
+    try:
+        from gvm.connections import TLSConnection
+        from gvm.protocols.gmp import Gmp
+    except ImportError:
+        return {}, "python-gvm not installed — run: pip install python-gvm (then configure OpenVAS in Settings)"
+    host, port = s.get("openvas_host") or "127.0.0.1", int(s.get("openvas_port") or 9390)
+    user, pw = s.get("openvas_user") or "", s.get("openvas_pass") or ""
+    if not user or not pw:
+        return {}, "OpenVAS username/password not configured"
+    try:
+        with Gmp(TLSConnection(hostname=host, port=port, timeout=30)) as gmp:
+            gmp.authenticate(user, pw)
+            cfg_name = (s.get("openvas_config") or "Full and fast").lower()
+            configs = ET.fromstring(gmp.get_scan_configs())
+            cfg_id = next((c.get("id") for c in configs.findall(".//config")
+                           if (c.findtext("name") or "").lower() == cfg_name), None) \
+                or next((c.get("id") for c in configs.findall(".//config")), None)
+            scanners = ET.fromstring(gmp.get_scanners())
+            scanner_id = next((sc.get("id") for sc in scanners.findall(".//scanner")
+                               if "openvas" in (sc.findtext("name") or "").lower()), None) \
+                or next((sc.get("id") for sc in scanners.findall(".//scanner")), None)
+            if not cfg_id or not scanner_id:
+                return {}, "OpenVAS scan config or scanner not found on the GVM server"
+            phase("openvas: creating target")
+            tgt = ET.fromstring(gmp.create_target(name=f"EASM {db.iso()[:19]} ({len(ips)})", hosts=ips, port_range="T:1-65535,U:1-1024"))
+            target_id = tgt.get("id")
+            task = ET.fromstring(gmp.create_task(name=f"EASM {db.iso()[:19]}", config_id=cfg_id, target_id=target_id, scanner_id=scanner_id))
+            task_id = task.get("id")
+            gmp.start_task(task_id)
+            phase("openvas: scanning")
+            deadline = time.time() + timeout
+            report_id, last = None, ""
+            while time.time() < deadline:
+                t = ET.fromstring(gmp.get_task(task_id)).find(".//task")
+                status = (t.findtext("status") or "") if t is not None else ""
+                if status != last:
+                    phase(f"openvas: {status.lower() or 'working'}")
+                    last = status
+                rid = t.find(".//last_report/report") if t is not None else None
+                if rid is not None:
+                    report_id = rid.get("id")
+                if status in ("Done", "Stopped", "Interrupted"):
+                    break
+                time.sleep(10)
+            else:
+                return {}, "OpenVAS scan timed out"
+            if not report_id:
+                return {}, "OpenVAS produced no report"
+            rep = ET.fromstring(gmp.get_report(report_id, details=True, filter_string="rows=-1"))
+            out = {}
+            for res in rep.findall(".//result"):
+                ip = res.findtext("host") or (res.find("host").text if res.find("host") is not None else "")
+                ip = (ip or "").strip().split("\n")[0]
+                if not ip:
+                    continue
+                rec = out.setdefault(ip, {"ports": set(), "vulns": []})
+                portspec = res.findtext("port") or ""
+                m = re.match(r"(\d+)/(tcp|udp)", portspec)
+                port_n = int(m.group(1)) if m else 0
+                if port_n:
+                    rec["ports"].add((port_n, m.group(2)))
+                threat = res.findtext("threat") or ""
+                if _openvas_sev(threat) == "info":
+                    continue  # skip log-level noise
+                nvt = res.find("nvt")
+                oid = nvt.get("oid") if nvt is not None else ""
+                name = (nvt.findtext("name") if nvt is not None else "") or res.findtext("name") or "OpenVAS finding"
+                refs = nvt.find("refs") if nvt is not None else None
+                cves = [r.get("id") for r in (refs.findall("ref") if refs is not None else []) if (r.get("type") or "").lower() == "cve"]
+                try:
+                    cvss = float(res.findtext("severity") or (nvt.findtext("cvss_base") if nvt is not None else 0) or 0)
+                except (TypeError, ValueError):
+                    cvss = 0
+                vid = (cves[0].upper() if cves else f"openvas-{oid}")
+                rec["vulns"].append({"port": port_n, "vuln_id": vid, "name": name, "severity": _openvas_sev(threat),
+                                     "cvss": cvss, "source": "openvas", "category": "OpenVAS", "kev": 0, "epss": 0,
+                                     "remediation": "", "info": {"oid": oid, "engine": "openvas", "cves": cves[:5]}})
+            return out, ""
+    except Exception as e:  # noqa: BLE001 - any GMP/connection error returns as a soft error (deep scan is optional)
+        return {}, f"OpenVAS error: {str(e)[:180]}"
 
 
 # ------------------------------------------------------------------ Sn1per (github.com/1N3/Sn1per)

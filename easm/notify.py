@@ -71,9 +71,9 @@ def dispatch(kind, severity, ip, port, title, detail, at=None):
     out = {}
     if s.get("webhook_url"):
         out["webhook"] = _generic(s["webhook_url"], a)
-    if s.get("notify_teams") == "1" and s.get("teams_webhook_url"):
+    if s.get("teams_webhook_url"):
         out["teams"] = _teams(s["teams_webhook_url"], a)
-    if s.get("notify_splunk") == "1" and s.get("splunk_hec_url") and s.get("splunk_hec_token"):
+    if s.get("splunk_hec_url") and s.get("splunk_hec_token"):
         out["splunk"] = _splunk(s["splunk_hec_url"], s["splunk_hec_token"], a, s)
     return out
 
