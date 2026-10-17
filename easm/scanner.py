@@ -1224,12 +1224,12 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
                         else:
                             notes.append(f"Sn1per ran on {t['label']} (report saved; findings merge on single-IP targets)")
             # deep vulnerability scan (Nessus or OpenVAS): explicit nessus mode, a target's FIRST scan, or BIWEEKLY due
-            deep_engine = (s.get("deep_scan_engine") or "nessus").lower()
+            deep_engines = {e.strip() for e in (s.get("deep_scan_engine") or "openvas").split(",") if e.strip()}
 
             def _deep_due():
                 if mode == "nessus":
                     return True
-                if deep_engine == "off" or "active" not in phases:
+                if not deep_engines or deep_engines == {"off"} or "active" not in phases:
                     return False
                 for tid, (t, _ips) in by_target.items():
                     if s.get("first_scan_deep", "1") == "1" and tid in first_scan_targets:
@@ -1246,34 +1246,45 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
                 return False
 
             if _deep_due():
-                engine_label = "OpenVAS" if deep_engine == "openvas" else "Nessus"
-                STATUS.update(total=1, done=0, phase=f"{engine_label.lower()} deep vulnerability scan")
-                scoped_hosts = sorted({ip for tid, (t, ips) in by_target.items() for ip in (ips if ips is not None else
-                                     [r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE up=1 AND target_id=?", (tid,))])})
-                if deep_engine == "openvas" and s.get("openvas_enabled") == "1":
-                    res, err = sources.openvas_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
-                elif deep_engine == "nessus" and s.get("nessus_enabled") == "1" and s.get("nessus_url"):
-                    res, err = sources.nessus_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
+                engines_to_run = []
+                if "openvas" in deep_engines and s.get("openvas_enabled") == "1":
+                    engines_to_run.append(("openvas", "OpenVAS"))
+                if "nessus" in deep_engines and s.get("nessus_enabled") == "1" and s.get("nessus_url"):
+                    engines_to_run.append(("nessus", "Nessus"))
+                if not engines_to_run:
+                    missing = []
+                    if "openvas" in deep_engines:
+                        missing.append("OpenVAS (disabled or not configured)")
+                    if "nessus" in deep_engines:
+                        missing.append("Nessus (disabled, no URL, or not installed)")
+                    notes.append("Deep scan: " + "; ".join(missing) + " — skipped")
                 else:
-                    res, err = {}, (f"{engine_label} is enabled for deep scans but not configured" if mode == "nessus" else None)
-                if err:
-                    notes.append(f"{engine_label}: {err}")
-                    if mode == "nessus":
-                        nessus_failed = True
-                elif res:
-                    n = 0
-                    for ip, nrec in res.items():
-                        if tgt_of(ip) is None:
-                            continue
-                        _merge_rec(rec_for(ip), {"ports": [{"port": p, "proto": pr, "service": "", "product": "",
-                                                             "version": "", "source": deep_engine} for p, pr in sorted(nrec["ports"])],
-                                                  "vulns": nrec["vulns"], "source": deep_engine})
-                        apply_ip(ip, partial=True)
-                        n += 1
-                    for tid in by_target:
-                        c.execute("UPDATE targets SET last_deep_scan_at=? WHERE id=?", (db.iso(), tid))
-                    STATUS["done"] = 1
-                    notes.append(f"{engine_label} imported findings for {n} hosts")
+                    for engine_key, engine_label in engines_to_run:
+                        STATUS.update(total=1, done=0, phase=f"{engine_label.lower()} deep vulnerability scan")
+                        scoped_hosts = sorted({ip for tid, (t, ips) in by_target.items() for ip in (ips if ips is not None else
+                                         [r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE up=1 AND target_id=?", (tid,))])})
+                        if engine_key == "openvas":
+                            res, err = sources.openvas_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
+                        else:
+                            res, err = sources.nessus_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
+                        if err:
+                            notes.append(f"{engine_label}: {err}")
+                            if engine_key == "nessus":
+                                nessus_failed = True
+                        elif res:
+                            n = 0
+                            for ip, nrec in res.items():
+                                if tgt_of(ip) is None:
+                                    continue
+                                _merge_rec(rec_for(ip), {"ports": [{"port": p, "proto": pr, "service": "", "product": "",
+                                                                     "version": "", "source": engine_key} for p, pr in sorted(nrec["ports"])],
+                                                          "vulns": nrec["vulns"], "source": engine_key})
+                                apply_ip(ip, partial=True)
+                                n += 1
+                            for tid in by_target:
+                                c.execute("UPDATE targets SET last_deep_scan_at=? WHERE id=?", (db.iso(), tid))
+                            STATUS["done"] = 1
+                            notes.append(f"{engine_label} imported findings for {n} hosts")
 
         # ---------------- final apply: baseline diff (close ports, fix vulns, raise changes + alerts) ----------------
         # a passive-only scan is not authoritative: a miss in the internet DB does not mean the port closed

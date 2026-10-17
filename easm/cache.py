@@ -1,10 +1,61 @@
-"""Small fail-open Redis cache for external intelligence lookups."""
+"""Small fail-open cache for external intelligence lookups: Redis when reachable, otherwise a SQLite file beside
+the app DB (the Docker image ships no Redis, so without this fallback nothing was ever cached there)."""
 import json
 import os
+import sqlite3
 import threading
+import time
 
 _client = None
 _lock = threading.Lock()
+_sq_lock = threading.Lock()
+_sq_path = None
+
+
+def _sqlite():
+    """Lazily open the fallback cache DB (one table: key → JSON value + expiry). Returns a connection or None."""
+    global _sq_path
+    try:
+        if _sq_path is None:
+            base = os.environ.get("EASM_DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "easm.db")
+            os.makedirs(os.path.dirname(base), exist_ok=True)
+            _sq_path = os.path.join(os.path.dirname(base), "intel_cache.db")
+        c = sqlite3.connect(_sq_path, timeout=5)
+        c.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, exp REAL NOT NULL)")
+        return c
+    except sqlite3.Error:
+        return None
+
+
+def _sq_get(key):
+    with _sq_lock:
+        c = _sqlite()
+        if c is None:
+            return None, False
+        try:
+            row = c.execute("SELECT v, exp FROM kv WHERE k=?", (key,)).fetchone()
+            if row and row[1] > time.time():
+                return json.loads(row[0]), True
+            return None, False
+        except (sqlite3.Error, ValueError):
+            return None, False
+        finally:
+            c.close()
+
+
+def _sq_set(key, value, ttl):
+    with _sq_lock:
+        c = _sqlite()
+        if c is None:
+            return
+        try:
+            c.execute("INSERT INTO kv(k, v, exp) VALUES (?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, exp=excluded.exp",
+                      (key, json.dumps(value, separators=(",", ":"), default=str), time.time() + int(ttl)))
+            c.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            c.close()
 
 
 def _redis():
@@ -26,8 +77,16 @@ def _redis():
     return _client if _client is not False else None
 
 
+def _cacheable(result):
+    """Never cache a failure: loaders return (data, error) pairs, and caching (None, "rate limited") would pin a
+    transient error for the whole TTL."""
+    if isinstance(result, (list, tuple)) and len(result) == 2 and result[0] is None and result[1]:
+        return False
+    return result is not None
+
+
 def cached_call(namespace, key, ttl, loader):
-    """Return a cached JSON-compatible result or load it; Redis outages never block the request."""
+    """Return a cached JSON-compatible result or load it; cache outages never block the request."""
     client = _redis()
     cache_key = f"easm:{namespace}:{key}"
     if client:
@@ -37,10 +96,30 @@ def cached_call(namespace, key, ttl, loader):
                 return json.loads(value)
         except Exception:
             pass
+    else:
+        value, hit = _sq_get(cache_key)
+        if hit:
+            return value
     result = loader()
+    if _cacheable(result):
+        if client:
+            try:
+                client.setex(cache_key, int(ttl), json.dumps(result, separators=(",", ":"), default=str))
+            except Exception:
+                pass
+        else:
+            _sq_set(cache_key, result, ttl)
+    return result
+
+
+def cache_get(namespace, key):
+    """Read-only lookup (no loader): returns (value, hit). Used for cache-only enrichment on the hot path."""
+    client = _redis()
+    cache_key = f"easm:{namespace}:{key}"
     if client:
         try:
-            client.setex(cache_key, int(ttl), json.dumps(result, separators=(",", ":"), default=str))
+            value = client.get(cache_key)
+            return (json.loads(value), True) if value is not None else (None, False)
         except Exception:
-            pass
-    return result
+            return None, False
+    return _sq_get(cache_key)

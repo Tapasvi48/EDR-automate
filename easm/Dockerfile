@@ -49,19 +49,42 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 #   whois + bind9-dnsutils (RDAP/whois + DNS records), openssl + ca-certificates (TLS). whatweb pulls the ruby
 #   stack — accepted here so the full pipeline (stage 7 WhatWeb, stage 9 testssl.sh) is complete. The
 #   ProjectDiscovery tools come from the Kali stage above; amass is covered by subfinder + crt.sh + OSINT.
+# APT::Acquire::Retries + a long socket timeout: this link drops large .debs mid-transfer, and plain apt
+# treats that as fatal.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      nmap masscan libpcap0.8 ca-certificates \
+      -o APT::Acquire::Retries=10 -o Acquire::Retries-Sleep=10 -o Acquire::http::Timeout=600 \
+      nmap masscan libpcap0.8 ca-certificates git perl \
       whatweb testssl.sh sslscan whois bind9-dnsutils openssl \
     && rm -rf /var/lib/apt/lists/*
+# Chromium is only used by the screenshot stage, and the app degrades gracefully without it (server.py
+# reports "Chromium not installed" instead of failing). Its ~80 MB .deb is the single largest download in
+# this image and this link throttles/drops it, so it gets its own retried, best-effort layer: a failed
+# screenshot browser must never block the whole build.
+RUN for i in 1 2 3 4 5 6; do \
+      apt-get update && apt-get install -y --no-install-recommends \
+        -o APT::Acquire::Retries=10 -o Acquire::Retries-Sleep=10 -o Acquire::http::Timeout=900 \
+        chromium && break || { echo "chromium retry $i"; sleep 20; }; \
+    done; \
+    command -v chromium >/dev/null 2>&1 && echo "chromium OK" \
+      || echo "WARN: chromium install failed (screenshot stage disabled)"; \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .
 # python-gvm powers the OpenVAS/Greenbone deep-scan connector; wafw00f is a pip package.
-# (theHarvester is intentionally omitted — the PyPI "theHarvester" is a stub; the app treats it as optional.)
+# theHarvester: install from GitHub (laramies/theHarvester) — the PyPI version is a stub.
 # Retry loop + long per-request timeout so a transient DNS/network blip on this link does not fail the build.
 RUN for i in 1 2 3 4 5 6; do \
       pip install --no-cache-dir --timeout 120 --retries 10 \
         -r requirements.txt python-gvm wafw00f && break || { echo "pip retry $i"; sleep 15; }; \
     done
+# theHarvester: pinned to tag 4.9.2 — master requires Python >=3.14, and this image runs 3.12.
+RUN pip install --no-cache-dir --timeout 120 --retries 10 \
+      "git+https://github.com/laramies/theHarvester.git@4.9.2" || echo "WARN: theHarvester install failed (optional tool)"
+# nikto: clone from GitHub (sullo/nikto) and symlink the Perl entry point so `nikto` is on PATH
+RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
+    && ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
+    && chmod +x /opt/nikto/program/nikto.pl \
+    && echo "nikto installed" || echo "WARN: nikto install failed (optional tool)"
 # Copy the ProjectDiscovery binaries AFTER pip so PD `httpx` wins the /usr/local/bin/httpx path over the
 # python-httpx console script that pip may install there (they share the name; the app shells out to PD httpx).
 COPY --from=tools /tools/ /usr/local/bin/

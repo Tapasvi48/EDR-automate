@@ -1591,6 +1591,149 @@ def nessus_test():
     return sources.nessus_status(db.get_settings(), timeout=6)
 
 
+@app.post("/api/easm/connectors/test/{name}")
+def connector_test(name: str):
+    """Live check for a single connector: returns {ok, detail, quota} where quota is the remaining allowance
+    when the provider reports it. Works from inside the container so network egress is real."""
+    s = db.get_settings()
+    import requests, shutil
+    try:
+        if name == "kev":
+            r = requests.get("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", timeout=20)
+            if r.status_code == 200:
+                n = len((r.json() or {}).get("vulnerabilities", []))
+                return {"ok": True, "detail": f"CISA KEV feed reachable ({n} entries)", "quota": None}
+            return {"ok": False, "detail": f"CISA KEV feed HTTP {r.status_code}"}
+        if name == "epss":
+            r = requests.get("https://api.first.org/data/v1/epss", params={"cve": "CVE-2021-44228"}, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "FIRST EPSS API reachable", "quota": None}
+            return {"ok": False, "detail": f"FIRST EPSS API HTTP {r.status_code}"}
+        if name == "nvd":
+            hdrs = {"apiKey": s.get("nvd_api_key")} if s.get("nvd_api_key") else {}
+            r = requests.get("https://services.nvd.nist.gov/rest/json/cves/2.0", params={"cveId": "CVE-2021-44228"}, headers=hdrs, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "NIST NVD API reachable", "quota": None}
+            return {"ok": False, "detail": f"NIST NVD API HTTP {r.status_code}"}
+        if name == "abuseipdb":
+            if not s.get("abuseipdb_key"):
+                return {"ok": False, "detail": "Add an AbuseIPDB API key first"}
+            r = requests.get("https://api.abuseipdb.com/api/v2/check", params={"ipAddress": "1.1.1.1", "maxAgeInDays": "90"},
+                             headers={"Key": s["abuseipdb_key"], "Accept": "application/json"}, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "AbuseIPDB API reachable", "quota": None}
+            return {"ok": False, "detail": f"AbuseIPDB HTTP {r.status_code}"}
+        if name == "leakix":
+            if not s.get("leakix_key"):
+                return {"ok": False, "detail": "Add a LeakIX API key first"}
+            r = requests.get("https://leakix.net/search", params={"q": "ip:1.1.1.1", "scope": "leak", "size": "1"},
+                             headers={"Authorization": f"Bearer {s['leakix_key']}", "Accept": "application/json"}, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "LeakIX API reachable", "quota": None}
+            return {"ok": False, "detail": f"LeakIX HTTP {r.status_code}"}
+        if name == "urlhaus":
+            if not s.get("urlhaus_key"):
+                return {"ok": False, "detail": "Add a URLhaus API key first (abuse.ch now requires one)"}
+            r = requests.post("https://urlhaus-api.abuse.ch/v1/ip/", data={"ip": "1.1.1.1"},
+                              headers={"Auth-Key": s["urlhaus_key"]}, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "URLhaus API reachable", "quota": None}
+            return {"ok": False, "detail": f"URLhaus HTTP {r.status_code} — check the API key"}
+        if name == "internetdb":
+            r = requests.get("https://internetdb.shodan.io/1.1.1.1", timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "Shodan InternetDB reachable (keyless)", "quota": None}
+            return {"ok": False, "detail": f"Shodan InternetDB HTTP {r.status_code}"}
+        if name == "shodan":
+            if not s.get("shodan_key"):
+                return {"ok": False, "detail": "Add a Shodan API key first (optional — InternetDB works keyless)"}
+            r = requests.get("https://api.shodan.io/api-info", params={"key": s["shodan_key"]}, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "Shodan API key valid", "quota": None}
+            return {"ok": False, "detail": f"Shodan HTTP {r.status_code} — check the API key"}
+        if name == "censys":
+            if not (s.get("censys_id") and s.get("censys_secret")):
+                return {"ok": False, "detail": "Add Censys API ID and secret first (optional — InternetDB covers most cases)"}
+            r = requests.get("https://search.censys.io/api/v2/metadata", auth=(s["censys_id"], s["censys_secret"]), timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "Censys API reachable", "quota": None}
+            return {"ok": False, "detail": f"Censys HTTP {r.status_code} — check the API ID and secret"}
+        if name == "virustotal":
+            if not s.get("vt_key"):
+                return {"ok": False, "detail": "Add a VirusTotal API v3 key first (free 4/min, 500/day)"}
+            r = requests.get("https://www.virustotal.com/api/v3/ip_addresses/1.1.1.1", headers={"x-apikey": s["vt_key"]}, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "VirusTotal API key valid", "quota": None}
+            return {"ok": False, "detail": f"VirusTotal HTTP {r.status_code} — check the API key"}
+        if name == "alienvault":
+            hdrs = {"X-OTX-API-KEY": s["otx_key"]} if s.get("otx_key") else None
+            r = requests.get("https://otx.alienvault.com/api/v1/indicators/IPv4/1.1.1.1/passive_dns", headers=hdrs, timeout=20)
+            if r.status_code == 200:
+                return {"ok": True, "detail": "AlienVault OTX reachable" + ("" if s.get("otx_key") else " (keyless, free key raises limits)"), "quota": None}
+            return {"ok": False, "detail": f"AlienVault OTX HTTP {r.status_code}"}
+        if name == "screenshot":
+            chrome = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+            if chrome:
+                return {"ok": True, "detail": f"Chromium found at {chrome}", "quota": None}
+            return {"ok": False, "detail": "Chromium not installed in this image — screenshots will not work"}
+        if name == "openvas":
+            if s.get("openvas_enabled") != "1":
+                return {"ok": False, "detail": "OpenVAS is disabled in Settings"}
+            try:
+                from gvm.connections import UnixSocketConnection
+                return {"ok": True, "detail": "python-gvm installed, OpenVAS module ready", "quota": None}
+            except Exception as e:
+                return {"ok": False, "detail": f"OpenVAS not available: {str(e)[:200]}"}
+        if name == "nessus":
+            if s.get("nessus_enabled") != "1":
+                return {"ok": False, "detail": "Nessus is disabled in Settings — enable it to use for deep scans"}
+            if not s.get("nessus_url"):
+                return {"ok": False, "detail": "Nessus URL not set — add the Nessus server URL (e.g. https://nessus:8834)"}
+            if not s.get("nessus_access_key") or not s.get("nessus_secret_key"):
+                if not s.get("nessus_user"):
+                    return {"ok": False, "detail": "Nessus API keys not set — add access key + secret key (or user name) in Settings"}
+            try:
+                import requests, urllib3
+                verify = s.get("nessus_verify") == "1"
+                if not verify:
+                    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+                hdrs = {"Accept": "application/json"}
+                if s.get("nessus_access_key") and s.get("nessus_secret_key"):
+                    hdrs["X-ApiKeys"] = f"accessKey={s['nessus_access_key']}, secretKey={s['nessus_secret_key']}"
+                r = requests.get(s["nessus_url"].rstrip("/") + "/server/properties", headers=hdrs, timeout=10, verify=verify)
+                if r.status_code == 200:
+                    return {"ok": True, "detail": "Nessus server reachable — ready for deep scans", "quota": None}
+                return {"ok": False, "detail": f"Nessus HTTP {r.status_code} — check URL and credentials"}
+            except Exception as e:
+                return {"ok": False, "detail": f"Could not reach Nessus: {str(e)[:200]}"}
+        if name == "nikto":
+            if shutil.which("nikto"):
+                return {"ok": True, "detail": "nikto installed", "quota": None}
+            return {"ok": False, "detail": "nikto not installed — connector switched off"}
+        if name == "theharvester":
+            if shutil.which("theHarvester") or shutil.which("theharvester"):
+                return {"ok": True, "detail": "theHarvester installed", "quota": None}
+            return {"ok": False, "detail": "theHarvester not installed — connector switched off"}
+        return {"ok": False, "detail": f"Unknown connector: {name}"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "detail": f"Test failed: {str(e)[:300]}"}
+
+
+@app.post("/api/easm/connectors/test-all")
+def connector_test_all():
+    """Run a live check on every connector and return the combined results."""
+    s = db.get_settings()
+    names = ["kev", "epss", "nvd", "abuseipdb", "leakix", "urlhaus", "screenshot", "openvas", "nessus", "nikto", "theharvester",
+             "internetdb", "shodan", "censys", "virustotal", "alienvault"]
+    results = {}
+    for n in names:
+        try:
+            results[n] = connector_test(n)
+        except Exception as e:  # noqa: BLE001
+            results[n] = {"ok": False, "detail": f"error: {str(e)[:200]}"}
+    return {"results": results}
+
+
 @app.get("/api/easm/context")
 def context():
     """Preview of what the read-only console DB offers (inventory, matrix, EDR detections, …)."""
