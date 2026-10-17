@@ -210,6 +210,21 @@ def sslscan_probe(ip, port):
         if c.get("strength") == "weak" or WEAK_CIPHER.search(name) or 0 < bits < 112:
             res["weak"].append(f"{name} ({c.get('sslversion')})")
     res["heartbleed"] = any(h.get("vulnerable") == "1" for h in root.iter("heartbleed"))
+    # the served certificate: sslscan reports key, signature algorithm and identity as child elements, so the
+    # inventory can show measured values (and still name the issuer when tlsx did not run).
+    short = next((c for c in root.iter("certificate") if (c.get("type") or "") == "short"), None)
+    if short is not None:
+        pk = short.find("pk")
+        if pk is not None:
+            ctype, bits = (pk.get("type") or "").strip(), int(pk.get("bits") or 0)
+            curve = (pk.get("curve_name") or "").strip()
+            if ctype and bits:
+                res["key"] = f"{bits} bit {ctype}" + (f" ({curve})" if curve else "")
+        res["sig_algo"] = (short.findtext("signature-algorithm") or "").strip()
+        res["subject"] = (short.findtext("subject") or "").strip()
+        res["issuer"] = (short.findtext("issuer") or "").strip()
+        res["self_signed"] = (short.findtext("self-signed") or "").strip().lower() == "true"
+        res["not_after"] = (short.findtext("not-valid-after") or "").strip()
     return res
 
 
@@ -302,9 +317,13 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False):
         vulns.append(_rec("CVE-2014-0160", port, "sslscan", severity="critical", kev=1, epss=0.94))
     vulns += testssl_vulns
     enabled = [k.upper().replace("SSL ", "SSLv").replace("TLS ", "TLS ") for k, v in protos.items() if v]
-    tls = {"subject": (t or {}).get("subject_cn") or "", "issuer": (t or {}).get("issuer_cn") or "", "expires": na, "days_left": days,
+    ss = ss or {}
+    tls = {"subject": (t or {}).get("subject_cn") or ss.get("subject") or "",
+           "issuer": (t or {}).get("issuer_cn") or ss.get("issuer") or "",
+           "expires": na, "days_left": days,
            "grade": _grade(expired, self_signed, ssl23, heart, tls10, weak), "protocols": enabled or ([str((t or {}).get("tls_version"))] if t else []),
-           "cipher": (t or {}).get("cipher") or "", "self_signed": self_signed}
+           "cipher": (t or {}).get("cipher") or "", "self_signed": self_signed or bool(ss.get("self_signed")),
+           "key": ss.get("key") or "", "sig_algo": ss.get("sig_algo") or ""}
     return tls, vulns
 
 
@@ -456,9 +475,10 @@ def amass_passive(domain, timeout=90):
     return names
 
 
-def subdomains(domain, s, phase=lambda m: None):
+def subdomains(domain, s, phase=lambda m: None, emails=None):
     """Passive sub-domain discovery (subfinder + OWASP Amass) and resolution (dnsx). Returns [{host, ips, source}].
-    Intelligence only — a discovered name is recorded, never auto-scanned, because it is not an authorized target."""
+    Intelligence only — a discovered name is recorded, never auto-scanned, because it is not an authorized target.
+    Pass a list as `emails` to also receive the e-mail addresses theHarvester harvested for the same domain."""
     domain = (domain or "").lower()
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
         return []
@@ -508,9 +528,11 @@ def subdomains(domain, s, phase=lambda m: None):
             found.setdefault(n, src)
         if s.get("theharvester_enabled", "1") == "1":
             phase("theHarvester OSINT")
-            th_hosts, _emails = osint.theharvester(domain)
+            th_hosts, th_emails = osint.theharvester(domain)
             for n in th_hosts:
                 found.setdefault(n, "theHarvester")
+            if emails is not None:
+                emails.extend(th_emails)
         if s.get("reconng_enabled", "0") == "1":
             for n in osint.recon_ng(domain):
                 found.setdefault(n, "recon-ng")

@@ -19,6 +19,7 @@ import json
 import math
 import random
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1036,10 +1037,14 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
             for tid, (t, _ips) in by_target.items():
                 _checkpoint(job)
                 if t.get("kind") == "host":
-                    found = enrich.subdomains(t["value"], s, lambda m: STATUS.update(phase=m))
+                    th_emails = []
+                    found = enrich.subdomains(t["value"], s, lambda m: STATUS.update(phase=m), th_emails)
                     _store_subdomains(tid, found, sid)
+                    n_id = _store_identities(tid, sid, th_emails)
                     if found:
                         notes.append(f"{len(found)} sub-domains of {t['value']}")
+                    if n_id:
+                        notes.append(f"{n_id} e-mail identities from OSINT")
                     if s.get("dnsx_enabled", "1") == "1" and sources.tool_exe("dnsx"):
                         names = [t["value"]] + [f["host"] for f in found[:200]]
                         recs = enrich.dns_records(names, s, lambda m: STATUS.update(phase=m))
@@ -1419,6 +1424,24 @@ def _store_dns(target_id, recs):
                      ON CONFLICT(target_id, host, type, value) DO UPDATE SET last_seen=excluded.last_seen""",
                   (target_id, r["host"], r["type"], r["value"], t, t))
     c.commit()
+
+
+def _store_identities(target_id, scan_id, emails):
+    """Record e-mail addresses that public OSINT actually returned for this domain target. Nothing is invented here —
+    an address we did not harvest is simply not stored. Returns #rows written."""
+    c = db.get_conn()
+    t = db.iso()
+    n = 0
+    for e in dict.fromkeys(str(x or "").strip().lower() for x in (emails or [])):
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", e):
+            continue
+        c.execute("""INSERT INTO identities(target_id, value, type, source, context, scan_id, first_seen, last_seen)
+                     VALUES (?,?,'Email address','theHarvester OSINT','',?, ?, ?)
+                     ON CONFLICT(target_id, value, type, source) DO UPDATE SET last_seen=excluded.last_seen, scan_id=excluded.scan_id""",
+                  (target_id, e, scan_id, t, t))
+        n += 1
+    c.commit()
+    return n
 
 
 def accept_baseline():

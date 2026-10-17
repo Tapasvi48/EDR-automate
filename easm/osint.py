@@ -76,9 +76,10 @@ def anubis(domain):
 
 
 def alienvault(domain, key=""):
-    headers = {"X-OTX-API-KEY": key} if key else None
+    if not key:
+        return set()  # OTX answers anonymous requests with HTTP 429 — the call can only fail, so don't make it
     data, _ = sources._get(f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns",
-                           timeout=20, retries=2, headers=headers)
+                           timeout=20, retries=2, headers={"X-OTX-API-KEY": key})
     return _names_from([r.get("hostname") for r in (data or {}).get("passive_dns", [])], domain)
 
 
@@ -122,7 +123,7 @@ def gather_subdomains(domain, s, phase=lambda m: None):
         jobs.append(("certspotter", lambda: certspotter(domain)))
     if s.get("osint_anubis", "1") == "1":
         jobs.append(("anubis", lambda: anubis(domain)))
-    if s.get("osint_alienvault", "1") == "1":
+    if s.get("osint_alienvault", "1") == "1" and s.get("otx_key"):
         jobs.append(("alienvault", lambda: alienvault(domain, s.get("otx_key", ""))))
     if s.get("securitytrails_key"):
         jobs.append(("securitytrails", lambda: securitytrails(domain, s["securitytrails_key"])))

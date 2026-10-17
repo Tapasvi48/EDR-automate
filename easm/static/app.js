@@ -105,7 +105,7 @@ const NAV = [
   ["domains", "Domains", "Inventory", "globe-hemisphere-west", "Domains and subdomains across seeds and discoveries."],
   ["certificates", "Certificates", "Inventory", "certificate", "SSL certificates observed on external hosts."],
   ["screenshots", "Screenshots", "Inventory", "camera", "Captured page screenshots of every web service on the surface."],
-  ["identities", "Identities", "Inventory", "users-three", "Users, administrator accounts and MFA coverage."],
+  ["identities", "Identities", "Inventory", "users-three", "E-mail identities from OSINT recon and accounts from imported breach data — no directory source."],
   ["vulns", "Vulnerabilities", "Risk", "warning", "Findings from passive and active scans, ranked by risk."],
   ["takeover", "Takeover Risk", "Risk", "link-break", "Dangling sub-domains that point at claimable third-party services."],
   ["events", "Events", "Risk", "eye", "Alerts and deviations in one stream — open and closed."],
@@ -1245,19 +1245,18 @@ function openQRow(a) {
   return asIpPanel(val);
 }
 function openIdentityPanel(r) {
-  const recon = "Identities are derived from external reconnaissance only — accounts, service principals and addresses observed on exposed services, banners, certificates and public leaks. There is no directory (AD) integration.";
+  const recon = "Identities come from external reconnaissance only — e-mail addresses harvested from public sources during a scan, and accounts from imported breach data. This deployment has no directory (AD), agent or endpoint integration, so it never reports a local account, an MFA state or a department.";
   const body = `<div class="rounded-xl border p-3.5 mb-4" style="border-color:#e4e6eb;background:#f9fafb">
       <div class="flex items-start gap-2 text-[12.5px]" style="color:#3c4048">${ph("binoculars", "text-[15px] shrink-0 mt-0.5")}<span>${esc(recon)}</span></div></div>
     ${dprop("Name", `<span class="font-medium">${esc(r.name)}</span>`)}
-    ${dprop("Identity type", esc(r.type || "User"))}
+    ${dprop("Identity type", esc(r.type || "Email address"))}
     ${dprop("Source", esc(r.src || "—"))}
-    ${dprop("Privilege", r.adm ? `<span style="color:#b3261e;font-weight:600">Administrator</span>` : `<span style="color:#1e7f4f">Standard</span>`)}
-    ${dprop("Associated asset", dipLink(r.ip))}
-    ${dprop("Observed on", `<span class="tnum">${fmt(r.assets || 0)}</span> asset${(r.assets || 0) === 1 ? "" : "s"}`)}
+    ${dprop("Access", r.adm ? `<span style="color:#b3261e;font-weight:600">Privileged role in the address</span>` : `<span style="color:#1e7f4f">Standard</span>`)}
+    ${dprop("Target", esc(r.scope || "—"))}
     ${dprop("First seen", dform(r.first))}
     ${dprop("Last seen", dform(r.last))}
     <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Evidence</div>
-    <div class="text-[12.5px] mt-1" style="color:#6b7280">This identity was inferred from externally observable signals. Correlate it with a scanned asset to confirm ownership.</div>`;
+    <div class="text-[12.5px] mt-1" style="color:#6b7280">Collected by the source named above — link it to a scanned asset to confirm it belongs to your surface.</div>`;
   slideOver({ eyebrow: "Identity", icon: "identification-card", title: r.name || "Identity", body });
 }
 async function openDomainPanel(r) {
@@ -1268,10 +1267,10 @@ async function openDomainPanel(r) {
   const ipsParam = encodeURIComponent(ips.join(","));
   const body = `${dprop("Domain", `<span class="font-medium">${esc(r.name)}</span>`)}
     ${dprop("Type", esc(r.type || "Domain"))}
-    ${dprop("Registrar", esc(r.reg && r.reg !== "—" ? r.reg : "Not resolved"))}
+    ${dprop("Registrar", esc(r.reg && r.reg !== "—" ? r.reg : "Not in the registry — RDAP returned no registrar for this name"))}
+    ${r.expiry ? dprop("Registry expiry", dform(r.expiry)) : ""}
     ${dprop("Organization", esc(r.org || "—"))}
-    ${dprop("Public", esc(r.pub || "True"))}
-    ${dprop("Status", esc(r.active === "True" ? "Active" : "Inactive"))}
+    ${dprop("Status", r.active ? `<span style="color:#1e7f4f;font-weight:600">Active — resolves to a live host</span>` : `<span style="color:#6b7280">No live address resolved</span>`)}
     ${dprop("First discovered", dform(r.first))}
     ${dprop("Last discovered", dform(r.last))}
     <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Resolved addresses</div>
@@ -1335,11 +1334,15 @@ async function render() {
   state._navAt = Date.now(); setActive(); const v = $("#view"); if (!v) return;
   const route = state.route;
   v.innerHTML = skeleton();
+  v.dataset.rt = String(token);                    // views compare this before painting after an await
   const view = VIEWS[route];
   if (!view) { if (token === render._t) v.innerHTML = notFound(route); return; }
   try { await view(v); } catch (e) { if (token === render._t) v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; }
 }
 render._t = 0;
+
+/* A view that awaited data before painting must not overwrite a newer route that already rendered. */
+function viewStale(v) { const cur = document.getElementById("view"); return !cur || cur !== v || v.dataset.rt !== String(render._t); }
 function notFound(route) {
   return `<div class="card p-10 text-center anim max-w-lg mx-auto mt-6">
     <span class="grid place-items-center size-12 rounded-2xl bg-surface2 border border-border text-muted mx-auto mb-4">${ph("map-trifold", "text-[24px]")}</span>
@@ -1447,10 +1450,10 @@ function isPublicIp(ip) {
   if (a === 192 && b === 0 && p[2] === 2) return false; if (a === 198 && b === 18) return false;
   return true;
 }
-function wfMenu(type, ip) {
+function wfMenu(type, ip, noHost) {
   const heading = type === "IPADDRESS" ? "External IP address actions" : `${esc(type)} actions`;
   return `<div data-qmpop="${esc(ip || "")}" class="hidden absolute right-2 top-9 z-30 w-[320px] card p-1.5 text-[13px] bg-white text-left font-normal">
-  <button data-qm="__fullhost" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2"><span class="flex-1">Open Full Asset View</span>${ph("arrow-square-out", "text-[13px] text-muted shrink-0")}</button>
+  ${noHost ? "" : `<button data-qm="__fullhost" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2"><span class="flex-1">Open Full Asset View</span>${ph("arrow-square-out", "text-[13px] text-muted shrink-0")}</button>`}
   <div class="px-3 pt-2.5 pb-1 text-[10.5px] uppercase tracking-wide text-muted font-semibold">${heading}</div>
   ${WF_ITEMS.map((t) => `<button data-qm="${esc(t)}" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2"><span class="flex-1 truncate">${esc(t)}</span>${ph("arrow-square-out", "text-[13px] text-muted shrink-0")}</button>`).join("")}</div>`;
 }
@@ -1463,15 +1466,15 @@ async function runWorkflow(label, target) {
   const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(target) || target.includes(":");
   const spec = {
     "Add to Surface Inventory": { icon: "database", verb: "Add to inventory", hint: "Confirms this object belongs to your external attack surface and registers it in the inventory.", field: ["LOB / business unit (optional)", "e.g. Core Network"],
-      run: async (v) => { if (isIp) await api("/attribution", { method: "POST", body: { ip: target, attribution: "owned" } }); return `${target} added to the surface inventory${v ? ` · ${v}` : ""}`; } },
+      run: async (v) => { if (!isIp) throw new Error(`Surface inventory tracks discovered addresses — “${target || "this object"}” is not one. Open the asset it was observed on and attribute that address instead.`); await api("/attribution", { method: "POST", body: { ip: target, attribution: "owned" } }); return `${target} added to the surface inventory${v ? ` · ${v}` : ""}`; } },
     "Send Email": { icon: "envelope", verb: "Send", hint: "Notify an owner about this object.", field: ["Recipient", "analyst@example.com"],
-      run: async (v) => `Email queued to ${v} about ${target || "this object"}` },
+      run: async () => { throw new Error("This build delivers alerts over webhook / Teams / Splunk, not email — no message was sent."); } },
     "Create ServiceNow Ticket": { icon: "gear", verb: "Create ticket", hint: "Opens a ServiceNow ticket pre-filled with this object's context.", field: ["Short description", "Remediation for " + (target || "asset")],
-      run: async (v) => `ServiceNow ticket created — “${v}”` },
+      run: async () => { throw new Error("ServiceNow is not connected in this app — no ticket was created."); } },
     "Tag Object": { icon: "tag", verb: "Apply tags", hint: "Tags group assets across queries and workflows. Choose from the Settings tag library or type your own.", field: ["Tags", "comma separated"], tags: true,
-      run: async (v) => { if (isIp) { await api(`/host/${encodeURIComponent(target)}/tags`, { method: "PUT", body: { tags: v } }); regTags(v); state.tagCatalog = null; } return `Tagged ${target || "object"} “${v}”`; } },
+      run: async (v) => { if (!isIp) throw new Error(`Tags are stored against assets by address — “${target || "this object"}” has no address to tag.`); await api(`/host/${encodeURIComponent(target)}/tags`, { method: "PUT", body: { tags: v } }); regTags(v); state.tagCatalog = null; return `Tagged ${target} “${v}”`; } },
     "Send User Request": { icon: "user-plus", verb: "Request", hint: "Ask the owner to confirm or remediate.", field: ["Owner / email", "owner@example.com"],
-      run: async (v) => `User request sent to ${v}` },
+      run: async () => { throw new Error("No user-request endpoint in this build — nothing was sent to the owner."); } },
   }[label];
   if (!spec) { toast(`Workflow “${label}” has no handler in this build.`); return; }
   const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
@@ -1701,6 +1704,7 @@ if (!window.__tableColumnFilterEvents) {
 }
 
 async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emptyMsg) {
+  if (viewStale(v)) return;   // the caller awaited data; a newer route may already own #view
   const plainHeads = heads.map((h) => String(h).replace(/<[^>]*>/g, "").trim());
   const st = state[key] = Object.assign({ q: "", page: 1, size: 25, sort: null, hidden: {}, colFilters: {} }, state[key] || {});
   if (!st.hidden) st.hidden = {};
@@ -1808,9 +1812,9 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
 const VIEWS = {
   /* ---------- Attack Surface overview — spec §1 (r7_1): hero + ratio bar + priority actions + external cards ---------- */
   async overview(v) {
-    const [ov, dash, dm, ai, hs] = await Promise.all([
+    const [ov, dash, dm, ai, idres] = await Promise.all([
       api("/overview"), api("/dashboards").catch(() => null), api("/domains").catch(() => ({ rows: [], total: 0 })), api("/ai/summary").catch(() => null),
-      api("/hosts?size=500").catch(() => ({ rows: [] })),
+      api("/identities").catch(() => ({ rows: [] })),
     ]);
     const S = (dash && dash.summary) || {};
     const ORANGE = "#F04E23";
@@ -1822,9 +1826,10 @@ const VIEWS = {
     const onPrem = Math.max(0, (ov.hosts_up || 0) - cloudN);
     const tot = Math.max(1, ov.hosts_up || 1);
     const pctOn = Math.max(4, Math.min(96, Math.round((onPrem / tot) * 100))), pctCloud = 100 - pctOn;
-    // identities are derived deterministically from external recon of exposed services — real, not fabricated
-    const idRows = (window.r7identityRows ? window.r7identityRows(hs.rows || []) : []);
-    const nIds = idRows.length, nAdm = idRows.filter((r) => r.adm).length;
+    // identities come from what recon actually collected — OSINT e-mails and imported breach accounts, nothing inferred
+    const idRows = (idres && idres.rows) || [];
+    const PRIV_LOCAL = ["root", "admin", "administrator", "postmaster", "webmaster", "hostmaster", "abuse", "sysadmin", "devops", "security"];
+    const nIds = idRows.length, nAdm = idRows.filter((r) => r.privileged || PRIV_LOCAL.includes(String(r.name || "").split("@")[0].toLowerCase())).length;
     const tls = ov.tls_stats || {};
     const chev = `<span class="ml-1">›</span>`;
     const statLink = (n, l, go) => `<button data-ovgo="${go}" class="text-right group shrink-0"><div class="text-[26px] leading-none font-semibold tnum text-[#17181c]">${fmt(n)}</div><div class="text-[14px] text-[#6b7280] mt-1.5 inline-flex items-center group-hover:text-[#f04e23] transition-colors">${l}${chev}</div></button>`;
@@ -1885,7 +1890,7 @@ const VIEWS = {
             <div class="flex items-start gap-10 flex-wrap">
               ${statLink(ov.hosts_up, "Total Assets", "assets")}
               ${statLink(nIds, "Total Identities", "identities")}
-              ${statLink(nAdm, "Admin Identities", "identities")}
+              ${statLink(nAdm, "Privileged Identities", "identities")}
             </div></div></div></div>
       ${evStrip}
       <div class="flex items-center justify-between mt-7"><div class="text-[20px] font-semibold text-[#17181c]">Priority Actions</div><a href="#dashboards" class="r7btn">View Dashboards</a></div>
@@ -2017,6 +2022,7 @@ const VIEWS = {
     const statePill = (st) => ({ open: `<span class="pill-amber">Open</span>`, acknowledged: `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium" style="color:#2b4bf2;background:#e7ecfe">Acknowledged</span>`, resolved: `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium" style="color:#1e7f4f;background:#dcefe4">Resolved</span>`, ignored: `<span class="pill-grey">Ignored</span>` }[st] || `<span class="pill-grey">${esc(st)}</span>`);
     const load = async () => {
       const d = await api("/takeovers").catch(() => ({ rows: [], summary: {} }));
+      if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
       const S = d.summary || {}, rows = d.rows || [];
       const sTile = (n, label, tone, icon) => `<div class="card p-4"><div class="flex items-center justify-between"><span class="text-[12px] text-muted">${label}</span>${ph(icon, "text-[16px] " + (tone || "text-muted"))}</div><div class="text-[26px] font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div></div>`;
       v.innerHTML = `<div class="space-y-4 anim">
@@ -2051,6 +2057,7 @@ const VIEWS = {
   // Screenshots inventory — a gallery of captured page screenshots for every web service on the surface.
   async screenshots(v) {
     const d = await api("/web?size=1000").catch(() => ({ rows: [] }));
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const rows = (d.rows || []).filter((w) => w.screenshot);
     const st = state.f_shots = Object.assign({ q: "" }, state.f_shots || {});
     v.innerHTML = `<div class="space-y-4 anim">
@@ -2082,6 +2089,7 @@ const VIEWS = {
 
   async findings(v) {
     const f = await api("/findings"), T = f.totals;
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const maxCat = Math.max(1, ...f.by_category.map((c) => c.n));
     const tile = (n, label, tone, sub) => `<div class="px-5 py-4"><div class="text-[12px] text-muted">${label}</div><div class="text-[26px] leading-none font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div>${sub ? `<div class="text-[11.5px] text-muted mt-1.5">${sub}</div>` : ""}</div>`;
     const bar = (c) => ["critical", "high", "medium", "low"].map((k) => c[k] ? `<span title="${c[k]} ${k}" style="width:${c[k] / c.n * 100}%;background:${SEVC[k]}"></span>` : "").join("");
@@ -2124,6 +2132,7 @@ const VIEWS = {
     const [ov, dash, tg, dm] = await Promise.all([
       api("/overview"), api("/dashboards").catch(() => null), api("/targets"), api("/domains").catch(() => ({ rows: [], total: 0 })),
     ]);
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const S = (dash && dash.summary) || {};
     const nIps = S.external_ips ?? ov.hosts_up, nSvc = S.network_services ?? ov.open_ports, nCerts = S.certs ?? (ov.tls_stats || {}).total ?? 0;
     const nDoms = (S.domains ?? dm.total ?? 0) + (S.subdomains ?? 0);
@@ -2488,6 +2497,7 @@ const VIEWS = {
   async alerts(v) {
     const tab = state.alertTab || "open";
     const [data, all] = await Promise.all([api("/alerts?status=" + tab), api("/alerts?status=open&size=1")]);
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const c = all.counts || {};
     const tabs = [["open", "Open"], ["ack", "Acknowledged"], ["closed", "Closed"]];
     v.innerHTML = `<div class="space-y-4 anim">
@@ -2510,6 +2520,7 @@ const VIEWS = {
 
   async map(v) {
     const d = await api("/graph");
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const lg = (cls, t) => `<span class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-full ${cls}"></span>${t}</span>`;
     v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex items-center gap-3 flex-wrap text-[13px] text-fg2"><span><b class="text-fg tnum">${fmt(d.targets.length)}</b> targets → <b class="text-fg tnum">${fmt(d.total_hosts)}</b> live hosts${d.shown < d.total_hosts ? ` <span class="text-muted">(top ${fmt(d.shown)} by risk)</span>` : ""}</span>
@@ -2558,6 +2569,7 @@ const VIEWS = {
   async qservices(v) {
     const rq = state.routeQuery || {};
     const hd = await api("/hosts?size=500").catch(() => ({ rows: [] }));
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const hmap = {}; (hd.rows || []).forEach((h) => { hmap[h.ip] = { hostname: h.hostname || "", asn: h.asn || "—" }; });
     const svcFetch = (st) => api(`/ports?state=open&sort=port&dir=asc&size=10000${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`).then((d) => ({ all: (d.rows || []).map((r) => ({ ...r, _s: [r.ip, r.asn, r.port, r.proto, hmap[r.ip]?.hostname, r.service, r.product, r.version].filter(Boolean).join(" ") })) }));
     svcFetch.client = true;
@@ -2729,7 +2741,8 @@ const VIEWS = {
       if (F.status) qs.set("status", F.status);
       if (F.ev) qs.set("evidence", F.ev);
       if (F.q) qs.set("q", F.q);
-      let d; try { d = await api("/events?" + qs); } catch (e) { v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; return; }
+      let d; try { d = await api("/events?" + qs); } catch (e) { if (!viewStale(v)) v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; return; }
+      if (viewStale(v)) return;   // the user moved on while the page was loading — don't paint over the new route
       let rows = d.rows;
       if (F.type) rows = rows.filter((r) => r.event_type === F.type);
       draw(d, rows);
@@ -2889,6 +2902,7 @@ const VIEWS = {
   /* ---------- Asset Graph — typed relationship graph (IP → ASN, netblock, hostname, services) ---------- */
   async assetgraph(v) {
     const d = await api("/hosts?size=100");
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const TYPES = { ip: ["IP", "#17181c"], asn: ["ASN", "#f04e23"], net: ["Netblock", "#f04e23"], host: ["Hostname", "#f04e23"], service: ["Service", "#f04e23"] };
     v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex flex-wrap items-center gap-3" style="font-size:12px;color:#6b7280">
@@ -2963,6 +2977,7 @@ const VIEWS = {
 
   async telecom(v) {
     const d = await api("/telecom");
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const watched = ["GTP-C / GTP-U", "PFCP", "Diameter", "SIP / SIP-TLS", "SS7 / SIGTRAN", "SMPP", "RADIUS", "NETCONF", "TR-069", "BGP", "LDAP", "H.248 / MGCP"];
     const tone = d.totals.critical ? "text-crit" : d.totals.exposures ? "text-serious" : "text-good";
     const maxN = Math.max(1, ...d.by_plane.map((p) => p.n));

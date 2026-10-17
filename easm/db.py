@@ -121,6 +121,13 @@ CREATE TABLE IF NOT EXISTS dns_records (
   PRIMARY KEY (target_id, host, type, value));
 CREATE INDEX IF NOT EXISTS ix_dns_host ON dns_records(host);
 
+-- identities observed by external reconnaissance only (this app has no directory / agent integration):
+-- e-mail addresses harvested by theHarvester or taken from a certificate SAN. Value is lower-cased for dedupe.
+CREATE TABLE IF NOT EXISTS identities (
+  target_id INTEGER, value TEXT, type TEXT, source TEXT, context TEXT DEFAULT '', scan_id INTEGER,
+  first_seen TEXT, last_seen TEXT, PRIMARY KEY (target_id, value, type, source));
+CREATE INDEX IF NOT EXISTS ix_identities_value ON identities(value);
+
 -- leaked / breached credentials for the organisation's accounts (from a breach-data source or CSV import)
 CREATE TABLE IF NOT EXISTS leaked_creds (
   id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, domain TEXT, source TEXT, password_hint TEXT,
@@ -205,8 +212,8 @@ DEFAULT_SETTINGS = {
     "osint_wayback": "1",                  # Wayback Machine CDX host extraction (keyless)
     "osint_certspotter": "1",              # Cert Spotter certificate transparency (keyless free tier)
     "osint_anubis": "1",                   # jldc.me / Anubis sub-domain DB (keyless)
-    "osint_alienvault": "1",               # AlienVault OTX passive DNS (keyless public endpoint)
-    "otx_key": "",                         # optional free AlienVault OTX API key (higher limits)
+    "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
+    "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
     "osint_virustotal": "0",               # VirusTotal passive host report (needs a free API key)
     "vt_key": "",                          # optional free VirusTotal API v3 key
     "osint_urlscan": "1",                  # urlscan.io passive last-scanned report (keyless, higher limits with urlscan_key)

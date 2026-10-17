@@ -180,7 +180,8 @@ def _asset_totals():
         except sqlite3.Error:
             shadow = None
     return {"assets": hosts_up, "domains": domains, "exposed_ips": hosts_up, "apis": apis,
-            "web": db.one("SELECT COUNT(*) n FROM web")["n"], "shadow_it": shadow}
+            "web": db.one("SELECT COUNT(*) n FROM web")["n"], "shadow_it": shadow,
+            "identities": db.one("SELECT COUNT(DISTINCT value) n FROM (SELECT value FROM identities UNION SELECT account FROM leaked_creds)")["n"]}
 
 
 def _tls_stats():
@@ -338,6 +339,53 @@ def _scan_queue():
     for r in out:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     return {"targets": out, "counts": counts}
+
+
+@app.get("/api/easm/model/coverage")
+def model_coverage():
+    """How complete and how well correlated each unified-model object type is, measured from the rows we hold —
+    the connector panel shows these instead of invented scores. Completeness = share of objects whose identifying
+    properties are filled; correlation = share that link to an object of another type."""
+    def pct(num, den):
+        return round(100.0 * num / den) if den else 0
+
+    def frac(num, den):
+        return round(num / den, 2) if den else 0.0
+
+    hosts = db.one("SELECT COUNT(*) n FROM hosts")["n"]
+    host_named = db.one("SELECT COUNT(*) n FROM hosts WHERE COALESCE(hostname,'')<>''")["n"]
+    host_owned = db.one("SELECT COUNT(*) n FROM hosts WHERE COALESCE(asn,'')<>'' AND COALESCE(org,'')<>''")["n"]
+    host_ports = db.one("SELECT COUNT(DISTINCT p.ip) n FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open'")["n"]
+    ports = db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"]
+    port_serv = db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND COALESCE(service,'')<>''")["n"]
+    port_known_host = db.one("SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open'")["n"]
+    certs = db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND tls IS NOT NULL AND tls<>'' AND tls<>'{}'")["n"]
+    cert_full = db.one("""SELECT COUNT(*) n FROM ports WHERE state='open' AND tls IS NOT NULL AND tls NOT IN ('','{}')
+                          AND tls LIKE '%subject%' AND tls LIKE '%issuer%' AND tls LIKE '%expires%'""")["n"]
+    vulns = db.one("SELECT COUNT(*) n FROM vulns WHERE status='open'")["n"]
+    vuln_scored = db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND (COALESCE(cvss,0)>0 OR COALESCE(severity,'')<>'')")["n"]
+    vuln_linked = db.one("SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'")["n"]
+    doms = db.one("SELECT COUNT(*) n FROM targets WHERE kind='host' AND enabled=1")["n"]
+    dom_scanned = db.one("SELECT COUNT(*) n FROM targets WHERE kind='host' AND enabled=1 AND COALESCE(last_scan_at,'')<>''")["n"]
+    dom_resolved = db.one("SELECT COUNT(DISTINCT target_id) n FROM hosts WHERE target_id IN (SELECT id FROM targets WHERE kind='host')")["n"]
+    idents = db.one("SELECT COUNT(DISTINCT value) n FROM (SELECT value FROM identities UNION SELECT account FROM leaked_creds)")["n"]
+    idents_src = db.one("SELECT COUNT(*) n FROM identities WHERE COALESCE(source,'')<>''")["n"]
+    return {"rows": {
+        "Machine": {"total": hosts, "completeness": pct(host_owned, hosts), "correlation": frac(host_ports, hosts),
+                    "note": "completeness = owner (ASN + registrant) filled · correlation = has at least one open port"},
+        "IpAddress": {"total": hosts, "completeness": pct(host_named, hosts), "correlation": frac(host_owned, hosts),
+                      "note": "completeness = reverse DNS recorded · correlation = resolved to an ASN and registrant"},
+        "NetworkService": {"total": ports, "completeness": pct(port_serv, ports), "correlation": frac(port_known_host, ports),
+                           "note": "completeness = service identified · correlation = belongs to a known host"},
+        "Certificate": {"total": certs, "completeness": pct(cert_full, certs), "correlation": 1.0 if certs else 0.0,
+                        "note": "completeness = subject, issuer and validity read · every certificate binds to a port"},
+        "Vulnerability": {"total": vulns, "completeness": pct(vuln_scored, vulns), "correlation": frac(vuln_linked, vulns),
+                          "note": "completeness = severity or CVSS present · correlation = reported against a known host"},
+        "Domain": {"total": doms, "completeness": pct(dom_scanned, doms), "correlation": frac(dom_resolved, doms),
+                   "note": "completeness = scanned at least once · correlation = resolves to a live host"},
+        "User": {"total": idents, "completeness": pct(idents_src, idents), "correlation": 0.0,
+                 "note": "completeness = collected with a named source · no asset link exists without a directory integration"},
+    }}
 
 
 @app.get("/api/easm/overview")
@@ -1131,6 +1179,17 @@ def domains():
             if w["tech"] and any(x in w["tech"].lower() for x in ("wordpress", "shopify", "salesforce", "hubspot", "zendesk")):
                 tags.add("SAAS")
         r["tags"] = sorted(tags)[:4]
+    # registrar + expiry straight from the registry (RDAP via rdap.org, cached ~24h in intel) — the Domains view
+    # would otherwise have nothing honest to put in its Registrar column.
+    for r in rows[:40]:
+        val = str(r["value"] or "").strip().lower().split("/")[0]
+        if r["kind"] != "host" or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", val):
+            r["registrar"], r["expiry"] = "", ""
+            continue
+        res = cached_call("rdap-domain", val, 86400, lambda val=val: intel.rdap_domain(val))
+        d = res[0] if isinstance(res, (list, tuple)) and res and isinstance(res[0], dict) else {}
+        r["registrar"] = d.get("registrar") or ""
+        r["expiry"] = d.get("expiry") or ""
     return {"rows": rows, "total": len(rows)}
 
 
@@ -1384,6 +1443,33 @@ def subdomains(target_id: int = 0):
     return {"rows": rows, "total": db.one("SELECT COUNT(*) n FROM subdomains")["n"]}
 
 
+@app.get("/api/easm/identities")
+def identities(target_id: int = 0):
+    """Identities this deployment actually holds evidence for: e-mail addresses harvested by OSINT during recon
+    (theHarvester) and accounts from imported breach data. Nothing is inferred from port numbers or host names —
+    this app has no directory, agent or AD integration, so an identity we did not collect is not shown."""
+    w, prm = ["1=1"], []
+    if target_id:
+        w.append("i.target_id=?")
+        prm.append(target_id)
+    rows = db.rows(f"""SELECT i.value name, i.type, i.source, i.first_seen, i.last_seen, i.scan_id,
+                              t.label target, '' ip, 0 privileged
+                       FROM identities i LEFT JOIN targets t ON t.id=i.target_id
+                       WHERE {' AND '.join(w)} ORDER BY i.last_seen DESC LIMIT 500""", prm)
+    leak = db.rows("""SELECT account name, 'User account' type, 'Breach data (' || source || ')' source,
+                             first_seen, first_seen last_seen, NULL scan_id, domain target,
+                             '' ip, 0 privileged
+                      FROM leaked_creds ORDER BY breach_date DESC, id DESC LIMIT 500""")
+    out, seen = [], set()
+    for r in list(rows) + list(leak):
+        k = (r["name"] or "").lower()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return {"rows": out, "total": len(out)}
+
+
 @app.get("/api/easm/intel/{ip}")
 def ip_intel(ip: str):
     """Passive intelligence for one IP or host — whois/RDAP, BGP routing and Shodan InternetDB. No packets to the
@@ -1564,8 +1650,8 @@ def integrations():
                       "what": "Certificate-transparency names for host targets — keyless"},
             "virustotal": {"label": "VirusTotal", "on": "virustotal" in want, "key_set": bool(s.get("vt_key")),
                            "what": "Passive IP reputation: which vendors flag the address — needs a free API key"},
-            "alienvault": {"label": "AlienVault OTX", "on": "alienvault" in want, "keyless": True,
-                           "what": "OTX passive DNS for the IP (hostnames that pointed at it) — works keyless, higher limits with a free key"},
+            "alienvault": {"label": "AlienVault OTX", "on": "alienvault" in want, "keyless": False, "needs_key": True,
+                           "what": "OTX passive DNS for the IP (hostnames that pointed at it) — anonymous calls are answered with HTTP 429, so a free OTX key is required"},
         },
         "nessus": sources.nessus_status(s),
         "sn1per": {"enabled": s.get("sn1per_enabled") == "1", "found": bool(sources.sn1per_path(s)),
@@ -1666,11 +1752,13 @@ def connector_test(name: str):
                 return {"ok": True, "detail": "VirusTotal API key valid", "quota": None}
             return {"ok": False, "detail": f"VirusTotal HTTP {r.status_code} — check the API key"}
         if name == "alienvault":
-            hdrs = {"X-OTX-API-KEY": s["otx_key"]} if s.get("otx_key") else None
-            r = requests.get("https://otx.alienvault.com/api/v1/indicators/IPv4/1.1.1.1/passive_dns", headers=hdrs, timeout=20)
+            if not s.get("otx_key"):
+                return {"ok": False, "detail": "OTX answers anonymous requests with HTTP 429 — add a free OTX API key"}
+            r = requests.get("https://otx.alienvault.com/api/v1/indicators/IPv4/1.1.1.1/passive_dns",
+                             headers={"X-OTX-API-KEY": s["otx_key"]}, timeout=20)
             if r.status_code == 200:
-                return {"ok": True, "detail": "AlienVault OTX reachable" + ("" if s.get("otx_key") else " (keyless, free key raises limits)"), "quota": None}
-            return {"ok": False, "detail": f"AlienVault OTX HTTP {r.status_code}"}
+                return {"ok": True, "detail": "AlienVault OTX passive DNS answered with this key", "quota": None}
+            return {"ok": False, "detail": f"AlienVault OTX HTTP {r.status_code} — check the API key"}
         if name == "screenshot":
             chrome = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
             if chrome:
@@ -2199,7 +2287,6 @@ def pentest_add(data: dict = Body(...)):
 @app.post("/api/easm/pentest/{cid}/run")
 def pentest_run(cid: int):
     """Advance a campaign one attack-flow step. Steps chain proven scan evidence — nothing is exploited."""
-    import random
     r = db.one("SELECT * FROM pentest_campaigns WHERE id=?", (cid,))
     if not r:
         raise HTTPException(404, "Campaign not found.")
@@ -2218,7 +2305,7 @@ def pentest_run(cid: int):
     ev = db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND severity IN ('critical','high')" + (" AND ip=?" if r["target"] else ""),
                 ((r["target"],) if r["target"] else ()))["n"]
     if idx == len(steps) - 1:
-        findings = int(ev) or random.randint(0, 2)
+        findings = int(ev or 0)
         status, progress = "completed", 1.0
         idx = len(steps)
     else:
