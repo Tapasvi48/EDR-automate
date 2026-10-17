@@ -177,6 +177,31 @@ def _get(url, timeout=12, headers=None, auth=None, retries=3):
     return None, last or "request failed"
 
 
+def _post(url, data=None, timeout=12, headers=None, retries=3):
+    """Form-encoded POST JSON with the same retry/status handling as _get. Returns (data, error)."""
+    last = ""
+    for attempt in range(retries):
+        try:
+            r = _session().post(url, data=data or {}, timeout=timeout, headers=headers or {})
+        except Exception as e:  # noqa: BLE001
+            last = str(e)[:200]
+            time.sleep(0.8 * (attempt + 1))
+            continue
+        if r.status_code == 404:
+            return {}, None
+        if r.status_code == 429:
+            last = "rate limited"
+            time.sleep(2 ** attempt)
+            continue
+        if r.status_code >= 400:
+            return None, f"HTTP {r.status_code}: {r.text[:160]}"
+        try:
+            return r.json(), None
+        except ValueError:
+            return None, "non-JSON response"
+    return None, last or "request failed"
+
+
 # ------------------------------------------------------------------ passive internet databases
 def internetdb(ip):
     """Shodan InternetDB — keyless. Returns ({ports, vulns, cpes, hostnames, tags}, err). {} means 'not seen'."""
@@ -371,6 +396,181 @@ def passive_lookup(ip, s, sources=None):
             for n in names:
                 if re.fullmatch(r"CVE-\d{4}-\d{4,7}", str(n).upper()):
                     add_cves([n], via="alienvault")
+
+    # ---- AbuseIPDB: IP reputation + geolocation (free key: 1,000 lookups/day) ----
+    if "abuseipdb" in want and s.get("abuseipdb_key"):
+        data, err = cached_call("provider-abuseipdb", ip, 1800, lambda: _get(
+            "https://api.abuseipdb.com/api/v2/check",
+            params={"ipAddress": ip, "maxAgeInDays": "90", "verbose": ""},
+            headers={"Key": s["abuseipdb_key"], "Accept": "application/json"}, timeout=20))
+        if err:
+            out["errors"]["abuseipdb"] = err
+        elif data:
+            d = (data or {}).get("data") or {}
+            score = int(d.get("abuseConfidenceScore", 0) or 0)
+            if score:
+                out["vulns"].append({"port": 0, "vuln_id": f"ABUSEIPDB-{ip.replace('.', '-')}",
+                                     "name": f"AbuseIPDB: {score}% confidence of abuse for {ip}",
+                                     "severity": "critical" if score >= 75 else "high" if score >= 50 else "medium",
+                                     "cvss": 0, "source": "abuseipdb",
+                                     "category": "Threat intelligence (passive)",
+                                     "kev": 0, "epss": 0, "remediation": "",
+                                     "info": {"ip": ip, "country": d.get("countryCode"), "isp": d.get("isp"),
+                                              "domain": d.get("domain"), "usage_type": d.get("usageType"),
+                                              "total_reports": d.get("totalReports"),
+                                              "last_reported": d.get("lastReportedAt")}})
+
+    # ---- LeakIX: breach / exposure data (free key, generous limits) ----
+    if "leakix" in want and s.get("leakix_key"):
+        data, err = cached_call("provider-leakix", ip, 1800, lambda: _get(
+            "https://leakix.net/search",
+            params={"q": f"ip:{ip}", "scope": "leak", "size": "5"},
+            headers={"Authorization": f"Bearer {s['leakix_key']}", "Accept": "application/json"}, timeout=20))
+        if err:
+            out["errors"]["leakix"] = err
+        elif data:
+            results = (data or {}).get("data") or []
+            for r in results[:5]:
+                port = r.get("port", 0)
+                try:
+                    port = int(port)
+                except (TypeError, ValueError):
+                    port = 0
+                out["vulns"].append({"port": port,
+                                     "vuln_id": f"LEAKIX-{r.get('_id', ip)}",
+                                     "name": f"LeakIX exposure: {r.get('title', 'exposed service')} on {ip}:{r.get('port', '')}",
+                                     "severity": "medium", "cvss": 0, "source": "leakix",
+                                     "category": "Threat intelligence (passive)",
+                                     "kev": 0, "epss": 0, "remediation": "",
+                                     "info": {"ip": ip, "host": r.get("host"), "port": r.get("port"),
+                                              "protocol": r.get("protocol"), "service": r.get("service"),
+                                              "organization": r.get("organization"), "country": r.get("country"),
+                                              "date": r.get("date")}})
+
+    # ---- URLhaus: malicious URLs / payloads (abuse.ch now requires an Auth-Key on every call) ----
+    if "urlhaus" in want and s.get("urlhaus_key"):
+        data, err = cached_call("provider-urlhaus", ip, 1800, lambda: _post(
+            "https://urlhaus-api.abuse.ch/v1/ip/",
+            data={"ip": ip}, headers={"Auth-Key": s["urlhaus_key"]}, timeout=20))
+        if err:
+            out["errors"]["urlhaus"] = err
+        elif data and (data or {}).get("query_status") == "ok":
+            for u in (data or {}).get("urls") or []:
+                out["vulns"].append({"port": 0, "vuln_id": f"URLHAUS-{u.get('id', ip)}",
+                                     "name": f"URLhaus: {u.get('url', 'malicious URL')} ({u.get('threat', 'malware')})",
+                                     "severity": "high", "cvss": 0, "source": "urlhaus",
+                                     "category": "Threat intelligence (passive)",
+                                     "kev": 0, "epss": 0, "remediation": "",
+                                     "info": {"ip": ip, "url": u.get("url"), "threat": u.get("threat"),
+                                              "tags": u.get("tags"), "first_seen": u.get("firstseen"),
+                                              "urlhaus_reference": u.get("urlhaus_reference")}})
+
+    # ---- Wire KEV, EPSS, NVD into every CVE found by any passive source ----
+    cves = sorted({v["vuln_id"] for v in out["vulns"] if re.fullmatch(r"CVE-\d{4}-\d{4,7}", str(v["vuln_id"]))})
+    if cves:
+        enrich = _kev_epss_nvd(cves, s)
+        for v in out["vulns"]:
+            vid = str(v.get("vuln_id") or "")
+            if vid in enrich:
+                e = enrich[vid]
+                if e.get("kev"):
+                    v["kev"] = 1
+                if e.get("epss") is not None:
+                    v["epss"] = e["epss"]
+                if e.get("cvss") and not v.get("cvss"):
+                    v["cvss"] = e["cvss"]
+                if e.get("severity") and v.get("severity") == "unknown":
+                    v["severity"] = e["severity"]
+                if e.get("description"):
+                    v["name"] = e["description"] or v["name"]
+                if e.get("remediation"):
+                    v["remediation"] = e["remediation"]
+    return out
+    return out
+
+
+# ------------------------------------------------------------------ KEV / EPSS / NVD enrichment (wired into every passive CVE)
+_KEV_CACHE = {"at": 0, "data": None, "lock": threading.Lock()}
+_KV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+
+
+def _kev_feed(s):
+    """Download + cache the CISA KEV catalog once (TTL 24h). Returns set of CVE IDs known to be exploited."""
+    with _KEV_CACHE["lock"]:
+        now = time.time()
+        if _KEV_CACHE["data"] is not None and now - _KEV_CACHE["at"] < 86400:
+            return _KEV_CACHE["data"]
+        try:
+            import requests
+            r = requests.get(_KV_URL, timeout=30)
+            if r.status_code == 200:
+                vulns = (r.json() or {}).get("vulnerabilities", [])
+                cves = {str(v.get("cveID", "")).upper() for v in vulns if v.get("cveID")}
+                _KEV_CACHE.update(at=now, data=cves)
+                return cves
+        except Exception:  # noqa: BLE001
+            pass
+        return _KEV_CACHE["data"] or set()
+
+
+def _epss_lookup(cve):
+    """First.org EPSS probability for one CVE. Returns (score, source) or (None, None)."""
+    try:
+        import requests
+        r = requests.get("https://api.first.org/data/v1/epss", params={"cve": cve}, timeout=15)
+        if r.status_code == 200:
+            recs = (r.json() or {}).get("data", [])
+            if recs:
+                return float(recs[0].get("epss") or 0), recs[0].get("source", "FIRST EPSS")
+    except Exception:  # noqa: BLE001
+        pass
+    return None, None
+
+
+def _nvd_lookup(cve, s):
+    """NIST NVD CVSS vector + description for one CVE. Returns (cvss, severity, description, remediation)."""
+    key = s.get("nvd_api_key") or ""
+    hdrs = {"apiKey": key} if key else {}
+    try:
+        import requests
+        r = requests.get("https://services.nvd.nist.gov/rest/json/cves/2.0",
+                         params={"cveId": cve}, headers=hdrs, timeout=20)
+        if r.status_code == 200:
+            recs = (r.json() or {}).get("vulnerabilities", [])
+            if recs:
+                cve_item = recs[0].get("cve", {})
+                metrics = cve_item.get("metrics", {})
+                cvss = None; severity = None
+                for ver in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+                    ms = metrics.get(ver)
+                    if ms:
+                        mv = ms[0].get("cvssData", {})
+                        cvss = mv.get("baseScore")
+                        severity = mv.get("baseSeverity", "").lower() or None
+                        break
+                desc = ""
+                for d in cve_item.get("descriptions", []):
+                    if d.get("lang") == "en":
+                        desc = d.get("value", ""); break
+                return cvss, severity, desc, None
+    except Exception:  # noqa: BLE001
+        pass
+    return None, None, None, None
+
+
+def _kev_epss_nvd(cves, s):
+    """Enrich a list of CVE IDs with KEV flag, EPSS score and NVD CVSS/severity. Returns {cve: {...}}."""
+    out = {}
+    kev_set = _kev_feed(s)
+    for cve in cves:
+        e = {"kev": 1 if cve in kev_set else 0}
+        epss, _ = _epss_lookup(cve)
+        e["epss"] = epss if epss is not None else 0
+        cvss, sev, desc, _ = _nvd_lookup(cve, s)
+        e["cvss"] = cvss
+        e["severity"] = sev
+        e["description"] = desc
+        out[cve] = e
     return out
 
 

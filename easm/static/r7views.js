@@ -1088,12 +1088,15 @@
 
   // passive internet databases — switched by membership of the passive_sources list, never by packets to the target
   const R7_PSRC = [
-    { tok: "internetdb", n: "Shodan InternetDB", p: "Shodan", i: "database", desc: "Ports, CVEs and hostnames Shodan already recorded for the address. Keyless — and no packet ever reaches the target.", keyless: true },
-    { tok: "crtsh", n: "crt.sh Certificate Logs", p: "CNNIC / sectransp", i: "certificate", desc: "Certificate-transparency names, used to expand a domain seed into its sub-domains. Keyless.", keyless: true },
-    { tok: "alienvault", n: "AlienVault OTX Passive DNS", p: "Recorded Future", i: "binoculars", desc: "Hostnames that historically pointed at an IP. Works keyless; a free OTX key raises the limits.", fields: [r7f("otx_key", "OTX API key (optional)", "password")] },
-    { tok: "shodan", n: "Shodan API", p: "Shodan", i: "radar", desc: "Full banner detail with product and version strings, which is what turns “nginx” into “nginx 1.18.0”.", fields: [r7f("shodan_key", "Shodan API key", "password")] },
-    { tok: "censys", n: "Censys", p: "Censys Inc.", i: "search", desc: "Second internet-wide view of hosts and services — catches banners Shodan missed.", fields: [r7f("censys_id", "Censys API ID", "password"), r7f("censys_secret", "Censys API secret", "password")] },
-    { tok: "virustotal", n: "VirusTotal", p: "Google", i: "shield-warning", desc: "Which vendors flag the address, plus reverse DNS and history. Needs a free v3 key.", fields: [r7f("vt_key", "VirusTotal API v3 key", "password")] },
+    { tok: "internetdb", n: "Shodan InternetDB", p: "Shodan", i: "database", desc: "Ports, CVEs and hostnames Shodan already recorded for the address. Keyless — and no packet ever reaches the target.", keyless: true, paid: false },
+    { tok: "crtsh", n: "crt.sh Certificate Logs", p: "CNNIC / sectransp", i: "certificate", desc: "Certificate-transparency names, used to expand a domain seed into its sub-domains. Keyless.", keyless: true, paid: false },
+    { tok: "alienvault", n: "AlienVault OTX Passive DNS", p: "Recorded Future", i: "binoculars", desc: "Hostnames that historically pointed at an IP. Works keyless; a free OTX key raises the limits.", fields: [r7f("otx_key", "OTX API key (optional)", "password")], paid: false },
+    { tok: "shodan", n: "Shodan API", p: "Shodan", i: "radar", desc: "Full banner detail with product and version strings, which is what turns “nginx” into “nginx 1.18.0”.", fields: [r7f("shodan_key", "Shodan API key", "password")], paid: false },
+    { tok: "censys", n: "Censys", p: "Censys Inc.", i: "search", desc: "Second internet-wide view of hosts and services — catches banners Shodan missed.", fields: [r7f("censys_id", "Censys API ID", "password"), r7f("censys_secret", "Censys API secret", "password")], paid: false },
+    { tok: "virustotal", n: "VirusTotal", p: "Google", i: "shield-warning", desc: "Which vendors flag the address, plus reverse DNS and history. Needs a free v3 key.", fields: [r7f("vt_key", "VirusTotal API v3 key", "password")], paid: false },
+    { tok: "abuseipdb", n: "AbuseIPDB", p: "AbuseIPDB", i: "shield-alert", desc: "IP reputation and geolocation — abuse confidence score per address. Free key: 1,000 lookups/day.", fields: [r7f("abuseipdb_key", "AbuseIPDB API key", "password")], paid: false },
+    { tok: "leakix", n: "LeakIX", p: "LeakIX", i: "search", desc: "Breach and exposure data — open ports, leaked credentials, misconfigured services. Free key, generous limits.", fields: [r7f("leakix_key", "LeakIX API key", "password")], paid: false },
+    { tok: "urlhaus", n: "URLhaus", p: "abuse.ch", i: "external-link", desc: "Malicious URLs and payloads hosted on or from the address. abuse.ch now requires a free Auth-Key on every API call.", fields: [r7f("urlhaus_key", "URLhaus API key", "password")], paid: false },
   ];
   // free keyless OSINT feeds for domain seeds
   const R7_OSINT = [
@@ -1104,7 +1107,6 @@
     { sw: "osint_urlscan", n: "urlscan.io", p: "Aleksandr Novikov", i: "eye", desc: "Last-scanned page report for the domain — real requests, titles and technologies. Keyless, higher limits with a free key.", fields: [r7f("urlscan_key", "urlscan.io API key (optional)", "password")] },
     { sw: null, n: "SecurityTrails", p: "SecurityTrails", i: "file-search", desc: "Historic DNS and sub-domain records. Runs as soon as a free-tier key is present.", fields: [r7f("securitytrails_key", "SecurityTrails API key", "password")] },
     { sw: null, n: "ProjectDiscovery Chaos", p: "ProjectDiscovery", i: "shuffle", desc: "Community inventory of internet-exposed services per org. Runs as soon as a free key is present.", fields: [r7f("chaos_key", "Chaos API key", "password")] },
-    { sw: null, n: "Have I Been Pwned", p: "Troy Hunt", i: "envelope", desc: "Leaked-credential feed: corporate addresses found in public breach sets.", fields: [r7f("hibp_key", "HIBP API key", "password")] },
   ];
   const R7_CONN_TABS = ["Summary", "Settings", "Releases", "Types", "Queries", "Workflows", "Functions"];
 
@@ -1118,22 +1120,27 @@
     const out = [];
     R7_ENGINE_ORDER.forEach((k) => {
       const sp = R7_ENGINE[k] || {}, t = tools[k] || {};
+      const isPaid = sp.paid || false;
+      const verText = t.found ? "installed" : (isPaid ? "Paid · not installed" : "not installed");
       out.push({ id: "engine:" + k, n: t.label || k, p: "Open-source engine", i: sp.i || "gear", cat: sp.cat || "Discovery",
-        ver: r7ver(t.version) || (t.found ? "installed" : "not installed"), desc: t.what || "", detected: !!t.found,
-        on: !!t.found && (sp.sw ? s[sp.sw] === "1" : true), sw: sp.sw || null, fields: sp.fields || [], note: sp.note || `Wired into the scan pipeline: ${t.wired || "detected only"}.` });
+        ver: r7ver(t.version) || verText, desc: t.what || "", detected: !!t.found,
+        on: !!t.found && (sp.sw ? s[sp.sw] === "1" : true), sw: sp.sw || null, fields: sp.fields || [], note: sp.note || `Wired into the scan pipeline: ${t.wired || "detected only"}.`,
+        test: k, paid: isPaid });
     });
     R7_PSRC.forEach((c) => out.push({ id: "psrc:" + c.tok, n: c.n, p: c.p, i: c.i, cat: "Passive Data Sources", ver: c.keyless ? "keyless" : "API",
-      desc: c.desc, detected: true, on: PS.has(c.tok), psrc: c.tok, fields: c.fields || [], note: "Passive lookups send no packets to the target." }));
+      desc: c.desc, detected: true, on: PS.has(c.tok), psrc: c.tok, fields: c.fields || [], note: "Passive lookups send no packets to the target.",
+      test: c.tok, paid: c.paid || false }));
     R7_OSINT.forEach((c) => {
       const hasKey = c.sw === null && c.fields.length ? !!s[c.fields[0].k] : true;
       out.push({ id: "osint:" + (c.sw || c.fields[0].k), n: c.n, p: c.p, i: c.i, cat: "Passive Data Sources", ver: c.sw ? "keyless" : "needs key",
-        desc: c.desc, detected: true, on: c.sw ? s[c.sw] === "1" : hasKey, sw: c.sw, fields: c.fields || [], note: c.note || "" });
+        desc: c.desc, detected: true, on: c.sw ? s[c.sw] === "1" : hasKey, sw: c.sw, fields: c.fields || [], note: c.note || "",
+        test: c.fields && c.fields.length ? c.fields[0].k : (c.sw || c.tok), paid: c.paid || false });
     });
     out.push({ id: "rdap", n: "RDAP whois + RIPEstat", p: "RIRs", i: "identification-card", cat: "Passive Data Sources", ver: "keyless",
       desc: "Owner, net range, abuse contact, announced prefix and origin AS for every discovered address. Always on.", detected: true, on: true, sw: null, fields: [], locked: true, note: "Core attribution data — always queried, cannot be turned off." });
     out.push({ id: "nessus", n: "Nessus", p: "Tenable", i: "bug", cat: "Vulnerabilities", ver: r7ver(n.version) || "10",
       desc: "Authenticated deep vulnerability scanning — on a target's first scan, every two weeks, and on-demand per asset.", detected: true,
-      on: s.nessus_enabled === "1", sw: "nessus_enabled", test: "nessus", status: n.ok ? `connected · ${esc(n.licence || "ok")} ${esc(n.version || "")}` : (n.enabled ? esc(n.error || "unreachable") : "not configured"),
+      on: s.nessus_enabled === "1", sw: "nessus_enabled", test: "nessus", paid: true, status: n.ok ? `connected · ${esc(n.licence || "ok")} ${esc(n.version || "")}` : (n.enabled ? esc(n.error || "unreachable") : "not configured"),
       fields: [r7f("nessus_url", "Server URL", "text", "https://127.0.0.1:8834"), r7f("nessus_access_key", "Access key", "password"), r7f("nessus_secret_key", "Secret key", "password"),
         r7f("nessus_user", "Username (instead of keys)", "text"), r7f("nessus_pass", "Password", "password"), r7f("nessus_policy", "Scan policy / template", "text", "Basic Network Scan"), r7bool("nessus_verify", "Verify the server TLS certificate")] });
     out.push({ id: "openvas", n: "OpenVAS / Greenbone", p: "Greenbone", i: "shield-check", cat: "Vulnerabilities", ver: "22",
@@ -1141,16 +1148,17 @@
       on: s.openvas_enabled === "1", sw: "openvas_enabled", status: s.openvas_enabled === "1" ? `pointed at ${esc(s.openvas_host || "127.0.0.1")}:${esc(s.openvas_port || "9390")}` : "not configured",
       fields: [r7f("openvas_host", "Host"), r7f("openvas_port", "Port"), r7f("openvas_user", "Username"), r7f("openvas_pass", "Password", "password"), r7f("openvas_config", "Scan config", "text", "Full and fast")] });
     out.push({ id: "deeppolicy", n: "Deep-Scan Policy", p: "Aether", i: "calendar-check", cat: "Vulnerabilities", ver: "1.0",
-      desc: "Which engine runs deep vulnerability scans and when: first scan of a target, every 14 days, or only on-demand.", detected: true,
-      on: (s.deep_scan_engine || "off") !== "off", swKey: "deep_scan_engine", swOff: "off", noSwitch: true,
-      fields: [r7f("deep_scan_engine", "Deep-scan engine", "select", "", [["nessus", "Nessus"], ["openvas", "OpenVAS (Greenbone)"], ["off", "Off — on-demand only"]]),
+      desc: "Choose which deep vulnerability scanner(s) run on targets — Nessus (paid Tenable), OpenVAS (free Greenbone), or both.", detected: true,
+      on: ((s.deep_scan_engine || "").split(",").some((e) => e.trim() && e.trim() !== "off")) || s.nessus_enabled === "1" || s.openvas_enabled === "1", swKey: "deep_scan_engine", swOff: "off", noSwitch: true,
+      fields: [r7bool("nessus_enabled", "Nessus deep scans (paid Tenable scanner)"), r7bool("openvas_enabled", "OpenVAS deep scans (free Greenbone scanner)"),
+        r7f("deep_scan_engine", "Deep-scan engine(s)", "select", "", [["openvas", "OpenVAS only"], ["nessus", "Nessus only"], ["nessus,openvas", "Both Nessus + OpenVAS"], ["off", "Off — on-demand only"]]),
         r7bool("first_scan_deep", "Run automatically on a target's first scan"), r7bool("deep_scan_biweekly", "Repeat every 14 days")] });
-    out.push({ id: "kev", n: "CISA KEV Catalog", p: "CISA", i: "seal-warning", cat: "Enrichment", ver: "1.4", desc: "Known Exploited Vulnerabilities list used to flag CVEs already being exploited in the wild.", detected: true, on: true, sw: null, fields: [], locked: true });
-    out.push({ id: "epss", n: "First EPSS", p: "FIRST.org", i: "chart-line", cat: "Enrichment", ver: "2.0", desc: "Exploit Prediction Scoring System probabilities enriched onto every vulnerability.", detected: true, on: true, sw: null, fields: [], locked: true });
-    out.push({ id: "nvd", n: "NIST NVD", p: "NIST", i: "database", cat: "Enrichment", ver: "2.0", desc: "Vulnerability descriptions and CVSS vectors for findings that arrive without them.", detected: true, on: true, sw: null, fields: [], locked: true });
+    out.push({ id: "kev", n: "CISA KEV Catalog", p: "CISA", i: "seal-warning", cat: "Enrichment", ver: "1.4", desc: "Known Exploited Vulnerabilities list used to flag CVEs already being exploited in the wild.", detected: true, on: true, sw: null, fields: [], locked: true, test: "kev", paid: false });
+    out.push({ id: "epss", n: "First EPSS", p: "FIRST.org", i: "chart-line", cat: "Enrichment", ver: "2.0", desc: "Exploit Prediction Scoring System probabilities enriched onto every vulnerability.", detected: true, on: true, sw: null, fields: [], locked: true, test: "epss", paid: false });
+    out.push({ id: "nvd", n: "NIST NVD", p: "NIST", i: "database", cat: "Enrichment", ver: "2.0", desc: "Vulnerability descriptions and CVSS vectors for findings that arrive without them.", detected: true, on: true, sw: null, fields: [], locked: true, test: "nvd", paid: false });
     out.push({ id: "screenshot", n: "Page Screenshots", p: "Aether", i: "camera", cat: "Web & TLS Fingerprinting", ver: "1.0",
       desc: "Captures each discovered web page with a local headless Chrome for the Screenshots inventory.", detected: true,
-      on: s.screenshot_enabled === "1", sw: "screenshot_enabled", fields: [r7f("screenshot_cap", "Max screenshots per scan")] });
+      on: s.screenshot_enabled === "1", sw: "screenshot_enabled", fields: [r7f("screenshot_cap", "Max screenshots per scan")], test: "screenshot", paid: false });
     out.push({ id: "takeover", n: "Subdomain Takeover Checks", p: "Aether", i: "link-break", cat: "Domain Reconnaissance", ver: "1.0",
       desc: "Resolves discovered CNAMEs against the can-i-take-over-xyz reference to find dangling sub-domains.", detected: true,
       on: s.takeover_enabled === "1", sw: "takeover_enabled", fields: [r7bool("takeover_http", "HTTP-probe each candidate to confirm the unclaimed fingerprint")] });
@@ -1253,11 +1261,12 @@
       stat.textContent = "saving, then testing…"; stat.style.color = "#6b7280";
       try {
         await commit(collect(b));
-        const r = ch === "nessus" ? await api("/nessus/test", { method: "POST" }) : await api("/notify/test", { method: "POST", body: { channel: ch } });
+        const r = await api("/connectors/test/" + ch, { method: "POST" });
         const ok = r.ok;
-        stat.textContent = ok ? `✓ ${r.licence ? `${r.licence} ${r.version || ""}`.trim() : (r.detail || "delivered")}` : `✗ ${r.error || r.detail || "failed"}`;
+        stat.textContent = ok ? (r.detail || "working") : ("✗ " + (r.detail || "failed"));
         stat.style.color = ok ? "#1e7f4f" : "#b3261e";
-        toast(ok ? `${c.n}: connection good` : `${c.n}: ${r.error || r.detail || "test failed"}`, !ok);
+        if (r.quota) stat.textContent += ` · ${r.quota}`;
+        toast(ok ? `${c.n}: connection good` : `${c.n}: ${r.detail || "test failed"}`, !ok);
         if (ok) reopen("Settings");
       } catch (e) { stat.textContent = "✗ " + e.message; stat.style.color = "#b3261e"; }
     };
@@ -1389,6 +1398,7 @@
         <div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}
           <input id="cn-q" value="${esc(st.q)}" placeholder="Search connectors…" class="h-9 w-[260px] rounded-[16px] border border-[#e4e6eb] bg-white pl-9 pr-3 text-[13px] outline-none focus:border-[#b9bfcc] transition-colors"/></div>
         <button id="cn-refresh" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
+        <button id="cn-testall" class="r7btn h-9 inline-flex items-center gap-1.5" style="background:#2b4bf2">${ph("zap", "text-[14px]")}Test all</button>
         <button data-cn-filter="Categories" class="r7btn h-9 inline-flex items-center gap-1.5">Categories ${ph("caret-down", "text-[12px]")}</button>
         <span id="cn-count" class="ml-auto text-[14px] text-[#6b7280] tnum"></span></div>
       <div id="cn-grid" class="grid md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
@@ -1423,13 +1433,47 @@
           <div class="text-[13px] text-[#3c4048] leading-snug">${esc(c.desc)}</div>
           <div class="mt-auto flex items-center gap-2 pt-1">
             <span class="r7pill-nr">${esc(c.cat)}</span><span class="text-[12.5px] text-[#6b7280] tnum truncate max-w-[130px]">${esc(c.ver || "")}</span>
+            <span class="text-[11px] font-semibold px-1.5 py-0.5 rounded border" style="border-color:${c.paid ? "#b3261e" : "#1e7f4f"};color:${c.paid ? "#b3261e" : "#1e7f4f"}">${c.paid ? "Paid" : "Free"}</span>
             ${c.status ? `<span class="text-[12px] text-[#6b7280] truncate max-w-[190px]" title="${esc(c.status)}">${esc(c.status)}</span>` : ""}
+            ${c.test ? `<button data-cn-test-inline class="r7btn h-8 inline-flex items-center gap-1.5" style="font-size:12px;padding:0 6px">${ph("lightning", "text-[12px]")}Test</button>` : ""}
             ${c.fields.length || c.test ? `<span class="ml-auto inline-flex items-center gap-1 text-[12.5px] text-[#2b4bf2]">${ph("sliders-horizontal", "text-[13px]")}Configure</span>`
           : c.locked ? `<span class="ml-auto text-[12px] text-[#6b7280]">always on</span>` : ""}</div></button>`).join("")
         : `<div class="r7card p-10 text-center text-[13.5px] text-[#6b7280]">No connectors match that search.</div>`;
       v.querySelectorAll("[data-ctile]").forEach((b) => b.onclick = () => r7connPanel(list[+b.dataset.ctile], ctx));
     };
     $("#cn-q", v).oninput = (e) => { st.q = e.target.value; draw(); };
+    v.querySelectorAll("[data-cn-test-inline]").forEach((tb) => {
+      tb.onclick = async (e) => {
+        e.stopPropagation();
+        const card = tb.closest("[data-ctile]");
+        const c = list[+card.dataset.ctile];
+        const stat = tb.parentElement;
+        const prev = tb.innerHTML;
+        tb.disabled = true; tb.innerHTML = `${ph("circle-notch", "spin text-[12px]")}…`;
+        try {
+          const r = await api("/connectors/test/" + c.test, { method: "POST" });
+          const ok = r.ok;
+          tb.innerHTML = ok ? `${ph("check", "text-[12px]")}OK` : `${ph("x", "text-[12px]")}Fail`;
+          tb.style.color = ok ? "#1e7f4f" : "#b3261e";
+          let msg = r.detail || (ok ? "working" : "failed");
+          if (r.quota) msg += ` · ${r.quota}`;
+          toast(`${c.n}: ${msg}`, !ok);
+        } catch (err) { toast(err.message, true); } finally { tb.disabled = false; tb.innerHTML = prev; tb.style.color = ""; }
+      };
+    });
+    $("#cn-testall", v).onclick = async () => {
+      const btn = $("#cn-testall", v); const prev = btn.innerHTML;
+      btn.disabled = true; btn.innerHTML = `$(ph("circle-notch", "spin text-[14px]"))Testing all…`;
+      try {
+        const r = await api("/connectors/test-all", { method: "POST" });
+        const res = r.results || {};
+        const ok = Object.values(res).filter((x) => x && x.ok).length;
+        const total = Object.keys(res).length;
+        const fails = Object.entries(res).filter(([,x]) => x && !x.ok).map(([k,x]) => `${k}: ${x.detail}`).join("; ");
+        toast(`Test all: ${ok}/${total} connectors working` + (fails ? " · " + fails : ""), !fails);
+        ctx.refresh();
+      } catch (err) { toast(err.message, true); } finally { btn.disabled = false; btn.innerHTML = prev; }
+    };
     $("#cn-refresh", v).onclick = async () => {
       const [s2, ig2, ov2] = await Promise.all([api("/settings").catch(() => ({})), api("/integrations").catch(() => ({ tools: {} })), api("/overview").catch(() => ({}))]);
       Object.assign(ctx, { s: s2, ig: ig2, ov: ov2 }); paint(); toast("Connector states refreshed");

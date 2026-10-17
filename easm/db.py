@@ -154,7 +154,7 @@ DEFAULT_SETTINGS = {
     # ---- pipeline ----
     "scan_profile": "standard",            # legacy compatibility; new scans use the unified default pipeline
     "passive_enabled": "1",                # phase 1: passive lookup from internet databases (no packets to the target)
-    "passive_sources": "internetdb,crtsh,alienvault,shodan,censys",  # which passive sources to try
+    "passive_sources": "internetdb,crtsh,alienvault,shodan,censys,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
     "fast_enabled": "1",                   # phase 2: fast SYN/top-port discovery (naabu, masscan or nmap without -sV)
     "fast_rate": "5000",                   # discovery rate (packets/sec) for naabu/masscan/nmap
     "active_enabled": "1",                 # phase 3: active service/version scan + nuclei templates
@@ -182,7 +182,7 @@ DEFAULT_SETTINGS = {
     "tlsx_enabled": "1",                   # certificate facts for TLS ports
     "sslscan_enabled": "1",                # protocol / cipher audit, Heartbleed
     "testssl_enabled": "1",                # fast protocol and cipher checks on the first TLS port per host
-    "nikto_enabled": "1",                  # bounded safe web checks on up to two web ports per discovered host
+    "nikto_enabled": "1",                  # bounded safe web checks on up to two web ports per discovered host (installed in image)
     "screenshot_enabled": "1",             # capture a page screenshot of each web service (httpx + local Chrome)
     "subfinder_enabled": "1",              # passive sub-domain discovery for domain targets
     "amass_enabled": "1",                  # OWASP Amass passive sub-domain enumeration for domain targets
@@ -193,7 +193,7 @@ DEFAULT_SETTINGS = {
     "asnmap_enabled": "1",                 # expand an ASN / org seed to its announced CIDRs before scanning
     "pdcp_key": "",                        # optional free ProjectDiscovery Cloud key (needed for asnmap org lookups)
     "katana_enabled": "1",                 # crawl live web services for endpoints, feed them to nuclei
-    "theharvester_enabled": "1",           # theHarvester OSINT (sub-domains + emails) for domain targets
+    "theharvester_enabled": "1",           # theHarvester OSINT (sub-domains + emails) for domain targets (installed from GitHub)
     "reconng_enabled": "0",                # recon-ng module run for domain targets (best-effort, opt-in)
     "wafw00f_enabled": "1",                # WAF fingerprint on web hosts (use if installed)
     "whatweb_enabled": "1",                # WhatWeb technology fingerprint on web hosts (use if installed)
@@ -216,11 +216,11 @@ DEFAULT_SETTINGS = {
     # ---- tag library: custom tags offered when tagging seeds and assets (JSON array of names) ----
     "tag_library": "[]",
     # ---- deep vulnerability scan cadence (Nessus or OpenVAS) ----
-    "deep_scan_engine": "nessus",          # nessus | openvas | off — which deep vuln scanner to drive
+    "deep_scan_engine": "openvas",          # nessus | openvas | nessus,openvas | off — which deep vuln scanner(s) to drive (Nessus kept, switched off)
     "first_scan_deep": "1",                # run a deep vuln scan automatically on a target's first scan
     "deep_scan_biweekly": "1",             # re-run the deep vuln scan every 14 days automatically
     # ---- OpenVAS / Greenbone GVM (free deep scanner), GMP over TLS ----
-    "openvas_enabled": "0",
+    "openvas_enabled": "1",
     "openvas_host": "127.0.0.1",
     "openvas_port": "9390",
     "openvas_user": "",
@@ -239,7 +239,11 @@ DEFAULT_SETTINGS = {
     "max_concurrent_scans": "3",           # how many scans may run at the same time
     # ---- passive internet databases ----
     "shodan_key": "",                      # optional Shodan API key (InternetDB itself needs no key)
-    "hibp_key": "",                        # optional Have I Been Pwned API key for the Leaked Credentials feed
+    "nvd_api_key": "",                     # optional NIST NVD API key (higher rate limits, otherwise 5 req / 30s)
+    "abuseipdb_key": "",                   # optional free AbuseIPDB API key (reputation + geolocation, 1k lookups/day)
+    "leakix_key": "",                      # optional free LeakIX API key (breach / exposure data, generous limits)
+    "urlhaus_key": "",                     # free URLhaus API key (malicious URLs / payloads; abuse.ch requires a key on every call)
+    "hibp_key": "",                        # removed — Have I Been Pwned is a paid key with no wiring (tile removed from Connectors)
     "censys_id": "",                       # optional Censys API ID
     "censys_secret": "",                   # optional Censys API secret
     # ---- Sn1per (github.com/1N3/Sn1per) reconnaissance engine, opt-in ----
