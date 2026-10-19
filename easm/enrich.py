@@ -136,15 +136,20 @@ def _shots_dir():
     return d
 
 
-def screenshot_probe(ip, targets, timeout=None):
+def screenshot_probe(ip, targets, hostname=None, timeout=None):
     """Capture a page screenshot of each web service with httpx + the locally installed Chrome. Best-effort and fully
-    isolated from fingerprinting: any failure just yields no image. Returns {port: filename} under the screenshots dir."""
+    isolated from fingerprinting: any failure just yields no image. Returns {port: filename} under the screenshots dir.
+
+    When a hostname is known it is used in the URL instead of the bare IP, so TLS SNI and name-based virtual hosts
+    resolve to the real site — screenshotting https://<ip> otherwise yields a cert error or a default/blank page."""
     exe = sources.tool_exe("httpx")
     if not exe or not targets:
         return {}
+    # use the hostname only when it is a real DNS name (not a reverse-PTR placeholder or the IP itself)
+    host = hostname if (hostname and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", hostname) and hostname != ip) else ip
     store = _shots_dir()
     srd = tempfile.mkdtemp(prefix="httpxss_")
-    urls = "\n".join(f"{sch}://{ip}:{port}" for port, sch in targets)
+    urls = "\n".join(f"{sch}://{host}:{port}" for port, sch in targets)
     timeout = timeout or (40 + 25 * len(targets))
     out = _run([exe, "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", srd, "-st", "12", "-sid", "1",
                 "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "20"], stdin=urls, timeout=timeout)
@@ -174,6 +179,44 @@ def screenshot_probe(ip, targets, timeout=None):
         pass
     return got
 
+
+
+def page_screenshots(ip, urls, timeout=None):
+    """Screenshot individual crawled pages of an in-scope web service (httpx + local Chromium, same engine as the
+    landing-page screenshot). Returns [{url, port, file, title, status}] for the pages that rendered."""
+    exe = sources.tool_exe("httpx")
+    urls = [u for u in dict.fromkeys(urls or []) if u.lower().startswith(("http://", "https://"))]
+    if not exe or not urls:
+        return []
+    store = _shots_dir()
+    srd = tempfile.mkdtemp(prefix="httpxpg_")
+    timeout = timeout or (40 + 15 * len(urls))
+    out = _run([exe, "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", srd, "-st", "12", "-sid", "1",
+                "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "10"], stdin="\n".join(urls), timeout=timeout)
+    got = []
+    import hashlib as _hl
+    import shutil as _sh
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        sp, url = d.get("screenshot_path"), d.get("url") or d.get("input")
+        if not sp or not url or not os.path.exists(sp):
+            continue
+        try:
+            port = int(d.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        dest = f"{ip.replace(':', '_')}_{port}_{_hl.sha1(url.encode()).hexdigest()[:12]}.png"
+        try:
+            _sh.copyfile(sp, os.path.join(store, dest))
+        except OSError:
+            continue
+        got.append({"url": url, "port": port, "file": dest, "title": (d.get("title") or "")[:200],
+                    "status": d.get("status_code") or d.get("status-code") or 0})
+    _sh.rmtree(srd, ignore_errors=True)
+    return got
 
 # ------------------------------------------------------------------ tlsx + sslscan
 def tlsx_probe(ip, port):
@@ -328,7 +371,7 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False):
 
 
 # ------------------------------------------------------------------ nikto (bounded safe checks)
-def nikto_probe(ip, port, scheme, maxtime=25):
+def nikto_probe(ip, port, scheme, maxtime=40):
     exe = sources.tool_exe("nikto")
     if not exe:
         return []
@@ -383,7 +426,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         out["vulns"] += hv
     if web_t and out["web"] and allow_shot and s.get("screenshot_enabled", "1") == "1":
         phase(f"screenshot {ip}")
-        shots = screenshot_probe(ip, web_t)
+        shots = screenshot_probe(ip, web_t, hostname=(rec.get("hostname") or ""))
         for w in out["web"]:
             if w["port"] in shots:
                 w["screenshot"] = shots[w["port"]]
@@ -477,7 +520,7 @@ def amass_passive(domain, timeout=90):
 
 def subdomains(domain, s, phase=lambda m: None, emails=None):
     """Passive sub-domain discovery (subfinder + OWASP Amass) and resolution (dnsx). Returns [{host, ips, source}].
-    Intelligence only — a discovered name is recorded, never auto-scanned, because it is not an authorized target.
+    Intelligence only — a discovered name is recorded, never auto-scanned, because it is not in the seed list.
     Pass a list as `emails` to also receive the e-mail addresses theHarvester harvested for the same domain."""
     domain = (domain or "").lower()
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
@@ -533,9 +576,6 @@ def subdomains(domain, s, phase=lambda m: None, emails=None):
                 found.setdefault(n, "theHarvester")
             if emails is not None:
                 emails.extend(th_emails)
-        if s.get("reconng_enabled", "0") == "1":
-            for n in osint.recon_ng(domain):
-                found.setdefault(n, "recon-ng")
     except Exception:  # noqa: BLE001 - OSINT breadth is best-effort, never break the scan
         pass
     names = sorted(found)[:2000]

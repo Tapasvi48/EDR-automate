@@ -6,21 +6,18 @@ carries on):
 1. **Passive internet databases** — nothing is ever sent to the target; only the IP or host name is sent to a public
    database, so results come back in milliseconds:
      Shodan InternetDB  https://internetdb.shodan.io/{ip}   keyless (default)
-     Shodan API         api.shodan.io                        needs an API key
-     Censys             search.censys.io API v2              needs API id/secret
      crt.sh             certificate transparency             keyless, host targets only
    Open ports / CVEs found here are seeded into the results *before* any packet hits the target.
 
 2. **Tool detection** — which engines are installed (nmap, naabu, masscan, httpx, nuclei, amass, subfinder,
-   theHarvester, recon-ng, Sn1per, testssl.sh, sslscan, nikto, WhatWeb) plus a short version banner. Shown on the
+   theHarvester, testssl.sh, sslscan, nikto, WhatWeb) plus a short version banner. Shown on the
    Settings page as the integrations grid.
 
 3. **Integrations**
-   * Sn1per (github.com/1N3/Sn1per) — opt-in automated reconnaissance. Only the safe modes are allowed
-     (passive / stealth / discovery / normal); autopilot/killer/DoS modes are never used.
    * Nessus — REST API (default https://<nessus>:8834). Works with **Nessus Community / Essentials** today and with
      **Professional / Expert** when a licence is added: same API, key or user auth, templates + policies, launch,
      poll, import. The feed/edition is reported so you can see which one you are on.
+   * OpenVAS / Greenbone — GMP over OSP against a scanner daemon you run yourself (see openvas_run).
 """
 import glob
 import hashlib
@@ -33,7 +30,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import db
-from .cache import cached_call
+from .cache import cached_call, peek
 
 # ------------------------------------------------------------------ tool catalogue
 TOOLS = [
@@ -45,8 +42,6 @@ TOOLS = [
     {"key": "amass", "label": "OWASP Amass", "bins": ["amass"], "cat": "recon", "what": "Passive subdomain enumeration (OWASP)", "wired": "Domain targets"},
     {"key": "subfinder", "label": "subfinder", "bins": ["subfinder"], "cat": "recon", "what": "Passive subdomain discovery", "wired": "Domain targets"},
     {"key": "theharvester", "label": "theHarvester", "bins": ["theHarvester", "theharvester"], "cat": "recon", "what": "OSINT harvest: mail, domains, hosts", "wired": "Domain targets"},
-    {"key": "recon-ng", "label": "recon-ng", "bins": ["recon-ng"], "cat": "recon", "what": "Recon framework", "wired": "Domain targets (opt-in)"},
-    {"key": "sn1per", "label": "Sn1per", "bins": ["sn1per"], "cat": "recon", "what": "Automated reconnaissance — github.com/1N3/Sn1per"},
     {"key": "testssl", "label": "testssl.sh", "bins": ["testssl.sh", "testssl"], "cat": "web", "what": "Fast TLS protocol and cipher checks", "wired": "TLS audit"},
     {"key": "sslscan", "label": "sslscan", "bins": ["sslscan"], "cat": "web", "what": "Protocol and cipher audit, Heartbleed", "wired": "TLS grade"},
     {"key": "nikto", "label": "nikto", "bins": ["nikto"], "cat": "active", "what": "Bounded web-server misconfiguration checks", "wired": "Web & TLS phase"},
@@ -57,6 +52,8 @@ TOOLS = [
     {"key": "whatweb", "label": "WhatWeb", "bins": ["whatweb"], "cat": "web", "what": "Web technology fingerprinting", "wired": "Web enrich (if installed)"},
     {"key": "wafw00f", "label": "wafw00f", "bins": ["wafw00f"], "cat": "web", "what": "WAF fingerprinting", "wired": "Web enrich (if installed)"},
     {"key": "cdncheck", "label": "cdncheck", "bins": ["cdncheck"], "cat": "recon", "what": "CDN / WAF / cloud classification", "wired": "Web enrich (if installed)"},
+    {"key": "gau", "label": "gau", "bins": ["gau"], "cat": "recon", "what": "Known-URL archive lookup (Wayback, CommonCrawl, OTX, urlscan)", "wired": "Domain targets"},
+    {"key": "mapcidr", "label": "mapcidr", "bins": ["mapcidr"], "cat": "discovery", "what": "Slice a large CIDR/range into shards so discovery parallelises", "wired": "Fast phase (large ranges)"},
 ]
 _TOOL_CACHE = {"at": 0, "data": None}
 _TOOL_LOCK = threading.Lock()
@@ -140,8 +137,46 @@ def have(tool):
     return shutil.which(tool) is not None
 
 
+def nuclei_templates():
+    """nuclei's template directory, or "" when there is none. The nuclei binary ships without its detection
+    content (it is a separate download), and with no templates every run exits rc=1 saying
+    "no templates provided for scan" — measured in the scan image. That is invisible in the product because zero
+    findings and a clean host look identical, so the engine's status is checked, not assumed."""
+    for cand in (os.environ.get("NUCLEI_TEMPLATES_DIR"),
+                 os.path.expanduser("~/.local/nuclei-templates"),
+                 os.path.expanduser("~/nuclei-templates"),
+                 "/root/.local/nuclei-templates", "/root/nuclei-templates"):
+        if cand and os.path.isdir(cand):
+            return cand
+    return ""
+
+
 # ------------------------------------------------------------------ HTTP helpers (one keep-alive session per thread)
 _tls = threading.local()
+
+
+_HOST_GW = None
+
+
+def host_url(url):
+    """Rewrite a loopback host (localhost / 127.0.0.1 / ::1) to host.docker.internal when running inside a
+    container, so a service the user runs on the Docker *host* (e.g. Nessus on localhost:8834) is reachable.
+    No-op when host.docker.internal does not resolve (not in Docker Desktop) or the host is already non-loopback."""
+    global _HOST_GW
+    import socket
+    url = (url or "").strip()
+    m = re.match(r"^(https?://)(127\.0\.0\.1|localhost|\[::1\]|::1)(:\d+)?(/.*)?$", url, re.I)
+    if not m:
+        return url
+    if _HOST_GW is None:
+        try:
+            socket.getaddrinfo("host.docker.internal", None)
+            _HOST_GW = "host.docker.internal"
+        except OSError:
+            _HOST_GW = ""
+    if not _HOST_GW:
+        return url
+    return f"{m.group(1)}{_HOST_GW}{m.group(3) or ''}{m.group(4) or ''}"
 
 
 def _session():
@@ -164,9 +199,15 @@ def _get(url, timeout=12, headers=None, auth=None, retries=3):
             continue
         if r.status_code == 404:
             return {}, None
+        if r.status_code in (502, 503, 504):
+            # the free aggregators' own front ends drop requests under load — crt.sh answers 502 from its nginx for
+            # minutes at a stretch and Internet Archive 503s — so a blip must not read as a dead connector.
+            last = f"HTTP {r.status_code}"
+            time.sleep(min(4, 2 ** attempt))
+            continue
         if r.status_code == 429:
             last = "rate limited"
-            time.sleep(2 ** attempt)
+            time.sleep(min(4, 2 ** attempt))   # cap backoff so a rate-limited source can't stall the passive phase
             continue
         if r.status_code >= 400:
             return None, f"HTTP {r.status_code}: {r.text[:160]}"
@@ -191,7 +232,7 @@ def _post(url, data=None, timeout=12, headers=None, retries=3):
             return {}, None
         if r.status_code == 429:
             last = "rate limited"
-            time.sleep(2 ** attempt)
+            time.sleep(min(4, 2 ** attempt))   # cap backoff so a rate-limited source can't stall the passive phase
             continue
         if r.status_code >= 400:
             return None, f"HTTP {r.status_code}: {r.text[:160]}"
@@ -205,51 +246,10 @@ def _post(url, data=None, timeout=12, headers=None, retries=3):
 # ------------------------------------------------------------------ passive internet databases
 def internetdb(ip):
     """Shodan InternetDB — keyless. Returns ({ports, vulns, cpes, hostnames, tags}, err). {} means 'not seen'."""
-    data, err = _get(f"https://internetdb.shodan.io/{ip}", retries=4)
+    data, err = _get(f"https://internetdb.shodan.io/{ip}", timeout=10, retries=2)
     if err:
         return None, err
     return data or {}, None
-
-
-def shodan_host(ip, key):
-    """Shodan host API — needs a key. Returns a merged record (ports with product/version, CVEs, hostnames)."""
-    data, err = _get(f"https://api.shodan.io/shodan/host/{ip}?key={key}", timeout=15, retries=2)
-    if err or data is None:
-        return None, err or "no data"
-    ports, seen = [], set()
-    for item in data.get("data") or []:
-        p = item.get("port")
-        if not p or (p, item.get("transport", "tcp")) in seen:
-            continue
-        seen.add((p, item.get("transport", "tcp")))
-        ports.append({"port": int(p), "proto": item.get("transport") or "tcp",
-                      "service": (item.get("_shodan") or {}).get("module", ""),
-                      "product": item.get("product") or "", "version": item.get("version") or "", "source": "shodan"})
-    for p in data.get("ports") or []:
-        if (int(p), "tcp") not in seen:
-            ports.append({"port": int(p), "proto": "tcp", "service": "", "product": "", "version": "", "source": "shodan"})
-            seen.add((int(p), "tcp"))
-    return {"ports": ports, "vulns": list(data.get("vulnerabilities") or []),
-            "hostnames": list(data.get("hostnames") or [])[:1]}, None
-
-
-def censys_host(ip, cid, secret):
-    """Censys Search API v2 (host lookup) — needs API id/secret."""
-    data, err = _get(f"https://search.censys.io/api/v2/hosts/{ip}", timeout=15, retries=2, auth=(cid, secret))
-    if err or data is None:
-        return None, err or "no data"
-    res = data.get("result") or {}
-    ports = []
-    for svc in res.get("services") or []:
-        p = svc.get("port")
-        if not p:
-            continue
-        sw = svc.get("software") or []
-        ports.append({"port": int(p), "proto": svc.get("transport_protocol") or "tcp",
-                      "service": svc.get("service_name") or "",
-                      "product": (sw[0].get("product") if sw and isinstance(sw[0], dict) else "") or "",
-                      "version": "", "source": "censys"})
-    return {"ports": ports, "vulns": [], "hostnames": [res.get("name")] if res.get("name") else []}, None
 
 
 def crtsh_names(host, limit=5):
@@ -351,23 +351,6 @@ def passive_lookup(ip, s, sources=None):
                        for p in data.get("ports") or []], "internetdb")
             add_cves(data.get("vulns"), via="internetdb")
             out["hostnames"] = list(data.get("hostnames") or [])[:2]
-    if "shodan" in want and s.get("shodan_key"):
-        cache_id = hashlib.sha256(str(s["shodan_key"]).encode()).hexdigest()[:12]
-        data, err = cached_call("provider-shodan", f"{ip}:{cache_id}", 1800, lambda: shodan_host(ip, s["shodan_key"]))
-        if err:
-            out["errors"]["shodan"] = err
-        elif data:
-            add_ports(data.get("ports"), "shodan")
-            add_cves(data.get("vulns"), via="shodan")
-            out["hostnames"] = out["hostnames"] or list(data.get("hostnames") or [])[:2]
-    if "censys" in want and s.get("censys_id") and s.get("censys_secret"):
-        cache_id = hashlib.sha256(f"{s['censys_id']}:{s['censys_secret']}".encode()).hexdigest()[:12]
-        data, err = cached_call("provider-censys", f"{ip}:{cache_id}", 1800, lambda: censys_host(ip, s["censys_id"], s["censys_secret"]))
-        if err:
-            out["errors"]["censys"] = err
-        elif data:
-            add_ports(data.get("ports"), "censys")
-            out["hostnames"] = out["hostnames"] or list(data.get("hostnames") or [])[:2]
     if "virustotal" in want and s.get("vt_key"):
         cache_id = hashlib.sha256(str(s["vt_key"]).encode()).hexdigest()[:12]
         data, err = cached_call("provider-virustotal", f"{ip}:{cache_id}", 1800, lambda: virustotal_ip(ip, s["vt_key"]))
@@ -420,32 +403,47 @@ def passive_lookup(ip, s, sources=None):
                                               "total_reports": d.get("totalReports"),
                                               "last_reported": d.get("lastReportedAt")}})
 
-    # ---- LeakIX: breach / exposure data (free key, generous limits) ----
+    # ---- LeakIX: exposed services + leaks for the address (free key). LeakIX authenticates with an `api-key`
+    #      header — `Authorization: Bearer` is answered 401 even for a valid key. /host/{ip} returns the
+    #      observed Services (port, protocol, software) and Leaks; /search answers 204 with no body when empty. ----
     if "leakix" in want and s.get("leakix_key"):
-        data, err = cached_call("provider-leakix", ip, 1800, lambda: _get(
-            "https://leakix.net/search",
-            params={"q": f"ip:{ip}", "scope": "leak", "size": "5"},
-            headers={"Authorization": f"Bearer {s['leakix_key']}", "Accept": "application/json"}, timeout=20))
+        data, err = cached_call("provider-leakix-host", ip, 1800, lambda: _get(
+            f"https://leakix.net/host/{ip}",
+            headers={"api-key": s["leakix_key"], "Accept": "application/json"}, timeout=20, retries=2))
         if err:
             out["errors"]["leakix"] = err
         elif data:
-            results = (data or {}).get("data") or []
-            for r in results[:5]:
-                port = r.get("port", 0)
+            svc_ports = []
+            for r in (data.get("Services") or []):
                 try:
-                    port = int(port)
+                    port = int(r.get("port") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not port:
+                    continue
+                sw = (r.get("service") or {}).get("software") or {}
+                svc_ports.append({"port": port, "proto": r.get("transport") and str(r["transport"][0] if isinstance(r["transport"], list) else r["transport"]).lower() or "tcp",
+                                  "service": str(r.get("protocol") or ""), "product": str(sw.get("name") or ""),
+                                  "version": str(sw.get("version") or ""), "source": "leakix"})
+            add_ports(svc_ports, "leakix")
+            sev_map = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "info": "info"}
+            for r in (data.get("Leaks") or [])[:10]:
+                lk = r.get("leak") or {}
+                try:
+                    port = int(r.get("port") or 0)
                 except (TypeError, ValueError):
                     port = 0
+                ltype = lk.get("type") or r.get("event_source") or "exposure"
                 out["vulns"].append({"port": port,
-                                     "vuln_id": f"LEAKIX-{r.get('_id', ip)}",
-                                     "name": f"LeakIX exposure: {r.get('title', 'exposed service')} on {ip}:{r.get('port', '')}",
-                                     "severity": "medium", "cvss": 0, "source": "leakix",
-                                     "category": "Threat intelligence (passive)",
-                                     "kev": 0, "epss": 0, "remediation": "",
-                                     "info": {"ip": ip, "host": r.get("host"), "port": r.get("port"),
-                                              "protocol": r.get("protocol"), "service": r.get("service"),
-                                              "organization": r.get("organization"), "country": r.get("country"),
-                                              "date": r.get("date")}})
+                                     "vuln_id": f"LEAKIX-{ltype}-{port}".replace(" ", "-")[:80],
+                                     "name": f"LeakIX leak: {ltype} on {ip}:{port}" + (f" ({lk.get('stage')})" if lk.get("stage") else ""),
+                                     "severity": sev_map.get(str(lk.get("severity") or "").lower(), "medium"),
+                                     "cvss": 0, "source": "leakix", "category": "Data leak (passive)",
+                                     "kev": 0, "epss": 0,
+                                     "remediation": "Verify the exposed data/service, restrict access, and rotate any credentials it held.",
+                                     "info": {"ip": ip, "host": r.get("host"), "port": r.get("port"), "protocol": r.get("protocol"),
+                                              "event_source": r.get("event_source"), "dataset": lk.get("dataset"),
+                                              "summary": str(r.get("summary") or "")[:400], "seen": r.get("time")}})
 
     # ---- URLhaus: malicious URLs / payloads (abuse.ch now requires an Auth-Key on every call) ----
     if "urlhaus" in want and s.get("urlhaus_key"):
@@ -485,7 +483,6 @@ def passive_lookup(ip, s, sources=None):
                     v["name"] = e["description"] or v["name"]
                 if e.get("remediation"):
                     v["remediation"] = e["remediation"]
-    return out
     return out
 
 
@@ -559,22 +556,46 @@ def _nvd_lookup(cve, s):
 
 
 def _kev_epss_nvd(cves, s):
-    """Enrich a list of CVE IDs with KEV flag, EPSS score and NVD CVSS/severity. Returns {cve: {...}}."""
+    """Enrich CVE IDs with the KEV flag, an EPSS score and an NVD CVSS record. Returns {cve: {...}}.
+
+    Both score lookups are one request per CVE and NVD rate-limits hard (measured from its own 429 body: 5 requests
+    per 30 s without a key, 50 with one). A previous run sent 276 NVD requests for one host's 138 passive CVEs,
+    took 236 s of wall clock and got 251 429s back — ~40 % of the scan spent being told to slow down, and almost
+    nothing was enriched. So now: answers are cached for a day (a CVE's score does not change between scans), a
+    cached CVE costs nothing, and fresh ones draw on a per-call budget (`nvd_max_lookups`, KEV-first then
+    highest-EPSS) spaced to the client's real allowance. CVEs outside the budget keep the severity their passive
+    source gave them; only the CVSS line stays unknown."""
     out = {}
     kev_set = _kev_feed(s)
     for cve in cves:
-        e = {"kev": 1 if cve in kev_set else 0}
-        epss, _ = _epss_lookup(cve)
-        e["epss"] = epss if epss is not None else 0
-        cvss, sev, desc, _ = _nvd_lookup(cve, s)
-        e["cvss"] = cvss
-        e["severity"] = sev
-        e["description"] = desc
-        out[cve] = e
+        epss = cached_call("epss", cve, 86400, lambda cve=cve: _epss_lookup(cve)[0]) or 0
+        out[cve] = {"kev": 1 if cve in kev_set else 0, "epss": epss, "cvss": None, "severity": None, "description": None}
+    key = s.get("nvd_api_key") or ""
+    spacing = 0.7 if key else 6.0
+    cap = max(0, int(s.get("nvd_max_lookups") or 25))
+    last_at = 0.0
+    spent = 0
+    for cve in sorted(cves, key=lambda c: (-out[c]["kev"], -(out[c]["epss"] or 0), c)):
+        cached = peek("nvd", cve)
+        if cached is None:
+            if spent >= cap:
+                continue          # budget spent; the rest keep their passive severity
+            if last_at:
+                wait = spacing - (time.time() - last_at)
+                if wait > 0:
+                    time.sleep(wait)
+            last_at = time.time()
+            spent += 1
+            cached = cached_call("nvd", cve, 86400, lambda cve=cve: _nvd_lookup(cve, s))
+        if not cached:
+            continue
+        cvss, sev, desc = (list(cached) + [None, None, None])[:3]
+        out[cve].update({"cvss": cvss, "severity": sev, "description": desc})
     return out
 
 
-def passive_many(ips, s, sources=None, workers=5):
+def passive_many(ips, s, sources=None, workers=None):
+    workers = workers or max(1, min(24, int((s or {}).get("passive_workers") or 8)))
     """Yield (ip, record) for a batch of IPs as lookups finish (InternetDB rate-limits bursts, so keep workers low)."""
     ips = list(ips)
     if not ips:
@@ -592,6 +613,38 @@ def passive_many(ips, s, sources=None, workers=5):
 
 # ------------------------------------------------------------------ Nessus (Community / Professional REST API)
 _COOKIE = {"url": "", "token": "", "at": 0}
+_APITOKEN = {"url": "", "token": "", "at": 0}
+
+
+def _nessus_api_token(base, s):
+    """The Nessus web UI sends an `X-API-Token` header — a GUID baked into its JS bundle (nessus6.js) — on every
+    call. Scraping and replaying it makes our requests look exactly like the browser, which some endpoints require.
+    Cached per-URL for an hour. Returns '' if it can't be found (harmless; the header is simply omitted)."""
+    import re
+    base = (base or "").rstrip("/")
+    if _APITOKEN["url"] == base and _APITOKEN["token"] and time.time() - _APITOKEN["at"] < 3600:
+        return _APITOKEN["token"]
+    import requests
+    import urllib3
+    verify = s.get("nessus_verify") == "1"
+    if not verify:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    tok = ""
+    for path in ("/nessus6.js", "/nessus6.min.js"):
+        try:
+            r = requests.get(base + path, timeout=15, verify=verify)
+        except Exception:  # noqa: BLE001
+            continue
+        if r.status_code != 200 or not r.text:
+            continue
+        m = re.search(r"""["']X-API-Token["']\s*,\s*["']([0-9A-Fa-f-]{36})["']""", r.text)
+        if not m:
+            m = re.search(r"getApiToken[\s\S]{0,200}?([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})", r.text)
+        if m:
+            tok = m.group(1)
+            break
+    _APITOKEN.update(url=base, token=tok, at=time.time())
+    return tok
 
 
 def _raw(base, path, s, method="GET", body=None, headers=None, timeout=20):
@@ -624,26 +677,37 @@ def _raw(base, path, s, method="GET", body=None, headers=None, timeout=20):
 
 
 def _nessus_headers(s):
-    """API-key auth (X-ApiKeys) or cookie login (POST /session). Returns (headers, err)."""
-    if s.get("nessus_access_key") and s.get("nessus_secret_key"):
-        return {"X-ApiKeys": f"accessKey={s['nessus_access_key']}, secretKey={s['nessus_secret_key']}"}, None
-    if s.get("nessus_user"):
-        url = (s.get("nessus_url") or "").rstrip("/")
-        if _COOKIE["url"] == url and _COOKIE["token"] and time.time() - _COOKIE["at"] < 3600:
-            return {"X-Cookie": f"token={_COOKIE['token']}"}, None
-        data, err = _raw(url, "/session", s, body={"username": s["nessus_user"], "password": s.get("nessus_pass") or ""})
+    """Auth for a Nessus REST call. Prefers session-token login (POST /session → X-Cookie) when a username and
+    password are set, because that is exactly how the Nessus web UI talks to the server — and on Nessus Essentials
+    / Professional, Tenable blocks the X-ApiKeys REST API (412 'API is not available') while the UI's own
+    session-token path keeps working. Falls back to API keys when no login is configured (Manager / Tenable.io)."""
+    if s.get("nessus_user") and s.get("nessus_pass"):
+        url = host_url(s.get("nessus_url") or "").rstrip("/")
+
+        def _with_apitoken(token):
+            hdrs = {"X-Cookie": f"token={token}"}
+            apitok = _nessus_api_token(url, s)
+            if apitok:
+                hdrs["X-API-Token"] = apitok
+            return hdrs
+
+        if _COOKIE["url"] == url and _COOKIE["token"] and time.time() - _COOKIE["at"] < 1800:
+            return _with_apitoken(_COOKIE["token"]), None
+        data, err = _raw(url, "/session", s, method="POST", body={"username": s["nessus_user"], "password": s.get("nessus_pass") or ""})
         if err:
-            return None, err
+            return None, f"login failed: {err}"
         tok = (data or {}).get("token")
         if not tok:
             return None, "login returned no token"
         _COOKIE.update(url=url, token=tok, at=time.time())
-        return {"X-Cookie": f"token={tok}"}, None
-    return None, "no API keys or user name configured"
+        return _with_apitoken(tok), None
+    if s.get("nessus_access_key") and s.get("nessus_secret_key"):
+        return {"X-ApiKeys": f"accessKey={s['nessus_access_key']}; secretKey={s['nessus_secret_key']}"}, None
+    return None, "no username/password or API keys configured"
 
 
 def _nessus_call(s, path, method="GET", body=None, timeout=20):
-    base = (s.get("nessus_url") or "").rstrip("/")
+    base = host_url(s.get("nessus_url") or "").rstrip("/")
     hdrs, err = _nessus_headers(s)
     if err:
         return None, err
@@ -654,22 +718,29 @@ def nessus_status(s, timeout=8):
     """Connectivity + which licence/edition you are on. Never raises."""
     if s.get("nessus_enabled") != "1":
         return {"configured": bool(s.get("nessus_url")), "enabled": False, "ok": False, "error": "disabled in Settings"}
-    base = (s.get("nessus_url") or "").rstrip("/")
+    base = host_url(s.get("nessus_url") or "").rstrip("/")
     props, err = _nessus_call(s, "/server/properties", timeout=timeout)
     if err:
         return {"enabled": True, "ok": False, "error": err, "url": base}
     server = (props or {}).get("server") or {}
     st, _ = _nessus_call(s, "/server/status", timeout=timeout)
     status = ((st or {}).get("status") or "").lower()
-    # feed / licence name is what distinguishes Community (Essentials) from Professional / Expert
+    # the reliable edition marker is the top-level "nessus_type" (e.g. "Nessus Essentials" / "Nessus Professional"
+    # / "Nessus Manager"). Tenable DISABLES the REST scan API on Essentials and Professional (POST /scans returns
+    # 412 "API is not available") — only Manager / Tenable.io / Tenable.sc can be driven over the API.
+    ntype = str((props or {}).get("nessus_type") or server.get("edition") or "").strip()
     feed = ""
     fd, ferr = _nessus_call(s, "/feed", timeout=timeout)
     if not ferr and isinstance(fd, dict):
         f = fd.get("feed") or fd
         feed = str(f.get("name") or f.get("type") or "")
-    edition = str(server.get("edition") or feed or "").strip()
+    edition = ntype or feed
     low = edition.lower()
-    if "professional" in low or "expert" in low:
+    # Essentials/Professional block the API-KEY REST path, but the UI's session-token path still works — so only
+    # treat it as blocked when there is no username/password to log in with.
+    has_login = bool(s.get("nessus_user") and s.get("nessus_pass"))
+    api_blocked = ("essential" in low or "professional" in low) and not has_login
+    if "professional" in low:
         lic = "professional"
     elif "essential" in low or "community" in low:
         lic = "community"
@@ -678,13 +749,18 @@ def nessus_status(s, timeout=8):
     else:
         lic = "unknown"
     pols, _ = _nessus_call(s, "/policies", timeout=timeout)
-    tmpls, _ = _nessus_call(s, "/scan-templates", timeout=timeout)
+    # the UI's scan-template list lives at /editor/scan/templates; the older /scan-templates is empty under
+    # session auth on current builds.
+    tmpls, _ = _nessus_call(s, "/editor/scan/templates", timeout=timeout)
+    if not (tmpls or {}).get("templates"):
+        tmpls, _ = _nessus_call(s, "/scan-templates", timeout=timeout)
     policies = [{"id": p.get("id"), "name": p.get("name"), "kind": "policy"} for p in (pols or {}).get("policies") or []]
     templates = [{"id": t.get("uuid") or t.get("id"), "name": t.get("name") or t.get("title") or "template",
                   "kind": "template"} for t in (tmpls or {}).get("templates") or []]
     return {"enabled": True, "ok": True, "url": base, "version": server.get("version") or "",
             "uuid": server.get("uuid") or "", "status": status or "unknown", "feed": feed or "",
-            "licence": lic, "auth": "api-key" if s.get("nessus_access_key") else "login",
+            "licence": lic, "nessus_type": edition, "api_blocked": api_blocked,
+            "auth": "api-key" if s.get("nessus_access_key") else "login",
             "policies": policies, "templates": templates, "error": ""}
 
 
@@ -694,22 +770,268 @@ _SEV_BY_STR = {"info": "info", "low": "low", "medium": "medium", "high": "high",
 
 def _nessus_sev(v):
     if isinstance(v, str):
-        return _SEV_BY_STR.get(v.lower(), "unknown")
+        low = v.strip().lower()
+        if low in _SEV_BY_STR:
+            return _SEV_BY_STR[low]
+        # .nessus exports carry severity as a numeric string ("0".."4")
     try:
         return _SEV_BY_NUM.get(int(v), "unknown")
     except (TypeError, ValueError):
         return "unknown"
 
 
+def _nessus_download(s, path, timeout=120):
+    """GET a Nessus endpoint that returns a file body (a .nessus export), not JSON. Returns (text, err)."""
+    import requests
+    import urllib3
+    base = host_url(s.get("nessus_url") or "").rstrip("/")
+    hdrs, err = _nessus_headers(s)
+    if err:
+        return None, err
+    verify = s.get("nessus_verify") == "1"
+    if not verify:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    try:
+        r = requests.get(base + path, headers=hdrs, timeout=timeout, verify=verify)
+    except Exception as e:  # noqa: BLE001
+        return None, str(e)[:200]
+    if r.status_code >= 400:
+        return None, f"HTTP {r.status_code}: {r.text[:160]}"
+    return r.text, None
+
+
+def _nessus_parse_report(xml_text, want_ips=None):
+    """Parse a .nessus v2 export into {ip: {ports, vulns}}. `want_ips`, if given, limits to those hosts."""
+    import xml.etree.ElementTree as ET
+    want = set(want_ips or [])
+    out = {}
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        return out, f"could not parse .nessus export: {e}"
+    for host in root.iter("ReportHost"):
+        name = host.get("name") or ""
+        ip = name
+        for tag in host.iter("tag"):
+            if tag.get("name") == "host-ip" and tag.text:
+                ip = tag.text.strip()
+                break
+        if want and ip not in want and name not in want:
+            continue
+        rec = out.setdefault(ip, {"ports": set(), "vulns": []})
+        for item in host.iter("ReportItem"):
+            try:
+                port = int(item.get("port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            proto = (item.get("protocol") or "tcp").lower()
+            sev = _nessus_sev(item.get("severity"))
+            if sev == "info" and port == 0:
+                continue
+            if port:
+                rec["ports"].add((port, proto))
+            if sev == "info":
+                continue
+            cves = _clean_cves([e.text for e in item.findall("cve")])
+            pid = item.get("pluginID") or ""
+            vid = cves[0] if cves else f"nessus-{pid}"
+            cvss = 0.0
+            for f in ("cvss3_base_score", "cvss_base_score"):
+                el = item.find(f)
+                if el is not None and el.text:
+                    try:
+                        cvss = float(el.text)
+                        break
+                    except ValueError:
+                        pass
+            def _txt(tag):
+                el = item.find(tag)
+                return (el.text or "").strip() if el is not None else ""
+            rec["vulns"].append({"port": port, "vuln_id": vid, "name": item.get("pluginName") or vid,
+                                 "severity": sev, "cvss": cvss, "source": "nessus",
+                                 "category": item.get("pluginFamily") or "Nessus", "kev": 0, "epss": 0,
+                                 "remediation": _txt("solution"),
+                                 "info": {"plugin_id": pid, "engine": "nessus", "cves": cves[:5],
+                                          "synopsis": _txt("synopsis")[:300]}})
+    return out, ""
+
+
+def nessus_import_all(s, ips=None, phase=lambda m: None, timeout=600):
+    """On-demand pull of findings from completed Nessus scans into EASM, without launching anything. With `ips`,
+    only those hosts; otherwise every host in the completed scans. Returns ({ip:{ports,vulns}}, err)."""
+    st = nessus_status(s, timeout=10)
+    if not st.get("ok"):
+        return {}, st.get("error") or "Nessus unreachable"
+    out, err = _nessus_import_completed(s, ips or [], phase, timeout)
+    if err == "no_completed_scan":
+        return {}, "No completed Nessus scan found. Run a scan in the Nessus UI first, then import."
+    if err == "no_live_host":
+        return {}, ("Your completed Nessus scan reported 0 hosts — the target didn't respond. Re-run it against "
+                    "a reachable host, then import.")
+    if err == "no_matching_host":
+        return {}, "Completed Nessus scans don't cover the requested hosts."
+    return out, err
+
+
+def _clean_cves(val):
+    """Flatten whatever a scanner API put in a CVE field (string, list, or {"value": ...} wrapper) into a list of
+    well-formed CVE IDs. Anything that is not a CVE is dropped: a finding's id must be the vendor's, not a parse artefact."""
+    out = []
+    stack = [val]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, (list, tuple, set)):
+            stack.extend(v)
+        elif v is not None:
+            for tok in re.split(r"[,\s]+", str(v).upper()):
+                if re.fullmatch(r"CVE-\d{4}-\d{4,7}", tok) and tok not in out:
+                    out.append(tok)
+    return out
+
+
+def _nessus_plugin_detail(s, sid, hid, pid):
+    """Read one plugin's finding on one host via the UI JSON API (the only results path Essentials Free allows —
+    every export format is licence-blocked). Returns (ports:set, cves:list, cvss:float, solution:str)."""
+    d, err = _nessus_call(s, f"/scans/{sid}/hosts/{hid}/plugins/{pid}", timeout=25)
+    ports, cves, cvss, solution = set(), [], 0.0, ""
+    if err or not d:
+        return ports, cves, cvss, solution
+    for o in d.get("outputs") or []:
+        pm = o.get("ports")
+        if isinstance(pm, dict):
+            for key in pm:  # keys look like "443 / tcp" or "0 / tcp" (general)
+                bits = str(key).split("/")
+                try:
+                    pn = int(bits[0].strip())
+                except (ValueError, IndexError):
+                    pn = 0
+                proto = (bits[1].strip().lower() if len(bits) > 1 else "tcp") or "tcp"
+                if pn:
+                    ports.add((pn, proto))
+    pa = ((d.get("info") or {}).get("plugindescription") or {}).get("pluginattributes") or {}
+    ri = pa.get("risk_information") or {}
+    for k in ("cvss3_base_score", "cvssv3_base_score", "cvss_base_score"):
+        try:
+            cvss = float(ri.get(k))
+            break
+        except (TypeError, ValueError):
+            continue
+    for ref in (pa.get("ref_information") or {}).get("ref") or []:
+        if str(ref.get("name")).lower() == "cve":
+            # Essentials returns either {"values":[{"value":"CVE-..."}]} or the shorthand
+            # {"values":"CVE-..."} — normalise both and keep only real CVE IDs, so a malformed ref can never
+            # become a finding's identity (a literal "VALUE" vuln_id was stored that way).
+            cves += _clean_cves(ref.get("values") if ref.get("values") is not None else ref.get("value"))
+    solution = (pa.get("solution") or "").strip()
+    return ports, cves, cvss, solution
+
+
+def _nessus_read_scan(s, sid, want, merged, phase=lambda m: None, budget=400):
+    """Walk one scan's hosts → host detail → plugin detail (JSON) and fold findings into `merged`. This is the only
+    results path Essentials Free allows (exports are licence-blocked). Returns (any_host, matched, budget_left)."""
+    any_host = matched = False
+    detail, err = _nessus_call(s, f"/scans/{sid}", timeout=40)
+    if err:
+        return any_host, matched, budget
+    hosts = detail.get("hosts") or []
+    if hosts:
+        any_host = True
+    for h in hosts:
+        hid = h.get("host_id")
+        hd, err = _nessus_call(s, f"/scans/{sid}/hosts/{hid}", timeout=30)
+        if err or not hd:
+            continue
+        hinfo = hd.get("info") or {}
+        ip = hinfo.get("host-ip") or h.get("hostname") or ""
+        hostname = hinfo.get("host-fqdn") or h.get("hostname") or ""
+        if want and ip not in want and hostname not in want and h.get("hostname") not in want:
+            continue
+        matched = True
+        phase(f"nessus: reading {ip or hostname}")
+        rec = merged.setdefault(ip or hostname, {"ports": set(), "vulns": []})
+        for v in hd.get("vulnerabilities") or []:
+            sev = _nessus_sev(v.get("severity"))
+            if sev in ("info", "unknown"):
+                continue
+            pid = v.get("plugin_id") or v.get("pluginID")
+            ports, cves, cvss, solution = (set(), [], 0.0, "")
+            if pid and budget > 0:
+                budget -= 1
+                ports, cves, cvss, solution = _nessus_plugin_detail(s, sid, hid, pid)
+            rec["ports"] |= ports
+            vid = cves[0] if cves else f"nessus-{pid}"
+            rec["vulns"].append({"port": (sorted(ports)[0][0] if ports else 0), "vuln_id": vid,
+                                 "name": v.get("plugin_name") or vid, "severity": sev, "cvss": cvss,
+                                 "source": "nessus", "category": v.get("plugin_family") or "Nessus",
+                                 "kev": 0, "epss": 0, "remediation": solution,
+                                 "info": {"plugin_id": pid, "engine": "nessus", "cves": cves[:5],
+                                          "count": v.get("count")}})
+    return any_host, matched, budget
+
+
+def _nessus_import_completed(s, ips, phase=lambda m: None, timeout=600):
+    """Pull findings from completed scans (newest first) that cover `ips`. Returns ({ip:{ports,vulns}}, err)."""
+    want = set(ips)
+    data, err = _nessus_call(s, "/scans", timeout=30)
+    if err:
+        return {}, f"list scans: {err}"
+    scans = sorted(((data or {}).get("scans") or []),
+                   key=lambda sc: sc.get("last_modification_date") or 0, reverse=True)
+    completed = [sc for sc in scans if (sc.get("status") or "").lower() in ("completed", "imported")]
+    if not completed:
+        return {}, "no_completed_scan"
+    merged, matched, any_host = {}, False, False
+    deadline, budget = time.time() + timeout, 400
+    for sc in completed[:12]:
+        if time.time() > deadline:
+            break
+        ah, m, budget = _nessus_read_scan(s, sc.get("id"), want, merged, phase, budget)
+        any_host = any_host or ah
+        matched = matched or m
+        if want and want.issubset(set(merged.keys())):
+            break
+    if not matched:
+        return {}, ("no_live_host" if not any_host else "no_matching_host")
+    return merged, ""
+
+
 def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
-    """Launch a Nessus scan for `ips` and import the results. Returns ({ip: {ports, vulns}}, err).
-    Works on Community (template policies) and Professional (your own policies) — same REST flow."""
+    """Run a Nessus deep scan for `ips` and import the results. Returns ({ip: {ports, vulns}}, err).
+
+    It creates → launches → polls → reads a scan over the REST API, authenticating the way the Nessus web UI does
+    (session token + X-API-Token), which lets even Nessus Essentials launch scans. If the server still refuses
+    creation (412 'API is not available'), it falls back to importing the findings of scans already run in the
+    Nessus UI, read via the UI's JSON result endpoints (hosts → plugins). Either way EASM gets the vulns."""
     ips = [i for i in ips if i][:2048]
     if not ips:
         return {}, "no IPs"
     st = nessus_status(s, timeout=10)
     if not st.get("ok"):
         return {}, st.get("error") or "Nessus unreachable"
+
+    def _import_mode():
+        out, err = _nessus_import_completed(s, ips, phase, timeout)
+        if err == "no_completed_scan":
+            return {}, (f"{st.get('nessus_type') or 'This Nessus edition'} can't launch scans over the API "
+                        "(Tenable restriction), and no completed scan was found to import. Run a scan in the "
+                        "Nessus UI against these hosts — EASM will import its findings automatically on the next "
+                        "deep scan. (Nessus Manager / Tenable.io / Tenable.sc allow fully automated deep scans.)")
+        if err == "no_live_host":
+            return {}, ("Nessus has a completed scan but it reported 0 hosts — the target didn't respond to "
+                        "Nessus (host down/filtered, or a different target than these EASM hosts). Re-run the "
+                        "Nessus scan against a reachable host; EASM will import the findings automatically.")
+        if err == "no_matching_host":
+            return {}, ("Nessus has completed scans with results, but none cover these hosts. Add them as targets "
+                        "in a Nessus scan and re-run it; EASM will then import the results automatically.")
+        return out, err
+
+    # Only skip straight to import when we KNOW the API is blocked (Essentials/Professional with no way to log in).
+    # Otherwise try to create+launch a scan: on current builds the UI session + X-API-Token path lets even
+    # Essentials launch scans, and if the server still refuses (412), the create call falls back to import below.
+    if st.get("api_blocked"):
+        return _import_mode()
     chosen = s.get("nessus_policy") or ""
     uuid, policy_id = "", None
     for p in st.get("templates") or []:
@@ -726,8 +1048,15 @@ def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
         settings["policy_id"] = policy_id
     created, err = _nessus_call(s, "/scans", method="POST", body={"uuid": uuid, "settings": settings}, timeout=60)
     if err:
+        if "api is not available" in err.lower() or "412" in err:
+            # scan creation is licence-blocked after all — fall back to importing completed scans
+            return _import_mode()
         return {}, f"create scan: {err}"
-    scan_id = (created or {}).get("scan") or (created or {}).get("id")
+    scan_obj = (created or {}).get("scan")
+    if isinstance(scan_obj, dict):
+        scan_id = scan_obj.get("id")
+    else:
+        scan_id = scan_obj or (created or {}).get("id")
     if not scan_id:
         return {}, "Nessus returned no scan id"
     _, err = _nessus_call(s, f"/scans/{scan_id}/launch", method="POST", body={}, timeout=30)
@@ -747,31 +1076,10 @@ def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
         time.sleep(6)
     else:
         return {}, "Nessus scan timed out"
-    data, err = _nessus_call(s, f"/scans/{scan_id}", timeout=60)
-    if err:
-        return {}, f"results: {err}"
+    # read the finished scan's results through the per-host/per-plugin JSON walk (gives ports, CVEs, CVSS,
+    # remediation — the scan-detail "hosts" rollup carries none of those on Essentials)
     out = {}
-    for h in (data or {}).get("hosts") or []:
-        ip = h.get("host") or ""
-        rec = out.setdefault(ip, {"ports": set(), "vulns": []})
-        for v in h.get("vulnerabilities") or []:
-            try:
-                port = int(v.get("port") or 0)
-            except (TypeError, ValueError):
-                port = 0
-            if port:
-                rec["ports"].add((port, (v.get("protocol") or "tcp").lower()))
-            cves = v.get("cve") or []
-            vid = (cves[0].upper() if cves else f"nessus-{v.get('plugin_id')}")
-            try:
-                cvss = float(v.get("cvss3") or v.get("cvss") or 0)
-            except (TypeError, ValueError):
-                cvss = 0
-            rec["vulns"].append({"port": port, "vuln_id": vid, "name": v.get("plugin_name") or vid,
-                                 "severity": _nessus_sev(v.get("severity")), "cvss": cvss, "source": "nessus",
-                                 "category": v.get("plugin_family") or "Nessus", "kev": 0, "epss": 0,
-                                 "remediation": "", "info": {"plugin_id": v.get("plugin_id"), "engine": "nessus",
-                                                             "cves": cves[:5]}})
+    _nessus_read_scan(s, scan_id, set(ips), out, phase)
     return out, ""
 
 
@@ -792,6 +1100,8 @@ def openvas_run(s, ips, phase=lambda m: None, timeout=7200):
     except ImportError:
         return {}, "python-gvm not installed — run: pip install python-gvm (then configure OpenVAS in Settings)"
     host, port = s.get("openvas_host") or "127.0.0.1", int(s.get("openvas_port") or 9390)
+    if host in ("127.0.0.1", "localhost", "::1"):  # reach a Greenbone server on the Docker host, not the container
+        host = (host_url("http://%s" % host).split("://")[-1].split(":")[0]) or host
     user, pw = s.get("openvas_user") or "", s.get("openvas_pass") or ""
     if not user or not pw:
         return {}, "OpenVAS username/password not configured"
@@ -854,65 +1164,19 @@ def openvas_run(s, ips, phase=lambda m: None, timeout=7200):
                 oid = nvt.get("oid") if nvt is not None else ""
                 name = (nvt.findtext("name") if nvt is not None else "") or res.findtext("name") or "OpenVAS finding"
                 refs = nvt.find("refs") if nvt is not None else None
-                cves = [r.get("id") for r in (refs.findall("ref") if refs is not None else []) if (r.get("type") or "").lower() == "cve"]
+                cves = _clean_cves([r.get("id") for r in (refs.findall("ref") if refs is not None else [])
+                                    if (r.get("type") or "").lower() == "cve"])
                 try:
                     cvss = float(res.findtext("severity") or (nvt.findtext("cvss_base") if nvt is not None else 0) or 0)
                 except (TypeError, ValueError):
                     cvss = 0
-                vid = (cves[0].upper() if cves else f"openvas-{oid}")
+                vid = (cves[0] if cves else f"openvas-{oid}")
                 rec["vulns"].append({"port": port_n, "vuln_id": vid, "name": name, "severity": _openvas_sev(threat),
                                      "cvss": cvss, "source": "openvas", "category": "OpenVAS", "kev": 0, "epss": 0,
                                      "remediation": "", "info": {"oid": oid, "engine": "openvas", "cves": cves[:5]}})
             return out, ""
     except Exception as e:  # noqa: BLE001 - any GMP/connection error returns as a soft error (deep scan is optional)
         return {}, f"OpenVAS error: {str(e)[:180]}"
-
-
-# ------------------------------------------------------------------ Sn1per (github.com/1N3/Sn1per)
-SAFE_SNIFFER_MODES = ("passive", "stealth", "discovery", "normal")  # never autopilot / killer / DoS
-
-
-def sn1per_path(s):
-    cand = (s.get("sn1per_path") or "sn1per").strip() or "sn1per"
-    if os.path.isabs(cand) and os.path.isfile(cand):
-        return cand
-    return shutil.which(cand)
-
-
-def sn1per_run(s, target, phase=lambda m: None, timeout=1500):
-    """Run Sn1per in a safe mode against one target value. Returns ({ports, vulns}, err). Parsing is best-effort:
-    Sn1per writes human-readable output, so we extract CVE ids and tcp ports from stdout and its report files."""
-    path = sn1per_path(s)
-    if not path:
-        return {}, "Sn1per not found (set its path in Settings)"
-    mode = s.get("sn1per_mode") or "stealth"
-    if mode not in SAFE_SNIFFER_MODES:
-        mode = "stealth"
-    phase(f"sn1per {mode} on {target}")
-    try:
-        proc = subprocess.run([path, "-t", target, "-m", mode], capture_output=True, text=True, timeout=timeout)
-        text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    except subprocess.TimeoutExpired:
-        return {}, "Sn1per timed out"
-    except OSError as e:
-        return {}, str(e)[:200]
-    for f in glob.glob(os.path.expanduser(f"~/.sn1per/reports/{target}/*.txt")) + \
-             glob.glob(f"/usr/share/sn1per/reports/{target}/*.txt"):
-        try:
-            with open(f, errors="ignore") as fh:
-                text += "\n" + fh.read()[:400000]
-        except OSError:
-            pass
-    cves = sorted({c.upper() for c in re.findall(r"CVE-\d{4}-\d{4,7}", text, re.I)})
-    ports = sorted({int(p) for p in re.findall(r"\b(\d{1,5})/tcp\b", text)} |
-                   {int(p) for p in re.findall(r"PORT\s+(\d{1,5})\b", text, re.I)})
-    rec = {"ports": [{"port": p, "proto": "tcp", "service": "", "product": "", "version": "", "source": "sn1per"}
-                     for p in ports if 0 < p < 65536],
-           "vulns": [{"port": 0, "vuln_id": c, "name": c, "severity": "unknown", "cvss": 0, "source": "sn1per",
-                      "category": "Known CVE (recon)", "kev": 0, "epss": 0, "remediation": "",
-                      "info": {"found_by": "Sn1per"}} for c in cves],
-           "hostnames": [], "source": "sn1per"}
-    return rec, ""
 
 
 # ------------------------------------------------------------------ asset context from the main console (read-only)

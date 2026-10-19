@@ -9,6 +9,8 @@ services:
       dockerfile: easm/Dockerfile
     container_name: aether-easm
     restart: unless-stopped
+    # headless Chrome (page screenshots) crashes with Docker's default 64 MB /dev/shm — give it room
+    shm_size: "1gb"
     ports:
       - "127.0.0.1:8770:8770"     # bind to localhost; put a reverse proxy in front for remote access
     volumes:

@@ -235,7 +235,7 @@ def identities(ips, workers=6, cap=400):
 # ------------------------------------------------------------------ one-shot passive profile
 def passive_profile(ip_or_host, settings=None):
     """Full passive profile for one IP or host: whois, routing and whatever Shodan InternetDB already knows.
-    Never sends a packet to the target — safe to run on any address, authorized or not."""
+    Never sends a packet to the target — safe to run on any address, scanned or not."""
     from . import sources
     host = ip_or_host.strip()
     ip = host

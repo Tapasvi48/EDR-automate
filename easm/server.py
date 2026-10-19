@@ -1,5 +1,5 @@
-"""External ASM — a standalone web app (own backend, own SQLite DB, own port) for scanning your authorized external IP
-space, baselining it and alerting on drift (new open port, new vulnerability, expiring certificate).
+"""External ASM — a standalone web app (own backend, own SQLite DB, own port) for scanning the external IP
+space you add, baselining it and alerting on drift (new open port, new vulnerability, expiring certificate).
 
 Run:  easm/run.sh         (or  uvicorn easm.server:app --port 8770)
 It serves its API under /api/easm/* and the single-page UI from easm/static/.
@@ -12,6 +12,7 @@ import math
 import os
 import re
 import sqlite3
+import time
 from datetime import timedelta
 
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -46,8 +47,8 @@ def _startup():
 
 
 def _seed_demo():
-    """On first run in DEMO mode only, add a few example authorized targets (safe RFC 5737 doc ranges) so the site is
-    explorable immediately. In real mode the site starts empty — you add your own authorized scope."""
+    """On first run in DEMO mode only, add a few example targets (safe RFC 5737 doc ranges) so the site is
+    explorable immediately. In real mode the site starts empty — you add your own scope."""
     if not os.environ.get("EASM_DEMO") or db.one("SELECT COUNT(*) n FROM targets")["n"]:
         return
     for label, value, owner in [("DMZ web range", "203.0.113.0/27", "Platform / LOB-1"),
@@ -215,8 +216,8 @@ def _posture_trend():
 
 @app.get("/api/easm/graph")
 def graph():
-    """Outside-in discovery map: org → authorized targets → live hosts (top by risk) → their riskiest service."""
-    targets = db.rows("SELECT id, label, value, kind, authorized FROM targets WHERE enabled=1 ORDER BY id")
+    """Outside-in discovery map: org → your targets → live hosts (top by risk) → their riskiest service."""
+    targets = db.rows("SELECT id, label, value, kind FROM targets WHERE enabled=1 ORDER BY id")
     counts = {r["target_id"]: r["n"] for r in db.rows("SELECT target_id, COUNT(*) n FROM hosts WHERE up=1 GROUP BY target_id")}
     cap = 220
     hosts = db.rows("""SELECT ip, target_id, risk, open_ports, hostname FROM hosts WHERE up=1 ORDER BY risk DESC, open_ports DESC LIMIT ?""", (cap,))
@@ -312,7 +313,7 @@ def _edr_summary(cap=500):
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
     running = {j.get("target_id"): j for j in scanner.JOBS.values() if j.get("running") and j.get("target_id")}
-    rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.authorized, t.enabled, t.schedule_minutes, t.last_scan_at,
+    rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at,
                       (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
                       (SELECT s.id FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_id
                       FROM targets t ORDER BY t.id DESC""")
@@ -420,7 +421,7 @@ def _evidence_rollup():
 def _overview_build():
     cut7 = db.iso(db.now() - timedelta(days=7))
     o = {
-        "targets": db.one("SELECT COUNT(*) n, SUM(authorized) auth, SUM(enabled) enabled FROM targets"),
+        "targets": db.one("SELECT COUNT(*) n, SUM(enabled) enabled FROM targets"),
         "hosts_up": db.one("SELECT COUNT(*) n FROM hosts WHERE up=1")["n"],
         "open_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"],
         "risky_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80")["n"],
@@ -550,9 +551,29 @@ def edit_target(tid: int, data: dict = Body(...)):
 
 @app.delete("/api/easm/targets/{tid}")
 def del_target(tid: int):
-    db.get_conn().execute("DELETE FROM targets WHERE id=?", (tid,))
-    db.get_conn().commit()
-    return {"ok": True}
+    """Delete a seed AND all of its scan results. Host/port/vuln/web/screenshot rows are keyed by IP, so we only
+    remove IP-keyed rows whose IP no longer belongs to any remaining host — an IP shared with another seed keeps
+    its data. target-keyed tables (subdomains, DNS, takeovers, scans) are removed outright."""
+    c = db.get_conn()
+    ips = [r["ip"] for r in c.execute("SELECT ip FROM hosts WHERE target_id=?", (tid,)).fetchall()]
+    for t in ("subdomains", "dns_records", "takeovers", "scans", "scan_engine_failures"):
+        try:
+            c.execute(f"DELETE FROM {t} WHERE target_id=?", (tid,))
+        except sqlite3.OperationalError:
+            pass
+    c.execute("DELETE FROM hosts WHERE target_id=?", (tid,))
+    # now drop IP-keyed rows for IPs this seed owned that are no longer any host (not shared with another seed)
+    for ip in ips:
+        if c.execute("SELECT 1 FROM hosts WHERE ip=? LIMIT 1", (ip,)).fetchone():
+            continue
+        for t in ("ports", "vulns", "web", "page_shots", "changes", "alerts"):
+            try:
+                c.execute(f"DELETE FROM {t} WHERE ip=?", (ip,))
+            except sqlite3.OperationalError:
+                pass
+    c.execute("DELETE FROM targets WHERE id=?", (tid,))
+    c.commit()
+    return {"ok": True, "deleted_hosts": len(ips)}
 
 
 # ------------------------------------------------------------------ scans
@@ -560,7 +581,7 @@ def del_target(tid: int):
 def start_scan(data: dict = Body(default={})):
     tid = data.get("target_id")
     asset_ips = sorted({str(ip).strip() for ip in (data.get("ips") or ([data.get("ip")] if data.get("ip") else [])) if str(ip).strip()})
-    if not tid and asset_ips:   # asset-level scan resolves the host(s) to their authorized scope
+    if not tid and asset_ips:   # asset-level scan resolves the host(s) to the scope they were found in
         hosts = [db.one("SELECT target_id FROM hosts WHERE ip=?", (ip,)) for ip in asset_ips]
         targets_found = {h["target_id"] for h in hosts if h and h["target_id"] is not None}
         if len(targets_found) != 1 or any(h is None for h in hosts):
@@ -575,11 +596,16 @@ def start_scan(data: dict = Body(default={})):
     elif not db.rows("SELECT 1 FROM targets WHERE enabled=1"):
         raise HTTPException(400, "No target to scan")
     mode = data.get("mode") or "full"
-    if mode not in ("passive", "fast", "full", "nessus"):
+    if mode not in ("passive", "fast", "full", "nessus", "openvas"):
         mode = "full"
-    nessus_settings = db.get_settings()
-    if mode == "nessus" and (nessus_settings.get("nessus_enabled") != "1" or not nessus_settings.get("nessus_url")):
+    scan_settings = db.get_settings()
+    if mode == "nessus" and (scan_settings.get("nessus_enabled") != "1" or not scan_settings.get("nessus_url")):
         raise HTTPException(400, "Nessus is not connected — add its URL and API keys in Settings → Connectors first")
+    if mode == "openvas":
+        if scan_settings.get("openvas_enabled") != "1":
+            raise HTTPException(400, "OpenVAS is turned off — switch it on in Settings → Connectors first")
+        if not (scan_settings.get("openvas_host") or "").strip():
+            raise HTTPException(400, "OpenVAS is not configured — set its host and port in Settings → Connectors first")
     if asset_ips:
         for ip in asset_ips:
             h = db.one("SELECT target_id FROM hosts WHERE ip=? AND up=1", (ip,))
@@ -1395,14 +1421,69 @@ def import_nessus(data: dict = Body(...)):
                          ON CONFLICT(ip) DO UPDATE SET up=1, last_seen=excluded.last_seen,
                            target_id=COALESCE(hosts.target_id, excluded.target_id)""",
                       (ip, db.ip_to_num(ip), tid, now, now))
+        vsrc = evidence.merge((db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, port, vid)) or {}).get("source"), "nessus")
         c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
-                     VALUES (?,?,?,?,?,?, 'nessus', 'open', ?,?, 'Nessus', ?)
+                     VALUES (?,?,?,?,?,?,?, 'open', ?,?, 'Nessus', ?)
                      ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
-                       cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open'""",
-                  (ip, port, vid, name, sev, cvss, now, now, sol))
+                       cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open',
+                       source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END""",
+                  (ip, port, vid, name, sev, cvss, vsrc, now, now, sol))
         nv += 1
     c.commit()
     return {"ok": True, "hosts": len(hosts), "findings": nv}
+
+
+@app.post("/api/easm/nessus/import-results")
+def import_nessus_results(data: dict = Body(default={})):
+    """Pull findings from the completed scans in a connected Nessus straight into EASM — no launch needed. This is
+    the working path on Nessus Essentials, where Tenable blocks both API scan-creation and every export format but
+    leaves the UI's JSON result endpoints readable. `ips` limits to those hosts; otherwise all completed-scan
+    hosts are imported. `target_id` attaches new hosts to a seed; otherwise they land on the external surface."""
+    s = db.get_settings()
+    if s.get("nessus_enabled") != "1" or not s.get("nessus_url"):
+        raise HTTPException(400, "Nessus is not connected — add its URL and credentials in Settings → Connectors first")
+    want = sorted({str(ip).strip() for ip in (data.get("ips") or []) if str(ip).strip()})
+    tid = data.get("target_id")
+    tid = int(tid) if str(tid or "").isdigit() else None
+    res, err = sources.nessus_import_all(s, want or None, timeout=600)
+    if err:
+        raise HTTPException(400, err)
+    if not res:
+        return {"ok": True, "hosts": 0, "findings": 0, "message": "No findings to import."}
+    now = db.iso()
+    c = db.get_conn()
+    nhosts, nv = 0, 0
+    for ip, rec in res.items():
+        if db.ip_to_num(ip) is None:
+            continue
+        nhosts += 1
+        c.execute("""INSERT INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen) VALUES (?,?,?,1,?,?)
+                     ON CONFLICT(ip) DO UPDATE SET up=1, last_seen=excluded.last_seen,
+                       target_id=COALESCE(hosts.target_id, excluded.target_id)""",
+                  (ip, db.ip_to_num(ip), tid, now, now))
+        for p, pr in sorted(rec.get("ports") or []):
+            # Nessus measured this port, so it is active evidence — recorded alongside whichever engine saw it first,
+            # otherwise an imported port keeps a passive-only or empty source and files as unverified.
+            src = evidence.merge((db.one("SELECT source FROM ports WHERE ip=? AND port=? AND proto=?", (ip, p, pr)) or {}).get("source"), "nessus")
+            c.execute("""INSERT INTO ports(ip, port, proto, state, source, first_seen, last_seen)
+                         VALUES (?,?,?, 'open', ?,?,?)
+                         ON CONFLICT(ip,port,proto) DO UPDATE SET state='open', last_seen=excluded.last_seen,
+                           source=CASE WHEN COALESCE(excluded.source,'')='' THEN ports.source ELSE excluded.source END""",
+                      (ip, p, pr, src, now, now))
+        for v in rec.get("vulns") or []:
+            vsrc = evidence.merge((db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=?",
+                                          (ip, v.get("port") or 0, v.get("vuln_id"))) or {}).get("source"), "nessus")
+            c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
+                         VALUES (?,?,?,?,?,?,?, 'open', ?,?, ?, ?)
+                         ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
+                           cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open',
+                           source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END""",
+                      (ip, v.get("port") or 0, v.get("vuln_id"), v.get("name"), v.get("severity"),
+                       v.get("cvss") or 0, vsrc, now, now, v.get("category") or "Nessus", v.get("remediation") or ""))
+            nv += 1
+    c.commit()
+    return {"ok": True, "hosts": nhosts, "findings": nv,
+            "message": f"Imported {nv} findings across {nhosts} host(s) from Nessus."}
 
 
 @app.post("/api/easm/leaked/import")
@@ -1623,18 +1704,18 @@ def ack_all():
     return {"ok": True}
 
 
-# ------------------------------------------------------------------ integrations (tools, sources, Nessus, Sn1per)
+# ------------------------------------------------------------------ integrations (tools, sources, deep-scan engines)
 _MODES = {
-    "passive": "Internet databases only (Shodan InternetDB / Shodan / Censys / crt.sh) — no packets to the target, seconds",
+    "passive": "Internet databases only (Shodan InternetDB / crt.sh / AlienVault OTX) — no packets to the target, seconds",
     "fast": "Passive + fast port discovery (naabu / masscan / nmap top-ports) — open ports in seconds to a minute",
-    "full": "Passive + fast ports + active detail (nmap -sV, nuclei, optional Sn1per and Nessus)",
+    "full": "Passive + fast ports + active detail (nmap -sV, nuclei, optional Nessus / OpenVAS deep scan)",
 }
 
 
 @app.get("/api/easm/integrations")
 def integrations():
-    """Everything the Settings → integrations area needs: tool detection, passive sources, Nessus status,
-    Sn1per status and the console-context preview."""
+    """Everything the Settings → integrations area needs: tool detection, passive sources, deep-scan engine status
+    and the console-context preview."""
     s = db.get_settings()
     want = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",") if x.strip()}
     return {
@@ -1642,10 +1723,6 @@ def integrations():
         "sources": {
             "internetdb": {"label": "Shodan InternetDB", "on": "internetdb" in want, "keyless": True,
                            "what": "Ports, CVEs, hostnames Shodan already recorded — keyless"},
-            "shodan": {"label": "Shodan API", "on": "shodan" in want, "key_set": bool(s.get("shodan_key")),
-                       "what": "Full host detail with products/versions — needs an API key"},
-            "censys": {"label": "Censys", "on": "censys" in want, "key_set": bool(s.get("censys_id") and s.get("censys_secret")),
-                       "what": "Host/services search — needs API id + secret"},
             "crtsh": {"label": "crt.sh (CT log)", "on": "crtsh" in want, "keyless": True,
                       "what": "Certificate-transparency names for host targets — keyless"},
             "virustotal": {"label": "VirusTotal", "on": "virustotal" in want, "key_set": bool(s.get("vt_key")),
@@ -1654,9 +1731,9 @@ def integrations():
                            "what": "OTX passive DNS for the IP (hostnames that pointed at it) — anonymous calls are answered with HTTP 429, so a free OTX key is required"},
         },
         "nessus": sources.nessus_status(s),
-        "sn1per": {"enabled": s.get("sn1per_enabled") == "1", "found": bool(sources.sn1per_path(s)),
-                   "path": s.get("sn1per_path") or "sn1per", "mode": s.get("sn1per_mode") or "stealth",
-                   "modes": list(sources.SAFE_SNIFFER_MODES)},
+        "openvas": {"enabled": s.get("openvas_enabled") == "1", "configured": bool(s.get("openvas_host")),
+                    "host": s.get("openvas_host") or "", "port": s.get("openvas_port") or "9390",
+                    "what": "Greenbone OpenVAS deep vulnerability scan over GMP"},
         "context": _context_summary(),
         "profiles": {k: v["desc"] for k, v in scanner.PROFILES.items()},
         "modes": _MODES,
@@ -1677,12 +1754,81 @@ def nessus_test():
     return sources.nessus_status(db.get_settings(), timeout=6)
 
 
+# A reserved domain (RFC 2606) is queried instead of a customer asset, so testing a sub-domain source never
+# sends a lookup about anyone's real infrastructure. Each URL here is the one easm/osint.py actually calls, except
+# Wayback: the pipeline asks the CDX index for archived URLs (`url=*.domain/*`, which streams for tens of seconds),
+# while the test uses `matchType=domain&limit=1` — same index, one row, ~1 s — because a check that only proves the
+# archive answers must not cost a minute of waiting.
+PROBE_DOMAIN = "example.com"
+SUBDOMAIN_PROBES = {
+    "crtsh": ("crt.sh", "https://crt.sh/?q=%25.{domain}&output=json", None, None),
+    "osint_hackertarget": ("HackerTarget", "https://api.hackertarget.com/hostsearch/?q={domain}", None, None),
+    "osint_wayback": ("Wayback CDX", "https://web.archive.org/cdx/search/cdx?url={domain}&matchType=domain&output=json&fl=original&limit=1", None, None),
+    "osint_certspotter": ("CertSpotter", "https://api.certspotter.com/v1/issuances?domain={domain}&include_subdomains=true", None, None),
+    "osint_anubis": ("Anubis", "https://anubisdb.com/anubis/subdomains/{domain}", None, None),
+    "osint_rapiddns": ("RapidDNS", "https://rapiddns.io/subdomain/{domain}", None, None),
+    "urlscan_key": ("urlscan.io", "https://urlscan.io/api/v1/search/?q=domain:{domain}&size=1", "API-Key", "urlscan_key"),
+    "securitytrails_key": ("SecurityTrails", "https://api.securitytrails.com/v1/domain/{domain}/subdomains?children_only=false", "APIKEY", "securitytrails_key"),
+    "chaos_key": ("Chaos", "https://dns.projectdiscovery.io/dns/{domain}/subdomains", "Authorization", "chaos_key"),
+}
+
+
+@app.get("/api/easm/page-shots")
+def page_shots(request: Request):
+    """Screenshots of individual crawled pages, newest first; ?ip= narrows to one host."""
+    p = request.query_params
+    w, prm = ["1=1"], []
+    if p.get("ip"):
+        w.append("ip=?"); prm.append(p["ip"])
+    rows = db.rows(f"SELECT url, ip, port, file, title, status, first_seen, last_seen FROM page_shots WHERE {' AND '.join(w)} "
+                   "ORDER BY ip, port, url LIMIT 2000", prm)
+    return {"rows": rows, "total": len(rows)}
+
+
 @app.post("/api/easm/connectors/test/{name}")
 def connector_test(name: str):
-    """Live check for a single connector: returns {ok, detail, quota} where quota is the remaining allowance
-    when the provider reports it. Works from inside the container so network egress is real."""
+    """Live check for a single connector: returns {ok, detail, quota, proves}.
+
+    `proves` says what the check actually demonstrated, so the UI can never claim more than it earned:
+    answered = the remote source returned data, connected = a service handshake succeeded,
+    delivered = a sample alert arrived, binary = the tool is installed (no target was touched),
+    binary-off = installed but its pipeline switch is off, so a real scan skips it."""
+    r = _connector_probe(name)
+    r.setdefault("quota", None)
+    if "proves" not in r:
+        if name in ENGINE_SWITCH:
+            # an installed binary proves nothing about behaviour — and if its switch is off, a scan will not run it
+            r["proves"] = "binary-off" if r["ok"] and db.get_settings().get(ENGINE_SWITCH[name]) != "1" else "binary"
+        elif name in ("webhook", "teams", "splunk"):
+            r["proves"] = "delivered" if r["ok"] else "unconfigured"
+        elif name in ("openvas", "nessus"):
+            r["proves"] = "connected" if r["ok"] else "unreachable"
+        else:
+            r["proves"] = "answered" if r["ok"] else "unreachable"
+    return r
+
+
+# Which Settings switch makes the pipeline use each engine binary. A binary sitting on the box proves the
+# connector is installable, not that a scan will call it — the switch decides that.
+ENGINE_SWITCH = {
+    "nmap": "nmap_enabled", "naabu": "fast_enabled", "masscan": "fast_enabled", "nuclei": "nuclei_enabled",
+    "nikto": "nikto_enabled", "httpx": "httpx_enabled", "tlsx": "tlsx_enabled", "sslscan": "sslscan_enabled",
+    "testssl": "testssl_enabled", "katana": "katana_enabled", "whatweb": "whatweb_enabled",
+    "wafw00f": "wafw00f_enabled", "cdncheck": "cdncheck_enabled", "subfinder": "subfinder_enabled",
+    "amass": "amass_enabled", "dnsx": "dnsx_enabled", "theharvester": "theharvester_enabled",
+    "asnmap": "asnmap_enabled", "gau": "gau_enabled",
+    "mapcidr": "mapcidr_enabled", "screenshot": "screenshot_enabled",
+}
+
+
+def _connector_probe(name: str):
+    """Live check for a single connector: returns {ok, detail, proves} where `proves` states what the check
+    demonstrated. Works from inside the container so network egress is real."""
     s = db.get_settings()
-    import requests, shutil
+    import glob
+    import requests
+    import shutil
+    import subprocess
     try:
         if name == "kev":
             r = requests.get("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", timeout=20)
@@ -1712,10 +1858,13 @@ def connector_test(name: str):
         if name == "leakix":
             if not s.get("leakix_key"):
                 return {"ok": False, "detail": "Add a LeakIX API key first"}
-            r = requests.get("https://leakix.net/search", params={"q": "ip:1.1.1.1", "scope": "leak", "size": "1"},
-                             headers={"Authorization": f"Bearer {s['leakix_key']}", "Accept": "application/json"}, timeout=20)
-            if r.status_code == 200:
-                return {"ok": True, "detail": "LeakIX API reachable", "quota": None}
+            # LeakIX authenticates with an `api-key` header (Bearer is rejected with 401 even for a valid key).
+            r = requests.get("https://leakix.net/host/1.1.1.1", headers={"api-key": s["leakix_key"], "Accept": "application/json"}, timeout=20)
+            if r.status_code in (200, 404):
+                n = len((r.json() or {}).get("Services") or []) if r.status_code == 200 else 0
+                return {"ok": True, "detail": f"LeakIX key valid — host lookup answered ({n} service records for the probe IP)", "quota": None}
+            if r.status_code == 401:
+                return {"ok": False, "detail": "LeakIX rejected the API key (401) — copy it again from leakix.net → Settings → API"}
             return {"ok": False, "detail": f"LeakIX HTTP {r.status_code}"}
         if name == "urlhaus":
             if not s.get("urlhaus_key"):
@@ -1730,20 +1879,6 @@ def connector_test(name: str):
             if r.status_code == 200:
                 return {"ok": True, "detail": "Shodan InternetDB reachable (keyless)", "quota": None}
             return {"ok": False, "detail": f"Shodan InternetDB HTTP {r.status_code}"}
-        if name == "shodan":
-            if not s.get("shodan_key"):
-                return {"ok": False, "detail": "Add a Shodan API key first (optional — InternetDB works keyless)"}
-            r = requests.get("https://api.shodan.io/api-info", params={"key": s["shodan_key"]}, timeout=20)
-            if r.status_code == 200:
-                return {"ok": True, "detail": "Shodan API key valid", "quota": None}
-            return {"ok": False, "detail": f"Shodan HTTP {r.status_code} — check the API key"}
-        if name == "censys":
-            if not (s.get("censys_id") and s.get("censys_secret")):
-                return {"ok": False, "detail": "Add Censys API ID and secret first (optional — InternetDB covers most cases)"}
-            r = requests.get("https://search.censys.io/api/v2/metadata", auth=(s["censys_id"], s["censys_secret"]), timeout=20)
-            if r.status_code == 200:
-                return {"ok": True, "detail": "Censys API reachable", "quota": None}
-            return {"ok": False, "detail": f"Censys HTTP {r.status_code} — check the API ID and secret"}
         if name == "virustotal":
             if not s.get("vt_key"):
                 return {"ok": False, "detail": "Add a VirusTotal API v3 key first (free 4/min, 500/day)"}
@@ -1768,58 +1903,129 @@ def connector_test(name: str):
             if s.get("openvas_enabled") != "1":
                 return {"ok": False, "detail": "OpenVAS is disabled in Settings"}
             try:
-                from gvm.connections import UnixSocketConnection
-                return {"ok": True, "detail": "python-gvm installed, OpenVAS module ready", "quota": None}
+                from gvm.connections import TLSConnection
+                from gvm.protocols.gmp import Gmp
             except Exception as e:
-                return {"ok": False, "detail": f"OpenVAS not available: {str(e)[:200]}"}
+                return {"ok": False, "detail": f"python-gvm not installed: {str(e)[:120]}"}
+            host, port = s.get("openvas_host") or "127.0.0.1", int(s.get("openvas_port") or 9390)
+            if not s.get("openvas_user") or not s.get("openvas_pass"):
+                return {"ok": False, "detail": f"Set OpenVAS username/password (server {host}:{port}) — a Greenbone server must be running"}
+            # Actually open the GMP connection and authenticate — this is the only real proof a deep scan can run.
+            try:
+                with Gmp(TLSConnection(hostname=host, port=port, timeout=12)) as gmp:
+                    gmp.authenticate(s["openvas_user"], s["openvas_pass"])
+                    ver = ""
+                    try:
+                        import xml.etree.ElementTree as ET
+                        ver = (ET.fromstring(gmp.get_version()).findtext(".//version") or "")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return {"ok": True, "detail": f"Greenbone reachable at {host}:{port}, authenticated{(' · GMP ' + ver) if ver else ''}", "quota": None}
+            except Exception as e:
+                return {"ok": False, "detail": f"Cannot reach/authenticate Greenbone at {host}:{port} — is the server running? ({type(e).__name__})"}
         if name == "nessus":
             if s.get("nessus_enabled") != "1":
                 return {"ok": False, "detail": "Nessus is disabled in Settings — enable it to use for deep scans"}
             if not s.get("nessus_url"):
                 return {"ok": False, "detail": "Nessus URL not set — add the Nessus server URL (e.g. https://nessus:8834)"}
-            if not s.get("nessus_access_key") or not s.get("nessus_secret_key"):
-                if not s.get("nessus_user"):
-                    return {"ok": False, "detail": "Nessus API keys not set — add access key + secret key (or user name) in Settings"}
-            try:
-                import requests, urllib3
-                verify = s.get("nessus_verify") == "1"
-                if not verify:
-                    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-                hdrs = {"Accept": "application/json"}
-                if s.get("nessus_access_key") and s.get("nessus_secret_key"):
-                    hdrs["X-ApiKeys"] = f"accessKey={s['nessus_access_key']}, secretKey={s['nessus_secret_key']}"
-                r = requests.get(s["nessus_url"].rstrip("/") + "/server/properties", headers=hdrs, timeout=10, verify=verify)
-                if r.status_code == 200:
-                    return {"ok": True, "detail": "Nessus server reachable — ready for deep scans", "quota": None}
-                return {"ok": False, "detail": f"Nessus HTTP {r.status_code} — check URL and credentials"}
-            except Exception as e:
-                return {"ok": False, "detail": f"Could not reach Nessus: {str(e)[:200]}"}
+            have_keys = bool(s.get("nessus_access_key") and s.get("nessus_secret_key"))
+            have_login = bool(s.get("nessus_user") and s.get("nessus_pass"))
+            if not have_keys and not have_login:
+                return {"ok": False, "detail": "Nessus reachable but no credentials — add your Nessus UI username+password (works on all editions, incl. Essentials), or Access+Secret API keys (Manager / Tenable.io)"}
+            st = sources.nessus_status(s, timeout=15)
+            if not st.get("ok"):
+                return {"ok": False, "detail": st.get("error") or "Nessus unreachable"}
+            ntype = st.get("nessus_type") or ""
+            essentials = "essential" in ntype.lower() or "professional" in ntype.lower()
+            if essentials and not have_login:
+                return {"ok": False, "detail": f"Connected to {ntype}, but Tenable blocks the API-KEY path on this edition. Add your Nessus UI username+password here — the app will then drive scans via the UI's session path (which Essentials allows). Or use Import Feeds / Manager / Tenable.io."}
+            # capability probe via the same auth the scanner uses (session-token when username/password are set):
+            # the UI's scan editor must be reachable for scan creation to work.
+            probe, perr = sources._nessus_call(s, "/editor/scan/templates", timeout=15)
+            if perr:
+                if "412" in perr or "api is not available" in perr.lower():
+                    return {"ok": False, "detail": f"{ntype or 'This Nessus edition'} refused the API even with these credentials. Add the Nessus UI username+password (session path), or use Import Feeds."}
+                return {"ok": False, "detail": f"Nessus auth check failed: {perr}"}
+            ntemplates = len((probe or {}).get("templates") or [])
+            via = "UI session login" if have_login else "API keys"
+            return {"ok": True, "detail": f"Nessus ready for deep scans — {ntype or 'connected'} via {via} ({ntemplates} scan templates)", "quota": None}
+        if name == "nuclei":
+            exe = sources.tool_exe("nuclei")
+            if not exe:
+                return {"ok": False, "detail": "nuclei is not installed on this scan host"}
+            tdir = sources.nuclei_templates()
+            if not tdir:
+                return {"ok": False, "detail": f"nuclei {sources.tool_status()['nuclei']['version'] or 'installed'} has no template content — run `nuclei -update-templates` on the scanner, otherwise every web scan finds nothing"}
+            n = sum(1 for _ in glob.iglob(os.path.join(tdir, "**", "*.yaml"), recursive=True))
+            return {"ok": True, "detail": f"nuclei installed · {n:,} templates in {tdir}", "quota": None}
         if name == "nikto":
-            if shutil.which("nikto"):
-                return {"ok": True, "detail": "nikto installed", "quota": None}
-            return {"ok": False, "detail": "nikto not installed — connector switched off"}
+            p = shutil.which("nikto") or (sources.tool_exe("nikto"))
+            if not p:
+                return {"ok": False, "detail": "nikto is not installed on this scan host — the pipeline skips it"}
+            try:
+                chk = subprocess.run([p, "-v"], capture_output=True, text=True, timeout=25)
+            except (OSError, subprocess.SubprocessError) as e:
+                return {"ok": False, "detail": f"nikto cannot start: {type(e).__name__}"}
+            blob = (chk.stdout or "") + (chk.stderr or "")
+            if "Required module not found" in blob:
+                mod = re.search(r"Required module not found: (\S+)", blob)
+                return {"ok": False, "detail": f"nikto is installed but Perl is missing {mod.group(1) if mod else 'a module'} — install libxml-writer-perl on the scanner"}
+            if chk.returncode != 0:
+                return {"ok": False, "detail": f"nikto exited {chk.returncode}: {blob.strip()[:120]}"}
+            ver = next((ln.strip() for ln in (chk.stdout or "").splitlines() if re.search(r"\bnikto\b.*\d", ln, re.I)), "")
+            return {"ok": True, "detail": f"nikto ready · {ver[:60]}" if ver else "nikto ready", "quota": None}
         if name == "theharvester":
             if shutil.which("theHarvester") or shutil.which("theharvester"):
                 return {"ok": True, "detail": "theHarvester installed", "quota": None}
-            return {"ok": False, "detail": "theHarvester not installed — connector switched off"}
+            return {"ok": False, "detail": "theHarvester is not installed on this scan host — the pipeline skips it"}
+        # An engine connector is proven by the binary being there and answering -version — there is no service
+        # to dial. This is what lets "Test all" cover every scan tool the page lists, not just a handful.
+        tool = sources.tool_status().get(name)
+        if tool:
+            if tool["found"]:
+                return {"ok": True, "detail": f"{tool['label']} installed{(' · ' + tool['version']) if tool['version'] else ''}",
+                        "quota": None}
+            return {"ok": False, "detail": f"{tool['label']} is not installed on this scan host — the pipeline skips it"}
+        # Sub-domain sources are checked through the same session and the same URL the pipeline uses — a probe
+        # with a different User-Agent or client can be blocked where the real call is not, which would make the
+        # test result a lie about the connector. The domain queried is reserved (RFC 2606), never a customer's.
+        if name in SUBDOMAIN_PROBES:
+            label, url, hdr, key = SUBDOMAIN_PROBES[name]
+            headers = {}
+            if key:
+                if not s.get(key):
+                    return {"ok": False, "detail": f"Add a {label} API key first"}
+                headers[hdr] = s[key]
+            # Three tries, not one: the measured behaviour of these free sources is a throttle, not an outage —
+            # web.archive.org alternates 503 / slow 200 on the same query (5.8 s 503, 18.7 s 200, 5.9 s 503, 13.1 s
+            # 200) and crt.sh answers 502 from its own nginx for minutes at a time. One blip is not a dead connector.
+            r, last_exc = None, None
+            for attempt in range(3):
+                try:
+                    r = sources._session().get(url.format(domain=PROBE_DOMAIN), headers=headers, timeout=(6, 22))
+                    if r.status_code not in (502, 503, 504):
+                        break
+                except Exception as e:  # noqa: BLE001
+                    r = None
+                    last_exc = e
+                if attempt < 2:
+                    time.sleep(3)
+            if r is None:
+                return {"ok": False, "detail": f"{label} unreachable: {type(last_exc).__name__ if last_exc else 'no response'}"}
+            if r.status_code == 200:
+                return {"ok": True, "detail": f"{label} answered with data for {PROBE_DOMAIN}", "quota": None}
+            if r.status_code in (502, 503, 504):
+                return {"ok": False, "detail": f"{label} HTTP {r.status_code} — that server is throttling this scanner "
+                                               "right now; the connector is configured correctly, try again later",
+                        "quota": None}
+            return {"ok": False, "detail": f"{label} HTTP {r.status_code}"}
+        # Alert channels are proven by delivering one sample, which is the only real test of a webhook.
+        if name in ("webhook", "teams", "splunk"):
+            ok, detail = notify.test(name, s)
+            return {"ok": ok, "detail": detail, "quota": None}
         return {"ok": False, "detail": f"Unknown connector: {name}"}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "detail": f"Test failed: {str(e)[:300]}"}
-
-
-@app.post("/api/easm/connectors/test-all")
-def connector_test_all():
-    """Run a live check on every connector and return the combined results."""
-    s = db.get_settings()
-    names = ["kev", "epss", "nvd", "abuseipdb", "leakix", "urlhaus", "screenshot", "openvas", "nessus", "nikto", "theharvester",
-             "internetdb", "shodan", "censys", "virustotal", "alienvault"]
-    results = {}
-    for n in names:
-        try:
-            results[n] = connector_test(n)
-        except Exception as e:  # noqa: BLE001
-            results[n] = {"ok": False, "detail": f"error: {str(e)[:200]}"}
-    return {"results": results}
 
 
 @app.get("/api/easm/context")
@@ -1832,6 +2038,9 @@ def context():
 @app.get("/api/easm/settings")
 def get_settings():
     s = db.get_settings()
+    for k in db.SECRET_SETTINGS:                       # never hand a stored credential to a client
+        if s.get(k):
+            s[k] = db.SECRET_MASK
     s["profiles"] = {k: v["desc"] for k, v in scanner.PROFILES.items()}
     s["tools"] = _tool_flags()
     s["modes"] = _MODES
@@ -1841,7 +2050,9 @@ def get_settings():
 @app.put("/api/easm/settings")
 def put_settings(data: dict = Body(...)):
     allowed = set(db.DEFAULT_SETTINGS)
-    db.set_settings({k: v for k, v in data.items() if k in allowed})
+    # the mask is what GET handed out for an unchanged field — writing it back would store the mask, not the key
+    kept = {k: v for k, v in data.items() if k in allowed and not (k in db.SECRET_SETTINGS and str(v) == db.SECRET_MASK)}
+    db.set_settings(kept)
     return get_settings()
 
 

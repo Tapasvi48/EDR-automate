@@ -2,8 +2,8 @@
 console, so this site stands alone. WAL mode, a few indexes; everything the scanner finds lands here and the API reads it.
 
 Tables
-  targets    the authorized scope you add (a CIDR, an IP range, a single IP or a host) — nothing is scanned unless it is here
-             and marked authorized. Each target has an owner, tags, an optional schedule and a per-run IP cap.
+  targets    the scope you add (a CIDR, an IP range, a single IP, a host or an ASN) — nothing is touched unless it is here.
+             Each target has an owner, tags, an optional schedule and a per-run IP cap.
   scans      one scan run: what it covered, its status/progress, counts and which tool produced it.
   hosts      the current state of each discovered IP (up/down, hostname, OS guess, when first/last seen).
   ports      the current open port/service inventory, one row per ip+port+proto, with product/version and TLS/HTTP detail.
@@ -149,6 +149,12 @@ CREATE TABLE IF NOT EXISTS takeovers (
   first_seen TEXT, last_seen TEXT, last_scan_id INTEGER, UNIQUE(host, cname));
 CREATE INDEX IF NOT EXISTS ix_takeovers_state ON takeovers(state);
 
+-- per-page screenshots of the pages katana crawled on an in-scope web service (one row per URL)
+CREATE TABLE IF NOT EXISTS page_shots (
+  url TEXT PRIMARY KEY, ip TEXT, port INTEGER, file TEXT, title TEXT, status INTEGER,
+  first_seen TEXT, last_seen TEXT, last_scan_id INTEGER);
+CREATE INDEX IF NOT EXISTS ix_page_shots_ip ON page_shots(ip);
+
 -- remediation hub: one row per remediation action (grouped findings), with owner / SLA / status tracking
 CREATE TABLE IF NOT EXISTS remediation (
   sig TEXT PRIMARY KEY, title TEXT, severity TEXT, category TEXT, owner TEXT DEFAULT '',
@@ -161,9 +167,14 @@ DEFAULT_SETTINGS = {
     # ---- pipeline ----
     "scan_profile": "standard",            # legacy compatibility; new scans use the unified default pipeline
     "passive_enabled": "1",                # phase 1: passive lookup from internet databases (no packets to the target)
-    "passive_sources": "internetdb,crtsh,alienvault,shodan,censys,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
+    "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
     "fast_enabled": "1",                   # phase 2: fast SYN/top-port discovery (naabu, masscan or nmap without -sV)
-    "fast_rate": "5000",                   # discovery rate (packets/sec) for naabu/masscan/nmap
+    "fast_rate": "2000",                   # discovery rate (packets/sec) for naabu/masscan/nmap
+    "tcp_discovery_engine": "both",        # which engine does TCP port discovery: masscan | naabu | both (nmap is the fallback)
+    "discovery_shard_ips": "65536",        # split a single range seed larger than this into shards swept in parallel (0 = never shard)
+    "udp_enabled": "1",                    # phase 3b: UDP service discovery + version via nmap -sU on the UDP port set
+    "udp_ports": "",                       # extra UDP ports to probe (comma list); always probes the built-in major + telecom UDP set
+    "verify_major_ports": "1",             # always version-verify the major TCP ports (22,21,25,…) on a live host even if discovery missed them
     "active_enabled": "1",                 # phase 3: active service/version scan + nuclei templates
     "auto_scan_minutes": "0",              # background scheduler: scan due targets every N minutes (0 = off)
     # ---- alerts ----
@@ -192,7 +203,7 @@ DEFAULT_SETTINGS = {
     "nikto_enabled": "1",                  # bounded safe web checks on up to two web ports per discovered host (installed in image)
     "screenshot_enabled": "1",             # capture a page screenshot of each web service (httpx + local Chrome)
     "subfinder_enabled": "1",              # passive sub-domain discovery for domain targets
-    "amass_enabled": "1",                  # OWASP Amass passive sub-domain enumeration for domain targets
+    "amass_enabled": "0",                  # OWASP Amass passive sub-domain enumeration for domain targets
     "dnsx_enabled": "1",                   # resolve the discovered sub-domains
     "takeover_enabled": "1",               # check resolved CNAMEs for dangling subdomain-takeover candidates
     "takeover_http": "1",                  # also HTTP-probe each candidate to confirm the unclaimed fingerprint
@@ -200,23 +211,26 @@ DEFAULT_SETTINGS = {
     "asnmap_enabled": "1",                 # expand an ASN / org seed to its announced CIDRs before scanning
     "pdcp_key": "",                        # optional free ProjectDiscovery Cloud key (needed for asnmap org lookups)
     "katana_enabled": "1",                 # crawl live web services for endpoints, feed them to nuclei
-    "theharvester_enabled": "1",           # theHarvester OSINT (sub-domains + emails) for domain targets (installed from GitHub)
-    "reconng_enabled": "0",                # recon-ng module run for domain targets (best-effort, opt-in)
+    "theharvester_enabled": "0",           # theHarvester OSINT (sub-domains + emails) for domain targets (installed from GitHub)
     "wafw00f_enabled": "1",                # WAF fingerprint on web hosts (use if installed)
     "whatweb_enabled": "1",                # WhatWeb technology fingerprint on web hosts (use if installed)
     "cdncheck_enabled": "1",               # cdncheck CDN/WAF classification (use if installed)
+    "mapcidr_enabled": "1",                # slice large CIDR/range seeds into shards so discovery runs in parallel
     # ---- concurrency (the effective deep-scan model) ----
-    "deep_workers": "10",                  # bounded worker pool size for the deep phase (nuclei / katana / enrich)
+    "scan_target_workers": "2",            # how many seed targets to scan in parallel (multi-seed speed)
+    "passive_workers": "4",                # parallel passive internet-DB lookups across IPs
+    "deep_workers": "6",                  # bounded worker pool size for the deep phase (nuclei / katana / enrich)
     # ---- free passive OSINT sources (keyless unless a free key is supplied) ----
     "osint_hackertarget": "1",             # hackertarget.com host search (keyless, rate-limited)
     "osint_wayback": "1",                  # Wayback Machine CDX host extraction (keyless)
     "osint_certspotter": "1",              # Cert Spotter certificate transparency (keyless free tier)
-    "osint_anubis": "1",                   # jldc.me / Anubis sub-domain DB (keyless)
+    "osint_anubis": "1",                   # Anubis sub-domain DB (anubisdb.com, keyless)
+    "osint_rapiddns": "1",                 # RapidDNS.io sub-domain list (keyless HTML table)
+    "gau_enabled": "1",                    # gau: hostnames from Wayback/CommonCrawl/OTX/urlscan URL archives (slow, ~100 s)
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
     "osint_virustotal": "0",               # VirusTotal passive host report (needs a free API key)
     "vt_key": "",                          # optional free VirusTotal API v3 key
-    "osint_urlscan": "1",                  # urlscan.io passive last-scanned report (keyless, higher limits with urlscan_key)
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key
     "chaos_key": "",                       # optional free ProjectDiscovery Chaos API key
     "urlscan_key": "",                     # optional free urlscan.io API key
@@ -233,9 +247,9 @@ DEFAULT_SETTINGS = {
     "openvas_user": "",
     "openvas_pass": "",
     "openvas_config": "Full and fast",     # GVM scan config name
-    "enrich_workers": "6",                 # parallel hosts during web & TLS enrichment
+    "enrich_workers": "4",                 # parallel hosts during web & TLS enrichment
     "nuclei_enabled": "1",                 # use nuclei for web vulns when it is installed
-    "nmap_enabled": "1",                   # use nmap when it is installed (otherwise the built-in simulator runs)
+    "nmap_enabled": "1",                   # use nmap when it is installed (off or absent → the active phase is skipped, never simulated)
     "os_detect_enabled": "1",              # nmap -O OS / device fingerprint on the live-host set (needs raw sockets)
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
@@ -243,20 +257,15 @@ DEFAULT_SETTINGS = {
     "passive_max_ips": "8192",             # above this scope size the passive per-IP phase is skipped (it cannot do lakhs)
     "max_scope": "16777216",               # largest scope (addresses) a single target may hold (default /8 = 16.7M)
     "screenshot_cap": "60",                # most web screenshots to capture per scan (keeps big scans bounded)
+    "page_shots_per_host": "8",            # extra screenshots of crawled pages per web host (0 = service landing page only)
     "max_concurrent_scans": "3",           # how many scans may run at the same time
     # ---- passive internet databases ----
-    "shodan_key": "",                      # optional Shodan API key (InternetDB itself needs no key)
+    "nvd_max_lookups": "10",               # CVEs per scan scored by a NIST NVD CVSS lookup (its limit: 5 req/30s keyless, 50 with a key); answers cache for a day, so later scans pick up the rest
     "nvd_api_key": "",                     # optional NIST NVD API key (higher rate limits, otherwise 5 req / 30s)
     "abuseipdb_key": "",                   # optional free AbuseIPDB API key (reputation + geolocation, 1k lookups/day)
     "leakix_key": "",                      # optional free LeakIX API key (breach / exposure data, generous limits)
     "urlhaus_key": "",                     # free URLhaus API key (malicious URLs / payloads; abuse.ch requires a key on every call)
     "hibp_key": "",                        # removed — Have I Been Pwned is a paid key with no wiring (tile removed from Connectors)
-    "censys_id": "",                       # optional Censys API ID
-    "censys_secret": "",                   # optional Censys API secret
-    # ---- Sn1per (github.com/1N3/Sn1per) reconnaissance engine, opt-in ----
-    "sn1per_enabled": "0",
-    "sn1per_path": "sn1per",               # binary or /path/to/sn1per
-    "sn1per_mode": "stealth",              # passive | stealth | discovery | normal (never autopilot/killer)
     # ---- Nessus (Community now; Professional when a licence is added), REST API on :8834 ----
     "nessus_enabled": "0",
     "nessus_url": "https://127.0.0.1:8834",
@@ -273,15 +282,31 @@ DEFAULT_SETTINGS = {
     "ctx_detections": "1",                 # CrowdStrike detections + Spotlight findings for the asset
 }
 
+# Settings keys that hold a credential. They are stored like any other setting, but the API returns SECRET_MASK
+# instead of the value (server.py masks on the way out and ignores the mask on the way in), so a key never
+# leaves the process in a response body, browser cache, proxy log or support screenshot.
+SECRET_SETTINGS = frozenset({
+    "vt_key", "otx_key", "urlscan_key", "securitytrails_key", "chaos_key",
+    "hibp_key", "pdcp_key", "nvd_api_key", "abuseipdb_key", "leakix_key", "urlhaus_key",
+    "nessus_access_key", "nessus_secret_key", "nessus_pass", "splunk_hec_token", "openvas_pass",
+    # a Slack / Teams / generic webhook URL carries the delivery token in its path, so the URL itself is a credential
+    "webhook_url", "teams_webhook_url",
+})
+SECRET_MASK = "********"
+
 
 def init_db():
     c = get_conn()
     c.executescript(SCHEMA)
+    # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
+    for dead in ("shodan_key", "censys_id", "censys_secret", "sn1per_enabled", "sn1per_path", "sn1per_mode",
+                 "reconng_enabled", "osint_urlscan"):
+        c.execute("DELETE FROM settings WHERE key=?", (dead,))
     c.execute("UPDATE targets SET profile='standard' WHERE lower(COALESCE(profile,''))='telco'")
     c.execute("UPDATE settings SET value='standard' WHERE key='scan_profile' AND lower(value)='telco'")
     passive = c.execute("SELECT value FROM settings WHERE key='passive_sources'").fetchone()
     if passive:
-        allowed = {"internetdb", "shodan", "censys", "crtsh", "virustotal", "alienvault"}
+        allowed = {"internetdb", "crtsh", "virustotal", "alienvault", "abuseipdb", "leakix", "urlhaus"}
         parts = {part.strip().lower() for part in str(passive[0] or "").split(",") if part.strip()}
         # only rewrite when the stored list holds names the pipeline no longer knows (legacy junk)
         if parts - allowed:

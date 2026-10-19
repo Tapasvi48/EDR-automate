@@ -7,9 +7,9 @@ read-only to label each discovered IP with its LOB / MSP / EDR state.
 
 ## What it does
 
-- **Scope you control.** Add a CIDR (`203.0.113.0/24`), a range (`198.51.100.10-20`), a single IP or a host. Nothing is
-  scanned until it is added **and marked authorized** (you attest you own / may test it). Each target has an owner, a scan
-  profile and an optional per-target schedule.
+- **Scope you control.** Add a CIDR (`203.0.113.0/24`), a range (`198.51.100.10-20`), a single IP, a host or an ASN.
+  Nothing is touched until you add it — the scanner only ever sends packets to the address space in your seed list.
+  Each target has an owner, a scan profile and an optional per-target schedule.
 - **Discovery / VA + automated assessment only.** Open ports, service + version, **web tech fingerprinting** (server,
   framework, CMS, libraries — whatweb/httpx style), **security-header checks** (HSTS, CSP, X-Frame-Options), **TLS grading**
   (protocols, ciphers, cert), exposed-file/misconfig checks, and **CVE lookups tagged with KEV (known-exploited) and EPSS
@@ -29,9 +29,11 @@ read-only to label each discovered IP with its LOB / MSP / EDR state.
 - **Screenshots & certificates.** Each web service is fingerprinted (httpx), screenshotted (httpx + local Chrome) and its
   TLS certificate graded A–F (tlsx + sslscan). The host drawer shows the page image, the full certificate and every finding;
   click any finding for a detail drawer (CVSS, EPSS, KEV, evidence, linked CVEs/NVD, remediation, triage).
-- **Lakhs of IPs.** Large ranges (up to `max_scope`, default 1,048,576) are never expanded in memory: discovery runs with
-  masscan / naabu straight on the CIDR, per-IP passive is skipped above `passive_max_ips`, screenshots are capped per scan,
-  and every nmap carries `--host-timeout` so a filtered host can't stall the run. SQLite runs in WAL with a large page cache.
+- **Lakhs of IPs.** Large ranges (up to `max_scope`, default 16,777,216 = a /8) are never expanded in memory: discovery
+  runs with masscan / naabu straight on the CIDR, a seed bigger than `discovery_shard_ips` is split into CIDR shards by
+  mapcidr and swept in parallel lanes, per-IP passive is skipped above `passive_max_ips`, screenshots are capped per
+  scan, and every nmap carries `--host-timeout` so a filtered host can't stall the run. SQLite runs in WAL with a large
+  page cache.
 - **Export.** Download findings, hosts, ports or web services as CSV or JSON (Settings → Export, or `/api/easm/export/<kind>`).
 - **Passive intelligence.** whois/RDAP + BGP routing + Shodan InternetDB for any IP or host, contactless (Targets → Passive
   lookup, and the Intelligence block in each host drawer).
@@ -45,12 +47,13 @@ Uses whatever is installed, automatically:
 
 | Tool | Used for |
 |------|----------|
-| **nmap** | port scan, `-sV` service/version, safe default scripts (`-sC`), `ssl-cert` |
-| **nuclei** | non-intrusive web-vulnerability templates against discovered http(s) services |
-| httpx / naabu | faster web + port probing when present |
+| **nmap** | port scan, `-sV` service/version, safe default scripts (`-sC`), `ssl-cert`, `-sU` UDP, `-O` OS |
+| **nuclei** | non-intrusive templates against discovered services (needs `nuclei -update-templates`; the pipeline says out loud when templates are absent) |
+| httpx / naabu / masscan | faster web + port probing when present |
 
-When no scanner is installed (or in `--demo` mode) a **built-in simulator** produces realistic results so the whole site —
-baseline, drift, alerts — can be explored on sample data.
+The simulator that produces fake discovery results runs **only** when `EASM_DEMO` is set explicitly (for exploring
+the UI on sample data). In a normal deployment a missing engine is reported as skipped — the scan log and the
+connector tests say so, and no findings are invented to fill the gap.
 
 ## Run
 
@@ -75,29 +78,35 @@ The sidebar collapses to an icon rail (state is remembered).
 ## Engines
 
 Detected automatically (Homebrew and Go install dirs are searched first, so a same-named Python script on PATH is never mistaken for
-the real tool). Switches for each wired engine are on the **Modules** page.
+the real tool). One card per engine — with a live **Test** button — on the **Connectors** page.
 
 | Engine | Used for | Runs in |
 |---|---|---|
-| nmap | ports, service versions, safe scripts | active phase |
+| nmap | ports, service versions, safe scripts (`-sC`), `-sU` UDP, `-O` OS fingerprint | active phase |
 | naabu, masscan | fast port discovery over large ranges | fast phase |
-| nuclei | non-intrusive web templates | active phase |
-| httpx | web probe: status, title, server, technologies, CDN, security headers | after the active phase |
-| tlsx, sslscan | certificate expiry and self-signed, TLS versions, weak ciphers, Heartbleed → TLS grade A–F | after the active phase |
+| mapcidr | splits a range seed larger than `discovery_shard_ips` into CIDR shards swept in parallel lanes | fast phase |
+| nuclei | non-intrusive templates (web **and** bare `ip:port` services) | active phase |
+| httpx | web probe: status, title, server, technologies, CDN, security headers + Chromium screenshots | after the active phase |
+| tlsx, sslscan, testssl.sh | certificate expiry and self-signed, TLS versions, weak ciphers, Heartbleed → TLS grade A–F | after the active phase |
 | nikto | web-server misconfiguration (DoS, injection and command-execution classes excluded) | thorough profile only |
+| whatweb, wafw00f, cdncheck | tech stack, WAF, CDN/origin truth | after the active phase |
+| katana | crawler; its URLs extend the nuclei target list and the page screenshots | active phase |
 | subfinder, OWASP Amass, dnsx | passive sub-domain discovery (subfinder + `amass enum -passive`) and resolution for domain targets (intelligence only, never scanned automatically) | passive phase |
+| gau, RapidDNS, HackerTarget, Wayback CDX, CertSpotter, Anubis, crt.sh | keyless sub-domain / archived-URL breadth for domain targets | passive phase |
 
 **Passive intelligence (whois / routing).** Every IP or host has a passive profile — reachable from the Targets → **Passive lookup**
 box and from the Intelligence section of each host drawer. It sends **no packets to the target**: RDAP (the owning RIR) gives the
 net range, organisation, country, abuse contact and dates; RIPEstat gives the announced BGP prefix and its origin AS; Shodan
-InternetDB adds any ports/CVEs already recorded. Because it is contactless it works on any address, authorized or not.
+InternetDB adds any ports/CVEs already recorded. Because it is contactless it works on any address, whether or not you scan it.
 
-Installed but not used by scans yet: theHarvester, recon-ng, katana, asnmap, testssl.sh. Install the lot with
-`brew install naabu masscan httpx subfinder amass nikto sslscan testssl theharvester recon-ng dnsx tlsx asnmap katana`.
+Installed and wired but **not** called as direct HTTP sources: **SonarSearch**, **Riddler**, **ThreatCrowd** and
+**DNSDumpster** — measured from the scan container they are dead, DNS-blocked or CSRF-stripped, and subfinder v2.16
+already ships ThreatCrowd, RapidDNS, Sitedossier and DNSDumpster among its own 52 sources. See
+[docs/scan-tool-audit.md](docs/scan-tool-audit.md) for the measurement behind each engine decision.
 
 **Not installed on purpose.** *Nessus* is commercial and needs your own Tenable licence and server URL (Settings → Nessus).
-*Sn1per* targets Linux, its installer needs root, and its licence forbids building a product on its code; install it on a Linux
-scanner host if you want it and set its path in Settings. *WhatWeb* is not in Homebrew core and httpx covers its job.
+*OpenVAS/Greenbone* is a separate server (see `docs/scanning.md`). *Sn1per* targets Linux, its installer needs root, and its
+licence forbids building a product on its code.
 
 **ASN lookup.** Targets → "Find ranges by ASN" lists the prefixes an AS announces (RIPEstat, no key). It only proposes ranges.
 
@@ -107,11 +116,21 @@ scanner host if you want it and set its path in Settings. *WhatWeb* is not in Ho
 - **standard** — top 1000 ports + service versions + safe default scripts (default).
 - **thorough** — all 65535 ports + TLS/HTTP detail.
 
-## Authorization & safety
+## Safety
 
-Only scan address space you own or are explicitly permitted to test. The authorization tick on each target is your
-attestation. Before a first run, tell your SOC the scanner's source IP so the traffic is expected. This tool performs
-external discovery and vulnerability assessment only.
+Only add address space you own or are explicitly permitted to test — the scanner sends packets to nothing outside your
+seed list. The tool performs external discovery and vulnerability assessment only: no exploitation, no credential
+guessing, no denial-of-service, no internal pivoting (nmap exploit/dos/brute script categories are never enabled;
+nuclei runs `-exclude-tags dos,fuzz,intrusive`; nikto runs `-Tuning 123bde`). Before a first run, tell your SOC the
+scanner's source IP so the traffic is expected.
+
+## Documentation
+
+- [`docs/scanning.md`](docs/scanning.md) — the pipeline stage by stage, every source toggle, the Speed & scale knobs,
+  OpenVAS/Nessus setup, troubleshooting.
+- [`docs/scan-tool-audit.md`](docs/scan-tool-audit.md) — measured from live instrumented scans: the exact command each tool
+  runs, what it returned, how long it took, what each could do better and what the scan misses.
+- [`docs/scan-methodology.md`](docs/scan-methodology.md) — why each phase exists and how the coverage model is built.
 
 ## API (served under `/api/easm/`)
 

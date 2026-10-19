@@ -274,7 +274,11 @@ fingerprint = hash(template-id/script + asset + port + salient match)`):
 - **NEW** — key in new run, not in baseline → *new asset / newly-open port / new
   finding* → **alert**.
 - **RESOLVED/GONE** — key in baseline, absent now → closed port / remediated
-  finding → mark resolved, update `last_seen`.
+  finding → mark resolved, update `last_seen`. Only a scan that actually looked for
+  it may declare it gone: a `fast` scan runs no vulnerability engine, so it cannot
+  fix a finding an active scan raised; a UDP port closes only if this scan sent UDP
+  probes (`udp_enabled` on, active phase run); a host is marked offline only by a
+  full-scope scan, never by an asset-level or cancelled one.
 - **CHANGED** — same key, changed value (cert renewed/expired, version bumped,
   title/header changed, severity changed) → **alert** on material changes.
 - **UNCHANGED** — refresh `last_seen` only.
@@ -375,11 +379,16 @@ already-collected DNS data — no raw sockets, no root.
 Pipeline order, one scan:
 1. **Seed expansion** — an ASN (AS9498) / IP / org seed expands to announced CIDRs. Keyless via **RIPEstat
    announced-prefixes**; asnmap `-org` used only when a free PDCP key is set (`pdcp_key`). Capped at 256 CIDRs/seed.
-2. **Passive** (parallel) — InternetDB, Shodan, Censys, crt.sh, RDAP/whois, RIPEstat.
+2. **Passive** (parallel) — InternetDB, crt.sh, RDAP/whois, RIPEstat; keyed: AlienVault OTX, VirusTotal,
+   AbuseIPDB, LeakIX, URLhaus. CVEs are scored by **CISA KEV** + **FIRST EPSS**, then a **budgeted** NIST NVD
+   CVSS lookup (`nvd_max_lookups`, KEV/EPSS-first, answers cached 24 h so the next scan finishes the remainder).
 3. **Sub-domain OSINT** (parallel, keyless) — subfinder + amass + crt.sh **plus** hackertarget, Wayback CDX,
-   Cert Spotter, Anubis(jldc), AlienVault OTX, urlscan; optional free keys: SecurityTrails, Chaos, OTX, urlscan.
-   Plus **theHarvester** (and recon-ng, opt-in). → dnsx resolution → takeover check.
+   Cert Spotter, Anubis(jldc), RapidDNS, AlienVault OTX, urlscan; optional free keys: SecurityTrails, Chaos, OTX,
+   urlscan. **gau** (`--providers otx,urlscan`, 60 s cap) adds hostnames from the URL archives.
+   Plus **theHarvester** (opt-in). → dnsx resolution → takeover check.
 4. **Stateless mass discovery** — masscan/naabu across the whole range at once (rate-based, NOT thread-per-IP).
+   A seed larger than `discovery_shard_ips` is split into CIDR shards by **mapcidr** (`-sbh`, `-silent`, `-duc`)
+   and the shards are swept in parallel lanes with the offered rate divided across them.
 5. **Deep scan (bounded concurrency)** — a worker pool of size `deep_workers` (default 10) runs, over the
    discovered open hosts: **katana** crawl → **nuclei** (concurrent; crawled URLs fed in). nmap `-sV`+NSE stays
    one batched invocation per target (nmap parallelises hosts internally). DB writes happen only on the main

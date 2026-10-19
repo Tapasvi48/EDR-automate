@@ -1,15 +1,16 @@
-"""EASM scanner engine — external attack-surface discovery for your own authorized IP space.
+"""EASM scanner engine — external attack-surface discovery for the address space you add.
 
 Scope & safety
-  * Nothing is scanned unless it is a target in the database AND marked authorized (you attest you own / may test it).
+  * Packets go only to the address space in the target list — the scanner never widens a seed on its own.
   * Discovery / vulnerability-assessment only: open ports, service + version, TLS certificate, HTTP banner, and
     known-CVE / template lookups. No exploitation, no password attempts, no denial-of-service, no internal pivoting.
   * Intrusive nmap script categories (exploit, dos, brute) are never enabled.
 
-Tools (used automatically when present on PATH, else the built-in simulator runs so the site works on demo data):
+Tools (used automatically when present on PATH; a missing engine is logged as skipped, never substituted):
   nmap     port scan + -sV service/version + safe default scripts (-sC) + ssl-cert; parsed from -oX.
-  nuclei   non-intrusive web templates against discovered http(s) services (severity-tagged JSON).
-  (naabu / httpx / tlsx are picked up for faster port + web probing if installed.)
+  nuclei   non-intrusive templates against discovered services, web and bare ip:port (severity-tagged JSON).
+  masscan / naabu / mapcidr  fast stateless port discovery, with CIDR sharding for very large seeds.
+  httpx / tlsx / sslscan / testssl.sh / nikto / whatweb / wafw00f / cdncheck / katana  web, TLS and tech detail.
 
 Each scan diffs against the stored baseline and writes changes + alerts (new open port, new/again-seen vulnerability,
 certificate nearing expiry). Runs in a background thread with live progress.
@@ -24,6 +25,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -31,7 +33,7 @@ from datetime import datetime, timedelta, timezone
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import db, enrich, intel, notify, sources, takeover
+from . import db, enrich, evidence, intel, notify, sources, takeover
 from .cache import cached_call
 
 # ---- port risk weighting: which exposed services matter most on the public internet ----
@@ -95,6 +97,16 @@ TELCO_PLANE_SEV = {"SS7 / SIGTRAN": "critical", "Mobile core (signalling)": "cri
                    "OAM (CPE mgmt)": "high", "Voice / VoLTE / IMS": "high", "Voice (media gw ctrl)": "high",
                    "Messaging (SMS)": "high", "AAA": "high", "Mobile core (charging)": "high"}
 _TELCO_BY_SVC = {"sip": 5060, "diameter": 3868, "gtp": 2123, "radius": 1812, "smpp": 2775, "sigtran": 2905, "megaco": 2944, "mgcp": 2427, "bgp": 179, "netconf": 830}
+
+# Major TCP ports always version-verified on a live host (so 21/22/25/… are never missed by a sparse discovery
+# sweep), plus every TCP telecom port from the TELCO map above.
+TCP_MAJOR_PORTS = sorted(set([21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 161, 389, 443, 445, 465, 514, 587,
+                              636, 993, 995, 1433, 1521, 1723, 2049, 3306, 3389, 5432, 5900, 5985, 6379, 8080,
+                              8443, 9200, 11211, 27017] + [p for p, v in TELCO.items() if v[0] == "tcp"]))
+# Major UDP ports for the UDP pass: common infrastructure UDP + every UDP telecom port (GTP, SIP, PFCP, RADIUS,
+# SNMP, …). These are the ports that actually answer UDP and that matter on a telecom surface.
+UDP_MAJOR_PORTS = sorted(set([53, 67, 68, 69, 123, 137, 138, 161, 162, 500, 514, 520, 623, 1434, 1900, 4500,
+                              5353, 11211] + [p for p, v in TELCO.items() if v[0] == "udp"]))
 
 
 def telco_classify(port, proto="tcp", service=""):
@@ -367,11 +379,11 @@ def _nmap_cmd(ip_or_net, profile):
     #   --max-retries 1      → nmap's default 10 retransmit rounds are the #1 slow-scan cost.
     #   --version-light      → 1/3 the version probe set for fast/standard (thorough keeps full fidelity).
     #   --min-parallelism 10 → keep the packet queue busy across a whole CIDR.
-    #   --max-rt-timeout 3s  → cap retransmit-time accounting so dead space is dropped sooner.
+    #   --max-rtt-timeout 3s → cap retransmit-time accounting so dead space is dropped sooner.
     host_to = int(s.get("host_timeout") or _HOST_TIMEOUT.get(profile, 120))
     cmd = ["nmap", "-sV", "-Pn", "-T4", "--open", "-oX", "-", "--host-timeout", f"{host_to}s",
            "--min-rate", str(int(s.get("rate_limit") or 1000)),
-           "--max-retries", "1", "--min-parallelism", "10", "--max-rt-timeout", "3s"]
+           "--max-retries", "1", "--min-parallelism", "10", "--max-rtt-timeout", "3s"]
     if profile != "thorough":
         cmd += ["--version-light"]
     cmd += prof["ports"].split()
@@ -433,12 +445,22 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None):
     """Non-intrusive nuclei templates against discovered web services (+ any katana-crawled URLs). Returns vuln dicts."""
     if not have("nuclei"):
         return []
+    if not sources.nuclei_templates():
+        # nuclei without its template content runs nothing and exits rc=1; say so in the live phase log instead of
+        # letting "0 vulnerabilities" read as a clean host.
+        phase(f"nuclei skipped · no templates on this scanner (run: nuclei -update-templates)")
+        return []
     urls = []
     for p in ports:
         if (p.get("service") in ("http", "http-alt")) or p["port"] in (80, 8080, 8000, 8888):
             urls.append(f"http://{ip}:{p['port']}")
-        if (p.get("service") in ("https", "https-alt", "ssl")) or p["port"] in (443, 8443):
+        elif (p.get("service") in ("https", "https-alt", "ssl")) or p["port"] in (443, 8443):
             urls.append(f"https://{ip}:{p['port']}")
+        elif p.get("proto", "tcp") == "tcp":
+            # Bare ip:port for the non-web services, so nuclei's network templates run against them. Measured on one
+            # host: the URL-only form returned 1 finding while ip:port targets returned 5 more (weak SSH key
+            # exchange / CBC ciphers / logjam DH), which a web-template-only pass never sees.
+            urls.append(f"{ip}:{p['port']}")
     if extra_urls:
         urls += [u for u in extra_urls if str(u).lower().startswith("http")]
     urls = list(dict.fromkeys(urls))[:1500]
@@ -446,10 +468,21 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None):
         return []
     try:
         phase(f"nuclei {ip}")
-        proc = _run_cancellable(["nuclei", "-silent", "-jsonl", "-severity", "low,medium,high,critical",
-                               "-duc", "-ni",
-                               "-exclude-tags", "dos,fuzz,intrusive", "-rate-limit", "100", "-timeout", "5", "-target", *urls],
-                              300, cancel_event)
+        # URLs go in a -list file, not as argv after `-target`: nuclei reads only the first token and then fails the
+        # whole run on the rest (measured: rc=1, zero findings, with the crawled URLs appended to a host that worked).
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+            fh.write("\n".join(urls) + "\n")
+            urlfile = fh.name
+        try:
+            proc = _run_cancellable(["nuclei", "-silent", "-jsonl", "-severity", "low,medium,high,critical",
+                                      "-duc", "-ni", "-exclude-tags", "dos,fuzz,intrusive",
+                                      "-rate-limit", "100", "-timeout", "5", "-list", urlfile],
+                                    300, cancel_event)
+        finally:
+            try:
+                os.remove(urlfile)
+            except OSError:
+                pass
         out = []
         for line in proc.stdout.splitlines():
             try:
@@ -485,27 +518,77 @@ def _tmp_list(value):
     return f.name
 
 
+def _shard_scope(value, shard_ips, s, phase=lambda m: None):
+    """Slice a single large CIDR seed into shards so discovery runs several sweeps at once instead of one long
+    process. mapcidr does the arithmetic natively; Python's ipaddress is the fallback so a /8 still shards on a
+    host without the binary. Range seeds and anything already small are returned untouched."""
+    toks = value.split()
+    if len(toks) != 1:
+        return [value]
+    kind, data, size = db.parse_scope(toks[0])
+    if kind != "cidr" or size <= shard_ips * 2:
+        return [value]
+    if s.get("mapcidr_enabled", "1") == "1":
+        exe = sources.tool_exe("mapcidr")
+        if exe:
+            try:
+                # -sbh slices the input into blocks of at most N hosts. -sort is deliberately NOT passed: it
+                # expands the CIDR to every address first (measured: /16 -sbc 4 -sort printed 65,536 lines).
+                # -duc skips the ProjectDiscovery update check (measured on a /16: 616 ms without it, 54 ms with).
+                p = subprocess.run([exe, "-cidr", toks[0], "-sbh", str(shard_ips), "-silent", "-duc"],
+                                   capture_output=True, text=True, timeout=180)
+                shards = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+                if shards:
+                    phase(f"mapcidr · {len(shards)} shards of {shard_ips} addrs")
+                    return shards
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    if kind != "cidr" or data.version != 4:
+        return [value]
+    import math
+    prefix = 32 - max(1, int(math.log2(shard_ips)))
+    if prefix <= data.prefixlen:
+        return [value]
+    try:
+        return [str(n) for n in data.subnets(new_prefix=prefix)]
+    except ValueError:
+        return [value]
+
+
 def _fast_discover(value, profile, s, phase, cancel_event=None):
-    """Run every installed fast discovery engine concurrently and merge per-port provenance."""
+    """Run every installed fast discovery engine concurrently and merge per-port provenance.
+
+    A large single range is sliced into shards (`discovery_shard_ips`, via mapcidr when installed) and the shards
+    sweep in parallel, so a /8 is `lanes` concurrent masscans rather than one serial one. The configured packet
+    rate is divided across the lanes, so sharding raises throughput without raising the offered rate on the wire."""
     spec = _discovery_ports_spec(profile)
     rate = max(100, int(s.get("fast_rate") or 5000))
-    engines = [name for name, available in (("naabu", have("naabu")), ("masscan", have("masscan")),
-                                             ("nmap", have("nmap") and s.get("nmap_enabled") == "1")) if available]
+    # TCP discovery engine is configurable: masscan, naabu or both (Settings → Scan pipeline). nmap is only the
+    # fallback when the chosen engine(s) are not installed — on a healthy install it is reserved for verification.
+    choice = (s.get("tcp_discovery_engine") or "both").lower()
+    wanted = {"masscan": ["masscan"], "naabu": ["naabu"], "both": ["naabu", "masscan"]}.get(choice, ["naabu", "masscan"])
+    engines = [e for e in wanted if have(e)]
+    if not engines:   # neither chosen engine present → fall back to nmap's quick pass so discovery still runs
+        engines = [e for e in ("naabu", "masscan", "nmap") if have(e) and (e != "nmap" or s.get("nmap_enabled") == "1")]
     if not engines:
         return {}, "unknown"
-    per_engine_rate = str(max(100, rate // len(engines)))
+    shard_ips = max(0, int(s.get("discovery_shard_ips") or 0))
+    shards = _shard_scope(value, shard_ips, s, phase) if shard_ips else [value]
+    lanes = len(engines) * len(shards)
+    workers = max(1, min(lanes, int(s.get("scan_target_workers") or 4) * len(engines)))
+    per_engine_rate = str(max(100, rate // max(1, workers)))
 
-    def run_one(engine):
+    def run_one(engine, shard):
         found = {}
-        phase(f"fast ports · {engine}")
+        phase(f"fast ports · {engine}" + (f" · {shard}" if len(shards) > 1 else ""))
         try:
             if engine == "naabu":
                 cmd = ["naabu", "-silent", "-c", "100", "-rate", per_engine_rate, "-warm-up-time", "1"]
                 cmd += ["-p", "-"] if spec >= 65535 else ["-top-ports", str(spec)]
-                if value.count(".") == 3 and "-" not in value and "/" not in value and " " not in value:
-                    cmd += ["-host", value]
+                if shard.count(".") == 3 and "-" not in shard and "/" not in shard and " " not in shard:
+                    cmd += ["-host", shard]
                 else:
-                    cmd += ["-list", _tmp_list(value)]
+                    cmd += ["-list", _tmp_list(shard)]
                 proc = _run_cancellable(cmd, 3600, cancel_event)
                 for line in proc.stdout.splitlines():
                     if ":" in line:
@@ -513,8 +596,13 @@ def _fast_discover(value, profile, s, phase, cancel_event=None):
                         if p.isdigit() and ip:
                             found.setdefault(ip.strip(), set()).add(int(p))
             elif engine == "masscan":
+                # masscan speaks addresses only — given a host name it exits rc=1 in ~10 ms (measured). naabu, which
+                # does resolve names, is already running as a parallel lane, so skipping the name costs no coverage.
+                addrs = [t for t in shard.split() if db.parse_scope(t)[0] in ("ip", "cidr", "range")]
+                if not addrs:
+                    return {}
                 pspec = "1-65535" if spec >= 65535 else f"1-{int(s.get('discovery_max_port') or spec)}"
-                proc = _run_cancellable(["masscan", *value.split(), "-p", pspec, "--rate", per_engine_rate, "--wait", "0", "-oL", "-"], 3600, cancel_event)
+                proc = _run_cancellable(["masscan", *addrs, "-p", pspec, "--rate", per_engine_rate, "--wait", "0", "-oL", "-"], 3600, cancel_event)
                 for line in proc.stdout.splitlines():
                     parts = line.split()
                     if len(parts) >= 4 and parts[0] == "open":
@@ -522,7 +610,7 @@ def _fast_discover(value, profile, s, phase, cancel_event=None):
             else:  # nmap's quick top-port pass is one of the parallel fast engines
                 cmd = ["nmap", "-Pn", "-T4", "--open", "-oX", "-", "--min-rate", per_engine_rate, "--max-retries", "1", "--min-parallelism", "10"]
                 cmd += ["-p-" ] if spec >= 65535 else ["--top-ports", str(spec)]
-                cmd += value.split()
+                cmd += shard.split()
                 proc = _run_cancellable(cmd, 3600, cancel_event)
                 for ip, rec in _parse_nmap(proc.stdout).items():
                     found.setdefault(ip, set()).update(p["port"] for p in rec["ports"])
@@ -531,8 +619,9 @@ def _fast_discover(value, profile, s, phase, cancel_event=None):
         return found
 
     merged = {}
-    with ThreadPoolExecutor(max_workers=len(engines)) as pool:
-        futures = {pool.submit(run_one, engine): engine for engine in engines}
+    jobs = [(engine, shard) for engine in engines for shard in shards]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(run_one, engine, shard): engine for engine, shard in jobs}
         for future in as_completed(futures):
             engine = futures[future]
             try:
@@ -555,16 +644,21 @@ def _nmap_detail(value, ports, profile, s, phase, cancel_event=None):
     # Detail pass runs -sV over the already-known open ports, so full version fidelity is kept here;
     # --max-retries 1 + a bounded per-profile host-timeout stop a single filtered host stalling the whole pass.
     host_to = int(s.get("host_timeout") or _HOST_TIMEOUT.get(profile, 120))
-    cmd = ["nmap", "-sV", "-Pn", "-T4", "--open", "-oX", "-", "--host-timeout", f"{host_to}s", "--min-rate", rate, "--max-retries", "1", "--max-rt-timeout", "3s"]
+    cmd = ["nmap", "-sV", "-Pn", "-T4", "--open", "-oX", "-", "--host-timeout", f"{host_to}s", "--min-rate", rate, "--max-retries", "1", "--max-rtt-timeout", "3s"]
     # OS fingerprint (device/OS detection): only on the already-small live-host set, so it adds little time.
     # Needs raw sockets (root / NET_RAW) — the container runs as root, so this is available in the sandbox.
     if s.get("os_detect_enabled", "1") == "1":
         cmd += ["-O", "--osscan-guess", "--osscan-limit"]
-    plist = ",".join(str(p) for p in sorted(p for p in ports if 0 < p <= 65535))
+    want = {p for p in ports if 0 < p <= 65535}
+    # Always version-verify the major TCP ports on a live host, so a sparse discovery sweep never leaves 22/21/25/…
+    # unchecked. This only adds a fixed handful of ports to the already-small live-host run.
+    if s.get("verify_major_ports", "1") == "1":
+        want |= set(TCP_MAJOR_PORTS)
+    plist = ",".join(str(p) for p in sorted(want))
     if plist:
         cmd += ["-p", plist]
     else:
-        # discovery already ran and found nothing on this value — version-scan the common ports only,
+        # discovery found nothing and major-port verification is off — version-scan common ports only,
         # never a full -p- sweep (that is what hangs on a filtered/CGNAT host for 15+ minutes).
         cmd += ["--top-ports", "1000"]
     if prof["scripts"]:
@@ -585,8 +679,34 @@ def _nmap_detail(value, ports, profile, s, phase, cancel_event=None):
     return recs
 
 
+def _nmap_udp(value, s, phase, cancel_event=None):
+    """UDP service discovery + version on the major + telecom UDP port set, via nmap -sU -sV. naabu is TCP-only, so
+    nmap is the right tool for UDP. Returns {ip: record} like _parse_nmap, with every port marked proto 'udp'."""
+    extra = {int(x) for x in re.findall(r"\d+", s.get("udp_ports") or "")}
+    ports = sorted((set(UDP_MAJOR_PORTS) | extra) & set(range(1, 65536)))
+    plist = ",".join(str(p) for p in ports)
+    host_to = int(s.get("host_timeout") or 420)
+    rate = str(int(s.get("rate_limit") or 1000))
+    # UDP is inherently slow (ICMP-rate-limited silence on closed ports). --max-retries 1, a floor min-rate and
+    # version-intensity 0 keep it bounded; it still version-probes the handful of ports that actually answer.
+    cmd = ["nmap", "-sU", "-sV", "--version-intensity", "0", "-Pn", "-T4", "--open", "-oX", "-",
+           "--host-timeout", f"{host_to}s", "--max-retries", "1", "--min-rate", rate, "--defeat-icmp-ratelimit",
+           "-p", plist] + value.split()
+    phase(f"udp scan · {len(ports)} ports · {value}")
+    try:
+        proc = _run_cancellable(cmd, 1800, cancel_event)
+        recs = _parse_nmap(proc.stdout)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+        phase(f"nmap udp error: {e}")
+        return {}
+    for rec in recs.values():
+        for p in rec["ports"]:
+            p["proto"], p["source"] = "udp", "nmap-udp"
+    return recs
+
+
 def _merge_rec(dst, rec):
-    """Merge one source's record (passive / discovery / active / Nessus / Sn1per) into the accumulated per-IP record.
+    """Merge one source's record (passive / discovery / active / Nessus / OpenVAS) into the accumulated per-IP record.
     Ports union by (port, proto) with service-detail enrichment; vulns union by id, keeping the better severity."""
     if not rec:
         return dst
@@ -673,11 +793,14 @@ def _change(scan_id, ip, port, kind, severity, detail):
     return cur.lastrowid
 
 
-def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, target_id=None):
+def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, target_id=None,
+                close_vulns=True, udp_probed=False):
     """Merge one host's findings into the current state, diff against the baseline, and raise changes/alerts.
     `partial=True` is used for the progressive applies between pipeline phases: results land immediately, but
     nothing is marked closed/fixed until the final apply of the scan (so a port seen by the passive phase is not
-    'closed' just because a later phase has not re-confirmed it yet)."""
+    'closed' just because a later phase has not re-confirmed it yet).
+    Closing is only honest for what this scan actually measured: `close_vulns` is off for a scan that ran no
+    vulnerability engine, and a UDP port is left open unless `udp_probed` says this scan sent UDP probes at it."""
     c = db.get_conn()
     t = db.iso()
     existing_open = {(r["port"], r["proto"]) for r in db.rows("SELECT port, proto FROM ports WHERE ip=? AND state='open'", (ip,))}
@@ -688,8 +811,9 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
         key = (p["port"], p["proto"])
         seen.add(key)
         risk = max(risk, port_risk(p["port"], p.get("service") or ""))
-        was = db.one("SELECT baselined, state, service, version FROM ports WHERE ip=? AND port=? AND proto=?", (ip, p["port"], p["proto"]))
+        was = db.one("SELECT baselined, state, service, version, source FROM ports WHERE ip=? AND port=? AND proto=?", (ip, p["port"], p["proto"]))
         tls_val, http_val = p.get("tls"), p.get("http")
+        src = evidence.merge((was or {}).get("source"), p.get("source") or rec.get("source") or "scanner")
         c.execute("""INSERT INTO ports(ip, port, proto, service, product, version, tls, http, risk, baselined, first_seen, last_seen, last_scan_id, source)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(ip, port, proto) DO UPDATE SET
@@ -700,14 +824,11 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                      http=CASE WHEN excluded.http IS NOT NULL THEN excluded.http ELSE ports.http END,
                      risk=MAX(excluded.risk, ports.risk),
                      state='open', last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id,
-                     source=CASE WHEN COALESCE(excluded.source,'')='' THEN ports.source
-                                 WHEN COALESCE(ports.source,'')='' THEN excluded.source
-                                 WHEN instr('+'||ports.source||'+','+'||excluded.source||'+')>0 THEN ports.source
-                                 ELSE ports.source||'+'||excluded.source END""",
+                     source=CASE WHEN COALESCE(excluded.source,'')='' THEN ports.source ELSE excluded.source END""",
                   (ip, p["port"], p["proto"], p.get("service") or "", p.get("product") or "", p.get("version") or "",
                    json.dumps(tls_val) if tls_val else None, json.dumps(http_val) if http_val else None,
                    port_risk(p["port"], p.get("service") or ""), 1 if first_baseline else (was["baselined"] if was else 0),
-                   t, t, scan_id, p.get("source") or rec.get("source") or "scanner"))
+                   t, t, scan_id, src))
         if first_baseline:
             continue
         if not was or was["state"] != "open":  # a port that is newly open (or re-opened)
@@ -731,6 +852,10 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
     # ports that disappeared -> closed (only on the final apply of a scan, never on a partial phase apply)
     if not partial:
         for (port, proto) in existing_open - seen:
+            if proto == "udp" and not udp_probed:
+                # UDP is only probed when the active phase runs with udp_enabled on; silence from a scan that sent no
+                # UDP packet is not a measurement, so a UDP port keeps the state its last UDP scan reported.
+                continue
             c.execute("UPDATE ports SET state='closed', last_seen=? WHERE ip=? AND port=? AND proto=?", (t, ip, port, proto))
             if not first_baseline:
                 _change(scan_id, ip, port, "closed_port", "info", f"Port {port}/{proto} no longer open")
@@ -745,7 +870,8 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                                  "info": {"plane": tc["plane"], "element": tc["element"], "note": tc["note"]}})
     # vulnerabilities
     for v in rec["vulns"]:
-        was = db.one("SELECT id, baselined, status FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, v["port"], v["vuln_id"]))
+        was = db.one("SELECT id, baselined, status, source FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, v["port"], v["vuln_id"]))
+        src = evidence.merge((was or {}).get("source"), v["source"])
         c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, info, status, baselined, first_seen, last_seen,
                      last_scan_id, category, kev, epss, remediation)
                      VALUES (?,?,?,?,?,?,?,?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)
@@ -753,12 +879,10 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                      severity=CASE WHEN excluded.severity IN ('unknown','') AND vulns.severity NOT IN ('unknown','') THEN vulns.severity ELSE excluded.severity END,
                      name=CASE WHEN excluded.name GLOB 'CVE-*' AND vulns.name NOT GLOB 'CVE-*' THEN vulns.name ELSE excluded.name END,
                      cvss=MAX(excluded.cvss, vulns.cvss),
-                     source=CASE WHEN COALESCE(vulns.source,'')='' THEN excluded.source
-                       WHEN instr('+'||replace(vulns.source,',','+')||'+','+'||excluded.source||'+')>0 THEN replace(vulns.source,',','+')
-                       ELSE replace(vulns.source,',','+')||'+'||excluded.source END,
+                     source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END,
                      status='open', last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id, category=excluded.category,
                      kev=excluded.kev, epss=excluded.epss, remediation=excluded.remediation""",
-                  (ip, v["port"], v["vuln_id"], v["name"], v["severity"], v["cvss"] or 0, v["source"], json.dumps(v.get("info") or {}),
+                  (ip, v["port"], v["vuln_id"], v["name"], v["severity"], v["cvss"] or 0, src, json.dumps(v.get("info") or {}),
                    1 if first_baseline else (was["baselined"] if was else 0), t, t, scan_id,
                    v.get("category", ""), 1 if v.get("kev") else 0, v.get("epss") or 0, v.get("remediation", "")))
         if not was and not first_baseline:
@@ -769,24 +893,24 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                 _raise_alert("new_vuln", v["severity"], ip, v["port"], f"New {v['severity']} vulnerability on {ip}", f"{v['vuln_id']}: {v['name']}{tag}", cid)
     # web fingerprints
     for w in rec.get("web", []):
+        wsrc = evidence.merge((db.one("SELECT source FROM web WHERE ip=? AND port=?", (ip, w["port"])) or {}).get("source"),
+                              w.get("source") or "httpx")
         c.execute("""INSERT INTO web(ip, port, scheme, url, status, title, server, tech, headers, missing_headers, tls_grade, tls, cdn, waf, screenshot, source, first_seen, last_seen, last_scan_id)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(ip, port) DO UPDATE SET scheme=excluded.scheme, status=excluded.status, title=excluded.title, server=excluded.server,
                      tech=excluded.tech, headers=excluded.headers, missing_headers=excluded.missing_headers, tls_grade=excluded.tls_grade,
                      tls=CASE WHEN excluded.tls IS NOT NULL THEN excluded.tls ELSE web.tls END,
                      cdn=excluded.cdn, waf=excluded.waf,
-                     source=CASE WHEN COALESCE(excluded.source,'')='' THEN web.source
-                                 WHEN COALESCE(web.source,'')='' THEN excluded.source
-                                 WHEN instr('+'||web.source||'+','+'||excluded.source||'+')>0 THEN web.source
-                                 ELSE web.source||'+'||excluded.source END,
+                     source=CASE WHEN COALESCE(excluded.source,'')='' THEN web.source ELSE excluded.source END,
                      screenshot=CASE WHEN COALESCE(excluded.screenshot,'')<>'' THEN excluded.screenshot ELSE web.screenshot END,
                      last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
                   (ip, w["port"], w["scheme"], f"{w['scheme']}://{ip}:{w['port']}", w.get("status"), w.get("title", ""), w.get("server", ""),
                    json.dumps(w.get("tech") or []), json.dumps(w.get("headers") or {}), json.dumps(w.get("missing_headers") or []),
                    w.get("tls_grade"), json.dumps(w.get("tls")) if w.get("tls") else None, w.get("cdn", ""), w.get("waf", ""),
-                   w.get("screenshot", ""), w.get("source") or rec.get("source") or "scanner", t, t, scan_id))
-    # mark vulns not seen this scan as fixed (final apply only — a partial phase apply must not close findings)
-    if not partial:
+                   w.get("screenshot", ""), wsrc or "httpx", t, t, scan_id))
+    # mark vulns not seen this scan as fixed (final apply only — a partial phase apply must not close findings,
+    # and only when this scan actually ran a vulnerability engine)
+    if not partial and close_vulns:
         c.execute("UPDATE vulns SET status='fixed', last_seen=last_seen WHERE ip=? AND last_scan_id<>? AND status='open'", (ip, scan_id))
     num = ipaddress_num(ip)
     was_host = db.one("SELECT up, first_seen FROM hosts WHERE ip=?", (ip,))
@@ -834,7 +958,7 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
 
 
 def retry_passive_source(failure_id):
-    """Retry one failed passive provider for the one authorized asset that originally failed."""
+    """Retry one failed passive provider for the one asset that originally failed."""
     row = db.one("""SELECT f.*, t.label, t.value, t.enabled
                     FROM scan_engine_failures f JOIN targets t ON t.id=f.target_id
                     WHERE f.id=? AND f.status='failed'""", (failure_id,))
@@ -874,7 +998,7 @@ def retry_passive_source(failure_id):
 
 def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
     """Pipeline worker: passive internet databases → fast port discovery → active scan (nmap -sV, nuclei,
-    optional Sn1per, optional Nessus). Results merge into one record per IP and land progressively; the final
+    optional Nessus / OpenVAS deep scan). Results merge into one record per IP and land progressively; the final
     apply does the baseline diff (closed ports / fixed vulns) and raises changes + alerts.
     `job` is this scan's own status dict in JOBS; it is aliased to STATUS so the body updates only this job."""
     STATUS = job  # noqa: F841 - every STATUS.update below now writes to this job's own status
@@ -905,7 +1029,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
         phases = ["passive"]
     elif mode == "fast":
         phases = ["passive", "fast"]
-    elif mode == "nessus":            # on-demand deep vuln scan; use already discovered hosts only
+    elif mode in ("nessus", "openvas"):  # on-demand deep vuln scan; use already discovered hosts only
         phases = []
     else:
         phases = [p for p in ("passive", "fast", "active")
@@ -985,21 +1109,33 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
         baseline_count = db.one("SELECT COUNT(*) n FROM ports")["n"]
         first_baseline = baseline_count == 0
         merged = {}  # ip -> record accumulated across every phase
+        udp_probe_ips = set()  # hosts this scan sent a UDP probe at — the only ones a UDP port may be closed on
+        _apply_lock = threading.Lock()  # targets scan in parallel (scan_target_workers); guards the shared `merged`
 
         def rec_for(ip):
-            return merged.setdefault(ip, {"ports": [], "vulns": [], "web": [], "hostname": "", "os_guess": ""})
+            with _apply_lock:
+                return merged.setdefault(ip, {"ports": [], "vulns": [], "web": [], "hostname": "", "os_guess": ""})
+
+        def merge_into(ip, rec):
+            """Thread-safe accumulate: several targets may be scanning at once."""
+            with _apply_lock:
+                _merge_rec(merged.setdefault(ip, {"ports": [], "vulns": [], "web": [], "hostname": "", "os_guess": ""}), rec)
 
         def apply_ip(ip, partial):
-            """Write one IP's accumulated record down. partial=True defers close/fix diffing to the final apply."""
-            r = merged.get(ip)
+            """Write one IP's accumulated record down. partial=True defers close/fix diffing to the final apply.
+            Uses the calling thread's own SQLite connection (db.get_conn is thread-local), so it is safe to call
+            from the per-target worker pool."""
+            with _apply_lock:
+                r = merged.get(ip)
             if not r or not (r["ports"] or r["vulns"] or r.get("web")):
                 return
             tid = tgt_of(ip)
             STATUS["target_id"] = tid
             _apply_host(sid, ip, r, s, first_baseline, partial=partial, target_id=tid)
-            STATUS.update(found_ports=sum(len(x["ports"]) for x in merged.values()),
-                          found_vulns=sum(len(x["vulns"]) for x in merged.values()))
-            c.commit()
+            with _apply_lock:
+                STATUS.update(found_ports=sum(len(x["ports"]) for x in merged.values()),
+                              found_vulns=sum(len(x["vulns"]) for x in merged.values()))
+            db.get_conn().commit()
 
         # ---------------- phase 1: passive — internet databases (no packets to the target) ----------------
         if "passive" in phases:
@@ -1083,32 +1219,43 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
             """Scan value for discovery/active: the selected IPs for a scoped scan, else the whole target range."""
             return " ".join(ips) if (scoped and ips) else t["value"]
         # ---------------- phase 2: fast port discovery (naabu / masscan / nmap -Pn, no -sV) ----------------
+        # how many targets to scan at once (multi-seed scans used to run strictly one target at a time)
+        tgt_workers = max(1, min(16, int(s.get("scan_target_workers") or 4)))
         if use_nmap and "fast" in phases:
             STATUS.update(total=max(1, len(by_target)), done=0, phase="fast port discovery")
             n_done = 0
-            for tid, (t, ips) in by_target.items():
-                _checkpoint(job)
-                STATUS["target_id"] = tid
-                found, discovery_engine = _fast_discover(_scan_val(t, ips), profile, s, lambda m: STATUS.update(phase=m), cancel_event=STATUS.get("cancel_event"))
-                n_done += 1
-                STATUS["done"] = n_done
+
+            def _disc_one(tid, t, ips):
+                found, _eng = _fast_discover(_scan_val(t, ips), profile, s, lambda m: STATUS.update(phase=m), cancel_event=STATUS.get("cancel_event"))
                 for ip, port_sources in found.items():
                     if tgt_of(ip) is None:
                         continue
-                    discovered.setdefault(ip, set()).update(port_sources)
-                    _merge_rec(rec_for(ip), {"ports": [{"port": p, "proto": "tcp", "service": "", "product": "",
-                                                         "version": "", "source": "+".join(sorted(srcs))} for p, srcs in port_sources.items()],
-                                              "vulns": []})
+                    with _apply_lock:
+                        discovered.setdefault(ip, set()).update(port_sources)
+                    merge_into(ip, {"ports": [{"port": p, "proto": "tcp", "service": "", "product": "", "version": "",
+                                               "source": "+".join(sorted(srcs))} for p, srcs in port_sources.items()], "vulns": []})
                     apply_ip(ip, partial=True)
-                c.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
-                c.commit()
+                db.get_conn().execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
+                db.get_conn().commit()
+            with ThreadPoolExecutor(max_workers=min(tgt_workers, max(1, len(by_target)))) as ex:
+                futs = [ex.submit(_disc_one, tid, t, ips) for tid, (t, ips) in by_target.items()]
+                for f in as_completed(futs):
+                    _checkpoint(job)
+                    f.result()   # re-raise ScanCancelled / surface a genuine error
+                    n_done += 1
+                    STATUS["done"] = n_done
 
         # ---------------- phase 3: active — service versions on the known ports, then nuclei ----------------
         if use_nmap and "active" in phases:
             STATUS.update(total=max(1, len(by_target)), done=0, phase="active scan")
             n_done = 0
             shots_left = int(s.get("screenshot_cap") or 60)
-            for tid, (t, ips) in by_target.items():
+            # Per-target workers share a deep/enrich budget, so split it across the concurrent targets to keep the
+            # total thread count bounded (tgt_workers × inner-workers stays near the configured deep_workers).
+            inner_div = max(1, min(tgt_workers, max(1, len(by_target))))
+
+            def _active_one(tid, t, ips):
+                nonlocal n_done, shots_left
                 STATUS["target_id"] = tid
                 # for a large (unexpanded) range, the IPs to version-scan are the ones discovery actually found
                 tips = ips if ips is not None else [ip for ip in discovered if tgt_of(ip) == tid]
@@ -1140,13 +1287,25 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
                     recs = _run_nmap(_scan_val(t, tips), profile, lambda m: STATUS.update(phase=m), cancel_event=STATUS.get("cancel_event"))
                 for ip, rec in recs.items():
                     if tgt_of(ip) is not None:
-                        _merge_rec(rec_for(ip), rec)
+                        merge_into(ip, rec)
                         if ip not in tips:
                             tips.append(ip)
-                n_done += 1
-                STATUS["done"] = n_done
-                c.commit()
-                deep_workers = max(1, min(32, int(s.get("deep_workers") or 10)))
+                # UDP service discovery runs CONCURRENTLY with the deep TCP steps below (katana / nuclei / web+TLS).
+                # UDP is the slowest, wholly-independent step, so overlapping it instead of running it afterwards
+                # takes it off the critical path — the host's wall-clock becomes max(deep, udp), not deep + udp.
+                udp_ex = udp_future = None
+                if s.get("udp_enabled", "1") == "1" and tips:
+                    udp_ex = ThreadPoolExecutor(max_workers=1)
+                    udp_future = udp_ex.submit(_nmap_udp, " ".join(tips), s, lambda m: None, STATUS.get("cancel_event"))
+                    # recorded before the probe returns: a host with no UDP answer produces no record, and "we asked
+                    # and nothing replied" is exactly the case where closing a previously-open UDP port is justified.
+                    with _apply_lock:
+                        udp_probe_ips.update(tips)
+                with _apply_lock:
+                    n_done += 1
+                    STATUS["done"] = n_done
+                db.get_conn().commit()
+                deep_workers = max(1, min(32, int(s.get("deep_workers") or 10) // inner_div))
                 # katana: crawl live web hosts for extra endpoints (concurrent), then feed them to nuclei
                 crawl_urls = {}
                 if s.get("katana_enabled", "1") == "1" and sources.tool_exe("katana"):
@@ -1181,18 +1340,19 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
                             except Exception:  # noqa: BLE001 - one host failing never aborts the batch
                                 vulns = []
                             if vulns:
-                                _merge_rec(merged[ip], {"ports": [], "vulns": vulns})
+                                merge_into(ip, {"ports": [], "vulns": vulns})
                             apply_ip(ip, partial=True)   # DB write stays in the main thread
                             n_nuc += 1
                             STATUS["done"] = n_nuc
                 if s.get("enrich_enabled", "1") == "1":  # httpx / tlsx / sslscan (+ nikto when thorough) on the hosts that expose web or TLS
                     todo = [ip for ip in tips if merged.get(ip) and enrich.web_targets(merged[ip]["ports"]) or merged.get(ip) and enrich.tls_ports(merged[ip]["ports"], [])]
                     if todo:
-                        workers = max(1, min(16, int(s.get("enrich_workers") or 6)))
+                        workers = max(1, min(16, int(s.get("enrich_workers") or 6) // inner_div))
                         STATUS.update(total=len(todo), done=0, phase=f"web & TLS · {len(todo)} hosts")
                         n_enr = 0
-                        shot_allow = set(todo[:max(0, shots_left)])  # cap screenshots per scan so a big scan stays bounded
-                        shots_left -= len(shot_allow)
+                        with _apply_lock:   # screenshot cap is shared across the parallel targets
+                            shot_allow = set(todo[:max(0, shots_left)])
+                            shots_left -= len(shot_allow)
                         with ThreadPoolExecutor(max_workers=workers) as ex:
                             futs = {ex.submit(enrich.enrich_host, ip, merged[ip], s, profile, allow_shot=(ip in shot_allow)): ip for ip in todo}
                             for f in as_completed(futs):
@@ -1204,35 +1364,70 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
                                     notes.append(f"web/TLS {ip}: {str(e)[:60]}")
                                     continue
                                 if er["ports"] or er["vulns"] or er["web"]:
-                                    _merge_rec(merged[ip], er)
+                                    merge_into(ip, er)
                                     apply_ip(ip, partial=True)
                                 n_enr += 1
                                 STATUS["done"] = n_enr
-                c.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
-                c.commit()
-        # ---------------- optional engines: Sn1per (recon) and Nessus (Community / Professional) ----------------
-        if ("active" in phases or mode == "nessus") and not os.environ.get("EASM_DEMO"):
-            if s.get("sn1per_enabled") == "1":
-                if not sources.sn1per_path(s):
-                    notes.append("Sn1per enabled but not found on PATH")
-                else:
-                    for tid, (t, ips) in by_target.items():
-                        if len(ips) > 32:
-                            notes.append(f"Sn1per skipped {t['label']} (>32 IPs)")
-                            continue
-                        srec, err = sources.sn1per_run(s, t["value"], lambda m: STATUS.update(phase=m))
-                        if err:
-                            notes.append(f"Sn1per: {err}")
-                        elif len(ips) == 1:
-                            _merge_rec(rec_for(ips[0]), srec)
-                            apply_ip(ips[0], partial=True)
-                        else:
-                            notes.append(f"Sn1per ran on {t['label']} (report saved; findings merge on single-IP targets)")
-            # deep vulnerability scan (Nessus or OpenVAS): explicit nessus mode, a target's FIRST scan, or BIWEEKLY due
+                # page screenshots: capture the pages katana crawled on each in-scope web host (capped per host so a
+                # large site stays bounded). Only URLs on the host's own IP are captured — never off-site links.
+                per_host = int(s.get("page_shots_per_host") or 0)
+                if per_host > 0 and s.get("screenshot_enabled", "1") == "1" and crawl_urls:
+                    def _same_host(ip, u):
+                        m = re.match(r"https?://\[?([^/\]:]+)", u)
+                        return bool(m) and m.group(1) == ip
+                    pg_jobs = {ip: [u for u in urls if _same_host(ip, u)][:per_host] for ip, urls in crawl_urls.items()}
+                    pg_jobs = {ip: urls for ip, urls in pg_jobs.items() if urls}
+                    if pg_jobs:
+                        STATUS.update(total=len(pg_jobs), done=0, phase=f"page screenshots · {sum(map(len, pg_jobs.values()))} pages")
+                        n_pg = 0
+                        with ThreadPoolExecutor(max_workers=max(1, min(4, len(pg_jobs)))) as ex:
+                            futs = {ex.submit(enrich.page_screenshots, ip, urls): ip for ip, urls in pg_jobs.items()}
+                            for f in as_completed(futs):
+                                _checkpoint(job)
+                                ip = futs[f]
+                                try:
+                                    shots = f.result()
+                                except Exception as e:  # noqa: BLE001
+                                    notes.append(f"page screenshots {ip}: {str(e)[:60]}")
+                                    shots = []
+                                t_now = db.iso()
+                                for sh in shots:   # thread-local connection (safe in the per-target worker)
+                                    db.get_conn().execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id)
+                                                 VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET file=excluded.file,
+                                                 title=excluded.title, status=excluded.status, last_seen=excluded.last_seen,
+                                                 last_scan_id=excluded.last_scan_id""",
+                                              (sh["url"], ip, sh["port"], sh["file"], sh["title"], sh["status"], t_now, t_now, sid))
+                                n_pg += 1
+                                STATUS["done"] = n_pg
+                        db.get_conn().commit()
+                # join the overlapped UDP scan and merge its open ports/services
+                if udp_future is not None:
+                    STATUS.update(phase=f"udp scan · {len(tips)} host(s)")
+                    try:
+                        for ip, urec in (udp_future.result() or {}).items():
+                            if tgt_of(ip) is not None:
+                                merge_into(ip, urec)
+                                apply_ip(ip, partial=True)
+                    except ScanCancelled:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        notes.append(f"udp scan: {str(e)[:60]}")
+                    finally:
+                        udp_ex.shutdown(wait=False)
+                db.get_conn().execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
+                db.get_conn().commit()
+            # run the targets through a bounded pool so multi-seed scans assess several seeds at once
+            with ThreadPoolExecutor(max_workers=min(tgt_workers, max(1, len(by_target)))) as ex:
+                futs = [ex.submit(_active_one, tid, t, ips) for tid, (t, ips) in by_target.items()]
+                for f in as_completed(futs):
+                    f.result()   # surface ScanCancelled / a genuine error
+        # ---------------- optional deep vulnerability scan (Nessus / OpenVAS) ----------------
+        if ("active" in phases or mode in ("nessus", "openvas")) and not os.environ.get("EASM_DEMO"):
+            # deep vulnerability scan (Nessus or OpenVAS): explicit engine mode, a target's FIRST scan, or BIWEEKLY due
             deep_engines = {e.strip() for e in (s.get("deep_scan_engine") or "openvas").split(",") if e.strip()}
 
             def _deep_due():
-                if mode == "nessus":
+                if mode in ("nessus", "openvas"):
                     return True
                 if not deep_engines or deep_engines == {"off"} or "active" not in phases:
                     return False
@@ -1251,16 +1446,18 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
                 return False
 
             if _deep_due():
+                # an explicit "deep scan · <engine>" request runs that engine, whatever the default engine setting says
+                engines = {mode} if mode in ("nessus", "openvas") else deep_engines
                 engines_to_run = []
-                if "openvas" in deep_engines and s.get("openvas_enabled") == "1":
+                if "openvas" in engines and s.get("openvas_enabled") == "1":
                     engines_to_run.append(("openvas", "OpenVAS"))
-                if "nessus" in deep_engines and s.get("nessus_enabled") == "1" and s.get("nessus_url"):
+                if "nessus" in engines and s.get("nessus_enabled") == "1" and s.get("nessus_url"):
                     engines_to_run.append(("nessus", "Nessus"))
                 if not engines_to_run:
                     missing = []
-                    if "openvas" in deep_engines:
+                    if "openvas" in engines:
                         missing.append("OpenVAS (disabled or not configured)")
-                    if "nessus" in deep_engines:
+                    if "nessus" in engines:
                         missing.append("Nessus (disabled, no URL, or not installed)")
                     notes.append("Deep scan: " + "; ".join(missing) + " — skipped")
                 else:
@@ -1293,7 +1490,9 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
 
         # ---------------- final apply: baseline diff (close ports, fix vulns, raise changes + alerts) ----------------
         # a passive-only scan is not authoritative: a miss in the internet DB does not mean the port closed
-        final_partial = mode in ("passive", "nessus")
+        final_partial = mode in ("passive", "nessus", "openvas")
+        # a fast scan runs no vulnerability engine, so it cannot declare an active-scan finding fixed
+        close_vulns = "active" in phases
         STATUS.update(total=max(1, len(merged)), done=0, phase="diffing against baseline")
         for i, ip in enumerate(list(merged)):
             _checkpoint(job)
@@ -1303,7 +1502,10 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
                 continue
             tid = tgt_of(ip)
             STATUS["target_id"] = tid
-            _apply_host(sid, ip, r, s, first_baseline, partial=final_partial, target_id=tid)
+            with _apply_lock:
+                probed_udp = ip in udp_probe_ips
+            _apply_host(sid, ip, r, s, first_baseline, partial=final_partial, target_id=tid,
+                        close_vulns=close_vulns, udp_probed=probed_udp)
             if i % 10 == 0:
                 c.commit()
         # ---------------- identity: ASN + owner (whois/RDAP/routing) for every host that lacks it, so no table shows blanks ----------------
@@ -1332,7 +1534,9 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None):
         # ---------------- hosts in scope this authoritative scan could not reach: mark offline + flag the deviation ----------------
         # Skip entirely if the scan was cancelled: a half-finished scan never reached most of its scope, so every
         # un-scanned host would be falsely marked offline and spam "Host offline" events for hosts that are fine.
-        if mode == "full" and not first_baseline and by_target and not job.get("cancel_requested"):
+        # Same reason for an asset-level scan: it measured a handful of IPs, so the seed's other hosts are simply
+        # un-probed here, not unreachable.
+        if mode == "full" and not asset_ips and not first_baseline and by_target and not job.get("cancel_requested"):
             tids = list(by_target)
             ph = ",".join("?" * len(tids))
             gone = [r[0] for r in c.execute(f"SELECT ip FROM hosts WHERE up=1 AND last_scan_id<>? AND target_id IN ({ph})", [sid] + tids)]

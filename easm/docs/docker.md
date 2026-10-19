@@ -27,20 +27,30 @@ The ProjectDiscovery chain is installed in a first build stage **from the Kali L
 as prebuilt `.deb`s served at several MB/s, whereas GitHub's release CDN is throttled to ~40 KB/s on some
 networks; Kali is Debian-based (glibc), so the binaries run unmodified in the `python:3.12-slim` runtime.
 
-Bundled: `nmap`, `masscan` (apt), the ProjectDiscovery chain `nuclei, subfinder, httpx, dnsx, naabu, katana`
-(Kali), `wafw00f` + `python-gvm` (pip). `httpx` is ProjectDiscovery's prober — the Kali package names the
-binary `httpx-toolkit`; the build installs it as `httpx` **after** pip so it wins over the python-httpx CLI.
+Bundled: `nmap`, `masscan`, `whatweb`, `testssl.sh`, `sslscan`, `nikto` (+ the Perl modules `libxml-writer-perl`
+and `libjson-perl` — without them Nikto starts and then dies on every scan), `ca-certificates`, `git`, `perl` (apt),
+the ProjectDiscovery chain `nuclei, subfinder, httpx, dnsx, naabu, katana` (Kali), `wafw00f` + `python-gvm` (pip).
+`httpx` is ProjectDiscovery's prober — the Kali package names the binary `httpx-toolkit`; the build installs it as
+`httpx` **after** pip so it wins over the python-httpx CLI.
 
-`tlsx` and `asnmap` are not packaged by Kali. They are optional (asnmap has a keyless RIPEstat fallback
-in-app). To add them, fetch the release zips on the host and rebuild — the helper resumes and retries so a
-slow/flaky link still completes:
+**nuclei template content is fetched at build time.** The nuclei binary ships without its detection templates (they
+are a separate download); with none on disk it exits rc=1 having sent nothing, and a web scan then reads as "0
+findings". The Dockerfile runs `nuclei -update-templates` with three retries and fails the log with a warning if the
+directory is still absent. At runtime `sources.nuclei_templates()` locates it (`NUCLEI_TEMPLATES_DIR` overrides),
+the pipeline logs `nuclei skipped · no templates on this scanner` instead of a false clean, and the nuclei connector
+Test reports the template count.
+
+`tlsx`, `asnmap`, `mapcidr`, `gau` and OWASP `amass` are not packaged by Kali. The Dockerfile compiles them in a
+`golang:1.24` stage and copies the static binaries into the runtime image. To add them on a **host** install instead
+(Homebrew / a bare venv), fetch the release zips and rebuild — the helper resumes and retries so a slow/flaky link
+still completes:
 
 ```bash
 ./easm/scripts/vendor-pd-tools.sh        # downloads easm/vendor/tools/{tlsx,asnmap}_<arch>.zip (resumable)
 ```
 
-`whatweb` and `amass` are intentionally not bundled (ruby bloat / not needed — httpx covers web-tech
-fingerprinting, and subfinder + the keyless OSINT sources in `osint.py` cover sub-domains).
+Nothing is bundled "installed but never called": each engine in the image is wired to a pipeline phase and a Settings
+switch, and `easm/docs/scan-tool-audit.md` records the exact command, output and timing each one produced in a live scan.
 
 - **Data** (SQLite DB + captured screenshots) persists in the `easm-data` volume at `/data`.
 - **Raw-socket caps** (`NET_RAW`, `NET_ADMIN`) are granted so nmap SYN scans and masscan work.
@@ -79,6 +89,6 @@ deep phase then runs on each target's first scan and every two weeks. See `easm/
 
 ## Notes
 
-- First `nuclei` run downloads its templates into the container; the `easm-data` volume keeps them warm only if
-  you also mount a templates path (optional).
+- **nuclei templates are baked into the image** (fetched at build time), so the first scan of a fresh container already
+  has them; `NUCLEI_TEMPLATES_DIR` points elsewhere if you keep your own checkout.
 - The `.dockerignore` at the repo root excludes `.venv`, `data`, `.env` and caches from the build context.

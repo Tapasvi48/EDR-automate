@@ -85,6 +85,21 @@ def _cacheable(result):
     return result is not None
 
 
+def peek(namespace, key):
+    """The cached value for a key, or None when nothing is cached. Lets a caller tell 'already looked this up'
+    apart from 'this needs a rate-limited request' without spending either."""
+    client = _redis()
+    cache_key = f"easm:{namespace}:{key}"
+    if client:
+        try:
+            value = client.get(cache_key)
+            return json.loads(value) if value is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+    value, hit = _sq_get(cache_key)
+    return value if hit else None
+
+
 def cached_call(namespace, key, ttl, loader):
     """Return a cached JSON-compatible result or load it; cache outages never block the request."""
     client = _redis()
