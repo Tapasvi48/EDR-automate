@@ -29,7 +29,7 @@ const ENGINE = {
   testssl: ["testssl.sh", "TS", "#0b7fa0", "active"], nuclei: ["Nuclei", "NU", "#8b3ff0", "active"], nikto: ["Nikto", "NK", "#d1495b", "active"],
   nessus: ["Tenable Nessus", "TN", "#1f7a3f", "active"], openvas: ["OpenVAS", "OV", "#2f8f5b", "active"], greenbone: ["Greenbone", "GB", "#2f8f5b", "active"],
   osp: ["OpenVAS", "OV", "#2f8f5b", "active"], sn1per: ["Sn1per", "S1", "#9b4fd8", "active"], katana: ["Katana", "KA", "#3aa15d", "active"],
-  gau: ["GAU", "GA", "#4b9e6b", "active"], whatweb: ["WhatWeb", "WW", "#12a09a", "active"], wafw00f: ["wafw00f", "W0", "#d1477e", "active"],
+  gau: ["gau (URL archives)", "GA", "#4b9e6b", "passive"], whatweb: ["WhatWeb", "WW", "#12a09a", "active"], wafw00f: ["wafw00f", "W0", "#d1477e", "active"],
   cdncheck: ["cdn-check", "CC", "#0f9ec9", "active"], telecom: ["Telecom classifier", "TC", "#5a67d8", "active"],
   shodan: ["Shodan", "SH", "#e0a33a", "passive"], censys: ["Censys", "CE", "#2aa7d8", "passive"], internetdb: ["Shodan InternetDB", "ID", "#d98a2b", "passive"],
   crtsh: ["crt.sh", "CT", "#6b7280", "passive"], "crt.sh": ["crt.sh", "CT", "#6b7280", "passive"], alienvault: ["AlienVault OTX", "OT", "#e2683c", "passive"],
@@ -37,13 +37,16 @@ const ENGINE = {
   securitytrails: ["SecurityTrails", "ST", "#4f7bd8", "passive"], chaos: ["Chaos", "CH", "#7a5ad0", "passive"], subfinder: ["Subfinder", "SF", "#8b3ff0", "passive"],
   amass: ["Amass", "AM", "#6a7a8f", "passive"], passive: ["Passive intel", "PI", "#6b7280", "passive"], anubis: ["Anubis", "AN", "#7c8aa0", "passive"],
   certspotter: ["CertSpotter", "CS", "#6b7280", "passive"], hackertarget: ["HackerTarget", "HT", "#8a94a4", "passive"], wayback: ["Wayback", "WB", "#8a94a4", "passive"],
+  rapiddns: ["RapidDNS", "RD", "#8a94a4", "passive"],
   riddler: ["Riddler", "RI", "#8a94a4", "passive"], threatcrowd: ["ThreatCrowd", "TC", "#8a94a4", "passive"], dnsdumpster: ["DNSDumpster", "DD", "#8a94a4", "passive"],
   simulated: ["Demo data", "DE", "#a3aab5", "unverified"], simulator: ["Demo data", "DE", "#a3aab5", "unverified"],
   demo: ["Demo data", "DE", "#a3aab5", "unverified"],
   scanner: ["Unattributed", "??", "#a3aab5", "unverified"], unknown: ["Unattributed", "??", "#a3aab5", "unverified"],
 };
 const engTokens = (s) => String(s || "").split(/[+,]/).map((x) => x.trim().toLowerCase()).filter(Boolean);
-const engMeta = (t) => ENGINE[t] || [t, String(t || "??").slice(0, 2).toUpperCase(), "#a3aab5", "unverified"];
+/* a token can carry its transport ("nmap-udp"); the engine is the part before the dash, so a UDP port we scanned
+   ourselves does not render as an unknown grey chip. Mirrors evidence.classify(). */
+const engMeta = (t) => ENGINE[t] || ENGINE[String(t || "").split("-")[0]] || [t, String(t || "??").slice(0, 2).toUpperCase(), "#a3aab5", "unverified"];
 const engClass = (s) => { const t = engTokens(s);
   return t.some((x) => engMeta(x)[3] === "active") ? "active" : t.some((x) => engMeta(x)[3] === "passive") ? "passive" : "unverified"; };
 
@@ -77,7 +80,41 @@ if (window.Chart) {
   });
 }
 
-const toast = (msg, bad) => { const t = el(`<div role="status" class="fixed bottom-5 right-5 z-[80] card toast px-4 py-2.5 text-[13px] flex items-center gap-2 ${bad ? "text-crit" : "text-fg"}">${ph(bad ? "warning-circle" : "check-circle", bad ? "text-crit text-[16px]" : "text-good text-[16px]")}${esc(msg)}</div>`); document.body.appendChild(t); setTimeout(() => t.remove(), 3200); };
+/* Toasts stack in one column instead of piling on the same pixel, wrap instead of running off the edge of the
+   screen, and stay up long enough to be read — a 3-second limit made a long "Test all" result impossible to finish
+   reading. Hovering holds a toast in place; clicking it dismisses it. */
+const TOAST_MS_PER_CHAR = 22, TOAST_MIN_MS = 4000, TOAST_MAX_MS = 14000;
+let _toastHost = null;
+function toastHost() {
+  if (_toastHost && document.body.contains(_toastHost)) return _toastHost;
+  _toastHost = el(`<div id="toasts" class="fixed bottom-5 right-5 z-[99] flex flex-col items-end gap-2 pointer-events-none"></div>`);
+  document.body.appendChild(_toastHost);
+  return _toastHost;
+}
+function toast(msg, bad, detail) {
+  const text = String(msg ?? "");
+  // A detail block is the part that takes time to read, so it counts towards how long the toast stays.
+  const ms = Math.min(TOAST_MAX_MS, Math.max(TOAST_MIN_MS, (text.length + String(detail || "").length * 0.6) * TOAST_MS_PER_CHAR));
+  const t = el(`<div role="status" class="toast card pointer-events-auto max-w-[min(460px,calc(100vw-2.5rem))] px-3.5 py-2.5 text-[13px] shadow-lg">
+    <div class="flex items-start gap-2">
+      ${ph(bad ? "warning-circle" : "check-circle", (bad ? "text-crit" : "text-good") + " text-[16px] shrink-0 mt-0.5")}
+      <div class="min-w-0 flex-1 break-words leading-snug text-fg">${esc(text)}</div>
+      <button class="shrink-0 text-muted hover:text-fg grid place-items-center size-5 -mr-0.5" title="Dismiss">${ph("x", "text-[13px]")}</button>
+    </div>
+    ${detail ? `<div class="mt-1.5 pt-1.5 border-t border-border/60 text-[12px] text-fg2 max-h-[9.5rem] overflow-y-auto whitespace-pre-line break-words leading-relaxed">${esc(detail)}</div>` : ""}
+  </div>`);
+  const host = toastHost();
+  host.appendChild(t);
+  while (host.children.length > 5) host.firstChild.remove();   // a runaway loop must not bury the screen
+  let left = ms, started = 0, timer = null;
+  const kill = () => { clearTimeout(timer); timer = null; t.classList.add("toast-out"); setTimeout(() => t.remove(), 180); };
+  const arm = () => { started = Date.now(); clearTimeout(timer); timer = setTimeout(kill, left); };
+  const hold = () => { if (timer) { left -= Date.now() - started; clearTimeout(timer); timer = null; } };
+  t.onmouseenter = hold; t.onmouseleave = arm;
+  t.querySelector("button").onclick = () => { hold(); kill(); };
+  arm();
+  return t;
+}
 
 /* severity: pill with tinted fill + hairline, sentence case */
 const SEV = { critical: "bg-crit/10 text-crit border-crit/25", high: "bg-serious/10 text-serious border-serious/25", medium: "bg-warn/10 text-warn border-warn/25", low: "bg-info/10 text-info border-info/25", info: "bg-surface2 text-fg2 border-border", unknown: "bg-surface2 text-fg2 border-border" };
@@ -105,7 +142,7 @@ const NAV = [
   ["domains", "Domains", "Inventory", "globe-hemisphere-west", "Domains and subdomains across seeds and discoveries."],
   ["certificates", "Certificates", "Inventory", "certificate", "SSL certificates observed on external hosts."],
   ["screenshots", "Screenshots", "Inventory", "camera", "Captured page screenshots of every web service on the surface."],
-  ["identities", "Identities", "Inventory", "users-three", "Users, administrator accounts and MFA coverage."],
+  ["identities", "Identities", "Inventory", "users-three", "E-mail identities from OSINT recon and accounts from imported breach data — no directory source."],
   ["vulns", "Vulnerabilities", "Risk", "warning", "Findings from passive and active scans, ranked by risk."],
   ["takeover", "Takeover Risk", "Risk", "link-break", "Dangling sub-domains that point at claimable third-party services."],
   ["events", "Events", "Risk", "eye", "Alerts and deviations in one stream — open and closed."],
@@ -152,7 +189,6 @@ function applySidebar() {
     a.style.boxShadow = state.mobileOpen ? "24px 0 60px -24px rgba(16,24,40,.35)" : "none";
     a.querySelectorAll(".nav-label").forEach((n) => n.classList.remove("hidden"));
     a.querySelectorAll(".nav-item").forEach((n) => { n.classList.remove("justify-center"); n.title = ""; });
-    $("#tool-status")?.classList.remove("hidden");
     if (bd) bd.style.display = state.mobileOpen ? "block" : "none";
     menu?.classList.remove("hidden");
     syncNavRegions(a, false);
@@ -165,7 +201,6 @@ function applySidebar() {
   a.style.width = c ? "72px" : "230px";
   a.querySelectorAll(".nav-label").forEach((n) => n.classList.toggle("hidden", c));
   a.querySelectorAll(".nav-item").forEach((n) => { n.classList.toggle("justify-center", c); n.title = c ? n.dataset.label : ""; });
-  $("#tool-status")?.classList.toggle("hidden", c);
   syncNavRegions(a, c);
 }
 /* collapsible sidebar sections: hide/show the items under a band or sub-heading via its caret */
@@ -236,7 +271,6 @@ function shell() {
     + bands.map(renderBand).join("");  // left-panel Search removed — the top-bar search (⌘K) covers it
   const side = el(`<aside id="side" class="sticky top-[56px] shrink-0 bg-white border-r border-[#e4e6eb] flex flex-col z-40 transition-[width,transform] duration-200" style="width:230px;height:calc(100dvh - 96px)">
       <nav class="flex-1 px-3 py-2 overflow-y-auto">${navHtml}</nav>
-      <div id="tool-status" class="mx-3 mb-2 rounded-lg border border-[#e5e9f0] bg-[#f8fafc] px-3 py-2.5 text-[11.5px] text-muted"></div>
       <div class="relative h-12 shrink-0">
         <button id="collapse" class="absolute -right-[13px] bottom-4 size-[26px] rounded-full grid place-items-center shadow-[0_2px_6px_rgba(16,24,40,.3)] hover:brightness-110 transition" style="background:#2f6bed;color:#fff" title="Collapse sidebar" aria-label="Collapse sidebar">${ph("caret-left", "text-[14px]")}</button>
       </div></aside>`);
@@ -293,23 +327,15 @@ async function pollStatus() {
     const dp = $("#dash-scan"); if (dp) renderJobs(dp, (s.jobs || []).filter((j) => j.running));
     const ov = await api("/overview").catch(() => null);
     if (ov) {
-      const t = ov.tools || {}, dot = (ok) => `<span class="inline-block size-1.5 rounded-full ${ok ? "bg-good" : "bg-muted/40"}"></span>`;
-      $("#tool-status").innerHTML = `<div class="flex items-center justify-between mb-1.5"><span class="text-fg2 font-medium">Engines</span><span class="${ov.demo ? "text-warn" : "text-good"}">${ov.demo ? "sample data" : "live"}</span></div>
-        <div class="grid grid-cols-2 gap-x-3 gap-y-1">${["nmap", "masscan", "naabu", "nuclei", "subfinder", "httpx", "dnsx", "katana", "whatweb", "testssl"].map((k) => `<span class="flex items-center gap-1.5">${dot(t[k])}${k}</span>`).join("")}</div>`;
       const sub = $("#ws-sub"); if (sub) sub.textContent = `${fmt(ov.targets.n || 0)} seed${(ov.targets.n || 0) === 1 ? "" : "s"} · ${fmt(ov.hosts_up)} live`;
       setBadge("alerts", ov.alerts_open, "crit"); setBadge("vulns", (ov.vulns.critical || 0) + (ov.vulns.high || 0), "serious");
       $("#bell-dot")?.classList.toggle("hidden", !ov.alerts_open);
       const meta = $("#page-meta"); if (meta && ov.last_scan) meta.innerHTML = `<span class="inline-flex items-center gap-1.5">${ph("clock-counter-clockwise", "text-[14px]")}Last scan ${rel(ov.last_scan.started_at)}</span>`;
     }
-    // live propagation: while a scan is running, periodically re-render the current inventory view so results
-    // (passive → port discovery → service versions → vulns) show up progressively, not only once the scan ends.
-    if (state.scan?.running && LIVE_ROUTES.has(state.route) && VIEWS[state.route]) {
-      state._liveTick = (state._liveTick || 0) + 1;
-      const busy = document.querySelector(".easm-drawer, [role=dialog], .qs-menu-pop");  // don't yank an open drawer/menu
-      if (!busy && state._liveTick % 3 === 0 && Date.now() - (state._navAt || 0) > 1500) render();
-    } else {
-      state._liveTick = 0;
-    }
+    // live propagation: while a scan runs, inventory results land in the DB continuously. Auto-re-rendering the
+    // whole table every few seconds flickered and reset scroll/selection, so instead we show an unobtrusive pill
+    // with the live counts and let the reader refresh on demand — no teardown of the table they are reading.
+    liveRefreshPill(state.scan?.running && LIVE_ROUTES.has(state.route) && VIEWS[state.route], ov);
     // Patch seed-row spinners in place (no re-render → no flicker on the Seeds tab).
     const seedRunEls = document.querySelectorAll("[data-seedrun]");
     if (seedRunEls.length) {
@@ -320,6 +346,21 @@ async function pollStatus() {
   setTimeout(pollStatus, state.scan?.running ? 1200 : 6000);
 }
 function seedRunHtml(job) { return `<span class="inline-flex items-center gap-1 text-[11px] text-accent ml-2 align-middle">${ph("circle-notch", "spin text-[11px]")}${esc((job.phase || "scanning").split(" · ")[0])}</span>`; }
+/* Live-results pill: a fixed, dismissible chip shown during a scan on an inventory view. It updates its counts
+   in place every poll (no view re-render → no flicker). Clicking it refreshes the current view once, on demand. */
+function liveRefreshPill(show, ov) {
+  let pill = document.getElementById("live-pill");
+  if (!show) { pill?.remove(); return; }
+  const n = ov ? `${fmt(ov.hosts_up || 0)} hosts · ${fmt(ov.open_ports || 0)} ports · ${fmt(ov.vulns?.total || 0)} findings` : "updating…";
+  if (!pill) {
+    pill = el(`<button id="live-pill" class="fixed bottom-5 left-1/2 -translate-x-1/2 z-[55] inline-flex items-center gap-2.5 h-10 pl-3.5 pr-2 rounded-full bg-[#17181c] text-white shadow-lg text-[12.5px] hover:bg-black transition-colors" title="New scan results are available — click to refresh this view">
+      ${ph("circle-notch", "spin text-accent text-[14px]")}<span>Scan running · <b id="live-pill-n" class="tnum font-medium"></b></span>
+      <span class="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-white/15 font-medium">${ph("arrows-clockwise", "text-[13px]")}Refresh</span></button>`);
+    pill.onclick = () => { if (VIEWS[state.route]) render(); };
+    document.body.appendChild(pill);
+  }
+  const nb = document.getElementById("live-pill-n"); if (nb) nb.textContent = n;
+}
 // Inventory routes worth auto-refreshing during a live scan (results land incrementally in these tables).
 // NOTE: "attacksurface" is intentionally excluded — its Seeds tab holds inputs/selection and a full re-render
 // every few seconds flickers. Seed-row spinners are patched in place by pollStatus instead (no re-render).
@@ -366,7 +407,7 @@ const vulnLiveRow = (x) => `<a href="#" data-host="${esc(x.ip)}" class="flex ite
 function jobShell(job) {
   const panel = el(`<div data-job="${job.job_id}" class="card p-5 border-l-2 border-l-accent anim">
     <div class="flex flex-wrap items-center gap-3 mb-3">
-      <span class="inline-flex items-center gap-2 text-[14px] font-semibold">${ph("radar", "spin text-accent text-[18px]")}<span data-f="title"></span></span>
+      <span class="inline-flex items-center gap-2 text-[14px] font-semibold">${ph("crosshair", "spin text-accent text-[18px]")}<span data-f="title"></span></span>
       <span data-f="phase" class="text-[12px] text-muted"></span>
       <div class="ml-auto flex items-center gap-4 text-[12px]">
         <span class="text-fg2">Elapsed <b data-f="elapsed" class="tnum text-fg"></b></span>
@@ -592,8 +633,9 @@ async function openHost(ip) {
           <div class="max-w-[1480px] mx-auto flex items-center gap-6 overflow-x-auto" id="asset-tabs">
             ${TABS.map(([k, l], i) => `<button data-tab="${k}" class="asset-tab ${state.assetTab === k ? "active" : ""}"><span class="n">${String(i + 1).padStart(2, "0")}</span>${l}${k === "vulns" && openV.length ? ` <span class="ml-1.5 text-[11px] tnum text-crit">${openV.length}</span>` : ""}</button>`).join("")}
             <div class="ml-auto shrink-0 flex items-center gap-2 py-2">
-              <button id="asset-scan-one" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-60">${ph("radar", "text-[14px]")}Scan this asset</button>
+              <button id="asset-scan-one" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-60">${ph("crosshair", "text-[14px]")}Scan this asset</button>
               <button id="asset-scan-nessus" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border text-fg2 text-[12px] font-medium hover:border-borderStrong hover:text-fg transition-colors disabled:opacity-60" title="Authenticated deep scan via a connected Nessus scanner">${ph("shield-check", "text-[14px]")}Deep scan · Nessus</button>
+              <button id="asset-scan-openvas" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border text-fg2 text-[12px] font-medium hover:border-borderStrong hover:text-fg transition-colors disabled:opacity-60" title="Authenticated deep scan via a Greenbone OpenVAS scanner">${ph("shield-check", "text-[14px]")}Deep scan · OpenVAS</button>
             </div>
           </div></div>
         <div class="max-w-[1480px] mx-auto px-6 py-6" id="asset-body"></div>
@@ -610,6 +652,7 @@ async function openHost(ip) {
     };
     $("#asset-scan-one", page).onclick = (e) => kickAsset(e.currentTarget, "full", "Full scan");
     $("#asset-scan-nessus", page).onclick = (e) => kickAsset(e.currentTarget, "nessus", "Nessus deep scan");
+    $("#asset-scan-openvas", page).onclick = (e) => kickAsset(e.currentTarget, "openvas", "OpenVAS deep scan");
 
     const body = $("#asset-body", page);
     const draw = async () => {
@@ -1245,19 +1288,18 @@ function openQRow(a) {
   return asIpPanel(val);
 }
 function openIdentityPanel(r) {
-  const recon = "Identities are derived from external reconnaissance only — accounts, service principals and addresses observed on exposed services, banners, certificates and public leaks. There is no directory (AD) integration.";
+  const recon = "Identities come from external reconnaissance only — e-mail addresses harvested from public sources during a scan, and accounts from imported breach data. This deployment has no directory (AD), agent or endpoint integration, so it never reports a local account, an MFA state or a department.";
   const body = `<div class="rounded-xl border p-3.5 mb-4" style="border-color:#e4e6eb;background:#f9fafb">
       <div class="flex items-start gap-2 text-[12.5px]" style="color:#3c4048">${ph("binoculars", "text-[15px] shrink-0 mt-0.5")}<span>${esc(recon)}</span></div></div>
     ${dprop("Name", `<span class="font-medium">${esc(r.name)}</span>`)}
-    ${dprop("Identity type", esc(r.type || "User"))}
+    ${dprop("Identity type", esc(r.type || "Email address"))}
     ${dprop("Source", esc(r.src || "—"))}
-    ${dprop("Privilege", r.adm ? `<span style="color:#b3261e;font-weight:600">Administrator</span>` : `<span style="color:#1e7f4f">Standard</span>`)}
-    ${dprop("Associated asset", dipLink(r.ip))}
-    ${dprop("Observed on", `<span class="tnum">${fmt(r.assets || 0)}</span> asset${(r.assets || 0) === 1 ? "" : "s"}`)}
+    ${dprop("Access", r.adm ? `<span style="color:#b3261e;font-weight:600">Privileged role in the address</span>` : `<span style="color:#1e7f4f">Standard</span>`)}
+    ${dprop("Target", esc(r.scope || "—"))}
     ${dprop("First seen", dform(r.first))}
     ${dprop("Last seen", dform(r.last))}
     <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Evidence</div>
-    <div class="text-[12.5px] mt-1" style="color:#6b7280">This identity was inferred from externally observable signals. Correlate it with a scanned asset to confirm ownership.</div>`;
+    <div class="text-[12.5px] mt-1" style="color:#6b7280">Collected by the source named above — link it to a scanned asset to confirm it belongs to your surface.</div>`;
   slideOver({ eyebrow: "Identity", icon: "identification-card", title: r.name || "Identity", body });
 }
 async function openDomainPanel(r) {
@@ -1268,10 +1310,10 @@ async function openDomainPanel(r) {
   const ipsParam = encodeURIComponent(ips.join(","));
   const body = `${dprop("Domain", `<span class="font-medium">${esc(r.name)}</span>`)}
     ${dprop("Type", esc(r.type || "Domain"))}
-    ${dprop("Registrar", esc(r.reg && r.reg !== "—" ? r.reg : "Not resolved"))}
+    ${dprop("Registrar", esc(r.reg && r.reg !== "—" ? r.reg : "Not in the registry — RDAP returned no registrar for this name"))}
+    ${r.expiry ? dprop("Registry expiry", dform(r.expiry)) : ""}
     ${dprop("Organization", esc(r.org || "—"))}
-    ${dprop("Public", esc(r.pub || "True"))}
-    ${dprop("Status", esc(r.active === "True" ? "Active" : "Inactive"))}
+    ${dprop("Status", r.active ? `<span style="color:#1e7f4f;font-weight:600">Active — resolves to a live host</span>` : `<span style="color:#6b7280">No live address resolved</span>`)}
     ${dprop("First discovered", dform(r.first))}
     ${dprop("Last discovered", dform(r.last))}
     <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Resolved addresses</div>
@@ -1335,11 +1377,15 @@ async function render() {
   state._navAt = Date.now(); setActive(); const v = $("#view"); if (!v) return;
   const route = state.route;
   v.innerHTML = skeleton();
+  v.dataset.rt = String(token);                    // views compare this before painting after an await
   const view = VIEWS[route];
   if (!view) { if (token === render._t) v.innerHTML = notFound(route); return; }
   try { await view(v); } catch (e) { if (token === render._t) v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; }
 }
 render._t = 0;
+
+/* A view that awaited data before painting must not overwrite a newer route that already rendered. */
+function viewStale(v) { const cur = document.getElementById("view"); return !cur || cur !== v || v.dataset.rt !== String(render._t); }
 function notFound(route) {
   return `<div class="card p-10 text-center anim max-w-lg mx-auto mt-6">
     <span class="grid place-items-center size-12 rounded-2xl bg-surface2 border border-border text-muted mx-auto mb-4">${ph("map-trifold", "text-[24px]")}</span>
@@ -1390,7 +1436,7 @@ function integrationCard(ig, o) {
   const solid = on("nmap") && on("nuclei");
   const rows = [["nmap", on("nmap"), (tools.nmap || {}).version], ["nuclei", on("nuclei"), (tools.nuclei || {}).version],
     ["Passive intel", srcOn > 0, `${srcOn} source${srcOn === 1 ? "" : "s"} enabled`], ["Nessus", !!(ig.nessus && ig.nessus.ok), ig.nessus && ig.nessus.enabled ? (ig.nessus.error || "") : "not enabled"],
-    ["Sn1per", !!(ig.sn1per && ig.sn1per.found), ig.sn1per && ig.sn1per.enabled ? ig.sn1per.mode : "not enabled"]];
+    ["OpenVAS", !!(ig.openvas && ig.openvas.enabled), ig.openvas && ig.openvas.host ? `${ig.openvas.host}:${ig.openvas.port || "9390"}` : "not configured"]];
   return `<div class="card p-5 flex flex-col"><div class="flex items-center justify-between mb-3"><span class="text-[13.5px] font-medium">Integration health</span>
       <span class="inline-flex items-center gap-1.5 text-[12px] ${solid ? "text-good" : "text-warn"}"><span class="size-1.5 rounded-full ${solid ? "bg-good" : "bg-warn"}"></span>${solid ? "Solid" : "Partial"}</span></div>
     <div class="divide-y divide-border/70">${rows.map(([k, ok, hint]) => `<div class="flex items-center gap-3 py-2"><span class="text-[13px] w-24 shrink-0">${k}</span><span class="text-[11.5px] text-muted truncate flex-1 font-mono">${esc((hint || "").slice(0, 38))}</span>
@@ -1447,10 +1493,10 @@ function isPublicIp(ip) {
   if (a === 192 && b === 0 && p[2] === 2) return false; if (a === 198 && b === 18) return false;
   return true;
 }
-function wfMenu(type, ip) {
+function wfMenu(type, ip, noHost) {
   const heading = type === "IPADDRESS" ? "External IP address actions" : `${esc(type)} actions`;
   return `<div data-qmpop="${esc(ip || "")}" class="hidden absolute right-2 top-9 z-30 w-[320px] card p-1.5 text-[13px] bg-white text-left font-normal">
-  <button data-qm="__fullhost" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2"><span class="flex-1">Open Full Asset View</span>${ph("arrow-square-out", "text-[13px] text-muted shrink-0")}</button>
+  ${noHost ? "" : `<button data-qm="__fullhost" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2"><span class="flex-1">Open Full Asset View</span>${ph("arrow-square-out", "text-[13px] text-muted shrink-0")}</button>`}
   <div class="px-3 pt-2.5 pb-1 text-[10.5px] uppercase tracking-wide text-muted font-semibold">${heading}</div>
   ${WF_ITEMS.map((t) => `<button data-qm="${esc(t)}" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2"><span class="flex-1 truncate">${esc(t)}</span>${ph("arrow-square-out", "text-[13px] text-muted shrink-0")}</button>`).join("")}</div>`;
 }
@@ -1463,15 +1509,15 @@ async function runWorkflow(label, target) {
   const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(target) || target.includes(":");
   const spec = {
     "Add to Surface Inventory": { icon: "database", verb: "Add to inventory", hint: "Confirms this object belongs to your external attack surface and registers it in the inventory.", field: ["LOB / business unit (optional)", "e.g. Core Network"],
-      run: async (v) => { if (isIp) await api("/attribution", { method: "POST", body: { ip: target, attribution: "owned" } }); return `${target} added to the surface inventory${v ? ` · ${v}` : ""}`; } },
+      run: async (v) => { if (!isIp) throw new Error(`Surface inventory tracks discovered addresses — “${target || "this object"}” is not one. Open the asset it was observed on and attribute that address instead.`); await api("/attribution", { method: "POST", body: { ip: target, attribution: "owned" } }); return `${target} added to the surface inventory${v ? ` · ${v}` : ""}`; } },
     "Send Email": { icon: "envelope", verb: "Send", hint: "Notify an owner about this object.", field: ["Recipient", "analyst@example.com"],
-      run: async (v) => `Email queued to ${v} about ${target || "this object"}` },
+      run: async () => { throw new Error("This build delivers alerts over webhook / Teams / Splunk, not email — no message was sent."); } },
     "Create ServiceNow Ticket": { icon: "gear", verb: "Create ticket", hint: "Opens a ServiceNow ticket pre-filled with this object's context.", field: ["Short description", "Remediation for " + (target || "asset")],
-      run: async (v) => `ServiceNow ticket created — “${v}”` },
+      run: async () => { throw new Error("ServiceNow is not connected in this app — no ticket was created."); } },
     "Tag Object": { icon: "tag", verb: "Apply tags", hint: "Tags group assets across queries and workflows. Choose from the Settings tag library or type your own.", field: ["Tags", "comma separated"], tags: true,
-      run: async (v) => { if (isIp) { await api(`/host/${encodeURIComponent(target)}/tags`, { method: "PUT", body: { tags: v } }); regTags(v); state.tagCatalog = null; } return `Tagged ${target || "object"} “${v}”`; } },
+      run: async (v) => { if (!isIp) throw new Error(`Tags are stored against assets by address — “${target || "this object"}” has no address to tag.`); await api(`/host/${encodeURIComponent(target)}/tags`, { method: "PUT", body: { tags: v } }); regTags(v); state.tagCatalog = null; return `Tagged ${target} “${v}”`; } },
     "Send User Request": { icon: "user-plus", verb: "Request", hint: "Ask the owner to confirm or remediate.", field: ["Owner / email", "owner@example.com"],
-      run: async (v) => `User request sent to ${v}` },
+      run: async () => { throw new Error("No user-request endpoint in this build — nothing was sent to the owner."); } },
   }[label];
   if (!spec) { toast(`Workflow “${label}” has no handler in this build.`); return; }
   const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
@@ -1701,6 +1747,7 @@ if (!window.__tableColumnFilterEvents) {
 }
 
 async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emptyMsg) {
+  if (viewStale(v)) return;   // the caller awaited data; a newer route may already own #view
   const plainHeads = heads.map((h) => String(h).replace(/<[^>]*>/g, "").trim());
   const st = state[key] = Object.assign({ q: "", page: 1, size: 25, sort: null, hidden: {}, colFilters: {} }, state[key] || {});
   if (!st.hidden) st.hidden = {};
@@ -1808,9 +1855,9 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
 const VIEWS = {
   /* ---------- Attack Surface overview — spec §1 (r7_1): hero + ratio bar + priority actions + external cards ---------- */
   async overview(v) {
-    const [ov, dash, dm, ai, hs] = await Promise.all([
+    const [ov, dash, dm, ai, idres] = await Promise.all([
       api("/overview"), api("/dashboards").catch(() => null), api("/domains").catch(() => ({ rows: [], total: 0 })), api("/ai/summary").catch(() => null),
-      api("/hosts?size=500").catch(() => ({ rows: [] })),
+      api("/identities").catch(() => ({ rows: [] })),
     ]);
     const S = (dash && dash.summary) || {};
     const ORANGE = "#F04E23";
@@ -1822,9 +1869,10 @@ const VIEWS = {
     const onPrem = Math.max(0, (ov.hosts_up || 0) - cloudN);
     const tot = Math.max(1, ov.hosts_up || 1);
     const pctOn = Math.max(4, Math.min(96, Math.round((onPrem / tot) * 100))), pctCloud = 100 - pctOn;
-    // identities are derived deterministically from external recon of exposed services — real, not fabricated
-    const idRows = (window.r7identityRows ? window.r7identityRows(hs.rows || []) : []);
-    const nIds = idRows.length, nAdm = idRows.filter((r) => r.adm).length;
+    // identities come from what recon actually collected — OSINT e-mails and imported breach accounts, nothing inferred
+    const idRows = (idres && idres.rows) || [];
+    const PRIV_LOCAL = ["root", "admin", "administrator", "postmaster", "webmaster", "hostmaster", "abuse", "sysadmin", "devops", "security"];
+    const nIds = idRows.length, nAdm = idRows.filter((r) => r.privileged || PRIV_LOCAL.includes(String(r.name || "").split("@")[0].toLowerCase())).length;
     const tls = ov.tls_stats || {};
     const chev = `<span class="ml-1">›</span>`;
     const statLink = (n, l, go) => `<button data-ovgo="${go}" class="text-right group shrink-0"><div class="text-[26px] leading-none font-semibold tnum text-[#17181c]">${fmt(n)}</div><div class="text-[14px] text-[#6b7280] mt-1.5 inline-flex items-center group-hover:text-[#f04e23] transition-colors">${l}${chev}</div></button>`;
@@ -1885,7 +1933,7 @@ const VIEWS = {
             <div class="flex items-start gap-10 flex-wrap">
               ${statLink(ov.hosts_up, "Total Assets", "assets")}
               ${statLink(nIds, "Total Identities", "identities")}
-              ${statLink(nAdm, "Admin Identities", "identities")}
+              ${statLink(nAdm, "Privileged Identities", "identities")}
             </div></div></div></div>
       ${evStrip}
       <div class="flex items-center justify-between mt-7"><div class="text-[20px] font-semibold text-[#17181c]">Priority Actions</div><a href="#dashboards" class="r7btn">View Dashboards</a></div>
@@ -1963,7 +2011,7 @@ const VIEWS = {
           <div class="flex items-center gap-1 flex-wrap pb-3" id="sc-tabs"></div>
           <div class="ml-auto flex items-center gap-2 pb-3">
             <select id="sc-mode" class="h-8 rounded-lg border border-border bg-white px-2 text-[12px] outline-none cursor-pointer">${MODES.map(([k, l]) => `<option value="${k}" ${state.mode === k ? "selected" : ""}>${l} scan</option>`).join("")}</select>
-            <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("radar", "text-[13px]")}Scan all seeds</button></div></div>
+            <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
         <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1080px] w-full"><thead><tr class="border-b border-border text-left text-muted">
           <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
           <tbody id="sc-rows"></tbody></table></div></div>
@@ -2017,6 +2065,7 @@ const VIEWS = {
     const statePill = (st) => ({ open: `<span class="pill-amber">Open</span>`, acknowledged: `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium" style="color:#2b4bf2;background:#e7ecfe">Acknowledged</span>`, resolved: `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium" style="color:#1e7f4f;background:#dcefe4">Resolved</span>`, ignored: `<span class="pill-grey">Ignored</span>` }[st] || `<span class="pill-grey">${esc(st)}</span>`);
     const load = async () => {
       const d = await api("/takeovers").catch(() => ({ rows: [], summary: {} }));
+      if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
       const S = d.summary || {}, rows = d.rows || [];
       const sTile = (n, label, tone, icon) => `<div class="card p-4"><div class="flex items-center justify-between"><span class="text-[12px] text-muted">${label}</span>${ph(icon, "text-[16px] " + (tone || "text-muted"))}</div><div class="text-[26px] font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div></div>`;
       v.innerHTML = `<div class="space-y-4 anim">
@@ -2050,14 +2099,17 @@ const VIEWS = {
 
   // Screenshots inventory — a gallery of captured page screenshots for every web service on the surface.
   async screenshots(v) {
-    const d = await api("/web?size=1000").catch(() => ({ rows: [] }));
+    const [d, pg] = await Promise.all([api("/web?size=1000").catch(() => ({ rows: [] })), api("/page-shots").catch(() => ({ rows: [] }))]);
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const rows = (d.rows || []).filter((w) => w.screenshot);
+    const pages = pg.rows || [];
     const st = state.f_shots = Object.assign({ q: "" }, state.f_shots || {});
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="flex flex-wrap items-center gap-3">
         <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sh-q" value="${esc(st.q)}" placeholder="Search screenshots — IP, title, server" class="h-9 w-[320px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong transition-colors"/></div>
         <span id="sh-count" class="ml-auto text-[12.5px] text-muted"></span></div>
-      <div id="sh-grid"></div></div>`;
+      <div id="sh-grid"></div>
+      <div id="sh-pages"></div></div>`;
     const card = (w) => { const u = "/shots/" + encodeURIComponent(w.screenshot), url = `${w.scheme || "http"}://${w.ip}:${w.port}`;
       return `<div class="card overflow-hidden flex flex-col">
         <a href="${u}" target="_blank" rel="noopener" class="block bg-black/5 border-b border-border" title="Open full screenshot"><img src="${u}" alt="Screenshot of ${esc(url)}" loading="lazy" class="w-full h-44 object-cover object-top"/></a>
@@ -2071,10 +2123,27 @@ const VIEWS = {
       const q = (st.q || "").toLowerCase();
       const list = rows.filter((w) => !q || `${w.ip} ${w.title || ""} ${w.server || ""} ${w.port}`.toLowerCase().includes(q));
       $("#sh-count", v).textContent = `${fmt(list.length)} of ${fmt(rows.length)} web service${rows.length === 1 ? "" : "s"} with a screenshot`;
-      $("#sh-grid", v).innerHTML = list.length
+      $("#sh-grid", v).innerHTML = !rows.length && pages.length ? ""   // only crawled pages so far — they render below
+        : list.length
         ? `<div class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">${list.map(card).join("")}</div>`
         : `<div class="card p-12 text-center text-muted text-[13px]">${ph("camera", "text-[26px] text-border block mb-2")}${rows.length ? "No screenshots match that search." : "No screenshots yet — run a scan with screenshot capture enabled (Settings) on a target that exposes web services."}</div>`;
       $("#sh-grid", v).querySelectorAll("[data-shot-host]").forEach((a) => a.onclick = (e) => { e.preventDefault(); openHost(a.dataset.shotHost); });
+      // crawled pages, grouped per host:port — each thumbnail opens the full image, the link opens the live page
+      const plist = pages.filter((x) => !q || `${x.ip} ${x.url} ${x.title || ""}`.toLowerCase().includes(q));
+      const groups = {}; plist.forEach((x) => { (groups[`${x.ip}:${x.port}`] = groups[`${x.ip}:${x.port}`] || []).push(x); });
+      const keys = Object.keys(groups).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      $("#sh-pages", v).innerHTML = !pages.length ? "" : `<div class="card overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-border flex items-center gap-2">${ph("files", "text-[16px] text-accent")}<span class="text-[13.5px] font-semibold">Crawled pages</span>
+          <span class="text-[12px] text-muted">${fmt(plist.length)} page${plist.length === 1 ? "" : "s"} across ${fmt(keys.length)} web service${keys.length === 1 ? "" : "s"} · pages katana found, captured per host</span></div>
+        ${keys.length ? keys.map((k) => `<details class="border-b border-border/60 last:border-0" open>
+          <summary class="px-5 py-3 cursor-pointer select-none flex items-center gap-2 text-[13px]"><span class="font-mono font-medium">${esc(k)}</span><span class="text-muted">· ${groups[k].length} page${groups[k].length === 1 ? "" : "s"}</span></summary>
+          <div class="px-5 pb-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">${groups[k].map((x) => { const u = "/shots/" + encodeURIComponent(x.file); let path = x.url; try { path = new URL(x.url).pathname + new URL(x.url).search; } catch (e) {}
+            return `<div class="rounded-lg border border-border overflow-hidden bg-white">
+              <a href="${u}" target="_blank" rel="noopener" title="Open full screenshot"><img src="${u}" alt="Screenshot of ${esc(x.url)}" loading="lazy" class="w-full h-28 object-cover object-top bg-black/5"/></a>
+              <div class="px-2 py-1.5"><div class="text-[11.5px] font-medium truncate" title="${esc(x.title || "")}">${esc(x.title || "Untitled")}</div>
+                <a href="${esc(x.url)}" target="_blank" rel="noopener" class="block text-[10.5px] font-mono text-accent truncate hover:underline" title="${esc(x.url)}">${esc(path || "/")}</a>
+                <div class="text-[10.5px] text-muted tnum">${x.status || "—"}</div></div></div>`; }).join("")}</div></details>`).join("")
+        : `<div class="px-5 py-8 text-center text-muted text-[13px]">No crawled pages match that search.</div>`}</div>`;
     };
     $("#sh-q", v).oninput = (e) => { st.q = e.target.value.trim(); paint(); };
     paint();
@@ -2082,6 +2151,7 @@ const VIEWS = {
 
   async findings(v) {
     const f = await api("/findings"), T = f.totals;
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const maxCat = Math.max(1, ...f.by_category.map((c) => c.n));
     const tile = (n, label, tone, sub) => `<div class="px-5 py-4"><div class="text-[12px] text-muted">${label}</div><div class="text-[26px] leading-none font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div>${sub ? `<div class="text-[11.5px] text-muted mt-1.5">${sub}</div>` : ""}</div>`;
     const bar = (c) => ["critical", "high", "medium", "low"].map((k) => c[k] ? `<span title="${c[k]} ${k}" style="width:${c[k] / c.n * 100}%;background:${SEVC[k]}"></span>` : "").join("");
@@ -2124,6 +2194,7 @@ const VIEWS = {
     const [ov, dash, tg, dm] = await Promise.all([
       api("/overview"), api("/dashboards").catch(() => null), api("/targets"), api("/domains").catch(() => ({ rows: [], total: 0 })),
     ]);
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const S = (dash && dash.summary) || {};
     const nIps = S.external_ips ?? ov.hosts_up, nSvc = S.network_services ?? ov.open_ports, nCerts = S.certs ?? (ov.tls_stats || {}).total ?? 0;
     const nDoms = (S.domains ?? dm.total ?? 0) + (S.subdomains ?? 0);
@@ -2488,6 +2559,7 @@ const VIEWS = {
   async alerts(v) {
     const tab = state.alertTab || "open";
     const [data, all] = await Promise.all([api("/alerts?status=" + tab), api("/alerts?status=open&size=1")]);
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const c = all.counts || {};
     const tabs = [["open", "Open"], ["ack", "Acknowledged"], ["closed", "Closed"]];
     v.innerHTML = `<div class="space-y-4 anim">
@@ -2510,6 +2582,7 @@ const VIEWS = {
 
   async map(v) {
     const d = await api("/graph");
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const lg = (cls, t) => `<span class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-full ${cls}"></span>${t}</span>`;
     v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex items-center gap-3 flex-wrap text-[13px] text-fg2"><span><b class="text-fg tnum">${fmt(d.targets.length)}</b> targets → <b class="text-fg tnum">${fmt(d.total_hosts)}</b> live hosts${d.shown < d.total_hosts ? ` <span class="text-muted">(top ${fmt(d.shown)} by risk)</span>` : ""}</span>
@@ -2558,6 +2631,7 @@ const VIEWS = {
   async qservices(v) {
     const rq = state.routeQuery || {};
     const hd = await api("/hosts?size=500").catch(() => ({ rows: [] }));
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const hmap = {}; (hd.rows || []).forEach((h) => { hmap[h.ip] = { hostname: h.hostname || "", asn: h.asn || "—" }; });
     const svcFetch = (st) => api(`/ports?state=open&sort=port&dir=asc&size=10000${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`).then((d) => ({ all: (d.rows || []).map((r) => ({ ...r, _s: [r.ip, r.asn, r.port, r.proto, hmap[r.ip]?.hostname, r.service, r.product, r.version].filter(Boolean).join(" ") })) }));
     svcFetch.client = true;
@@ -2729,7 +2803,8 @@ const VIEWS = {
       if (F.status) qs.set("status", F.status);
       if (F.ev) qs.set("evidence", F.ev);
       if (F.q) qs.set("q", F.q);
-      let d; try { d = await api("/events?" + qs); } catch (e) { v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; return; }
+      let d; try { d = await api("/events?" + qs); } catch (e) { if (!viewStale(v)) v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; return; }
+      if (viewStale(v)) return;   // the user moved on while the page was loading — don't paint over the new route
       let rows = d.rows;
       if (F.type) rows = rows.filter((r) => r.event_type === F.type);
       draw(d, rows);
@@ -2889,6 +2964,7 @@ const VIEWS = {
   /* ---------- Asset Graph — typed relationship graph (IP → ASN, netblock, hostname, services) ---------- */
   async assetgraph(v) {
     const d = await api("/hosts?size=100");
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const TYPES = { ip: ["IP", "#17181c"], asn: ["ASN", "#f04e23"], net: ["Netblock", "#f04e23"], host: ["Hostname", "#f04e23"], service: ["Service", "#f04e23"] };
     v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex flex-wrap items-center gap-3" style="font-size:12px;color:#6b7280">
@@ -2963,6 +3039,7 @@ const VIEWS = {
 
   async telecom(v) {
     const d = await api("/telecom");
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const watched = ["GTP-C / GTP-U", "PFCP", "Diameter", "SIP / SIP-TLS", "SS7 / SIGTRAN", "SMPP", "RADIUS", "NETCONF", "TR-069", "BGP", "LDAP", "H.248 / MGCP"];
     const tone = d.totals.critical ? "text-crit" : d.totals.exposures ? "text-serious" : "text-good";
     const maxN = Math.max(1, ...d.by_plane.map((p) => p.n));
@@ -3006,20 +3083,90 @@ const VIEWS = {
         ${sw(key, s[key] === '1')}</div>`;
 
     const installedCount = Object.values(tools).filter((t) => t.found).length, totalCount = Object.keys(tools).length;
-    const pipeline = `${phase(1, 'passive_enabled', 'Passive lookup', 'Internet databases answer first — no packet reaches a target, so this phase is safe on production ranges.', [['InternetDB', src.internetdb.on], ['crt.sh', src.crtsh.on], ['AlienVault OTX', src.alienvault.on], ['Shodan API', src.shodan.on], ['Censys', src.censys.on], ['subfinder', f('subfinder')]])}
+    const pipeline = `${phase(1, 'passive_enabled', 'Passive lookup', 'Internet databases answer first — no packet reaches a target, so this phase is safe on production ranges.', [['InternetDB', src.internetdb.on], ['crt.sh', src.crtsh.on], ['AlienVault OTX', src.alienvault.on], ['VirusTotal', src.virustotal.on], ['subfinder', f('subfinder')]])}
       ${phase(2, 'fast_enabled', 'Fast port discovery', 'naabu, masscan or nmap sweep the common ports across a whole range in seconds. No version probes in this phase.', [['naabu', f('naabu')], ['masscan', f('masscan')], ['nmap', f('nmap')]])}
-      ${phase(3, 'active_enabled', 'Active assessment', 'nmap -sV service/version detection plus known-weakness templates. Non-intrusive only — no exploits, brute force or denial-of-service checks.', [['nmap -sV', f('nmap')], ['nuclei', f('nuclei')], ['nikto', f('nikto')]])}
+      ${phase(3, 'active_enabled', 'Active assessment', 'nmap -sV service/version + UDP (-sU) + known-weakness templates. Non-intrusive only — no exploits, brute force or denial-of-service checks.', [['nmap -sV', f('nmap')], ['nmap -sU', f('nmap')], ['nuclei', f('nuclei')], ['nikto', f('nikto')]])}
       ${phase(4, 'enrich_enabled', 'Web, TLS & name enrichment', 'Fingerprints web apps, audits certificates, resolves sub-domains and checks them for takeover. Deep work runs in a bounded worker pool.', [['httpx', f('httpx')], ['tlsx', f('tlsx')], ['sslscan', f('sslscan')], ['testssl.sh', f('testssl')], ['katana', f('katana')], ['subfinder', f('subfinder')], ['amass', f('amass')], ['dnsx', f('dnsx')]])}
       <div class="flex items-start gap-2.5 mt-4 pt-4 border-t border-border/50 text-[11.5px] text-muted leading-snug">${ph('info', 'text-[14px] shrink-0 mt-0.5')}<span>Turn a phase off and every seed stops using it. Per-engine switches, data-source keys and deep-scan credentials live on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page.</span></div>`;
 
+    // ---- Consolidated "Sources by stage": every source/engine with its on/off in one place ----
+    const psSet = new Set((s.passive_sources || '').split(',').map((x) => x.trim()).filter(Boolean));
+    const metaPill = (kind) => { const m = { keyless: ['Keyless', '#e7f5ec', '#1e7f4f'], key: ['Needs key', '#fdf1e7', '#9a5b00'], tool: ['Local tool', '#eef1f6', '#3c4048'], missing: ['Not installed', '#f1f2f4', '#6b7280'] }[kind] || ['', '#eef1f6', '#3c4048']; return `<span class="text-[10.5px] font-medium rounded px-1.5 py-0.5 shrink-0" style="background:${m[1]};color:${m[2]}">${m[0]}</span>`; };
+    // a flag-backed toggle (writes <key>_enabled via the shared collect()); `inst` false shows a greyed "not installed" note
+    // derive the connector-test name from the row's own control, so each source can show a live status chip
+    const NO_TEST = new Set(['os_detect', 'verify_major_ports', 'udp', 'takeover', 'fast', 'active', 'passive', 'enrich']);
+    const srow = (label, meta, ctrl, on2 = true) => {
+      let tn = '', m;
+      if ((m = ctrl.match(/data-psrc="([^"]+)"/))) tn = m[1];
+      else if ((m = ctrl.match(/data-set="([a-z0-9]+)_enabled"/))) tn = m[1];
+      const chip = (tn && !NO_TEST.has(tn)) ? `<span data-srcstat="${tn}" class="shrink-0 text-[11px] text-muted whitespace-nowrap">· not checked</span>` : '';
+      return `<div class="flex items-center gap-3 py-2.5 border-b border-border/40 last:border-0 ${on2 ? '' : 'opacity-55'}"><div class="min-w-0 flex-1 flex items-center gap-2"><span class="text-[13px] font-medium truncate">${label}</span>${meta}</div>${chip}${ctrl}</div>`;
+    };
+    const swFlag = (k) => sw(k, s[k] === '1');
+    // passive source toggle (list membership, not a flag) — recomputed into a hidden passive_sources input
+    const swPsrc = (tok) => `<label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-psrc="${tok}" ${psSet.has(tok) ? 'checked' : ''} class="sr-only peer"/><span class="block w-9 h-5 rounded-full bg-[#d7dde6] peer-checked:bg-[#2f6bed] transition-colors relative"><span class="absolute top-0.5 left-0.5 block size-4 rounded-full bg-white transition-transform peer-checked:translate-x-4"></span></span></label>`;
+    const selRow = (k, label, opts) => `<div class="flex items-center gap-3 py-2.5 border-b border-border/40"><div class="text-[13px] font-medium flex-1">${label}</div><select data-set="${k}" class="${inp} w-auto min-w-[160px]">${opts.map(([val, l]) => `<option value="${val}" ${String(s[k]) === String(val) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
+    const stageBox = (title, phaseKey, rows) => `<div class="rounded-xl border border-border/70 overflow-hidden">
+        <div class="flex items-center justify-between gap-2 px-4 py-2.5 bg-surface2/50 border-b border-border/60">
+          <span class="text-[12.5px] font-semibold text-fg2">${title}</span>${phaseKey ? `<span class="inline-flex items-center gap-1.5 text-[11.5px] text-muted">phase ${sw(phaseKey, s[phaseKey] === '1')}</span>` : ''}</div>
+        <div class="px-4">${rows}</div></div>`;
+    const sourcesByStage = `<input type="hidden" data-set="passive_sources" id="ps-hidden" value="${esc([...psSet].join(','))}"/>
+      <div class="flex items-center gap-2 mb-3"><button id="src-check" class="btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5 border border-border rounded-lg">${ph('lightning', 'text-[13px]')}Check which sources work</button><span id="src-check-note" class="text-[11.5px] text-muted"></span></div>
+      <div class="grid lg:grid-cols-2 gap-3">
+        ${stageBox('1 · Passive intel', null, [
+          srow('Shodan InternetDB', metaPill('keyless'), swPsrc('internetdb')),
+          srow('crt.sh', metaPill('keyless'), swPsrc('crtsh')),
+          srow('AlienVault OTX', metaPill('key'), swPsrc('alienvault')),
+          srow('VirusTotal', metaPill('key'), swPsrc('virustotal')),
+          srow('AbuseIPDB', metaPill('key'), swPsrc('abuseipdb')),
+          srow('LeakIX', metaPill('key'), swPsrc('leakix')),
+          srow('URLhaus', metaPill('key'), swPsrc('urlhaus'))].join(''))}
+        ${stageBox('2 · Recon (domain seeds)', null, [
+          srow('subfinder', metaPill(f('subfinder') ? 'tool' : 'missing'), swFlag('subfinder_enabled'), f('subfinder')),
+          srow('OWASP Amass', metaPill(f('amass') ? 'tool' : 'missing'), swFlag('amass_enabled'), f('amass')),
+          srow('dnsx (resolve)', metaPill(f('dnsx') ? 'tool' : 'missing'), swFlag('dnsx_enabled'), f('dnsx')),
+          srow('gau (URL archives)', metaPill(f('gau') ? 'tool' : 'missing'), swFlag('gau'), f('gau')),
+          srow('Keyless OSINT feeds', metaPill('keyless'), '<span class="text-[11.5px] text-muted whitespace-nowrap">Anubis · RapidDNS · CertSpotter · HackerTarget · Wayback</span>'),
+          srow('Subdomain-takeover check', metaPill('keyless'), swFlag('takeover_enabled'))].join(''))}
+        ${stageBox('3 · TCP discovery + service', null, [
+          selRow('tcp_discovery_engine', 'Discovery engine', [['both', 'masscan + naabu'], ['masscan', 'masscan only'], ['naabu', 'naabu only']]),
+          srow('nmap service/version (-sV)', metaPill(f('nmap') ? 'tool' : 'missing'), swFlag('nmap_enabled'), f('nmap')),
+          srow('OS / device fingerprint (-O)', metaPill('tool'), swFlag('os_detect_enabled')),
+          srow('Verify major TCP ports', metaPill('tool'), swFlag('verify_major_ports')),
+          srow('Shard large ranges (mapcidr)', metaPill(f('mapcidr') ? 'tool' : 'missing'), swFlag('mapcidr'), f('mapcidr')),
+          srow('UDP service scan (nmap -sU)', metaPill('tool'), swFlag('udp_enabled'))].join(''))}
+        ${stageBox('4 · Vulnerability checks', null, [
+          srow('nuclei templates', metaPill(f('nuclei') ? 'tool' : 'missing'), swFlag('nuclei_enabled'), f('nuclei')),
+          srow('nikto web-server checks', metaPill(f('nikto') ? 'tool' : 'missing'), swFlag('nikto_enabled'), f('nikto'))].join(''))}
+        ${stageBox('5 · Web & TLS fingerprint', null, [
+          srow('httpx (web probe)', metaPill(f('httpx') ? 'tool' : 'missing'), swFlag('httpx_enabled'), f('httpx')),
+          srow('katana (crawl)', metaPill(f('katana') ? 'tool' : 'missing'), swFlag('katana_enabled'), f('katana')),
+          srow('whatweb (tech)', metaPill(f('whatweb') ? 'tool' : 'missing'), swFlag('whatweb_enabled'), f('whatweb')),
+          srow('wafw00f (WAF)', metaPill(f('wafw00f') ? 'tool' : 'missing'), swFlag('wafw00f_enabled'), f('wafw00f')),
+          srow('cdncheck (CDN)', metaPill(f('cdncheck') ? 'tool' : 'missing'), swFlag('cdncheck_enabled'), f('cdncheck')),
+          srow('tlsx (certs)', metaPill(f('tlsx') ? 'tool' : 'missing'), swFlag('tlsx_enabled'), f('tlsx')),
+          srow('sslscan (ciphers)', metaPill(f('sslscan') ? 'tool' : 'missing'), swFlag('sslscan_enabled'), f('sslscan')),
+          srow('testssl.sh (TLS audit)', metaPill(f('testssl') ? 'tool' : 'missing'), swFlag('testssl_enabled'), f('testssl')),
+          srow('Page screenshots', metaPill('tool'), swFlag('screenshot_enabled'))].join(''))}
+        ${stageBox('6 · Deep vulnerability scan', null, [
+          selRow('deep_scan_engine', 'Deep-scan engine', [['openvas', 'OpenVAS only'], ['nessus', 'Nessus only'], ['nessus,openvas', 'Both'], ['off', 'Off']]),
+          srow('OpenVAS / Greenbone (free)', metaPill('key'), swFlag('openvas_enabled')),
+          srow('Nessus (paid)', metaPill('key'), swFlag('nessus_enabled'))].join(''))}
+      </div>
+      <div class="flex items-start gap-2.5 mt-4 text-[11.5px] text-muted leading-snug">${ph('info', 'text-[14px] shrink-0 mt-0.5')}<span>Every toggle here maps to the exact source the pipeline uses. API keys for the keyed sources are entered on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page.</span></div>`;
+
     const scale = `<div class="grid sm:grid-cols-2 gap-3">
         ${num('max_concurrent_scans', 'Scans at the same time', 'How many scan jobs the queue runs in parallel. Raise it on a beefy scanner host; each job opens its own sockets.', 'jobs', 1, 32)}
+        ${num('scan_target_workers', 'Seeds in parallel', 'Within one scan, how many seed targets are discovered and assessed at once. The main speed-up for scans with many seeds.', 'seeds', 1, 16)}
+        ${num('passive_workers', 'Passive lookup workers', 'Parallel internet-database lookups across IPs in the passive phase.', 'IPs', 1, 24)}
         ${num('deep_workers', 'Deep-scan workers', 'Worker pool for nuclei, katana and the active phase per host.', 'workers', 1, 64)}
         ${num('enrich_workers', 'Enrichment workers', 'Hosts fingerprinted (web, TLS, screenshots) in parallel.', 'hosts', 1, 64)}
         ${num('rate_limit', 'nmap packet rate', 'nmap --min-rate. Higher is faster and louder on the target network.', 'p/sec', 100, 20000)}
-        ${num('fast_rate', 'Discovery rate', 'naabu / masscan rate for the fast port phase.', 'p/sec', 100, 50000)}
+        ${num('fast_rate', 'Discovery rate', 'naabu / masscan rate for the fast port phase. Sharding divides it across the lanes, so the offered rate stays the same.', 'p/sec', 100, 50000)}
+        ${num('discovery_shard_ips', 'Discovery shard size', 'A single range seed bigger than this is sliced into shards of this many addresses and swept in parallel (0 disables sharding). A /8 becomes 256 /16 sweeps instead of one long scan.', 'addrs', 0, 1048576)}
         ${num('host_timeout', 'Host timeout', 'nmap --host-timeout: stop waiting on a filtered host instead of stalling the scan.', 'sec', 30, 3600)}
         ${num('passive_max_ips', 'Passive per-IP limit', 'Above this scope size the per-IP passive lookups are skipped — they cannot keep up with very large ranges.', 'IPs', 1, 2000000)}
+        ${num('nvd_max_lookups', 'NVD CVE enrichment budget', 'How many CVEs a scan scores from NIST NVD. NVD allows 5 requests per 30 s without a key (so 10 costs about a minute) and 50 with a free key. Answers are cached for a day, so the next scan picks up the rest; known-exploited (KEV) and high-EPSS CVEs are served first.', 'CVEs', 0, 500)}
         ${num('max_scope', 'Largest seed scope', 'Addresses a single seed may hold. The default is a /8.', 'addrs', 256, 4294967296)}
         ${num('screenshot_cap', 'Screenshots per scan', 'Upper bound on captured page images, so a big range stays bounded.', 'pages', 0, 1000)}</div>`;
 
@@ -3042,6 +3189,7 @@ const VIEWS = {
         <div class="text-[12.5px] text-muted max-w-[72ch] leading-relaxed">Console-wide policy. Engine switches, data-source keys and alert channels live on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page.</div>
         <div class="text-[11.5px] text-muted flex items-center gap-1.5">${ph('shield-check', 'text-[14px]')}Non-intrusive scanning only</div></div>
       <div class="space-y-5">${sect('lightning', 'Scan pipeline', 'Four phases run in order on every scan. Switch off a phase to skip its engines for all seeds.', pipeline)}
+        ${sect('sliders-horizontal', 'Sources by stage', 'Every data source and engine, grouped by the stage it runs in — turn each one on or off here.', sourcesByStage)}
         ${sect('gauge', 'Speed &amp; scale', 'How hard the scanner host pushes, and how large a scope it will accept.', scale)}
         ${sect('bell-ringing', 'Deviation alerts', 'What counts as a change worth raising an alert on.', alerts)}
         ${sect('plug', 'Surface &amp; data', 'Engines, credentials, alert channels and downloads.', surface)}</div></div>
@@ -3055,8 +3203,38 @@ const VIEWS = {
     let baseObj = collect();
     const dirty = () => Object.keys(baseObj).filter((k) => String(collect()[k]) !== String(baseObj[k]));
     const paint = () => { const d = dirty(); $('#st-n', v).textContent = d.length; bar.classList.toggle('opacity-0', !d.length); bar.classList.toggle('translate-y-3', !d.length); bar.classList.toggle('pointer-events-none', !d.length); };
-    v.addEventListener('input', paint);
-    v.addEventListener('change', paint);
+    // passive sources are a single comma list, not per-source flags: recompute the hidden field from the toggles
+    const syncPsrc = () => { const h = document.getElementById('ps-hidden'); if (h) h.value = [...v.querySelectorAll('[data-psrc]:checked')].map((c) => c.dataset.psrc).join(','); };
+    v.addEventListener('input', () => { syncPsrc(); paint(); });
+    v.addEventListener('change', () => { syncPsrc(); paint(); });
+    // per-source live check: test every source in the panel and badge each row working / needs key / failing
+    const srcCheck = document.getElementById('src-check');
+    if (srcCheck) srcCheck.onclick = async () => {
+      const chips = [...v.querySelectorAll('[data-srcstat]')];
+      if (!chips.length) return;
+      srcCheck.disabled = true; const note = document.getElementById('src-check-note');
+      chips.forEach((c) => { c.textContent = '· checking…'; c.style.color = '#6b7280'; });
+      let ok = 0, key = 0, fail = 0, done = 0;
+      const classify = (r) => r.ok ? 'ok' : /key|not installed|configured|disabled|required|running|anonymous/i.test(r.detail || '') ? 'setup' : 'fail';
+      // small concurrency so we don't open too many connections at once on a modest VM
+      const queue = chips.slice();
+      const worker = async () => {
+        while (queue.length) {
+          const c = queue.shift(); const name = c.dataset.srcstat;
+          let r; try { r = await api('/connectors/test/' + encodeURIComponent(name), { method: 'POST' }); } catch (e) { r = { ok: false, detail: String(e.message || e) }; }
+          const k = classify(r);
+          k === 'ok' ? ok++ : k === 'setup' ? key++ : fail++;
+          // an installed binary and a source that answered are different claims — say which one happened
+          const PROVE = { answered: 'answered with data', connected: 'connected', delivered: 'alert delivered', binary: 'installed', 'binary-off': 'installed · switched off' };
+          const style = { ok: ['✓ ' + (PROVE[r.proves] || 'working'), '#1e7f4f'], setup: ['needs key / setup', '#9a5b00'], fail: ['✗ not working', '#b42318'] }[k];
+          c.textContent = '· ' + style[0]; c.style.color = style[1]; c.title = r.detail || '';
+          note.textContent = `${++done}/${chips.length} checked`;
+        }
+      };
+      await Promise.all(Array.from({ length: 3 }, worker));
+      note.textContent = `${ok} passed · ${key} need a key/setup · ${fail} not working`;
+      srcCheck.disabled = false;
+    };
     const save = async () => { const btn = document.getElementById('st-save'); btn.disabled = true; try { const r = await api('/settings', { method: 'PUT', body: collect() }); baseObj = collect(); paint(); toast('Settings saved'); return r; } catch (e) { toast(e.message, true); } finally { btn.disabled = false; } };
     document.getElementById('st-save').onclick = save;
     document.getElementById('st-discard').onclick = () => render();
@@ -3082,16 +3260,22 @@ async function tableView(v, key, endpoint, cols, toggles = [], after, empty = "N
     $("#prev") && ($("#prev").onclick = () => { st.page--; load(); }); $("#next") && ($("#next").onclick = () => { st.page++; load(); });
     if (after) after(v);
   };
+  const segCls = (on) => `h-8 px-3 rounded-[10px] text-[12.5px] font-medium transition-colors ${on ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}`;
   v.innerHTML = `<div class="space-y-4 anim"><div class="flex items-center gap-2.5 flex-wrap">
     <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="q" value="${esc(st.q)}" placeholder="Search" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
     ${toggles.map(([k, l]) => `<label class="h-9 inline-flex items-center gap-2 px-3 rounded-xl border border-border bg-surface text-[13px] text-fg2 cursor-pointer hover:border-borderStrong transition-colors"><input type="checkbox" data-flag="${k}" ${st.flags[k] ? "checked" : ""} class="size-3.5 accent-[#2f6bed]"/>${l}</label>`).join("")}
-    ${seg ? `<div class="inline-flex h-9 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="${esc(seg.label)}">${seg.options.map(([val, l]) => `<button data-seg="${esc(val)}" class="h-8 px-3 rounded-[10px] text-[12.5px] font-medium transition-colors ${st.seg === val ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${esc(l)}</button>`).join("")}</div>` : ""}</div>
+    ${seg ? `<div class="inline-flex h-9 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="${esc(seg.label)}">${seg.options.map(([val, l]) => `<button data-seg="${esc(val)}" aria-pressed="${st.seg === val}" class="${segCls(st.seg === val)}">${esc(l)}</button>`).join("")}</div>` : ""}</div>
     <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px]"><thead><tr class="border-b border-border">${cols.map((c, ci) => `<th class="${ci === 0 ? "pl-5 pr-2" : "px-2"} py-3">${c[1]}</th>`).join("")}</tr></thead><tbody id="tbody"></tbody></table></div>
       <div id="pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
   const body = $("#tbody"), pager = $("#pager");
   let timer; $("#q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { st.q = e.target.value; st.page = 1; load(); }, 280); };
   v.querySelectorAll("[data-flag]").forEach((c) => c.onchange = () => { st.flags[c.dataset.flag] = c.checked; st.page = 1; load(); });
-  v.querySelectorAll("[data-seg]").forEach((b) => b.onclick = () => { st.seg = b.dataset.seg; st.page = 1; load(); });
+  v.querySelectorAll("[data-seg]").forEach((b) => b.onclick = () => {
+    st.seg = b.dataset.seg; st.page = 1;
+    // load() repaints only the table, so the segmented control has to show the new selection itself
+    v.querySelectorAll("[data-seg]").forEach((x) => { x.className = segCls(x.dataset.seg === st.seg); x.setAttribute("aria-pressed", x.dataset.seg === st.seg); });
+    load();
+  });
   await load();
 }
 

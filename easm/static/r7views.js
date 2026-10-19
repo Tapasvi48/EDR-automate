@@ -17,13 +17,9 @@
   const r7dates = (s) => (!s ? "—" : (isNaN(new Date(s)) ? "—" : new Date(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
   /* "Started 19 May 2025, 8:38" — the Import Feeds sub-line shape (spec §5). */
   const r7stamp = (s) => { const d = new Date(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
-  /* /overview.last_scan is a scan RECORD object, not a timestamp — normalise to a valid ISO string so date math never throws "Invalid time value". */
-  const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? new Date(s) : new Date(); return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString(); };
-
-  /* deterministic pseudo-random so demo rows stay stable across renders and pages */
-  const r7hash = (s) => { let h = 2166136261; const x = String(s == null ? "" : s); for (let i = 0; i < x.length; i++) { h ^= x.charCodeAt(i); h = Math.imul(h, 16777619); } return Math.abs(h); };
-  const r7pick = (seed, list) => list[r7hash(seed) % list.length];
-  const r7yes = (seed, pct) => (r7hash(seed) % 100) < pct;
+  /* /overview.last_scan is a scan RECORD object, not a timestamp — normalise to a valid ISO string.
+     null when no scan has completed, so callers show a dash instead of presenting "today" as a scan date. */
+  const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? new Date(s) : null; return d && !isNaN(d.getTime()) ? d.toISOString() : null; };
 
   const r7link = (txt, attrs) => `<a href="#" ${attrs || ""} class="r7link hover:underline block max-w-[340px] truncate" title="${esc(txt)}">${esc(txt)}</a>`;
   const r7unspec = `<span class="inline-flex items-center gap-1.5 text-[#3c4048]">${ph("prohibit", "text-[13px] text-muted")}Unspecified</span>`;
@@ -93,9 +89,6 @@
      rows carry _s (the searchable blob). */
   const r7local = (rows) => { const f = () => ({ all: rows.slice() }); f.client = true; return f; };
 
-  /* row kebab that toasts — used where a workflow has no backend */
-  const r7dead = (root, sel, msg) => root.querySelectorAll(sel).forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); toast(msg); });
-
   /* ---- shared modal + localStorage stores for the query-config objects that have no server endpoint ---- */
   const r7inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
   function r7modal(o) {
@@ -158,6 +151,7 @@
     else if (location.hash.split("?")[0] === "#assets") st.scope = "";
     if (state.r7asTab === "seeds") {
       const tg = await api("/targets").catch(() => ({ rows: [] }));
+      if (viewStale(v)) return;
       const seeds = (tg.rows || []).filter((s) => s.surface === "internal");
       v.innerHTML = `<div class="space-y-4 anim"><div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab on shrink-0">Seeds</button></div>
         <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold">${fmt(seeds.length)} internal scan seeds</div><div class="flex gap-2"><button id="internal-seed-export" class="r7btn h-9">Export CSV</button><button id="internal-seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add Seeds</button></div></div>
@@ -269,7 +263,8 @@
       const qs = new URLSearchParams({ size: 500 });
       if (st.q) qs.set("q", st.q);
       if (st.scope) st.scope.split("&").forEach((kv) => { const [k, val] = kv.split("="); if (k) qs.set(k, decodeURIComponent(val || "")); });
-      let d; try { d = await api("/hosts?" + qs); } catch (e) { $("#as-body", v).innerHTML = emptyRow(COLS, e.message || "Could not load assets."); return; }
+      let d; try { d = await api("/hosts?" + qs); } catch (e) { const b = $("#as-body", v); if (b) b.innerHTML = emptyRow(COLS, e.message || "Could not load assets."); return; }
+      if (!$("#as-total", v)) return;   // the user navigated away while the fetch was in flight — the nodes this paints into are gone
       // OS is derived from console-context (asset.os), not a hosts column, so filter it client-side
       const rows = (d.rows || []).filter((r) => !st.os || osOf(r) === st.os);
       draw(rows);
@@ -291,53 +286,37 @@
     await load();
   }
 
-  /* ---------------------------------------------------------------- 2.4 Identities — derived from external reconnaissance only (no directory / AD) ---------------------------------------------------------------- */
-  const R7_ACCT = ["root", "admin", "ubuntu", "ec2-user", "deploy", "svc-backup", "svc-sync", "monitor", "oracle", "postgres", "git"];
+  /* ---------------------------------------------------------------- 2.4 Identities — only what reconnaissance actually collected (no directory / AD / agent source) ---------------------------------------------------------------- */
+  const R7_PRIV_LOCAL = ["root", "admin", "administrator", "postmaster", "webmaster", "hostmaster", "abuse", "sysadmin", "devops", "security"];
 
-  function r7identityRows(hosts) {
-    const out = [], seen = {};
-    const add = (name, type, src, ip, last, first, adm, assets) => {
-      if (!name || seen[name]) return; seen[name] = 1;
-      out.push({ name, type, src, ip: ip || "", adm: !!adm, assets: assets || 1, first: first || last, last,
-        _s: [name, type, src, adm ? "admin" : "standard"].join(" ") });
-    };
-    (hosts || []).forEach((h) => {
-      const ports = (h.ports || []).map((p) => +p.port);
-      const org = String(h.org || h.asn_holder || "aether.io").toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 12) || "aether.io";
-      const base = h.hostname || ("host-" + String(h.ip || "").split(".").pop());
-      if (ports.some((p) => [22, 21, 23, 3389, 445, 5900].includes(p))) {           // accounts observed on exposed remote-access services
-        const acct = R7_ACCT[r7hash("acc" + h.ip) % R7_ACCT.length];
-        add(acct + "@" + base, acct === "root" ? "Service account" : "User account", "Exposed service banner", h.ip, h.last_seen, h.first_seen, acct === "root", 1);
-      }
-      if (ports.some((p) => [25, 465, 587].includes(p))) add("postmaster@" + org, "Email address", "SMTP banner", h.ip, h.last_seen, h.first_seen, false, 1);   // mail exchanger
-      if (ports.some((p) => [443, 8443, 8080, 9200, 5601].includes(p)) && r7yes("admin" + h.ip, 42)) add("admin@" + base, "Administrator account", "Web console / API auth realm", h.ip, h.last_seen, h.first_seen, true, 1);
+  async function r7identityRows() {
+    const d = await api("/identities").catch(() => ({ rows: [] }));
+    return (d.rows || []).map((r) => {
+      const priv = !!r.privileged || R7_PRIV_LOCAL.includes(String(r.name || "").split("@")[0].toLowerCase());
+      return { name: r.name, type: r.type || "Email address", src: r.source || "—", scope: r.target || "",
+        ip: r.ip || "", adm: priv, first: r.first_seen, last: r.last_seen,
+        _s: [r.name, r.type, r.source, priv ? "privileged" : "standard"].join(" ").toLowerCase() };
     });
-    return out;
   }
 
   async function r7identities(v) {
-    const hs = await api("/hosts?size=500").catch(() => ({ rows: [] }));
-    const rows = r7identityRows(hs.rows || []);
+    const rows = await r7identityRows();
     await qpage(v, "qids", "All Identities", "IDENTITY",
-      ["Name", "Type", "Source", "Privilege", "First Seen", "Last Seen", "Associated IP", "Assets"], "Name",
+      ["Name", "Type", "Source", "Access", "Target", "First Seen", "Last Seen"], "Name",
       r7local(rows),
       (r) => { const rk = qreg("identity", r.name, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-qkind="identity" data-qrow="${esc(rk)}"`)}</td>
         <td class="px-2 py-3.5 text-fg2">${esc(r.type)}</td>
         <td class="px-2 py-3.5 text-fg2">${esc(r.src)}</td>
-        <td class="px-2 py-3.5">${r.adm ? `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#fbe9e1;color:#b3261e">Administrator</span>` : `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#e8ebf0;color:#3c4048">Standard</span>`}</td>
+        <td class="px-2 py-3.5">${r.adm ? `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#fbe9e1;color:#b3261e" title="Privileged role read from the address itself — no directory source confirms it">Privileged role</span>` : `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#e8ebf0;color:#3c4048">Standard</span>`}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(r.scope || "—")}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.first)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.last)}</td>
-        <td class="px-2 py-3.5 font-mono text-[12.5px] break-all">${esc(r.ip || "—")}</td>
-        <td class="px-2 py-3.5 text-fg2 tnum">${fmt(r.assets)}</td>
-        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("IDENTITY", "")}</td></tr>`; },
-      "No identities discovered yet — identities are derived from external reconnaissance of exposed services.");
+        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("IDENTITY", r.ip || r.name, !r.ip)}</td></tr>`; },
+      "No identities collected yet — this app derives identities from external reconnaissance (theHarvester e-mail harvest on a domain target) and imported breach data, and has no directory or agent integration.");
   }
 
   /* ---------------------------------------------------------------- 2.6 Certificates ---------------------------------------------------------------- */
-  const R7_SIG = ["sha256WithRSAEncryption", "ecdsa-with-SHA256", "sha256WithRSAEncryption", "SHA1-RSA (weak)"];
-  const R7_KEY = ["2048 bit RSA", "4096 bit RSA", "256 bit EC", "2048 bit RSA"];
-
   function r7certList(raw, ip, port, first, last) {
     const t = jparse(raw, null); if (!t || typeof t !== "object") return null;
     if (!Object.keys(t).length) return null;
@@ -353,10 +332,10 @@
       cn: cn || `CN=${ip}`,
       issuer: t.self_signed ? "Self-signed" : (t.issuer || "Unknown issuer"),
       expires: exp, days: dl,
-      serial: "0x" + (r7hash(key).toString(16).toUpperCase().slice(0, 8) + r7hash(key + "2").toString(16).toUpperCase().slice(0, 8)),
-      ksize: R7_KEY[r7hash("k" + key) % R7_KEY.length],
-      sig: t.self_signed ? R7_SIG[3] : R7_SIG[r7hash("s" + key) % 3],
-      proto: (t.protocols || ["TLS 1.2"])[0],
+      serial: t.serial || "—",
+      ksize: t.key || "—",
+      sig: t.sig_algo ? String(t.sig_algo).toUpperCase().replace(/-with-/i, " with ") : "—",
+      proto: (t.protocols || [])[0] || (t.tls_version ? String(t.tls_version).toUpperCase() : "—"),
       wild: String(cn).startsWith("*"),
       first, last, grade: t.grade || "",
     };
@@ -393,12 +372,15 @@
   }
 
   /* ---------------------------------------------------------------- 2.7 Domains ---------------------------------------------------------------- */
-  const R7_REG = ["MarkMonitor Inc.", "GoDaddy.com, LLC", "Namecheap Inc.", "Amazon Registrar, Inc.", "Cloudflare, Inc.", "1API GmbH"];
-
+  const r7isAddr = (v) => /^\d{1,3}(\.\d{1,3}){3}$/.test(String(v || "")) || String(v || "").includes(":");
+  /* Special-use suffixes (RFC 6761 / RFC 8375) are never delegated, so a name ending in one is a
+     local hostname, not a registered domain — the label is read from the name itself. */
+  const r7specialUse = (labels) => ["internal", "local", "localhost", "test", "example", "invalid", "localdomain"].includes(String(labels[labels.length - 1] || "").toLowerCase());
   function r7domType(name) {
     const clean = String(name || "").replace(/\/.*$/, "");
     if (/^[0-9.]+$/.test(clean) || clean.includes(":")) return "Top-Level Domain";
     const labels = clean.split(".").filter(Boolean);
+    if (r7specialUse(labels)) return "Local hostname";
     return labels.length >= 3 ? "Subdomain" : "Top-Level Domain";
   }
 
@@ -418,10 +400,11 @@
       const hostLike = /[a-z]/i.test(String(r.value)) && !/^[0-9.:]+$/.test(String(r.value).replace(/\/.*$/, ""));
       if (!hostLike) return;   // a CIDR / bare-IP seed is a network target, not a domain — don't list it as one
       rows.push({
-        name: r.value, type: r7domType(r.value), reg: R7_REG[r7hash("reg" + r.value) % R7_REG.length],
-        org: r.label || r.value, ips: l.txt, asn: asnsFor(ipsByTarget[r.id] || []), ip: l.first, pub: "True", active: "True",
+        name: r.value, type: r7domType(r.value), reg: r.registrar || "—", expiry: r.expiry || "",
+        org: r.label || r.value, ips: l.txt, asn: asnsFor(ipsByTarget[r.id] || []), ip: l.first,
+        active: l.txt !== "—", registered: true,
         first: r.created_at, last: r.last_scan_at,
-        _s: [r.value, r.label, r.kind, "Domain"].join(" "),
+        _s: [r.value, r.label, r.kind, "Domain", r.registrar || ""].join(" "),
       });
     });
     (sd.rows || []).forEach((r) => {
@@ -429,7 +412,9 @@
       const l = ipList(Array.isArray(ips) ? ips : [ips]);
       rows.push({
         name: r.host, type: r7domType(r.host), reg: "—", org: r.target || (String(r.host).split(".").slice(-2).join(".")),
-        ips: l.txt, asn: asnsFor(Array.isArray(ips) ? ips : [ips]), ip: l.first || r.host, pub: "True", active: "True", first: r.first_seen, last: r.last_seen,
+        ips: l.txt, asn: asnsFor(Array.isArray(ips) ? ips : [ips]), ip: l.first || r.host,
+        active: (Array.isArray(ips) ? ips : [ips]).filter(Boolean).length > 0,
+        first: r.first_seen, last: r.last_seen,
         _s: [r.host, r.source || "", "Subdomain"].join(" "),
       });
     });
@@ -437,7 +422,7 @@
       if (!h.hostname) return;
       if (rows.some((x) => x.name === h.hostname)) return;
       const l = ipList([h.ip]);
-      rows.push({ name: h.hostname, type: r7domType(h.hostname), reg: "—", org: h.org || h.asn_holder || "—", ips: l.txt, asn: h.asn || "—", ip: h.ip, pub: "True", active: "True", first: h.first_seen, last: h.last_seen, _s: h.hostname + " Subdomain" });
+      rows.push({ name: h.hostname, type: r7domType(h.hostname), reg: "—", org: h.org || h.asn_holder || "—", ips: l.txt, asn: h.asn || "—", ip: h.ip, active: !!h.up, first: h.first_seen, last: h.last_seen, _s: h.hostname + " Subdomain" });
     });
     rows.sort((a, b) => String(b.last || "").localeCompare(String(a.last || "")));
     await qpage(v, "qdoms", "All Domains", "DOMAIN",
@@ -447,7 +432,7 @@
         <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-qkind="domain" data-qrow="${esc(dk)}"`)}</td>
         <td class="px-2 py-3.5 text-fg2">${esc(r.type)}</td>
         <td class="px-2 py-3.5 text-fg2">${esc(r.reg)}</td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[260px]" title="${esc(r.org || '')}">esc(r.org)</span></td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[260px]" title="${esc(r.org)}">${esc(r.org)}</span></td>
         <td class="px-2 py-3.5 font-mono text-[12.5px]"><span class="block truncate max-w-[260px]" title="${esc(r.ips)}">${esc(r.ips)}</span></td>
         <td class="px-2 py-3.5 font-mono">${esc(r.asn || "—")}</td>
         <td class="px-2 py-3.5">${r7notRev}</td>
@@ -455,7 +440,7 @@
         <td class="px-2 py-3.5">${r7status}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.first)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.last)}</td>
-        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("DOMAIN", r.ip)}</td></tr>`; },
+        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("DOMAIN", r.ip || r.name, !r7isAddr(r.ip))}</td></tr>`; },
       "No domains or subdomains yet — add a registered domain as a discovery seed.");
   }
 
@@ -510,6 +495,7 @@
       api("/pentest").catch(() => ({ rows: [] })),
       api("/ports?state=open&size=500").catch(() => ({ rows: [] })),
     ]);
+    if (viewStale(v)) return;
     const camps = pt.rows || [];
     const assets = (ov.assets && ov.assets.assets) || ov.hosts_up || 0;
     const validated = (pr.rows || []).length || ov.open_ports || 0;
@@ -616,19 +602,184 @@
     { k: "networkservice", label: "Network Services", q: "MATCH (m:NetworkService) return m.ip, m.port, m.protocol, m.service, m.application_protocol, m.risk order by m.risk desc" },
     { k: "domain", label: "Domains", q: "MATCH (m:Domain) return m.value, m.registrar, m.active, m.first_seen order by m.last_seen desc" },
     { k: "certificate", label: "Certificates", q: "MATCH (m:Certificate) return m.subject_common_name, m.issuer, m.not_valid_after, m.days_until_expiration order by m.days_until_expiration asc" },
-    { k: "machine", label: "Assets", q: "MATCH (m:Machine) return m.name, m.os_family, m.class, m.asset_type, m.endpoint_last_seen order by m.endpoint_last_seen desc" },
-    { k: "identity", label: "Identities", q: "MATCH (m:User) where not m.has_mfa and m.is_administrator return count(m) as mcount" },
-    { k: "user", label: "Users", q: "MATCH (m:User) return m.name, m.is_administrator, m.has_mfa, m.department order by m.name asc" },
+    { k: "machine", label: "Assets", q: "MATCH (m:Machine) return m.name, m.os_family, m.class, m.asset_type, m.last_seen order by m.last_seen desc" },
+    { k: "identity", label: "Identities", q: "MATCH (m:Identity) return m.name, m.type, m.source, m.target, m.first_seen, m.last_seen order by m.last_seen desc" },
+    { k: "user", label: "Users", q: "MATCH (m:Identity) return m.name, m.type, m.source, m.target order by m.name asc" },
   ];
+
+  /* Query engine. MATCH (m:Label) loads that label's rows from the stored model, then the query's own
+     RETURN / WHERE / ORDER BY / LIMIT are applied to them. A filter on a property the label does not carry
+     is an error, not a silent no-op — the console never returns rows the query did not ask for. */
+  const R7_WS_LAB = { IpAddress: "ipaddress", NetworkService: "networkservice", Domain: "domain", Certificate: "certificate", Machine: "machine", Identity: "identity", User: "identity" };
+
+  async function r7wsVulnIndex() {
+    const d = await api("/vulns?status=open&size=2000").catch(() => ({ rows: [] }));
+    const byIp = {}, bySvc = {};
+    const add = (m, k, v) => { const s = m[k] || (m[k] = { count: 0, max_cvss: 0, kev: false }); s.count++; s.max_cvss = Math.max(s.max_cvss, Number(v.cvss) || 0); s.kev = s.kev || !!v.kev; };
+    (d.rows || []).forEach((v) => { if (!v.ip) return; add(byIp, v.ip, v); if (v.port != null) add(bySvc, v.ip + ":" + v.port, v); });
+    return { byIp, bySvc };
+  }
+  const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 864e5)));
+
+  async function r7wsRows(key) {
+    if (key === "identity") {
+      const ids = await r7identityRows();
+      return { total: ids.length, rows: ids.map((x) => ({ name: x.name, type: x.type, source: x.src, target: x.scope || "",
+        privileged: !!x.adm, first_seen: x.first, last_seen: x.last, _r: x })) };
+    }
+    if (key === "machine") {
+      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const wb = {};
+      const rows = (d.rows || []).map((r) => { const a = r7assetRow(r, wb), s = vi.byIp[a.ip] || { count: 0, max_cvss: 0, kev: false };
+        return { name: a.name, ip: a.ip, os_family: r7osGuess(r, wb), class: "Machine", asset_type: a.pub ? "Internet-facing host" : "Private-range host",
+          network: a.network, public: a.pub, organization: a.org, risk: a.risk, open_ports: (r.ports || []).length || r.open_ports || 0,
+          first_seen: r.first_seen, last_seen: a.last, seen_days: ageDays(r.first_seen), idle_days: ageDays(a.last),
+          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+      return { total: d.total ?? rows.length, rows };
+    }
+    if (key === "ipaddress") {
+      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const rows = (d.rows || []).map((r) => { const s = vi.byIp[r.ip] || { count: 0, max_cvss: 0, kev: false };
+        return { value: r.ip, ip_version: String(r.ip).includes(":") ? "V6" : "V4", network: r.netname || "—", public: isPublicIp(r.ip),
+          hostname: r.hostname || "", organization: r.org || r.asn_holder || "—", country: r.country || "", risk: r.risk || 0,
+          first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
+          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+      return { total: d.total ?? rows.length, rows };
+    }
+    if (key === "networkservice") {
+      const [d, vi] = await Promise.all([api("/ports?state=open&size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const rows = (d.rows || []).map((r) => { const s = vi.bySvc[r.ip + ":" + r.port] || { count: 0, max_cvss: 0, kev: false };
+        return { ip: r.ip, port: r.port, protocol: r.proto || "tcp", service: r.service || "", application_protocol: r.http || "",
+          product: [r.product, r.version].filter(Boolean).join(" ") || "", tls: !!r.tls, risk: r.risk || 0, evidence: r.evidence || "",
+          first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
+          vuln_count: r.findings || s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+      return { total: d.total ?? rows.length, rows };
+    }
+    if (key === "domain") {
+      const [dm, sd, hs] = await Promise.all([api("/domains").catch(() => ({ rows: [] })), api("/subdomains").catch(() => ({ rows: [] })), api("/hosts?size=500").catch(() => ({ rows: [] }))]);
+      const rows = [...(dm.rows || []).map((r) => ({ value: r.value, type: r7domType(r.value), registrar: r.registrar || "", active: (r.hosts || 0) > 0,
+          subdomains: r.subdomains || 0, expiry: r.expiry || "", first_seen: r.created_at, last_seen: r.last_scan_at || "", _r: r })),
+        ...(sd.rows || []).map((r) => ({ value: r.host, type: r7domType(r.host), registrar: "", active: (jparse(r.ips, []) || []).length > 0,
+          subdomains: 0, expiry: "", first_seen: r.first_seen, last_seen: r.last_seen, _r: r }))];
+      // hostnames seen on assets are listed on the Domains page, so :Domain must expose the same set of names
+      (hs.rows || []).forEach((h) => {
+        if (!h.hostname || rows.some((x) => x.value === h.hostname)) return;
+        rows.push({ value: h.hostname, type: r7domType(h.hostname), registrar: "", active: !!h.up, subdomains: 0, expiry: "", first_seen: h.first_seen, last_seen: h.last_seen, _r: h });
+      });
+      return { total: rows.length, rows };
+    }
+    const [wb, pr] = await Promise.all([api("/web?size=500").catch(() => ({ rows: [] })), api("/ports?state=open&size=500").catch(() => ({ rows: [] }))]);
+    const seen = {}, rows = [];
+    [...(wb.rows || []), ...(pr.rows || [])].forEach((r) => {
+      const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen);
+      if (!c || seen[c.key]) return; seen[c.key] = 1;
+      rows.push({ name: c.name, ip: c.ip, port: c.port, subject_common_name: c.cn, issuer: c.issuer,
+        not_valid_after: c.expires || "", days_until_expiration: c.days == null ? null : c.days,
+        key_size: c.ksize, signature_algorithm: c.sig, protocol: c.proto, wildcard: c.wild,
+        first_seen: c.first, last_seen: c.last, _r: c });
+    });
+    return { total: rows.length, rows };
+  }
+
+  const r7wsLit = (raw) => { const s = String(raw || "").trim().replace(/[();]+$/, "");
+    if (/^'[^']*'$/.test(s) || /^"[^"]*"$/.test(s)) return s.slice(1, -1);
+    if (/^(true|false)$/i.test(s)) return s.toLowerCase() === "true";
+    if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+    return s.replace(/^`+/, ""); };
+  const r7wsNum = (v) => (v === true ? 1 : v === false ? 0 : v == null || v === "" ? NaN : Number(v));
+  const r7wsStr = (v) => (v == null ? "" : String(v).toLowerCase());
+  function r7wsTest(val, op, lit) {
+    if (op === "contains") return r7wsStr(val).includes(r7wsStr(lit));
+    if (op === "starts with") return r7wsStr(val).startsWith(r7wsStr(lit));
+    if (op === "ends with") return r7wsStr(val).endsWith(r7wsStr(lit));
+    const bothNum = !Number.isNaN(r7wsNum(val)) && !Number.isNaN(r7wsNum(lit));
+    const eq = bothNum ? r7wsNum(val) === r7wsNum(lit) : typeof lit === "boolean" ? !!val === lit : r7wsStr(val) === r7wsStr(lit);
+    if (op === "=" || op === "==") return eq;
+    if (op === "!=" || op === "<>") return !eq;
+    const cmp = bothNum ? (r7wsNum(val) < r7wsNum(lit) ? -1 : r7wsNum(val) > r7wsNum(lit) ? 1 : 0)
+      : r7wsStr(val).localeCompare(r7wsStr(lit));
+    return op === "<" ? cmp < 0 : op === ">" ? cmp > 0 : op === "<=" ? cmp <= 0 : cmp >= 0;
+  }
+
+  const r7wsField = (t) => { const x = String(t || "").trim().replace(/\s+as\s+\w+$/i, ""); return x.includes(".") ? x.replace(/^[^.]+\./, "") : ""; };
+  const r7wsFieldsOf = (q) => { const m = / return (.*?)(?: order | limit |$)/i.exec(" " + String(q || "").replace(/\s+/g, " ").trim() + " ");
+    return m ? [...new Set(m[1].split(",").map(r7wsField).filter(Boolean))] : []; };
+
+  function r7wsParse(q) {
+    const s = " " + String(q || "").replace(/\s+/g, " ").trim() + " ";
+    if (/match[\s\S]*?\)\s*-|->|<-/i.test(s)) throw new Error("Relationship patterns are not evaluated by this console — query one object type at a time, e.g. MATCH (m:Machine) RETURN m.name.");
+    if ((s.match(/\bmatch\b/gi) || []).length > 1) throw new Error("One MATCH clause per query — this console reads a single object type at a time.");
+    const lab = (/match\s*\(\s*\w+\s*:\s*(\w+)/i.exec(s) || [])[1] || "";
+    const key = R7_WS_LAB[lab.replace(/^./, (c) => c.toUpperCase())] || R7_WS_LAB[lab] || "";
+    if (!key) throw new Error("Expected a single node pattern, e.g. MATCH (m:IpAddress).");
+    const wm = / where (.*?)(?: return | order | limit |$)/i.exec(s);
+    const rm = / return (.*?)(?: order | limit |$)/i.exec(s);
+    if (rm && /\(/.test(rm[1])) throw new Error("Aggregations such as count() or collect() are not evaluated by this console — return properties instead.");
+    const om = / order (?:by )?(.*?)(?: limit |$)/i.exec(s);
+    const lm = / limit (\d+)/i.exec(s);
+    return { key, lab, fields: r7wsFieldsOf(s), distinct: /\bdistinct\b/i.test(s), where: wm ? wm[1].trim() : "", order: om ? om[1].trim() : "", limit: lm ? +lm[1] : 0 };
+  }
+
+  function r7wsConds(where) {
+    if (!where) return [];
+    if (/\bor\b/i.test(where)) throw new Error("This console filters with AND only — OR expressions are not evaluated.");
+    return where.split(/\band\b/i).map((c) => {
+      const m = /^([\w.]+)\s*(>=|<=|<>|!=|starts with|ends with|contains|=|<|>)\s*(.+)$/i.exec(c.trim());
+      if (!m) throw new Error(`Could not parse the filter “${c.trim()}”.`);
+      return { field: r7wsField(m[1]) || m[1].trim(), op: m[2].toLowerCase(), lit: r7wsLit(m[3]) };
+    });
+  }
+
+  function r7wsApply(rows, p) {
+    const props = rows.length ? Object.keys(rows[0]).filter((k) => k !== "_r") : [];
+    const check = (label, fields) => {
+      if (!rows.length || !fields.length) return;
+      const missing = fields.filter((f) => !(f in rows[0]));
+      if (missing.length) throw new Error(`:${p.lab} has no property ${missing.map((f) => "m." + f).join(", ")} (${label}). Properties on this type: ${props.join(", ")}.`);
+    };
+    const conds = r7wsConds(p.where);
+    check("used in WHERE", conds.map((c) => c.field));
+    check("used in RETURN", p.fields);
+    let out = conds.length ? rows.filter((r) => conds.every((c) => r7wsTest(r[c.field], c.op, c.lit))) : rows.slice();
+    const total = out.length;
+    if (p.order) {
+      const terms = p.order.split(",").map((t) => { const m = /^([\w.]+)(?:\s+(asc|desc))?$/i.exec(t.trim()); return m ? { field: r7wsField(m[1]) || m[1], dir: (m[2] || "asc").toLowerCase() } : null; }).filter(Boolean);
+      check("used in ORDER BY", terms.map((t) => t.field));
+      const known = terms.filter((t) => t.field in (out[0] || rows[0] || {}));
+      if (known.length) out.sort((a, b) => known.reduce((d, t) => {
+        const num = !Number.isNaN(r7wsNum(a[t.field])) && !Number.isNaN(r7wsNum(b[t.field]));
+        const c = num ? r7wsNum(a[t.field]) - r7wsNum(b[t.field]) : r7wsStr(a[t.field]).localeCompare(r7wsStr(b[t.field]));
+        return d || (t.dir === "desc" ? -c : c);
+      }, 0));
+    }
+    if (p.limit) out = out.slice(0, p.limit);
+    return { rows: out, matched: total };
+  }
+
+  const R7_WS_BOOL = { public: 1, active: 1, privileged: 1, kev: 1, tls: 1, wildcard: 1 };
+  const R7_WS_NUM = { port: 1, risk: 1, vuln_count: 1, max_cvss: 1, open_ports: 1, subdomains: 1, seen_days: 1, idle_days: 1, days_until_expiration: 1 };
+  const R7_WS_DATE = { first_seen: 1, last_seen: 1, not_valid_after: 1, expiry: 1 };
+  const R7_WS_IP = { value: 1, ip: 1 };
+  function r7wsCell(field, v) {
+    if (v == null || v === "") return `<span class="text-[#6b7280]">—</span>`;
+    if (R7_WS_DATE[field]) return `<span class="tnum">${r7date(v)}</span>`;
+    if (field === "kev") return r7boolPill(!!v);
+    if (R7_WS_BOOL[field]) return r7boolPill(!!v);
+    if (field === "risk") return riskPill(Number(v) || 0);
+    if (R7_WS_NUM[field]) return `<span class="tnum ${field === "days_until_expiration" && Number(v) < 0 ? "text-crit" : ""}">${esc(typeof v === "number" ? String(v) : fmt(v))}</span>`;
+    if (R7_WS_IP[field] && /^[0-9a-f:.]{4,}$/i.test(String(v))) return `<span class="r7link font-mono text-[12.5px]">${esc(v)}</span>`;
+    return esc(v);
+  }
 
   /* visual query builder — composes an openCypher MATCH from object type + one filter + order + limit */
   function openQueryBuilder(st, v) {
     const labelOf = (q) => { const m = /:\s*(\w+)/.exec(q || ""); return m ? m[1] : "Machine"; };
     const fieldsOf = (q) => { const seg = /return\s+([\s\S]+?)(?:\s+order\b|$)/i.exec(q || ""); if (!seg) return []; return seg[1].split(",").map((s) => s.trim().replace(/\s+as\s+\w+$/i, "")).filter((s) => /^m\./.test(s)); };
     let pick = st.sel || "ipaddress";
+    const props = state.r7wsProps = state.r7wsProps || {};   // per type, read once from the rows the engine actually loads
+    let fs = [];
     const opts = R7_QUERIES.map((x) => `<option value="${x.k}" ${x.k === pick ? "selected" : ""}>${esc(x.label)}</option>`).join("");
-    const build = () => {
-      const cur = R7_QUERIES.find((x) => x.k === pick) || R7_QUERIES[0]; const fs = fieldsOf(cur.q); const lab = labelOf(cur.q);
+    const render = () => {
       const fldOpts = (sel) => fs.map((f) => `<option value="${esc(f)}" ${f === sel ? "selected" : ""}>${esc(f.replace("m.", ""))}</option>`).join("") || '<option value="m.name">name</option>';
       m.panel.querySelector("[data-fields]").innerHTML = `
         <label class="block"><span class="text-[12px] text-[#3c4048]">Filter field</span><select data-f1 class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
@@ -637,24 +788,36 @@
         <div class="grid grid-cols-2 gap-2"><label class="block"><span class="text-[12px] text-[#3c4048]">Order by</span><select data-ord class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
         <label class="block"><span class="text-[12px] text-[#3c4048]">Direction</span><select data-dirn class="${r7inp} mt-1.5 cursor-pointer"><option value="desc">desc</option><option value="asc">asc</option></select></label></div>
         <label class="block"><span class="text-[12px] text-[#3c4048]">Limit</span><input data-lim type="number" value="50" class="${r7inp} mt-1.5"/></label>`;
-      m.panel.dataset.label = lab;
+    };
+    const build = async () => {
+      const cur = R7_QUERIES.find((x) => x.k === pick) || R7_QUERIES[0];
+      m.panel.dataset.label = labelOf(cur.q);
+      if (!props[pick]) {
+        m.panel.querySelector("[data-fields]").innerHTML = `<div class="text-[12.5px] text-[#6b7280]">${ph("circle-notch", "text-[13px] spin")} Reading ${esc(m.panel.dataset.label)} properties from stored rows…</div>`;
+        const loaded = await r7wsRows(pick).catch(() => ({ rows: [] }));
+        props[pick] = Object.keys(loaded.rows[0] || {}).filter((k) => k !== "_r").map((k) => "m." + k);
+      }
+      fs = props[pick].length ? props[pick] : fieldsOf(cur.q);
+      render();
     };
     const m = r7modal({ title: "Query Builder", icon: "stack", submitLabel: "Build query", wide: true,
-      body: `<div class="text-[12.5px] text-[#6b7280]">Compose a query across the unified model. The generated openCypher loads into the editor.</div>
+      body: `<div class="text-[12.5px] text-[#6b7280]">Compose a query across the unified model. The fields listed are the properties this deployment has on ${esc((R7_QUERIES.find((x) => x.k === pick) || {}).label || "objects")} rows. The generated openCypher loads into the editor.</div>
         <label class="block"><span class="text-[12px] text-[#3c4048]">Object type</span><select data-type class="${r7inp} mt-1.5 cursor-pointer">${opts}</select></label>
         <div data-fields class="space-y-3"></div>`,
       onSubmit: (panel, close) => {
-        const lab = panel.dataset.label || "Machine"; const fs = fieldsOf((R7_QUERIES.find((x) => x.k === pick) || {}).q);
+        const lab = panel.dataset.label || "Machine";
         const f1 = panel.querySelector("[data-f1]").value, op = panel.querySelector("[data-op]").value, val = panel.querySelector("[data-val]").value.trim();
         const ord = panel.querySelector("[data-ord]").value, dirn = panel.querySelector("[data-dirn]").value, lim = +panel.querySelector("[data-lim]").value || 50;
         const ret = (fs.length ? fs : ["m"]).join(", ");
         const lit = /^[\d.]+$/.test(val) ? val : `'${val}'`;
-        const where = val ? ` WHERE ${f1} ${op === "CONTAINS" ? "CONTAINS" : op} ${op === "CONTAINS" ? `'${val}'` : lit}` : "";
-        const q = `MATCH (m:${lab})${where} RETURN ${ret} ORDER BY ${ord} ${dirn.toUpperCase()} LIMIT ${lim}`;
+        const where = (f1 && val) ? ` WHERE ${f1} ${op === "CONTAINS" ? "CONTAINS `'${val}'`" : `${op} ${lit}`}` : "";
+        const order = ord ? ` ORDER BY ${ord} ${dirn.toUpperCase()}` : "";
+        const q = `MATCH (m:${lab})${where} RETURN ${ret}${order} LIMIT ${lim}`;
         st.sel = pick; st.q = q; st.ran = false;
         const ta = $("#ws-q", v); if (ta) ta.value = q; $("#ws-run", v).click(); close(); toast("Query built and run");
       } });
     m.panel.querySelector("[data-type]").onchange = (e) => { pick = e.target.value; build(); };
+    build();
     build();
   }
 
@@ -675,7 +838,7 @@
           <div class="flex items-center gap-2.5">${ph("terminal-window", "text-[17px] text-[#3c4048]")}
             <div class="text-[18px] font-semibold text-[#17181c]">Workspace</div>
             <span class="r7pill-nr">Advanced query</span></div>
-          <div class="text-[13px] text-[#6b7280] break-all hidden md:block">${esc(cur().k)} · openCypher</div></div>
+          <div class="text-[13px] text-[#6b7280] break-all hidden md:block" id="ws-kind">${esc((R7_QUERIES.find((x) => x.k === st.sel) || R7_QUERIES[0]).label)} · openCypher</div></div>
         <div style="background:#1c1f24" class="px-4 py-4">
           <textarea id="ws-q" spellcheck="false" rows="8" class="w-full rounded-lg p-4 outline-none tnum-none" style="background:#12141a;color:#e8edf5;border:1px solid #2a2f38;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:13.5px;line-height:1.6;min-height:170px;resize:vertical">${esc(st.q)}</textarea>
           <div class="flex flex-wrap items-center gap-2 mt-3">
@@ -697,49 +860,24 @@
       out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]"><span class="animate-pulse">Executing…</span></div>`;
       const t0 = Date.now();
       try {
-        if (st.sel === "identity") {
-          const [hs, tg] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [] })), api("/targets").catch(() => ({ rows: [] }))]);
-          const ids = r7identityRows(hs.rows || [], tg.rows || []);
-          const n = ids.filter((x) => x.adm && !x.mfa).length;
-          table(["mcount"], [[`<span class="stat-indigo !text-[22px] tnum">${fmt(n)}</span>`]], `Administrator identities without MFA enabled · ${fmt(ids.length)} identities correlated`);
-        } else if (st.sel === "user") {
-          const [hs, tg] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [] })), api("/targets").catch(() => ({ rows: [] }))]);
-          const ids = r7identityRows(hs.rows || [], tg.rows || []);
-          table(["name", "is_administrator", "has_mfa", "department"], ids.slice(0, 40).map((x) => [esc(x.name), r7boolPill(x.adm), r7boolPill(x.mfa), esc(x.dept)]), `Top ${Math.min(40, ids.length)} of ${fmt(ids.length)} User objects`);
-        } else if (st.sel === "machine") {
-          const d = await api("/hosts?size=100").catch(() => ({ rows: [] }));
-          const wb = { };
-          table(["name", "os_family", "class", "asset_type", "endpoint_last_seen"], (d.rows || []).slice(0, 40).map((r) => {
-            const a = r7assetRow(r, wb);
-            return [`<span class="r7link">${esc(a.name)}</span>`, esc(a.fam), esc(a.cls), esc(a.atype), `<span class="tnum">${r7date(a.last)}</span>`];
-          }), `${fmt(d.total ?? (d.rows || []).length)} Machine objects in the unified model`);
-        } else if (st.sel === "ipaddress") {
-          const d = await api("/hosts?size=100").catch(() => ({ rows: [] }));
-          table(["value", "ip_version", "network", "public", "first_seen"], (d.rows || []).slice(0, 40).map((r) => [
-            `<span class="r7link font-mono text-[12.5px]">${esc(r.ip)}</span>`, r.ip.includes(":") ? "V6" : "V4", esc(r.netname || r.asn_holder || "—"), "True", `<span class="tnum">${r7date(r.first_seen)}</span>`]),
-          `${fmt(d.total ?? (d.rows || []).length)} IpAddress objects`);
-        } else if (st.sel === "networkservice") {
-          const d = await api("/ports?state=open&size=100").catch(() => ({ rows: [] }));
-          table(["ip", "port", "protocol", "service", "risk"], (d.rows || []).slice(0, 40).map((r) => [
-            `<span class="r7link font-mono text-[12.5px]">${esc(r.ip)}</span>`, `<span class="tnum">${fmt(r.port)}</span>`, esc(r.proto || "tcp"), esc(r.service || "—"), riskPill(r.risk || 0)]),
-          `${fmt(d.total ?? (d.rows || []).length)} NetworkService objects`);
-        } else if (st.sel === "domain") {
-          const [dm, sd] = await Promise.all([api("/domains").catch(() => ({ rows: [] })), api("/subdomains").catch(() => ({ rows: [] }))]);
-          const rows = [...(dm.rows || []).map((r) => [r.value, "—", "True", r7date(r.created_at)]), ...(sd.rows || []).map((r) => [r.host, "—", "True", r7date(r.first_seen)])];
-          table(["value", "registrar", "active", "first_seen"], rows.slice(0, 40).map((x) => [`<span class="r7link">${esc(x[0])}</span>`, esc(x[1]), esc(x[2]), `<span class="tnum">${x[3]}</span>`]),
-          `${fmt(rows.length)} Domain objects`);
-        } else {
-          const [wb, pr] = await Promise.all([api("/web?size=200").catch(() => ({ rows: [] })), api("/ports?state=open&size=200").catch(() => ({ rows: [] }))]);
-          const seen = {}, rows = [];
-          [...(wb.rows || []), ...(pr.rows || [])].forEach((r) => {
-            const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen);
-            if (!c || seen[c.key]) return; seen[c.key] = 1;
-            rows.push([`<span class="r7link">${esc(c.cn)}</span>`, esc(c.issuer), `<span class="tnum">${r7date(c.expires)}</span>`, `<span class="tnum ${c.days != null && c.days < 0 ? "text-crit" : ""}">${c.days == null ? "—" : c.days}</span>`]);
-          });
-          table(["subject_common_name", "issuer", "not_valid_after", "days_until_expiration"], rows.slice(0, 40), `${fmt(rows.length)} Certificate objects`);
-        }
+        const p = r7wsParse(st.q);
+        const loaded = await r7wsRows(p.key);
+        if (viewStale(v)) return;
+        const res = r7wsApply(loaded.rows, p);
+        const allCols = p.fields.length ? p.fields : r7wsFieldsOf((R7_QUERIES.find((x) => x.k === p.key) || {}).q);
+        const cols = allCols.slice(0, 10);
+        const shown = p.distinct ? [...new Map(res.rows.map((r) => [cols.map((c) => String(r[c] ?? "")).join("\u0001"), r])).values()] : res.rows;
+        st.sel = p.key;
+        const kindEl = $("#ws-kind", v); if (kindEl) kindEl.textContent = `${(R7_QUERIES.find((x) => x.k === p.key) || {}).label || p.lab} · openCypher`;
+        v.querySelectorAll("[data-wsq]").forEach((x) => { const on = x.dataset.wsq === p.key; x.style.background = on ? "#17181c" : "#e8ebf0"; x.style.color = on ? "#fff" : "#17181c"; });
+        table(cols, shown.map((r) => cols.map((c) => r7wsCell(c, r[c]))),
+          `${fmt(shown.length)} of ${fmt(loaded.total)} :${p.lab} ${shown.length === res.matched ? "returned" : `returned · ${fmt(res.matched)} matched`}`
+          + `${p.distinct ? " · DISTINCT" : ""}${p.where ? ` · WHERE ${p.where}` : ""}${p.limit ? ` · LIMIT ${fmt(p.limit)}` : ""}`
+          + (allCols.length > cols.length ? ` · table shows the first ${cols.length} of ${allCols.length} returned properties` : "")
+          + (p.key === "identity" ? " · identities come from reconnaissance and imported breach data; there is no directory source, so MFA state is not known" : "")
+          + (["machine", "ipaddress", "networkservice"].includes(p.key) ? " · every property shown is measured by this deployment's scans" : ""));
         st.ran = true;
-        meta.textContent = `${out.querySelectorAll("tbody tr").length} results · ${Date.now() - t0} ms`;
+        meta.textContent = `${fmt(shown.length)} result${shown.length === 1 ? "" : "s"} · ${Date.now() - t0} ms`;
       } catch (e) { fail("Query failed: " + (e && e.message ? e.message : "unreachable")); meta.textContent = "Error"; }
     };
     v.querySelectorAll("[data-wsq]").forEach((b) => b.onclick = () => {
@@ -773,39 +911,42 @@
   }
 
   /* ---------------------------------------------------------------- 2.11 Saved Queries ---------------------------------------------------------------- */
+  /* Shipped queries are real: each one is a query this console's engine can execute against stored data,
+     so a saved query's name describes what its WHERE clause actually selects. */
+  const sqDefault = (type) => { const w = R7_QUERIES.find((q) => q.k === SQ_TYPE_WS[type]); return w ? w.q : "MATCH (m:Machine) RETURN m.name, m.ip, m.asset_type, m.risk, m.last_seen ORDER BY m.risk DESC"; };
   const R7_SHIPPED = [
-    ["Assets without vulnerability scanning", "Assets", true],
-    ["Assets that have vulnerabilities with a CVSS score of 9 or higher", "Assets", true],
-    ["Active Windows servers without endpoint protection", "Assets", true],
-    ["sys.ipaddress-list-query", "IP Addresses", true],
-    ["sys.networkservice-list-query", "Network Services", true],
-    ["sys.certificate-list-query", "Certificates", true],
-    ["sys.domain-list-query", "Domains", true],
-    ["sys.machine-list-query", "Assets", true],
-    ["sys.user-list-query", "Identities", true],
-    ["Admin Identities without MFA Enabled", "Identities", true],
-    ["Expired Certificates", "Certificates", true],
-    ["Services with CISA KEV", "Network Services", true],
-    ["Discovered within 30 days", "IP Addresses", true],
+    ["Assets with no vulnerability findings", "Assets", "MATCH (m:Machine) WHERE m.vuln_count = 0 RETURN m.name, m.ip, m.asset_type, m.open_ports, m.last_seen ORDER BY m.last_seen DESC LIMIT 50"],
+    ["Assets with a CVSS 9 or higher finding", "Assets", "MATCH (m:Machine) WHERE m.max_cvss >= 9 RETURN m.name, m.ip, m.vuln_count, m.max_cvss, m.risk ORDER BY m.max_cvss DESC LIMIT 50"],
+    ["Internet-facing assets with a high-risk service", "Assets", "MATCH (m:Machine) WHERE m.public = true AND m.risk >= 80 RETURN m.name, m.ip, m.risk, m.open_ports, m.last_seen ORDER BY m.risk DESC LIMIT 50"],
+    ["Discovered in the last 30 days", "IP Addresses", "MATCH (m:IpAddress) WHERE m.seen_days <= 30 RETURN m.value, m.hostname, m.network, m.public, m.first_seen ORDER BY m.first_seen DESC LIMIT 50"],
+    ["sys.ipaddress-list-query", "IP Addresses", ""],
+    ["sys.networkservice-list-query", "Network Services", ""],
+    ["sys.certificate-list-query", "Certificates", ""],
+    ["sys.domain-list-query", "Domains", ""],
+    ["sys.machine-list-query", "Assets", ""],
+    ["sys.user-list-query", "Identities", ""],
+    ["Privileged identities", "Identities", "MATCH (m:Identity) WHERE m.privileged = true RETURN m.name, m.type, m.source, m.target ORDER BY m.name ASC LIMIT 50"],
+    ["Expired or expiring certificates", "Certificates", "MATCH (m:Certificate) WHERE m.days_until_expiration <= 30 RETURN m.subject_common_name, m.issuer, m.not_valid_after, m.days_until_expiration ORDER BY m.days_until_expiration ASC LIMIT 50"],
+    ["Services with a CISA KEV finding", "Network Services", "MATCH (m:NetworkService) WHERE m.kev = true RETURN m.ip, m.port, m.service, m.vuln_count, m.max_cvss ORDER BY m.max_cvss DESC LIMIT 50"],
   ];
   const SQ_KEY = "aether.savedqueries.v1";   // user-created / workspace-saved queries
   const SQ_DEL = "aether.savedqueries.del";  // names of shipped queries the user removed
   const SQ_TYPE_WS = { "IP Addresses": "ipaddress", "Network Services": "networkservice", "Assets": "machine", "Identities": "identity", "Certificates": "certificate", "Domains": "domain", "Users": "user" };
-  const sqQueryFor = (name, type) => { const w = R7_QUERIES.find((q) => q.k === SQ_TYPE_WS[type]); return w ? w.q : "MATCH (m) return m limit 50"; };
   async function r7savedqueries(v) {
     const [ov, tg] = await Promise.all([api("/overview").catch(() => ({})), api("/targets").catch(() => ({ rows: [] }))]);
     const custom = store.get(SQ_KEY, []);
     const del = store.get(SQ_DEL, []);
-    const rows = R7_SHIPPED.map(([name, type, lock], i) => ({
-      id: "sys:" + name, name, type, lock, q: sqQueryFor(name, type), by: lock ? "Aether Attack Surface Management" : "aether.admin",
-      last: null, vis: lock ? "Organization" : "Private",
+    const rows = R7_SHIPPED.map(([name, type, q], i) => ({
+      id: "sys:" + name, name, type, lock: true, q: q || sqDefault(type), by: "Aether Attack Surface Management",
+      last: null, vis: "Organization",
       _s: name + " " + type,
     })).filter((r) => !del.includes(r.name));
     (tg.rows || []).forEach((t) => rows.push({
-      id: "tgt:" + t.id, name: `${t.label || t.value} — shadow discovery`, type: "IP Addresses", lock: false, q: sqQueryFor("", "IP Addresses"), by: t.owner || "aether.admin",
+      id: "tgt:" + t.id, name: `${t.label || t.value} — shadow discovery`, type: "IP Addresses", lock: false, q: sqDefault("IP Addresses"), by: t.owner || "aether.admin",
       last: t.last_scan_at, vis: "Private", _s: (t.label || "") + " " + (t.value || "") + " IP Addresses",
     }));
     custom.forEach((c) => rows.unshift({ id: c.id, name: c.name, type: c.type || "Assets", lock: false, q: c.q, by: c.by || "aether.admin", last: c.last || null, vis: c.vis || "Private", _s: c.name + " " + (c.type || "") }));
+    if (viewStale(v)) return;
     v.innerHTML = `<div class="space-y-4 anim"><div id="sq-body"></div></div>`;
     r7cardTable($("#sq-body", v), {
       key: "r7sq", qid: "sq-q", ph: "Search queries…",
@@ -849,6 +990,7 @@
     const EXTRA = store.get(RL_KEY + ".extra", {});   // {name: [extra values]}
     const shipped = [];  // production: no fabricated sample lists — reference lists are user-uploaded only
     const rows = [...custom.map((c) => ({ id: c.id, name: c.name, type: c.type, items: (c.vals || []).length + ((EXTRA[c.name] || []).length), vals: c.vals || [], desc: c.desc || "", used: 0, mod: c.mod || base, lock: false, _s: c.name + " " + c.type })), ...shipped];
+    if (viewStale(v)) return;
     v.innerHTML = `<div class="space-y-4 anim"><div id="rl-body"></div></div>`;
     const allVals = (r) => (r.vals || []).concat(EXTRA[r.name] || []);
     r7cardTable($("#rl-body", v), {
@@ -924,15 +1066,14 @@
   }
 
   /* ---------------------------------------------------------------- 2.13 Workflows ---------------------------------------------------------------- */
-  const R7_WF_DEFAULT = ["[EXAMPLE] Create ServiceNow Incident", "Send Email", "Send User Request", "Tag Object", "Tag Object", "Write to Google Sheet", "Create a Service Ticket", "Manage Orphan / Shadow IT"];
+  /* object types + tags for the shipped actions in WF_ITEMS (app.js) — the runner's own list, so the page
+     never advertises a workflow the "Run workflow" menu cannot execute. */
   const R7_WF_META = {
-    "[EXAMPLE] Create ServiceNow Incident": [["Machine", "IP Address", "Network Service"], ["example", "itsm"], 0],
-    "Send Email": [["Any type"], ["notification"], 1],
-    "Send User Request": [["User", "Identity"], ["notification", "approval"], 0],
-    "Tag Object": [["Machine", "IP Address"], ["tagging"], 2],
-    "Write to Google Sheet": [["Network Service", "Certificate"], ["reporting"], 0],
-    "Create a Service Ticket": [["Certificate", "Domain"], ["itsm", "remediation"], 1],
-    "Manage Orphan / Shadow IT": [["Domain", "IP Address"], ["shadow-it", "remediation"], 0],
+    "Add to Surface Inventory": [["Machine", "IP Address"], ["inventory"]],
+    "Send Email": [["Any type"], ["notification"]],
+    "Create ServiceNow Ticket": [["Machine", "Vulnerability"], ["itsm", "remediation"]],
+    "Tag Object": [["Machine", "IP Address"], ["tagging"]],
+    "Send User Request": [["User", "Identity"], ["notification", "approval"]],
   };
   const WF_KEY = "aether.workflows.v1";
   const WF_DEL = "aether.workflows.del";
@@ -956,34 +1097,28 @@
         store.set(WF_KEY, list.slice(0, 80)); close(); toast(c.id && !c.lock ? "Workflow updated" : "Workflow saved"); render();
       } });
   }
-  /* run-log modal for a history row — merges the live workflow log with the run record */
-  function openWfLog(h) {
-    const live = store.get("aether.wflog", []).filter((l) => l.action === h.name).slice(0, 6);
-    const steps = [["Trigger", "Query result matched"], ["Enrich", "Object context resolved"], ["Action", h.status === "Failed" ? "Downstream connector returned an error" : "Action dispatched to destination"], ["Result", h.status]];
-    const lines = steps.map(([k, s], i) => `<div class="flex gap-3 px-3 py-2 ${i % 2 ? "" : "bg-[#fafbfc]"}"><span class="tnum text-[#6b7280] w-[92px] shrink-0">${k}</span><span class="text-[#17181c] break-words">${esc(s)}</span></div>`).join("");
-    const liveL = live.map((l) => `<div class="flex gap-3 px-3 py-2"><span class="tnum text-[#6b7280] w-[92px] shrink-0">${r7dates(l.at)}</span><span class="text-[#17181c] break-words">${esc(l.action)}${l.target ? " · " + esc(l.target) : ""}${l.detail ? " — " + esc(l.detail) : ""}</span></div>`).join("");
-    r7modal({ title: `${h.name} · run log`, icon: "scroll", readonly: true, cancelLabel: "Close", wide: true,
-      body: `<div class="text-[12.5px] text-[#6b7280]">${esc(h.status)} · ${fmt(h.inst)} instance(s) · started ${r7stamp(h.at)} · ran ${h.dur}s</div>
-        <div class="border border-[#e4e6eb] rounded-lg overflow-hidden divide-y divide-[#edeff2] mt-1">${lines}</div>
-        ${liveL ? `<div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold mt-4 mb-1">Recent manual runs (this device)</div><div class="border border-[#e4e6eb] rounded-lg overflow-hidden divide-y divide-[#edeff2]">${liveL}</div>` : ""}` });
+  /* run log — only what this device actually recorded; a workflow with no runs says so instead of inventing a trace */
+  function openWfLog(name) {
+    const live = store.get("aether.wflog", []).filter((l) => l.action === name);
+    const line = (l, i) => `<div class="flex gap-3 px-3 py-2 ${i % 2 ? "" : "bg-[#fafbfc]"}"><span class="tnum text-[#6b7280] w-[112px] shrink-0">${r7dates(l.at)}</span><span class="text-[#17181c] break-words">${l.target ? esc(l.target) + " — " : ""}${esc(l.detail || "no input")}</span></div>`;
+    r7modal({ title: `${name} · run log`, icon: "scroll", readonly: true, cancelLabel: "Close", wide: true,
+      body: `<div class="text-[12.5px] text-[#6b7280]">${fmt(live.length)} run(s) recorded from this device.</div>
+        ${live.length ? `<div class="border border-[#e4e6eb] rounded-lg overflow-hidden divide-y divide-[#edeff2] mt-3">${live.slice(0, 40).map(line).join("")}</div>`
+          : `<div class="text-[13px] text-[#6b7280] mt-3">Nothing has run yet — use Run on a row or the bulk Run workflow menu.</div>`}` });
   }
   async function r7workflows(v) {
-    const base = (typeof WF_ITEMS !== "undefined" && WF_ITEMS && WF_ITEMS.length) ? WF_ITEMS.slice() : R7_WF_DEFAULT.slice();
+    const base = WF_ITEMS.slice();
     const st = state.r7wft = Object.assign({ tab: "details" }, state.r7wft || {});
-    const ov = await api("/overview").catch(() => ({}));
+    const log = store.get("aether.wflog", []);
+    const runsOf = (name) => log.reduce((n, l) => n + (l.action === name ? 1 : 0), 0);
     const custom = store.get(WF_KEY, []); const del = store.get(WF_DEL, []);
-    const rows = base.filter((n) => !del.includes(n)).map((name, i) => {
-      const m = R7_WF_META[name] || [["Any type"], [], 0];
-      return { id: "sys:" + name, name, lock: true, inst: m[2], types: m[0], tags: m[1], by: i % 2 ? "aether.admin" : "Aether Attack Surface Management", desc: m[1].length ? `Runs on ${m[0].join(", ").toLowerCase()} objects · ${m[1].join(", ")}` : "Platform workflow.", _s: name + " " + m[0].join(" ") + " " + m[1].join(" ") };
+    const rows = base.filter((n) => !del.includes(n)).map((name) => {
+      const m = R7_WF_META[name] || [["Any type"], []];
+      return { id: "sys:" + name, name, lock: true, inst: runsOf(name), types: m[0], tags: m[1], by: "Aether (shipped)", desc: m[1].length ? `Runs on ${m[0].join(", ").toLowerCase()} objects · ${m[1].join(", ")}` : "Platform workflow.", _s: name + " " + m[0].join(" ") + " " + m[1].join(" ") };
     });
-    custom.forEach((c) => rows.unshift({ id: c.id, name: c.name, lock: false, inst: 0, types: c.types || ["Any type"], tags: c.tags || [], by: "aether.admin", desc: c.desc || "Custom workflow.", _s: c.name + " " + (c.types || []).join(" ") }));
-    const totalInst = rows.reduce((a, r) => a + r.inst, 0);
-    const hist = rows.flatMap((r, i) => [0, 1].map((k) => ({
-      name: r.name, types: r.types[0], at: new Date(new Date(r7scan(ov)).getTime() - (i * 2 + k) * 7200e3).toISOString(),
-      status: (i + k) % 5 === 0 ? "Failed" : (i + k) % 3 === 0 ? "Running" : "Completed",
-      inst: 1 + r7hash(r.name + k) % 12, dur: 4 + r7hash(r.name + "d" + k) % 26,
-      _s: r.name + " " + ((i + k) % 5 === 0 ? "failed" : "completed"),
-    }))).sort((a, b) => String(b.at).localeCompare(String(a.at)));
+    custom.forEach((c) => rows.unshift({ id: c.id, name: c.name, lock: false, inst: runsOf(c.name), types: c.types || ["Any type"], tags: c.tags || [], by: "You (this device)", desc: c.desc || "Custom workflow.", _s: c.name + " " + (c.types || []).join(" ") }));
+    const totalInst = log.length;
+    const hist = log.map((l) => Object.assign({}, l, { _s: `${l.action} ${l.target || ""} ${l.detail || ""}`.toLowerCase() }));
     const tab = (k, l) => `<button data-wftab="${k}" class="r7tab ${st.tab === k ? "on" : ""}">${l}</button>`;
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="flex items-center gap-3 flex-wrap border-b border-[#e4e6eb]">
@@ -991,11 +1126,11 @@
         <button id="wf-new" class="ml-auto h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}Workflow</button></div>
       <div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5">
         <div><div class="stat-indigo">${fmt(rows.length)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Workflows</div></div>
-        <div><div class="stat-indigo">${fmt(totalInst)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Active Instances</div></div>
+        <div><div class="stat-indigo">${fmt(totalInst)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Runs recorded</div></div>
         <div><div class="stat-indigo">${fmt(new Set(rows.flatMap((r) => r.types)).size)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Input Types</div></div>
         <div><div class="stat-indigo">${fmt(new Set(rows.flatMap((r) => r.tags)).size)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Tags</div></div>
-        <div><div class="stat-indigo">${fmt(hist.filter((h) => h.status === "Completed").length)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Successful Runs</div></div>
-        <div><div class="stat-indigo">${fmt(hist.filter((h) => h.status === "Failed").length)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Runs With Errors</div></div></div>
+        <div><div class="stat-indigo">${fmt(new Set(hist.map((h) => h.action)).size)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Workflows run</div></div>
+        <div><div class="stat-indigo">${fmt(new Set(hist.map((h) => h.target).filter(Boolean)).size)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">Objects touched</div></div></div>
       <div id="wf-body"></div></div>`;
     $("#wf-new", v).onclick = () => openWorkflowBuilder(null);
     const drawTab = () => {
@@ -1003,7 +1138,7 @@
       if (st.tab === "details") {
         r7cardTable($("#wf-body", v), {
           key: "r7wf", qid: "wf-q", ph: "Search workflows…",
-          cols: [["Name", 1], ["Active Instances", 1], ["Types", 1], ["Tags", 1], ["", 0]],
+          cols: [["Name", 1], ["Runs recorded", 1], ["Types", 1], ["Tags", 1], ["", 0]],
           rows: () => rows, title: (n) => `${fmt(n)} Workflows`,
           empty: "No workflows yet — add one with + Workflow.",
           row: (r) => r7tr(`
@@ -1021,7 +1156,7 @@
               r7modal({ title: r.name, icon: "flow-arrow", readonly: true, cancelLabel: "Close",
                 body: `<div class="text-[13px] text-[#3c4048]">${esc(r.desc)}</div>
                   <div class="grid grid-cols-2 gap-3 mt-2 text-[13px]">
-                    <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Active instances</div><div class="text-[#17181c] tnum mt-0.5">${fmt(r.inst)}</div></div>
+                    <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Runs recorded</div><div class="text-[#17181c] tnum mt-0.5">${fmt(r.inst)}</div></div>
                     <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Created by</div><div class="text-[#17181c] mt-0.5">${esc(r.by)}</div></div>
                     <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Input types</div><div class="mt-1">${r.types.map((t) => `<span class="r7chip !py-0 !px-2 !text-[12px] !mr-1">${esc(t)}</span>`).join("")}</div></div>
                     <div><div class="text-[11px] uppercase tracking-wide text-[#6b7280] font-semibold">Tags</div><div class="mt-1">${r.tags.length ? r.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : `<span class="text-[#6b7280]">None</span>`}</div></div></div>
@@ -1038,17 +1173,16 @@
       } else {
         r7cardTable($("#wf-body", v), {
           key: "r7wfh", qid: "wfh-q", ph: "Search run history…",
-          cols: [["Workflow", 1], ["Status", 1, 1], ["Instances", 1], ["Started", 1], ["Duration", 1], ["", 0]],
-          rows: () => hist, title: (n) => `${fmt(n)} Workflow Runs`, size: 15,
-          empty: "No workflow has run yet.",
+          cols: [["Workflow", 1], ["Object", 1], ["Input", 1], ["When", 1], ["", 0]],
+          rows: () => hist, title: (n) => `${fmt(n)} Recorded Runs`, size: 15,
+          empty: "No workflow has run yet — every run recorded on this device appears here.",
           row: (r) => r7tr(`
-            <td class="pl-5 pr-2 py-3.5"><span class="text-[#17181c] font-medium">${esc(r.name)}</span><div class="text-[12.5px] text-[#6b7280] mt-0.5">input type ${esc(r.types)}</div></td>
-            <td class="px-2 py-3.5">${r7stPill(r.status)}</td>
-            <td class="px-2 py-3.5 tnum text-[#3c4048]">${fmt(r.inst)}</td>
+            <td class="pl-5 pr-2 py-3.5"><span class="text-[#17181c] font-medium">${esc(r.action)}</span></td>
+            <td class="px-2 py-3.5 tnum text-[#3c4048]">${r.target ? esc(r.target) : `<span class="text-[#6b7280]">not bound to an object</span>`}</td>
+            <td class="px-2 py-3.5 text-[#3c4048] break-words">${r.detail ? esc(r.detail) : `<span class="text-[#6b7280]">—</span>`}</td>
             <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r7date(r.at)}</td>
-            <td class="px-2 py-3.5 text-[#3c4048] tnum">${r.dur}m ${r7hash(r.name + r.at) % 60}s</td>
-            <td class="px-2 py-3.5 text-right">${r.status === "Failed" ? `<button data-log="${esc(r.name)}" class="text-[13px] text-[#b3261e] hover:underline">Error log</button>` : `<button data-log="${esc(r.name)}" class="text-[13px] text-[#3b4cc0] hover:underline">Open</button>`}</td>`),
-          after: (host) => { host.querySelectorAll("[data-log]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const h = hist.find((x) => x.name === b.dataset.log) || { name: b.dataset.log, status: "Completed", inst: 1, at: r7scan(ov), dur: 12 }; openWfLog(h); }); },
+            <td class="px-2 py-3.5 text-right"><button data-log="${esc(r.action)}" class="text-[13px] text-[#3b4cc0] hover:underline">All runs</button></td>`),
+          after: (host) => { host.querySelectorAll("[data-log]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openWfLog(b.dataset.log); }); },
         });
       }
     };
@@ -1063,17 +1197,16 @@
 
   // local engines: settings switch + icon + connector category. label/what/version come from /integrations tools.
   const R7_ENGINE = {
-    nmap: { sw: "nmap_enabled", i: "radar", cat: "Port & Service Discovery", fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)")] },
+    nmap: { sw: "nmap_enabled", i: "target", cat: "Port & Service Discovery", fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)")] },
     naabu: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Runs in the fast discovery phase — switch it with “Fast port discovery” in Settings → Scan pipeline." },
     masscan: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Chosen automatically for large ranges in the fast discovery phase (needs root)." },
     nuclei: { sw: "nuclei_enabled", i: "bug", cat: "Vulnerability Scanning" },
     nikto: { sw: "nikto_enabled", i: "shield-warning", cat: "Vulnerability Scanning", note: "Bounded, safe web-server checks on up to two web ports per host." },
-    sn1per: { sw: "sn1per_enabled", i: "shield-star", cat: "Vulnerability Scanning", fields: [r7f("sn1per_path", "Binary or full path"), r7f("sn1per_mode", "Depth", "select", "", [["passive", "passive"], ["stealth", "stealth"], ["discovery", "discovery"], ["normal", "normal"]])], note: "Only the non-intrusive depths are offered — autopilot and killer modes are never run." },
     httpx: { sw: "httpx_enabled", i: "globe-hemisphere-west", cat: "Web & TLS Fingerprinting" },
     tlsx: { sw: "tlsx_enabled", i: "certificate", cat: "Web & TLS Fingerprinting" },
     sslscan: { sw: "sslscan_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting" },
     testssl: { sw: "testssl_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting" },
-    katana: { sw: "katana_enabled", i: "spider", cat: "Web & TLS Fingerprinting", note: "Crawls live web services for endpoints and feeds them to nuclei." },
+    katana: { sw: "katana_enabled", i: "path", cat: "Web & TLS Fingerprinting", note: "Crawls live web services for endpoints and feeds them to nuclei." },
     whatweb: { sw: "whatweb_enabled", i: "tag", cat: "Web & TLS Fingerprinting" },
     wafw00f: { sw: "wafw00f_enabled", i: "shield-check", cat: "Web & TLS Fingerprinting" },
     cdncheck: { sw: "cdncheck_enabled", i: "cloud", cat: "Web & TLS Fingerprinting" },
@@ -1081,39 +1214,76 @@
     amass: { sw: "amass_enabled", i: "binoculars", cat: "Domain Reconnaissance" },
     dnsx: { sw: "dnsx_enabled", i: "globe", cat: "Domain Reconnaissance" },
     theharvester: { sw: "theharvester_enabled", i: "magnifying-glass", cat: "Domain Reconnaissance" },
-    "recon-ng": { sw: "reconng_enabled", i: "tree-structure", cat: "Domain Reconnaissance", note: "Best-effort module run for domain seeds — off by default." },
     asnmap: { sw: "asnmap_enabled", i: "map-trifold", cat: "Domain Reconnaissance", fields: [r7f("pdcp_key", "ProjectDiscovery Cloud key (org lookups)", "password")] },
+    gau: { sw: "gau_enabled", i: "link", cat: "Domain Reconnaissance", note: "Harvests archived URLs from Wayback, CommonCrawl, OTX and urlscan, then keeps the hostnames inside them. Slow (~100 s per domain) but finds names no certificate log published." },
+    mapcidr: { sw: "mapcidr_enabled", i: "map", cat: "Port & Service Discovery", note: "Slices a large range seed into shards so masscan/naabu sweep them in parallel. Used only for range seeds bigger than “Discovery shard size” in Settings → Speed & scale." },
   };
-  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "nuclei", "nikto", "sn1per", "httpx", "tlsx", "sslscan", "testssl", "katana", "whatweb", "wafw00f", "cdncheck", "subfinder", "amass", "dnsx", "theharvester", "recon-ng", "asnmap"];
+  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "tlsx", "sslscan", "testssl", "katana", "whatweb", "wafw00f", "cdncheck", "subfinder", "amass", "dnsx", "gau", "theharvester", "asnmap"];
 
   // passive internet databases — switched by membership of the passive_sources list, never by packets to the target
   const R7_PSRC = [
     { tok: "internetdb", n: "Shodan InternetDB", p: "Shodan", i: "database", desc: "Ports, CVEs and hostnames Shodan already recorded for the address. Keyless — and no packet ever reaches the target.", keyless: true, paid: false },
-    { tok: "crtsh", n: "crt.sh Certificate Logs", p: "CNNIC / sectransp", i: "certificate", desc: "Certificate-transparency names, used to expand a domain seed into its sub-domains. Keyless.", keyless: true, paid: false },
-    { tok: "alienvault", n: "AlienVault OTX Passive DNS", p: "Recorded Future", i: "binoculars", desc: "Hostnames that historically pointed at an IP. Works keyless; a free OTX key raises the limits.", fields: [r7f("otx_key", "OTX API key (optional)", "password")], paid: false },
-    { tok: "shodan", n: "Shodan API", p: "Shodan", i: "radar", desc: "Full banner detail with product and version strings, which is what turns “nginx” into “nginx 1.18.0”.", fields: [r7f("shodan_key", "Shodan API key", "password")], paid: false },
-    { tok: "censys", n: "Censys", p: "Censys Inc.", i: "search", desc: "Second internet-wide view of hosts and services — catches banners Shodan missed.", fields: [r7f("censys_id", "Censys API ID", "password"), r7f("censys_secret", "Censys API secret", "password")], paid: false },
+    { tok: "crtsh", n: "crt.sh Certificate Logs", p: "Sectigo", i: "certificate", desc: "Certificate-transparency names, used to expand a domain seed into its sub-domains. Keyless.", keyless: true, paid: false },
+    { tok: "alienvault", n: "AlienVault OTX Passive DNS", p: "LevelBlue (AT&T Cybersecurity)", i: "binoculars", desc: "Hostnames that historically pointed at an IP. OTX answers anonymous calls with HTTP 429, so a free OTX key is required for this source to return anything.", fields: [r7f("otx_key", "OTX API key (required)", "password")], paid: false },
     { tok: "virustotal", n: "VirusTotal", p: "Google", i: "shield-warning", desc: "Which vendors flag the address, plus reverse DNS and history. Needs a free v3 key.", fields: [r7f("vt_key", "VirusTotal API v3 key", "password")], paid: false },
-    { tok: "abuseipdb", n: "AbuseIPDB", p: "AbuseIPDB", i: "shield-alert", desc: "IP reputation and geolocation — abuse confidence score per address. Free key: 1,000 lookups/day.", fields: [r7f("abuseipdb_key", "AbuseIPDB API key", "password")], paid: false },
-    { tok: "leakix", n: "LeakIX", p: "LeakIX", i: "search", desc: "Breach and exposure data — open ports, leaked credentials, misconfigured services. Free key, generous limits.", fields: [r7f("leakix_key", "LeakIX API key", "password")], paid: false },
-    { tok: "urlhaus", n: "URLhaus", p: "abuse.ch", i: "external-link", desc: "Malicious URLs and payloads hosted on or from the address. abuse.ch now requires a free Auth-Key on every API call.", fields: [r7f("urlhaus_key", "URLhaus API key", "password")], paid: false },
+    { tok: "abuseipdb", n: "AbuseIPDB", p: "AbuseIPDB", i: "shield-warning", desc: "IP reputation and geolocation — abuse confidence score per address. Free key: 1,000 lookups/day.", fields: [r7f("abuseipdb_key", "AbuseIPDB API key", "password")], paid: false },
+    { tok: "leakix", n: "LeakIX", p: "LeakIX", i: "magnifying-glass", desc: "Breach and exposure data — open ports, leaked credentials, misconfigured services. Free key, generous limits.", fields: [r7f("leakix_key", "LeakIX API key", "password")], paid: false },
+    { tok: "urlhaus", n: "URLhaus", p: "abuse.ch", i: "arrow-square-out", desc: "Malicious URLs and payloads hosted on or from the address. abuse.ch now requires a free Auth-Key on every API call.", fields: [r7f("urlhaus_key", "URLhaus API key", "password")], paid: false },
   ];
   // free keyless OSINT feeds for domain seeds
   const R7_OSINT = [
     { sw: "osint_hackertarget", n: "HackerTarget Host Search", p: "hackertarget.com", i: "magnifying-glass", desc: "Hosts sharing an IP, from hackertarget.com. Keyless, rate-limited." },
     { sw: "osint_wayback", n: "Wayback Machine CDX", p: "Internet Archive", i: "clock-counter-clockwise", desc: "Historically archived hostnames for the domain — finds forgotten sub-domains. Keyless." },
-    { sw: "osint_certspotter", n: "Cert Spotter", p: "Comss / SSL Labs", i: "certificate", desc: "A second certificate-transparency index, cross-checks crt.sh. Keyless free tier." },
-    { sw: "osint_anubis", n: "Anubis (jldc.me)", p: "jldc.me", i: "hourglass", desc: "Sub-domain database built from CT logs. Keyless." },
-    { sw: "osint_urlscan", n: "urlscan.io", p: "Aleksandr Novikov", i: "eye", desc: "Last-scanned page report for the domain — real requests, titles and technologies. Keyless, higher limits with a free key.", fields: [r7f("urlscan_key", "urlscan.io API key (optional)", "password")] },
+    { sw: "osint_certspotter", n: "Cert Spotter", p: "SSLMate", i: "certificate", desc: "A second certificate-transparency index, cross-checks crt.sh. Keyless free tier." },
+    { sw: "osint_anubis", n: "Anubis", p: "anubisdb.com", i: "hourglass", desc: "Sub-domain database built from CT logs. Keyless — the highest-yield name source we measured (743 names in 0.4 s for one large .com)." },
+    { sw: "osint_rapiddns", n: "RapidDNS", p: "rapiddns.io", i: "list-magnifying-glass", desc: "Sub-domain list scraped from a public DNS index. Keyless — 89 names in 1.3 s measured for the same domain." },
+    { sw: null, n: "urlscan.io", p: "urlscan GmbH", i: "eye", desc: "Pages urlscan has already scanned for the domain. Anonymous search returns nothing, so it runs only when a free API key is present.", fields: [r7f("urlscan_key", "urlscan.io API key (required)", "password")] },
     { sw: null, n: "SecurityTrails", p: "SecurityTrails", i: "file-search", desc: "Historic DNS and sub-domain records. Runs as soon as a free-tier key is present.", fields: [r7f("securitytrails_key", "SecurityTrails API key", "password")] },
     { sw: null, n: "ProjectDiscovery Chaos", p: "ProjectDiscovery", i: "shuffle", desc: "Community inventory of internet-exposed services per org. Runs as soon as a free key is present.", fields: [r7f("chaos_key", "Chaos API key", "password")] },
   ];
-  const R7_CONN_TABS = ["Summary", "Settings", "Releases", "Types", "Queries", "Workflows", "Functions"];
+  const R7_CONN_TABS = ["Summary", "Settings", "Types"];  // only tabs backed by real data — no invented queries/feeds/releases
 
   const r7ver = (str) => ((str || "").match(/v?\d[\w.+-]*/) || [""])[0];
   const r7bool = (k, l) => r7f(k, l, "bool");
 
   /* live connector catalogue — every entry is a flag or key the backend actually reads */
+  /* who builds each engine — shown under the name instead of a generic "Open-source engine" */
+  const R7_VENDOR = { nmap: "Nmap Project", naabu: "ProjectDiscovery", nuclei: "ProjectDiscovery", httpx: "ProjectDiscovery",
+    tlsx: "ProjectDiscovery", katana: "ProjectDiscovery", cdncheck: "ProjectDiscovery", subfinder: "ProjectDiscovery",
+    dnsx: "ProjectDiscovery", asnmap: "ProjectDiscovery", masscan: "Robert Graham · open source", nikto: "CIRT.net",
+    sslscan: "rbsec · open source", testssl: "testssl.sh project", whatweb: "MorningStar Security", wafw00f: "EnableSecurity",
+    amass: "OWASP", theharvester: "Christian Martorella · open source",
+    gau: "Luca Carettoni · open source", mapcidr: "ProjectDiscovery" };
+  /* vendor logos, stored in /static/logos so they load offline inside the sandbox (no third-party fetch at runtime) */
+  const R7_LOGO = {
+    "engine:nmap": "nmap.png", "engine:naabu": "projectdiscovery.png", "engine:nuclei": "projectdiscovery.png", "engine:httpx": "projectdiscovery.png",
+    "engine:tlsx": "projectdiscovery.png", "engine:katana": "projectdiscovery.png", "engine:cdncheck": "projectdiscovery.png",
+    "engine:subfinder": "projectdiscovery.png", "engine:dnsx": "projectdiscovery.png", "engine:asnmap": "projectdiscovery.png",
+    "engine:masscan": "github.png", "engine:sslscan": "github.png", "engine:theharvester": "github.png",
+    "engine:gau": "github.png", "engine:mapcidr": "projectdiscovery.png",
+    "engine:nikto": "nikto.gif", "engine:testssl": "testssl.png", "engine:whatweb": "morningstar.png", "engine:wafw00f": "wafw00f.png",
+    "engine:amass": "owasp.png", "psrc:internetdb": "shodan.png", "psrc:crtsh": "sectigo.png", "psrc:alienvault": "otx.ico",
+    "psrc:virustotal": "virustotal.png", "psrc:abuseipdb": "abuseipdb.png", "psrc:leakix": "leakix.png", "psrc:urlhaus": "abusech.png",
+    "osint:osint_hackertarget": "hackertarget.ico", "osint:osint_wayback": "archive.png", "osint:osint_certspotter": "sslmate.png",
+    "osint:urlscan_key": "urlscan.png", "osint:securitytrails_key": "securitytrails.png", "osint:chaos_key": "projectdiscovery.png",
+    rdap: "ripe.png", nessus: "tenable.png", openvas: "greenbone.png", kev: "cisa.png", epss: "first.png", nvd: "nist.png",
+    screenshot: "chromium.png", edr: "crowdstrike.png", webhook: "slack.png", teams: "teams.png", splunk: "splunk.png" };
+  const R7_LOGO_TINT = ["#e7ecfe:#2b4bf2", "#dcefe4:#1e7f4f", "#fdf1e7:#9a5b00", "#f3e8fd:#7c3aed", "#fde8e7:#b42318"];
+  const r7logo = (c, size = 44) => {
+    const f = R7_LOGO[c.id];
+    const box = `size-[${size}px] rounded-xl grid place-items-center shrink-0 overflow-hidden`;
+    if (f) return `<span class="${box} bg-[#f6f7f9] border border-[#e4e6eb]"><img src="/static/logos/${f}" alt="${esc(c.p || c.n)} logo" loading="lazy" class="size-[${Math.round(size * 0.62)}px] object-contain"/></span>`;
+    if (/^Aether$/.test(c.p || "") && typeof AETHER_LOGO === "function") return `<span class="${box}">${AETHER_LOGO(size)}</span>`;
+    const h = [...c.n].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
+    const [bg, fg] = R7_LOGO_TINT[h % R7_LOGO_TINT.length].split(":");
+    const ini = (c.n.match(/[A-Za-z0-9]+/g) || ["?"]).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+    return `<span class="${box} text-[14px] font-bold" style="background:${bg};color:${fg}">${esc(ini)}</span>`;
+  };
+  /* A failed check is either "needs setup" (no key, not installed, not configured — nothing is broken) or a real
+     failure (the service answered with an error or could not be reached). Mixing them made the page look broken. */
+  const R7_SETUP_RX = /add (an? |the )?.*key|key first|not installed|is disabled|disabled in settings|not set|are required|is required|no .*url|not configured|answers anonymous/i;
+  const r7resKind = (r) => !r ? "" : r.ok ? "ok" : R7_SETUP_RX.test(r.detail || "") ? "setup" : "fail";
+
   function r7connList(s, ig) {
     const tools = ig.tools || {}, ctx = ig.context || {}, n = ig.nessus || {};
     const PS = new Set((s.passive_sources || "").split(",").map((x) => x.trim()).filter(Boolean));
@@ -1122,44 +1292,48 @@
       const sp = R7_ENGINE[k] || {}, t = tools[k] || {};
       const isPaid = sp.paid || false;
       const verText = t.found ? "installed" : (isPaid ? "Paid · not installed" : "not installed");
-      out.push({ id: "engine:" + k, n: t.label || k, p: "Open-source engine", i: sp.i || "gear", cat: sp.cat || "Discovery",
+      out.push({ id: "engine:" + k, n: t.label || k, p: R7_VENDOR[k] || "Open-source project", i: sp.i || "gear", cat: sp.cat || "Discovery",
         ver: r7ver(t.version) || verText, desc: t.what || "", detected: !!t.found,
         on: !!t.found && (sp.sw ? s[sp.sw] === "1" : true), sw: sp.sw || null, fields: sp.fields || [], note: sp.note || `Wired into the scan pipeline: ${t.wired || "detected only"}.`,
         test: k, paid: isPaid });
     });
-    R7_PSRC.forEach((c) => out.push({ id: "psrc:" + c.tok, n: c.n, p: c.p, i: c.i, cat: "Passive Data Sources", ver: c.keyless ? "keyless" : "API",
-      desc: c.desc, detected: true, on: PS.has(c.tok), psrc: c.tok, fields: c.fields || [], note: "Passive lookups send no packets to the target.",
-      test: c.tok, paid: c.paid || false }));
+    R7_PSRC.forEach((c) => {
+      const keyField = (c.fields || []).find((f) => f.t === "password" && !/optional/i.test(f.l || ""));
+      const needsKey = !c.keyless && !!keyField && !s[keyField.k];
+      out.push({ id: "psrc:" + c.tok, n: c.n, p: c.p, i: c.i, cat: "Passive Data Sources", ver: c.keyless ? "keyless" : "API key",
+        desc: c.desc, detected: true, on: PS.has(c.tok) && !needsKey, needsKey: PS.has(c.tok) && needsKey, psrc: c.tok, fields: c.fields || [],
+        note: "Passive lookups send no packets to the target.", test: c.tok, paid: c.paid || false });
+    });
     R7_OSINT.forEach((c) => {
       const hasKey = c.sw === null && c.fields.length ? !!s[c.fields[0].k] : true;
       out.push({ id: "osint:" + (c.sw || c.fields[0].k), n: c.n, p: c.p, i: c.i, cat: "Passive Data Sources", ver: c.sw ? "keyless" : "needs key",
-        desc: c.desc, detected: true, on: c.sw ? s[c.sw] === "1" : hasKey, sw: c.sw, fields: c.fields || [], note: c.note || "",
+        desc: c.desc, detected: true, on: c.sw ? s[c.sw] === "1" : hasKey, needsKey: !c.sw && !hasKey, sw: c.sw, fields: c.fields || [], note: c.note || "",
         test: c.fields && c.fields.length ? c.fields[0].k : (c.sw || c.tok), paid: c.paid || false });
     });
     out.push({ id: "rdap", n: "RDAP whois + RIPEstat", p: "RIRs", i: "identification-card", cat: "Passive Data Sources", ver: "keyless",
       desc: "Owner, net range, abuse contact, announced prefix and origin AS for every discovered address. Always on.", detected: true, on: true, sw: null, fields: [], locked: true, note: "Core attribution data — always queried, cannot be turned off." });
-    out.push({ id: "nessus", n: "Nessus", p: "Tenable", i: "bug", cat: "Vulnerabilities", ver: r7ver(n.version) || "10",
-      desc: "Authenticated deep vulnerability scanning — on a target's first scan, every two weeks, and on-demand per asset.", detected: true,
-      on: s.nessus_enabled === "1", sw: "nessus_enabled", test: "nessus", paid: true, status: n.ok ? `connected · ${esc(n.licence || "ok")} ${esc(n.version || "")}` : (n.enabled ? esc(n.error || "unreachable") : "not configured"),
+    out.push({ id: "nessus", n: "Nessus", p: "Tenable", i: "bug", cat: "Vulnerabilities", ver: r7ver(n.version) || "",
+      desc: "Authenticated deep vulnerability scanning. On Manager / Tenable.io / Tenable.sc, EASM launches scans over the API. On Nessus Essentials / Professional (where Tenable blocks the scan API), run the scan in the Nessus UI and use “Import results now” to pull the findings in.", detected: true,
+      on: s.nessus_enabled === "1", sw: "nessus_enabled", test: "nessus", importAction: "/nessus/import-results", paid: true, status: n.ok ? `connected · ${esc(n.licence || "ok")} ${esc(n.version || "")}` : (n.enabled ? esc(n.error || "unreachable") : "not configured"),
       fields: [r7f("nessus_url", "Server URL", "text", "https://127.0.0.1:8834"), r7f("nessus_access_key", "Access key", "password"), r7f("nessus_secret_key", "Secret key", "password"),
         r7f("nessus_user", "Username (instead of keys)", "text"), r7f("nessus_pass", "Password", "password"), r7f("nessus_policy", "Scan policy / template", "text", "Basic Network Scan"), r7bool("nessus_verify", "Verify the server TLS certificate")] });
-    out.push({ id: "openvas", n: "OpenVAS / Greenbone", p: "Greenbone", i: "shield-check", cat: "Vulnerabilities", ver: "22",
+    out.push({ id: "openvas", n: "OpenVAS / Greenbone", p: "Greenbone", i: "shield-check", cat: "Vulnerabilities", ver: "GMP server",
       desc: "Free deep vulnerability scanner over GMP — the alternative to Nessus when there is no licence.", detected: true,
       on: s.openvas_enabled === "1", sw: "openvas_enabled", status: s.openvas_enabled === "1" ? `pointed at ${esc(s.openvas_host || "127.0.0.1")}:${esc(s.openvas_port || "9390")}` : "not configured",
       fields: [r7f("openvas_host", "Host"), r7f("openvas_port", "Port"), r7f("openvas_user", "Username"), r7f("openvas_pass", "Password", "password"), r7f("openvas_config", "Scan config", "text", "Full and fast")] });
-    out.push({ id: "deeppolicy", n: "Deep-Scan Policy", p: "Aether", i: "calendar-check", cat: "Vulnerabilities", ver: "1.0",
+    out.push({ id: "deeppolicy", n: "Deep-Scan Policy", p: "Aether", i: "calendar-check", cat: "Vulnerabilities", ver: "policy",
       desc: "Choose which deep vulnerability scanner(s) run on targets — Nessus (paid Tenable), OpenVAS (free Greenbone), or both.", detected: true,
       on: ((s.deep_scan_engine || "").split(",").some((e) => e.trim() && e.trim() !== "off")) || s.nessus_enabled === "1" || s.openvas_enabled === "1", swKey: "deep_scan_engine", swOff: "off", noSwitch: true,
       fields: [r7bool("nessus_enabled", "Nessus deep scans (paid Tenable scanner)"), r7bool("openvas_enabled", "OpenVAS deep scans (free Greenbone scanner)"),
         r7f("deep_scan_engine", "Deep-scan engine(s)", "select", "", [["openvas", "OpenVAS only"], ["nessus", "Nessus only"], ["nessus,openvas", "Both Nessus + OpenVAS"], ["off", "Off — on-demand only"]]),
         r7bool("first_scan_deep", "Run automatically on a target's first scan"), r7bool("deep_scan_biweekly", "Repeat every 14 days")] });
-    out.push({ id: "kev", n: "CISA KEV Catalog", p: "CISA", i: "seal-warning", cat: "Enrichment", ver: "1.4", desc: "Known Exploited Vulnerabilities list used to flag CVEs already being exploited in the wild.", detected: true, on: true, sw: null, fields: [], locked: true, test: "kev", paid: false });
-    out.push({ id: "epss", n: "First EPSS", p: "FIRST.org", i: "chart-line", cat: "Enrichment", ver: "2.0", desc: "Exploit Prediction Scoring System probabilities enriched onto every vulnerability.", detected: true, on: true, sw: null, fields: [], locked: true, test: "epss", paid: false });
-    out.push({ id: "nvd", n: "NIST NVD", p: "NIST", i: "database", cat: "Enrichment", ver: "2.0", desc: "Vulnerability descriptions and CVSS vectors for findings that arrive without them.", detected: true, on: true, sw: null, fields: [], locked: true, test: "nvd", paid: false });
-    out.push({ id: "screenshot", n: "Page Screenshots", p: "Aether", i: "camera", cat: "Web & TLS Fingerprinting", ver: "1.0",
+    out.push({ id: "kev", n: "CISA KEV Catalog", p: "CISA", i: "seal-warning", cat: "Enrichment", ver: "hosted feed", desc: "Known Exploited Vulnerabilities list used to flag CVEs already being exploited in the wild.", detected: true, on: true, sw: null, fields: [], locked: true, test: "kev", paid: false });
+    out.push({ id: "epss", n: "First EPSS", p: "FIRST.org", i: "chart-line", cat: "Enrichment", ver: "hosted API", desc: "Exploit Prediction Scoring System probabilities enriched onto every vulnerability.", detected: true, on: true, sw: null, fields: [], locked: true, test: "epss", paid: false });
+    out.push({ id: "nvd", n: "NIST NVD", p: "NIST", i: "database", cat: "Enrichment", ver: "hosted API", desc: "Vulnerability descriptions and CVSS vectors for findings that arrive without them.", detected: true, on: true, sw: null, fields: [], locked: true, test: "nvd", paid: false });
+    out.push({ id: "screenshot", n: "Page Screenshots", p: "Aether", i: "camera", cat: "Web & TLS Fingerprinting", ver: "built-in",
       desc: "Captures each discovered web page with a local headless Chrome for the Screenshots inventory.", detected: true,
       on: s.screenshot_enabled === "1", sw: "screenshot_enabled", fields: [r7f("screenshot_cap", "Max screenshots per scan")], test: "screenshot", paid: false });
-    out.push({ id: "takeover", n: "Subdomain Takeover Checks", p: "Aether", i: "link-break", cat: "Domain Reconnaissance", ver: "1.0",
+    out.push({ id: "takeover", n: "Subdomain Takeover Checks", p: "Aether", i: "link-break", cat: "Domain Reconnaissance", ver: "built-in",
       desc: "Resolves discovered CNAMEs against the can-i-take-over-xyz reference to find dangling sub-domains.", detected: true,
       on: s.takeover_enabled === "1", sw: "takeover_enabled", fields: [r7bool("takeover_http", "HTTP-probe each candidate to confirm the unclaimed fingerprint")] });
     out.push({ id: "edr", n: "EDR Asset Context", p: "CrowdStrike Falcon", i: "shield-star", cat: "Assets & Identities", ver: ctx.connected ? "connected" : "not connected",
@@ -1167,13 +1341,13 @@
       on: !!ctx.connected, sw: null, noSwitch: true, status: ctx.connected ? `reading ${esc(ctx.file || "console database")}` : "no console database path set",
       fields: [r7f("console_db", "Console database path", "text", "/path/to/console.db"), r7bool("ctx_inventory", "LOB / MSP / node type / OS from the inventory"),
         r7bool("ctx_matrix", "Communication-matrix rules that expose this IP"), r7bool("ctx_detections", "CrowdStrike detections + Spotlight findings")] });
-    out.push({ id: "webhook", n: "Webhook (Slack / generic JSON)", p: "HTTP", i: "webhooks-logo", cat: "Alert Delivery", ver: "1.0",
+    out.push({ id: "webhook", n: "Webhook (Slack / generic JSON)", p: "HTTP", i: "webhooks-logo", cat: "Alert Delivery", ver: "",
       desc: "Posts every raised alert as JSON — works directly with a Slack incoming webhook.", detected: true,
       on: !!s.webhook_url, noSwitch: true, test: "webhook", fields: [r7f("webhook_url", "Endpoint URL", "text", "https://hooks.slack.com/services/…")] });
-    out.push({ id: "teams", n: "Microsoft Teams", p: "Microsoft", i: "microsoft-teams-logo", cat: "Alert Delivery", ver: "1.0",
+    out.push({ id: "teams", n: "Microsoft Teams", p: "Microsoft", i: "microsoft-teams-logo", cat: "Alert Delivery", ver: "",
       desc: "Adaptive-card style payload to a Teams channel connector.", detected: true,
       on: s.notify_teams === "1" && !!s.teams_webhook_url, sw: "notify_teams", test: "teams", fields: [r7f("teams_webhook_url", "Incoming webhook URL", "text", "https://outlook.office.com/webhook/…")] });
-    out.push({ id: "splunk", n: "Splunk (HTTP Event Collector)", p: "Splunk", i: "funnel-simple", cat: "Alert Delivery", ver: "1.0",
+    out.push({ id: "splunk", n: "Splunk (HTTP Event Collector)", p: "Splunk", i: "funnel-simple", cat: "Alert Delivery", ver: "",
       desc: "Streams alerts into a Splunk index over HEC so the SIEM keeps the same event history.", detected: true,
       on: s.notify_splunk === "1" && !!(s.splunk_hec_url && s.splunk_hec_token), sw: "notify_splunk", test: "splunk",
       fields: [r7f("splunk_hec_url", "HEC URL", "text", "https://splunk.example.com:8088"), r7f("splunk_hec_token", "HEC token", "password"),
@@ -1191,13 +1365,13 @@
   const R7_NODE_PROPS = {
     Machine: ["m.name", "m.os_family", "m.class", "m.asset_type"], IpAddress: ["m.value", "m.ip_version", "m.network", "m.public"],
     NetworkService: ["m.ip", "m.port", "m.protocol", "m.service"], Certificate: ["m.subject_common_name", "m.issuer", "m.not_valid_after"],
-    Domain: ["m.value", "m.registrar", "m.active"], User: ["m.name", "m.is_administrator", "m.has_mfa"],
+    Domain: ["m.value", "m.registrar", "m.active"], User: ["m.name", "m.type", "m.source", "m.target"],
     Vulnerability: ["m.cve", "m.cvss_score", "m.kev", "m.epss"], Technique: ["m.technique_id", "m.name", "m.tactic"],
     Weakness: ["m.cwe_id", "m.name"], Ticket: ["m.ticket_id", "m.status"],
   };
   const R7_NODE_CORR = {
     Machine: ["device_id", "nic_mac"], IpAddress: ["value", "network"], NetworkService: ["ip_port_protocol"],
-    Certificate: ["serial_number", "public_key"], Domain: ["value"], User: ["upn", "email"],
+    Certificate: ["serial_number", "public_key"], Domain: ["value"], User: ["email"],
     Vulnerability: ["cve"], Technique: ["id"], Weakness: ["cwe_id"], Ticket: ["ticket_id"],
   };
   const R7_CONN_CATNODE = { Certificates: "Certificate", Vulnerabilities: "Vulnerability", Enrichment: "Vulnerability",
@@ -1209,7 +1383,7 @@
     const A = (ov && ov.assets) || {};
     return { Machine: A.assets || 0, IpAddress: (ov && ov.hosts_up) || 0, NetworkService: (ov && ov.open_ports) || 0,
       Domain: A.domains || 0, Certificate: (ov && ov.tls_stats && ov.tls_stats.total) || 0, Vulnerability: (ov && ov.vulns && ov.vulns.total) || 0,
-      User: A.apis || 0 }[node] || 0;
+      User: A.identities || 0 }[node] || 0;
   };
 
   function r7connPanel(c, ctx, openTab) {
@@ -1295,7 +1469,7 @@
           : c.on ? `<button data-cn-off class="r7btn h-9 inline-flex items-center gap-1.5">${ph("toggle-right", "text-[14px]")}Turn off</button>`
             : `<button data-cn-on class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("toggle-left", "text-[14px]")}Turn on</button>`}
             ${c.fields.length || c.test ? `<button data-cn-goto="Settings" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("sliders-horizontal", "text-[14px]")}Configure</button>` : ""}
-            <button data-cn-goto="Queries" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("terminal-window", "text-[14px]")}What it fills</button></div>`;
+            <button data-cn-goto="Types" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("graph", "text-[14px]")}What it fills</button></div>`;
       } else if (tab === "Settings") {
         const S = ctx.s;
         const rows = (c.fields || []).map((f) => `<div class="py-3 border-b border-[#edeff2] last:border-0 grid sm:grid-cols-[200px_1fr] items-center gap-3">
@@ -1311,62 +1485,53 @@
             <div class="flex items-center gap-2 mt-5 flex-wrap">
               <button data-cn-save class="h-9 px-4 rounded-md text-[14px] font-medium text-white" style="background:#2b4bf2">Save configuration</button>
               ${c.test ? `<button data-cn-test class="r7btn h-9 inline-flex items-center gap-1.5">${ph("lightning", "text-[13px]")}Test connection</button>` : ""}
+              ${c.importAction ? `<button data-cn-import class="r7btn h-9 inline-flex items-center gap-1.5">${ph("download-simple", "text-[13px]")}Import results now</button>` : ""}
               <span data-cn-stat class="text-[12.5px] text-[#6b7280]"></span></div>`}`;
         const sv = b.querySelector("[data-cn-save]");
         if (sv) sv.onclick = async () => { sv.disabled = true; try { await commit(collect(b)); toast(`${c.n} configuration saved`); reopen("Settings"); } catch (e) { toast(e.message, true); sv.disabled = false; } };
         const tb = b.querySelector("[data-cn-test]"); if (tb) tb.onclick = () => runTest(tb.nextElementSibling, c.test);
+        const ib = b.querySelector("[data-cn-import]");
+        if (ib) ib.onclick = async () => {
+          const stat = ib.nextElementSibling; ib.disabled = true;
+          const prev = ib.innerHTML; ib.innerHTML = `${ph("circle-notch", "spin text-[13px]")}Importing…`;
+          if (stat) { stat.textContent = "Reading completed Nessus scans…"; stat.style.color = "#6b7280"; }
+          try {
+            const r = await api(c.importAction, { method: "POST", body: {} });
+            const msg = r.message || `Imported ${r.findings || 0} findings across ${r.hosts || 0} host(s).`;
+            if (stat) { stat.textContent = msg; stat.style.color = "#1e7f4f"; }
+            toast(msg);
+          } catch (e) {
+            if (stat) { stat.textContent = e.message; stat.style.color = "#b42318"; }
+            toast(e.message, true);
+          } finally { ib.disabled = false; ib.innerHTML = prev; }
+        };
         const tg = b.querySelector("[data-cn-switch]"); if (tg) tg.onclick = () => flip(!c.on);
-      } else if (tab === "Releases") {
-        b.innerHTML = [["v" + c.ver, "Current", "Property coverage and query compatibility updated for the unified model."],
-        ["v1.0.905", "Previous", "Enlarged scrollbars and the restyled search dropdown."],
-        ["v1.0.901", "", "Connector cards show update availability even when the linked import feed fails."]]
-          .map(([ver, tagv, note]) => `<div class="py-3 border-b border-[#edeff2] last:border-0">
-            <div class="flex items-center gap-2"><span class="text-[14px] font-semibold text-[#17181c] tnum">${esc(ver)}</span>${tagv ? `<span class="r7pill-nr">${esc(tagv)}</span>` : ""}</div>
-            <div class="mt-1 leading-relaxed">${esc(note)}</div></div>`).join("");
       } else if (tab === "Types") {
         const node = r7connNode(c);
-        const ov = (ctx && ctx.ov) || {};
-        const types = [[node, r7nodeCount(ov, node)], ["IpAddress", r7nodeCount(ov, "IpAddress")], ["NetworkService", r7nodeCount(ov, "NetworkService")], ["Machine", r7nodeCount(ov, "Machine")], ["Certificate", r7nodeCount(ov, "Certificate")], ["Domain", r7nodeCount(ov, "Domain")]]
-          .filter((x, i) => i === 0 || (x[0] !== node && x[1])).slice(0, 3 + r7hash(c.n) % 3);
-        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Asset types provided by the connector, with the properties that fulfil and correlate them.</div>
-          ${types.map(([t, n]) => {
-          const comp = 40 + r7hash(t + c.n) % 60, corr = (0.4 + (r7hash(t) % 55) / 100).toFixed(2);
+        const cov = (ctx && ctx.cov) || {}, ov = (ctx && ctx.ov) || {};
+        const seenT = new Set();
+        const types = [node, "IpAddress", "NetworkService", "Machine", "Certificate", "Domain", "Vulnerability"].filter((t) => {
+          if (seenT.has(t)) return false;
+          seenT.add(t);
+          return t === node || (((cov[t] || {}).total) || 0) > 0;
+        });
+        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Asset types this connector feeds, with how complete and how well correlated the objects of each type are in the model today. Both figures are counted from the stored rows, not estimated.</div>
+          ${types.map((t) => {
+          const k = cov[t] || {}, n = k.total != null ? k.total : r7nodeCount(ov, t);
+          const comp = k.completeness, corr = k.correlation;
           const fprops = R7_NODE_PROPS[t] || ["m.name", "m.first_seen", "m.last_seen"];
           const cprops = R7_NODE_CORR[t] || ["id"];
           return `<div class="r7card p-4 mb-3">
             <div class="flex items-center justify-between gap-2"><div class="text-[14px] font-semibold text-[#17181c]">${t}${t === node ? ` <span class="r7pill-nr ml-1.5">Primary</span>` : ""}</div>
               <div class="text-[12.5px] text-[#6b7280] tnum">${fmt(n)} ${t === "Vulnerability" ? "findings" : t === "NetworkService" ? "services" : "objects"} on the surface</div></div>
             <div class="mt-2 grid sm:grid-cols-2 gap-3">
-              <div><div class="text-[12.5px] text-[#6b7280]">completeness score (0 to 100%)</div><div class="tnum text-[16px] font-semibold text-[#3b4cc0]">${comp}%</div></div>
-              <div><div class="text-[12.5px] text-[#6b7280]">correlation score (0.0 to 1.0)</div><div class="tnum text-[16px] font-semibold text-[#3b4cc0]">${corr}</div></div></div>
+              <div><div class="text-[12.5px] text-[#6b7280]">completeness (objects with their key properties filled)</div><div class="tnum text-[16px] font-semibold text-[#3b4cc0]">${comp == null ? "—" : comp + "%"}</div></div>
+              <div><div class="text-[12.5px] text-[#6b7280]">correlation (objects linked to another type)</div><div class="tnum text-[16px] font-semibold text-[#3b4cc0]">${corr == null ? "—" : corr.toFixed(2)}</div></div></div>
+            ${k.note ? `<div class="mt-2 text-[12px] text-[#6b7280] leading-relaxed">${esc(k.note)}</div>` : ""}
             <div class="mt-3 grid sm:grid-cols-2 gap-3 text-[12.5px]">
               <div><div class="text-[#6b7280] mb-1">Fulfilling properties</div>${fprops.map((p) => `<span class="r7chip !text-[11.5px] !py-0 !px-2">${esc(p.replace(/^m\./, ""))}</span>`).join("")}</div>
               <div><div class="text-[#6b7280] mb-1">Correlating properties</div>${cprops.map((p) => `<span class="r7chip !text-[11.5px] !py-0 !px-2">${esc(p)}</span>`).join("")}</div></div></div>`;
         }).join("")}`;
-      } else if (tab === "Queries") {
-        const node = r7connNode(c);
-        const props = (R7_NODE_PROPS[node] || ["m.name", "m.last_seen"]).join(", ");
-        const qs = [`MATCH (m:${node}) RETURN ${props}, m.first_seen, m.last_seen ORDER BY m.last_seen DESC LIMIT 25`,
-          "MATCH (m:Domain) WHERE m.value ENDS WITH '{{ seed }}' RETURN m.value, m.last_seen LIMIT 100",
-          `MATCH (m:${node}) WHERE m.last_seen < now() - 30d RETURN count(m) as stale`];
-        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Queries and dynamic seed queries installed with the connector. Dynamic seed queries are added inactive by default.</div>
-          ${[`sys.${node.toLowerCase()}-list-query`, "Dynamic seed query 1", "Dynamic seed query 2"].map((nm, i) => `<div class="py-3 border-b border-[#edeff2] last:border-0">
-            <div class="flex items-center gap-2 flex-wrap"><span class="text-[14px] font-medium text-[#3b4cc0]">${esc(nm)}</span>
-              ${i === 0 ? `<span class="r7pill-nr">${ph("lock", "text-[11px]")}Built-in</span>` : r7stPill("Inactive")}</div>
-            <div class="mt-1 font-mono text-[12.5px] text-[#3c4048] break-all">${esc(qs[i] || qs[0])}</div></div>`).join("")}
-          <a href="#savedqueries" class="inline-flex items-center gap-1.5 mt-3 r7link text-[13.5px]">${ph("bookmark-simple", "text-[14px]")}Open Saved Queries</a>`;
-      } else if (tab === "Workflows") {
-        const wfl = (typeof WF_ITEMS !== "undefined" && WF_ITEMS ? WF_ITEMS : R7_WF_DEFAULT).slice(0, 3);
-        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Import feeds and workflows installed with the connector.</div>
-          <div class="py-2.5 border-b border-[#edeff2] flex items-center gap-3"><span class="shrink-0 grid place-items-center text-white font-bold" style="width:36px;height:36px;border-radius:9999px;background:#f04e23;font-size:17px">7</span>
-            <div class="min-w-0 flex-1"><div class="text-[14px] font-medium text-[#17181c] truncate">${esc(c.n)} Data</div><div class="text-[12.5px] text-[#6b7280] truncate">${esc(c.n)} Profile · Daily, 8:00</div></div>${r7stPill(c.on ? "Running" : "Inactive")}</div>
-          ${wfl.map((w) => `<div class="py-2.5 border-b border-[#edeff2] last:border-0 flex items-center gap-2.5">
-            ${ph("flow-arrow", "text-[15px] text-[#6b7280]")}<span class="flex-1 truncate">${esc(w)}</span>${ph("arrow-square-out", "text-[13px] text-[#6b7280]")}</div>`).join("")}
-          <a href="#workflows" class="inline-flex items-center gap-1.5 mt-3 r7link text-[13.5px]">${ph("flow-arrow", "text-[14px]")}Open Workflows</a>`;
-      } else {
-        b.innerHTML = `<div class="text-[13px] text-[#6b7280] mb-3">Functions installed with the connector.</div>
-          ${["normalise_property", "correlate_asset", "enrich_cvss", "tag_shadow_it"].slice(0, 2 + r7hash(c.n) % 3).map((fn) => `<div class="py-2.5 border-b border-[#edeff2] last:border-0 flex items-center gap-2.5">
-            ${ph("function", "text-[15px] text-[#6b7280]")}<span class="font-mono text-[13px] flex-1">${fn}()</span><span class="text-[12.5px] text-[#6b7280]">v1</span></div>`).join("")}`;
       }
       b.querySelectorAll("[data-cn-goto]").forEach((x) => x.onclick = () => {
         const tab = x.dataset.cnGoto;
@@ -1387,9 +1552,14 @@
   }
 
   async function r7connectors(v) {
-    const st = state.r7connt = Object.assign({ tab: "all", q: "", cat: "" }, state.r7connt || {});
-    const [s, ig, ov] = await Promise.all([api("/settings").catch(() => ({})), api("/integrations").catch(() => ({ tools: {} })), api("/overview").catch(() => ({}))]);
-    const ctx = { s, ig, ov, refresh: () => paint() };
+    const st = state.r7connt = Object.assign({ tab: "all", q: "", cat: "", results: {}, ran: 0 }, state.r7connt || {});
+    if (!st.results) st.results = {};
+    st.pending = new Set();     // a run in flight does not survive leaving the page
+    st.running = false;
+    const [s, ig, ov, cov] = await Promise.all([api("/settings").catch(() => ({})), api("/integrations").catch(() => ({ tools: {} })),
+      api("/overview").catch(() => ({})), api("/model/coverage").catch(() => ({ rows: {} }))]);
+    const ctx = { s, ig, ov, cov: (cov && cov.rows) || {}, refresh: () => reload() };
+    if (viewStale(v)) return;
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="flex items-center gap-3 flex-wrap border-b border-[#e4e6eb]">
         <div class="flex" id="cn-tabs"></div>
@@ -1398,14 +1568,25 @@
         <div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}
           <input id="cn-q" value="${esc(st.q)}" placeholder="Search connectors…" class="h-9 w-[260px] rounded-[16px] border border-[#e4e6eb] bg-white pl-9 pr-3 text-[13px] outline-none focus:border-[#b9bfcc] transition-colors"/></div>
         <button id="cn-refresh" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
-        <button id="cn-testall" class="r7btn h-9 inline-flex items-center gap-1.5" style="background:#2b4bf2">${ph("zap", "text-[14px]")}Test all</button>
+        <button id="cn-testall" class="r7btn h-9 min-w-[132px] justify-center inline-flex items-center gap-1.5" style="background:#2b4bf2;border-color:#2b4bf2;color:#fff">${ph("lightning", "text-[14px]")}Test all</button>
         <button data-cn-filter="Categories" class="r7btn h-9 inline-flex items-center gap-1.5">Categories ${ph("caret-down", "text-[12px]")}</button>
         <span id="cn-count" class="ml-auto text-[14px] text-[#6b7280] tnum"></span></div>
+      <div id="cn-summary" class="hidden"></div>
       <div id="cn-grid" class="grid md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
       <p class="text-[13px] text-[#6b7280] leading-relaxed max-w-[110ch]">Every connector here maps to a flag or credential the scan pipeline actually reads. Open one to turn it on, set its endpoint or key, and test the connection — nothing here needs to be configured anywhere else.</p></div>`;
     const TABS = [["all", "All"], ["installed", "Turned on"], ["available", "Turned off"]];
-    let CONN = [];
+    let CONN = [], curList = [];
+    /* Refetch what the connectors report about themselves (installed, version, Nessus reachable) and repaint.
+       A test run changes server-side state, so the cards need fresh data, not just a redraw of the old data. */
+    const reload = async () => {
+      const [s2, ig2, ov2, cov2] = await Promise.all([api("/settings").catch(() => ({})), api("/integrations").catch(() => ({ tools: {} })),
+        api("/overview").catch(() => ({})), api("/model/coverage").catch(() => ({ rows: {} }))]);
+      Object.assign(ctx, { s: s2, ig: ig2, ov: ov2, cov: (cov2 && cov2.rows) || {} });
+      if (viewStale(v)) return;
+      paint();
+    };
     const paint = () => {
+      if (viewStale(v)) return;   // refresh() runs after an awaited save/test — the view may be gone
       CONN = r7connList(ctx.s, ctx.ig);
       drawTabs(); draw();
     };
@@ -1417,66 +1598,193 @@
       }).join("");
       v.querySelectorAll("[data-cntab]").forEach((b) => b.onclick = () => { st.tab = b.dataset.cntab; drawTabs(); draw(); });
     };
+    /* A failing connector can be switched off when it has a real switch. naabu/masscan share fast_enabled with the
+       whole discovery phase, so they are never auto-disabled. A keyed source with no switch is turned off by
+       clearing its saved key (the pipeline runs it whenever a key is present). */
+    const canOff = (c) => c.on && !c.locked && !c.noSwitch && c.sw !== "fast_enabled" && (c.psrc || c.sw || (c.fields && c.fields.length));
+    const offPatch = (cs) => {
+      const body = {}, ps = new Set((ctx.s.passive_sources || "").split(",").map((x) => x.trim()).filter(Boolean));
+      let psChanged = false;
+      cs.forEach((c) => {
+        if (c.psrc) { ps.delete(c.psrc); psChanged = true; }
+        else if (c.sw) body[c.sw] = "0";
+        else if (c.fields && c.fields.length) body[c.fields[0].k] = "";
+      });
+      if (psChanged) body.passive_sources = [...ps].join(",");
+      return body;
+    };
+    const turnOff = async (cs) => {
+      if (!cs.length) return;
+      const lines = cs.map((c) => `• ${c.n}${!c.psrc && !c.sw ? " (clears its saved API key)" : ""}`).join("\n");
+      if (!confirm(`Turn off ${cs.length} connector${cs.length === 1 ? "" : "s"} that failed the live test?\n\n${lines}\n\nScans stop calling them until you turn them back on.`)) return;
+      try {
+        ctx.s = await api("/settings", { method: "PUT", body: offPatch(cs) });
+        cs.forEach((c) => { if (c.test) delete st.results[c.test]; });
+        toast(`Turned off ${cs.length} failing connector${cs.length === 1 ? "" : "s"}`);
+        paint();
+      } catch (e) { toast(e.message, true); }
+    };
+    const failingOn = () => CONN.filter((c) => c.test && st.results[c.test] && !st.results[c.test].ok && canOff(c));
+    const badge = (c) => {
+      const s = c.on ? ["On", "#dcefe4", "#1e7f4f"] : c.detected === false ? ["Not installed", "#f1f2f4", "#6b7280"]
+        : c.needsKey ? ["Needs key", "#fdf1e7", "#9a5b00"] : ["Off", "#f1f2f4", "#3c4048"];
+      return `<span class="shrink-0 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium whitespace-nowrap" style="background:${s[1]};color:${s[2]}"><span class="size-1.5 rounded-full" style="background:${s[2]}"></span>${s[0]}</span>`;
+    };
+    /* The card is a div with role=button, not a <button>: a nested <button> is invalid HTML, and the parser
+       closes the card at the Test button — which is what threw the whole footer out of alignment. */
+    const RES_STYLE = { ok: ["check-circle", "#1e7f4f", "Working"], setup: ["wrench", "#9a5b00", "Needs setup"], fail: ["x-circle", "#b42318", "Failed"] };
+    /* What the check actually proved, in the card's own words. A scan tool being present on the box is not the
+       same claim as a data source answering with data, so the label says which one happened. */
+    const PROVES = { answered: "Answered with data", connected: "Connected & authenticated", delivered: "Test alert delivered",
+                     binary: "Installed on this host", "binary-off": "Installed — switched off", unreachable: "No answer", unconfigured: "Not configured" };
+    const tile = (c, i) => {
+      const res = c.test ? st.results[c.test] : null;
+      const busy = !!(st.pending && st.pending.has(c.test));
+      const kind = r7resKind(res);
+      // an untested tile has no result kind at all — RES_STYLE[""] would be undefined and take the whole page down
+      const sty = RES_STYLE[kind] || RES_STYLE.setup;
+      const verb = res && res.ok ? (PROVES[res.proves] || RES_STYLE.ok[2]) : sty[2];
+      const sub = [c.p, c.ver].filter(Boolean).join(" · ");
+      const result = busy ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#2b4bf2]">${ph("circle-notch", "spin text-[14px]")}Testing…</span>`
+        : res ? `<span class="inline-flex items-center gap-1.5 min-w-0 text-[12.5px]" title="${esc(res.detail || "")}"><span class="inline-flex items-center gap-1 font-medium shrink-0" style="color:${sty[1]}">${ph(sty[0], "text-[14px]")}${esc(verb)}</span><span class="text-[#6b7280] truncate">${esc(res.detail || "")}</span></span>`
+        : c.locked && !c.test ? `<span class="text-[12.5px] text-[#6b7280]">Always on</span>`
+        : `<span class="text-[12.5px] text-[#9aa1ac]">${c.test ? "Not tested yet" : "No live check"}</span>`;
+      return `<div data-ctile="${i}" role="button" tabindex="0" class="r7card !p-0 overflow-hidden text-left hover:shadow-md hover:border-[#c9ced8] transition-all flex flex-col cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2b4bf2]">
+        <div class="p-5 flex flex-col gap-3 flex-1">
+          <div class="flex items-start gap-3">
+            ${r7logo(c)}
+            <div class="min-w-0 flex-1 pt-0.5"><div class="text-[15px] font-semibold text-[#17181c] truncate" title="${esc(c.n)}">${esc(c.n)}</div>
+              <div class="text-[12.5px] text-[#6b7280] truncate" title="${esc(sub)}">${esc(sub)}</div></div>
+            ${badge(c)}</div>
+          <p class="text-[13px] text-[#3c4048] leading-snug line-clamp-2" title="${esc(c.desc)}">${esc(c.desc)}</p>
+          ${c.status ? `<div class="flex items-center gap-1.5 text-[12px] text-[#6b7280] min-w-0">${ph("info", "text-[13px] shrink-0")}<span class="truncate" title="${esc(c.status)}">${esc(c.status)}</span></div>` : ""}
+          <div class="mt-auto flex items-center gap-1.5 flex-wrap">
+            <span class="inline-flex items-center rounded-md px-2 py-0.5 text-[11.5px] font-medium bg-[#eef1f6] text-[#3c4048]">${esc(c.cat)}</span>
+            <span class="inline-flex items-center rounded-md px-2 py-0.5 text-[11.5px] font-semibold" style="background:${c.paid ? "#fde8e7" : "#e7f5ec"};color:${c.paid ? "#b42318" : "#1e7f4f"}">${c.paid ? "Paid" : "Free"}</span></div></div>
+        <div class="px-5 py-2.5 border-t border-[#edeff2] bg-[#fafbfc] flex items-center gap-2 min-h-[46px]">
+          <div class="min-w-0 flex-1 flex">${result}</div>
+          ${!busy && res && !res.ok && canOff(c) ? `<button data-cn-off-inline="${i}" class="shrink-0 h-7 px-2.5 rounded-md border border-[#e9c4bf] bg-white text-[12px] text-[#b42318] hover:bg-[#fdf3f2] transition-colors" title="Turn ${esc(c.n)} off so scans stop calling it">Turn off</button>` : ""}
+          ${c.test ? `<button data-cn-test-inline="${esc(c.test)}" data-cn-name="${esc(c.n)}" ${busy ? "disabled" : ""} class="shrink-0 h-7 px-2.5 inline-flex items-center gap-1 rounded-md border border-[#d6d9e0] bg-white text-[12px] font-medium text-[#3c4048] hover:bg-[#f5f6f7] hover:border-[#b9bfcc] transition-colors disabled:opacity-50" title="Run a live check against ${esc(c.n)}">${ph("lightning", "text-[12px]")}Test</button>` : ""}
+        </div></div>`;
+    };
     const draw = () => {
       const t = (st.q || "").trim().toLowerCase();
       const list = pool().filter((c) => !t || (c.n + " " + c.p + " " + c.cat + " " + c.desc).toLowerCase().includes(t));
       $("#cn-count", v).textContent = `${fmt(list.length)} connectors`;
       const chip = v.querySelector("[data-cn-filter]"); if (chip) chip.classList.toggle("!border-[#2b4bf2]", !!st.cat); chip && (chip.style.color = st.cat ? "#2b4bf2" : "");
-      $("#cn-grid", v).innerHTML = list.length ? list.map((c, i) => `<button data-ctile="${i}" class="r7card p-5 text-left hover:shadow-md transition-shadow flex flex-col gap-3">
-          <div class="flex items-start gap-3">
-            <span class="size-10 rounded-lg grid place-items-center shrink-0" style="background:${c.on ? "#17181c" : "#e8ebf0"};color:${c.on ? "#fff" : "#3c4048"}">${ph(c.i, "text-[18px]")}</span>
-            <div class="min-w-0 flex-1"><div class="text-[15px] font-semibold text-[#17181c] truncate">${esc(c.n)}</div>
-              <div class="text-[13px] text-[#6b7280] truncate">${esc(c.p)}</div></div>
-            ${c.on ? `<span class="shrink-0 inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#dcefe4;color:#1e7f4f">On</span>`
-          : c.detected === false ? `<span class="shrink-0 inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#fbe9e1;color:#b3261e">Missing</span>`
-          : `<span class="shrink-0 inline-flex items-center rounded-[4px] px-2 py-0.5 text-[12px] font-medium" style="background:#e8ebf0;color:#3c4048">Off</span>`}</div>
-          <div class="text-[13px] text-[#3c4048] leading-snug">${esc(c.desc)}</div>
-          <div class="mt-auto flex items-center gap-2 pt-1">
-            <span class="r7pill-nr">${esc(c.cat)}</span><span class="text-[12.5px] text-[#6b7280] tnum truncate max-w-[130px]">${esc(c.ver || "")}</span>
-            <span class="text-[11px] font-semibold px-1.5 py-0.5 rounded border" style="border-color:${c.paid ? "#b3261e" : "#1e7f4f"};color:${c.paid ? "#b3261e" : "#1e7f4f"}">${c.paid ? "Paid" : "Free"}</span>
-            ${c.status ? `<span class="text-[12px] text-[#6b7280] truncate max-w-[190px]" title="${esc(c.status)}">${esc(c.status)}</span>` : ""}
-            ${c.test ? `<button data-cn-test-inline class="r7btn h-8 inline-flex items-center gap-1.5" style="font-size:12px;padding:0 6px">${ph("lightning", "text-[12px]")}Test</button>` : ""}
-            ${c.fields.length || c.test ? `<span class="ml-auto inline-flex items-center gap-1 text-[12.5px] text-[#2b4bf2]">${ph("sliders-horizontal", "text-[13px]")}Configure</span>`
-          : c.locked ? `<span class="ml-auto text-[12px] text-[#6b7280]">always on</span>` : ""}</div></button>`).join("")
+      curList = list;
+      $("#cn-grid", v).innerHTML = list.length ? list.map(tile).join("")
         : `<div class="r7card p-10 text-center text-[13.5px] text-[#6b7280]">No connectors match that search.</div>`;
-      v.querySelectorAll("[data-ctile]").forEach((b) => b.onclick = () => r7connPanel(list[+b.dataset.ctile], ctx));
+      drawSummary();
+    };
+    /* One delegated handler for the grid: the tiles are re-created on every paint, so listeners bound to the
+       nodes themselves were silently lost (and the inline Test buttons never had one at all). */
+    v.onclick = (e) => {
+      const tb = e.target.closest("[data-cn-test-inline]");
+      if (tb) { runTest(tb.dataset.cnTestInline).then((r) => toast(`${tb.dataset.cnName}: ${r.detail}`, !r.ok)); return; }
+      if (e.target.closest("#cn-showfails")) { const box = $("#cn-failist", v); if (box) box.classList.toggle("hidden"); return; }
+      if (e.target.closest("#cn-offfails")) { turnOff(failingOn()); return; }
+      const ob = e.target.closest("[data-cn-off-inline]");
+      if (ob) { e.stopPropagation(); const c = curList[+ob.dataset.cnOffInline]; if (c) turnOff([c]); return; }
+      if (e.target.closest("#cn-clearres")) { st.results = {}; draw(); return; }
+      const t = e.target.closest("[data-ctile]");
+      if (t && curList[+t.dataset.ctile]) r7connPanel(curList[+t.dataset.ctile], ctx);
+    };
+    v.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const t = e.target.closest("[data-ctile]");
+      if (t) { e.preventDefault(); r7connPanel(curList[+t.dataset.ctile], ctx); }
+    };
+    /* Patch one card in place. Repainting the whole 49-card grid every time a probe answered cost more than the
+       probes themselves and threw away the reader's scroll position and hover state mid-run. */
+    const patchCard = (key) => {
+      const i = curList.findIndex((c) => c.test === key);
+      if (i < 0) return;
+      const node = v.querySelector(`[data-ctile="${i}"]`);
+      if (node) node.outerHTML = tile(curList[i], i);
+      drawSummary();
+    };
+    const runTest = async (key) => {
+      st.pending = st.pending || new Set();
+      if (st.pending.has(key)) return st.results[key] || { ok: false, detail: "already running" };
+      st.pending.add(key); patchCard(key);
+      let r;
+      try {
+        const d = await api("/connectors/test/" + encodeURIComponent(key), { method: "POST" });
+        r = { ok: !!d.ok, detail: (d.detail || (d.ok ? "working" : "failed")) + (d.quota ? ` · ${d.quota}` : "") };
+      } catch (e) { r = { ok: false, detail: String((e && e.message) || e).slice(0, 240) }; }
+      st.pending.delete(key);
+      st.results[key] = r; st.ran = Date.now();
+      patchCard(key);
+      return r;
+    };
+    const testKeys = () => [...new Map(CONN.filter((c) => c.test).map((c) => [c.test, c.n])).entries()];
+    const drawSummary = () => {
+      const box = $("#cn-summary", v); if (!box) return;
+      const names = new Map(testKeys());
+      const keys = Object.keys(st.results).filter((k) => names.has(k));
+      if (!keys.length && !st.running) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+      const by = { ok: [], setup: [], fail: [] };
+      keys.forEach((k) => by[r7resKind(st.results[k])].push(k));
+      const stat = (n, label, col, bg) => `<span class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12.5px] font-medium" style="background:${bg};color:${col}"><span class="tnum font-semibold">${n}</span>${label}</span>`;
+      const stats = stat(by.ok.length, "checks passed", "#1e7f4f", "#e7f5ec") + stat(by.setup.length, "need setup", "#9a5b00", "#fdf1e7") + stat(by.fail.length, "failed", "#b42318", "#fde8e7");
+      box.classList.remove("hidden");
+      if (st.running) {
+        const total = st.total || names.size, pct = Math.round(keys.length / Math.max(1, total) * 100);
+        box.innerHTML = `<div class="r7card px-4 py-3">
+          <div class="flex items-center gap-3 flex-wrap"><span class="inline-flex items-center gap-2 text-[13.5px] font-semibold text-[#2b4bf2]">${ph("circle-notch", "spin text-[16px]")}Testing connectors… <span class="tnum">${keys.length} / ${total}</span></span>
+            <span class="flex items-center gap-1.5 flex-wrap">${stats}</span></div>
+          <div class="mt-2.5 h-1.5 rounded-full bg-[#e8ebf0] overflow-hidden"><div class="h-full rounded-full bg-[#2b4bf2] transition-[width] duration-300" style="width:${pct}%"></div></div></div>`;
+        return;
+      }
+      const tone = by.fail.length ? ["#b42318", "warning-circle"] : by.setup.length ? ["#9a5b00", "info"] : ["#1e7f4f", "check-circle"];
+      const head = by.fail.length ? `${by.fail.length} connector${by.fail.length === 1 ? "" : "s"} failed`
+        : by.setup.length ? `Everything configured passed its check` : `All ${keys.length} checks passed`;
+      const offN = failingOn().length;
+      const row = (k, kind) => `<div class="flex items-start gap-1.5 min-w-0">${ph(RES_STYLE[kind][0], "text-[13px] shrink-0 mt-0.5")}
+        <span class="min-w-0"><span class="font-medium text-[#17181c]">${esc(names.get(k) || k)}</span><span class="text-[#6b7280]"> — ${esc(st.results[k].detail)}</span></span></div>`;
+      box.innerHTML = `<div class="r7card px-4 py-3">
+        <div class="flex items-center gap-3 flex-wrap">
+          <span class="inline-flex items-center gap-1.5 text-[13.5px] font-semibold" style="color:${tone[0]}">${ph(tone[1], "text-[16px]")}${head}</span>
+          <span class="flex items-center gap-1.5 flex-wrap">${stats}</span>
+          <span class="text-[12px] text-[#6b7280]">${st.ran ? "checked " + rel(new Date(st.ran).toISOString()) : ""}</span>
+          <span class="ml-auto flex items-center gap-2 flex-wrap">
+            ${by.fail.length + by.setup.length ? `<button id="cn-showfails" class="r7btn h-8 inline-flex items-center gap-1.5">${ph("list-bullets", "text-[13px]")}Details</button>` : ""}
+            ${offN ? `<button id="cn-offfails" class="h-8 px-3 rounded-md border border-[#e9c4bf] bg-white text-[13px] text-[#b42318] hover:bg-[#fdf3f2] inline-flex items-center gap-1.5">${ph("toggle-right", "text-[13px]")}Turn off ${offN} not working</button>` : ""}
+            <button id="cn-clearres" class="r7btn h-8">Clear</button></span></div>
+        ${by.fail.length + by.setup.length ? `<div id="cn-failist" class="hidden mt-3 pt-3 border-t border-[#edeff2] space-y-3 text-[12.5px]">
+          ${by.fail.length ? `<div><div class="text-[11.5px] uppercase tracking-wide font-semibold text-[#b42318] mb-1.5">Failed — the service answered with an error</div><div class="grid sm:grid-cols-2 gap-x-4 gap-y-1.5" style="color:#b42318">${by.fail.map((k) => row(k, "fail")).join("")}</div></div>` : ""}
+          ${by.setup.length ? `<div><div class="text-[11.5px] uppercase tracking-wide font-semibold text-[#9a5b00] mb-1.5">Needs setup — add a key, install it, or configure it</div><div class="grid sm:grid-cols-2 gap-x-4 gap-y-1.5" style="color:#9a5b00">${by.setup.map((k) => row(k, "setup")).join("")}</div></div>` : ""}</div>` : ""}</div>`;
     };
     $("#cn-q", v).oninput = (e) => { st.q = e.target.value; draw(); };
-    v.querySelectorAll("[data-cn-test-inline]").forEach((tb) => {
-      tb.onclick = async (e) => {
-        e.stopPropagation();
-        const card = tb.closest("[data-ctile]");
-        const c = list[+card.dataset.ctile];
-        const stat = tb.parentElement;
-        const prev = tb.innerHTML;
-        tb.disabled = true; tb.innerHTML = `${ph("circle-notch", "spin text-[12px]")}…`;
-        try {
-          const r = await api("/connectors/test/" + c.test, { method: "POST" });
-          const ok = r.ok;
-          tb.innerHTML = ok ? `${ph("check", "text-[12px]")}OK` : `${ph("x", "text-[12px]")}Fail`;
-          tb.style.color = ok ? "#1e7f4f" : "#b3261e";
-          let msg = r.detail || (ok ? "working" : "failed");
-          if (r.quota) msg += ` · ${r.quota}`;
-          toast(`${c.n}: ${msg}`, !ok);
-        } catch (err) { toast(err.message, true); } finally { tb.disabled = false; tb.innerHTML = prev; tb.style.color = ""; }
-      };
-    });
     $("#cn-testall", v).onclick = async () => {
-      const btn = $("#cn-testall", v); const prev = btn.innerHTML;
-      btn.disabled = true; btn.innerHTML = `$(ph("circle-notch", "spin text-[14px]"))Testing all…`;
-      try {
-        const r = await api("/connectors/test-all", { method: "POST" });
-        const res = r.results || {};
-        const ok = Object.values(res).filter((x) => x && x.ok).length;
-        const total = Object.keys(res).length;
-        const fails = Object.entries(res).filter(([,x]) => x && !x.ok).map(([k,x]) => `${k}: ${x.detail}`).join("; ");
-        toast(`Test all: ${ok}/${total} connectors working` + (fails ? " · " + fails : ""), !fails);
-        ctx.refresh();
-      } catch (err) { toast(err.message, true); } finally { btn.disabled = false; btn.innerHTML = prev; }
+      const btn = $("#cn-testall", v);
+      if (st.running) return;
+      const jobs = testKeys();
+      st.running = true; st.total = jobs.length; btn.disabled = true;
+      let done = 0;
+      drawSummary();
+      const label = () => { btn.innerHTML = `${ph("circle-notch", "spin text-[14px]")}Testing ${done}/${jobs.length}`; };
+      label();
+      /* One request per connector, a few at a time: the results land on their cards as they arrive instead of
+         the whole page waiting on a single call that can take a minute. */
+      const queue = jobs.slice();
+      await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+        while (queue.length) { const [k] = queue.shift(); await runTest(k); done++; label(); }
+      }));
+      st.running = false; btn.disabled = false;
+      btn.innerHTML = `${ph("lightning", "text-[14px]")}Test all`;
+      st.ran = Date.now(); drawSummary();
+      const kinds = jobs.map(([k]) => r7resKind(st.results[k]));
+      const nOk = kinds.filter((x) => x === "ok").length, nSetup = kinds.filter((x) => x === "setup").length, nFail = kinds.filter((x) => x === "fail").length;
+      toast(`Tested ${jobs.length}: ${nOk} working · ${nSetup} need setup · ${nFail} failed`, nFail > 0);
+      reload();
     };
     $("#cn-refresh", v).onclick = async () => {
-      const [s2, ig2, ov2] = await Promise.all([api("/settings").catch(() => ({})), api("/integrations").catch(() => ({ tools: {} })), api("/overview").catch(() => ({}))]);
-      Object.assign(ctx, { s: s2, ig: ig2, ov: ov2 }); paint(); toast("Connector states refreshed");
+      const btn = $("#cn-refresh", v); btn.disabled = true;
+      await reload();
+      if (viewStale(v)) return;
+      btn.disabled = false; toast("Connector states refreshed");
     };
     $("#cn-lib", v).onclick = () => { st.tab = "available"; st.cat = ""; drawTabs(); draw(); toast("Turned-off connectors — open one to configure and switch it on"); };
     v.querySelectorAll("[data-cn-filter]").forEach((b) => b.onclick = (e) => {
@@ -1492,8 +1800,6 @@
   }
 
   /* ---------------------------------------------------------------- 2.15 Import Feeds — spec §5 ---------------------------------------------------------------- */
-  // production: no fabricated import feeds — the list is built from real scheduled scans only.
-  const R7_FEEDS_STATIC = [];
 
   function openFeedSchedule(f) {
     const inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
@@ -1512,7 +1818,8 @@
 
   async function r7importfeeds(v) {
     const tg = await api("/targets").catch(() => ({ rows: [] }));
-    const targets = (tg.rows || []).filter((t) => t.authorized);
+    const targets = (tg.rows || []).filter((t) => t.enabled !== 0);
+    if (viewStale(v)) return;
     v.innerHTML = `<div class="anim max-w-[760px]">
       <div class="card p-6">
         <div class="flex items-center gap-3 mb-1"><span class="size-10 rounded-xl grid place-items-center text-white" style="background:#0b2540">${ph("shield-check", "text-[18px]")}</span>
@@ -1548,73 +1855,6 @@
     };
   }
 
-  async function _r7importfeeds_legacy(v) {
-    const st = state.r7if = Object.assign({ q: "Aether", filter: "" }, state.r7if || {});
-    const [tg] = await Promise.all([api("/targets").catch(() => ({ rows: [] })), api("/overview").catch(() => ({}))]);
-    const live = (tg.rows || []).map((t) => {
-      const on = (t.schedule_minutes || 0) > 0, mins = t.schedule_minutes || 0;
-      const sched = !on ? "" : mins >= 1440 ? "Daily, 8:00" : mins >= 60 ? `Hourly, every ${Math.max(1, Math.round(mins / 60))}h` : `Every ${mins} min`;
-      return {
-        name: `${t.label || t.value} Data`, prof: `Aether scan profile · ${t.value}`, sched,
-        status: on ? "Running" : "Not scheduled",
-        sub: on ? (t.last_scan_at ? `Started ${r7stamp(t.last_scan_at)}` : "Started — first run pending") : "Never run",
-        shape: "circle", live: on, tid: t.id, mins,
-      };
-    });
-    const feeds = [...R7_FEEDS_STATIC, ...live];
-    v.innerHTML = `<div class="anim">
-      <div class="flex flex-wrap items-center gap-4 mb-5">
-        <div class="relative" style="width:420px;max-width:100%">${ph("magnifying-glass", "text-[15px] text-[#6b7280] absolute left-3 top-1/2 -translate-y-1/2")}
-          <input id="if-q" value="${esc(st.q)}" placeholder="Search feeds" class="h-10 w-full bg-white pl-9 pr-9 text-[14px] outline-none" style="border:1px solid #e4e6eb;border-radius:8px;color:#17181c"/>
-          <button id="if-x" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6b7280] hover:text-[#17181c]" aria-label="Clear">${ph("x", "text-[14px]")}</button></div>
-        <button data-ifl="Last run" class="h-10 inline-flex items-center gap-1.5 text-[14px] whitespace-nowrap" style="background:#eef0f3;border:1px solid #e4e6eb;border-radius:8px;padding:8px 18px;color:#17181c">Last run ${ph("caret-down", "text-[12px]")}</button>
-        <button data-ifl="Tags" class="h-10 inline-flex items-center gap-1.5 text-[14px] whitespace-nowrap" style="background:#eef0f3;border:1px solid #e4e6eb;border-radius:8px;padding:8px 18px;color:#17181c">Tags ${ph("caret-down", "text-[12px]")}</button>
-        <span id="if-n" class="ml-auto text-[14px] text-[#6b7280] tnum"></span></div>
-      <div id="if-list"></div></div>`;
-    const iconOf = (f) => f.shape === "circle"
-      ? `<span class="shrink-0 grid place-items-center text-white font-bold" style="width:36px;height:36px;border-radius:9999px;background:#f04e23;font-size:17px;line-height:1">7</span>`
-      : `<span class="shrink-0 grid place-items-center text-white" style="width:36px;height:36px;border-radius:8px;background:#F04E23">${ph("database", "text-[17px]")}</span>`;
-    const row = (f) => `<div class="flex items-center gap-4 border-b border-[#edeff2]" style="min-height:72px">
-      ${iconOf(f)}
-      <div class="min-w-0 flex-1"><div class="text-[16px] font-semibold text-[#17181c] truncate">${esc(f.name)}</div>
-        <div class="text-[13px] text-[#6b7280] truncate">${esc(f.prof)}</div></div>
-      <div class="hidden sm:flex flex-col items-end shrink-0 mr-1">
-        <div class="flex items-center gap-2.5">
-          ${f.sched ? `<span class="text-[14px] text-[#3c4048] whitespace-nowrap">${esc(f.sched)}</span>` : ""}
-          <span class="inline-flex items-center gap-1.5 whitespace-nowrap" style="border-radius:14px;padding:3px 12px;font-size:13px;font-weight:500;${f.status === "Running" ? "background:#dcefe4;color:#1e7f4f" : "background:#e8ebf0;color:#3c4048"}">${f.status === "Running" ? ph("check-circle", "text-[13px]") : ""}${esc(f.status)}</span>
-          <button data-if-edit="${esc(f.name)}" class="text-[#6b7280] hover:text-[#17181c]" aria-label="Edit schedule">${ph("pencil", "text-[14px]")}</button></div>
-        <div class="text-[12px] text-[#6b7280] mt-1 whitespace-nowrap">${esc(f.sub)}</div></div>
-      ${f.live ? `<button data-if-stop="${esc(f.name)}" class="shrink-0 inline-flex items-center gap-1.5 text-white text-[14px] font-medium" style="background:#21252c;border-radius:6px;padding:9px 16px">${ph("stop-circle", "text-[14px]")}Stop</button>`
-      : `<button data-if-run="${esc(f.name)}" class="shrink-0 inline-flex items-center gap-1.5 text-[14px]" style="background:#fff;border:1px solid #e4e6eb;border-radius:6px;padding:9px 16px;color:#17181c">${ph("play-circle", "text-[14px]")}Run now</button>`}</div>`;
-    const draw = () => {
-      const t = (st.q || "").trim().toLowerCase();
-      let base = !t ? feeds : feeds.filter((x) => (x.name + " " + x.prof).toLowerCase().includes(t));
-      if (st.filter === "Running") base = base.filter((x) => x.status === "Running");
-      else if (st.filter === "Scheduled") base = base.filter((x) => x.status === "Scheduled");
-      else if (st.filter === "Never run") base = base.filter((x) => !x.live);
-      else if (st.filter === "Active") base = base.filter((x) => x.live);
-      const f = base;
-      const active = f.filter((x) => x.live), never = f.filter((x) => !x.live);
-      $("#if-n", v).textContent = `${fmt(f.length)} import feeds`;
-      $("#if-list", v).innerHTML = `
-        <div class="text-[20px] font-semibold text-[#17181c] pb-1">Active</div>
-        ${active.length ? active.map(row).join("") : `<div class="py-5 text-[14px] text-[#6b7280] border-b border-[#edeff2]">No active import feeds${t ? " match this search" : ""}. This page only shows import feeds from connectors that are turned on in at least one profile.</div>`}
-        ${never.length ? `<div class="text-[20px] font-semibold text-[#17181c] pt-6 pb-1">Never run</div>${never.map(row).join("")}` : ""}`;
-      v.querySelectorAll("[data-if-stop]").forEach((b) => b.onclick = () => { const f = feeds.find((x) => x.name === b.dataset.ifStop); if (f && f.tid) { api("/targets/" + f.tid, { method: "PUT", body: { schedule_minutes: 0 } }).then(() => { toast(`${f.name} stopped — schedule cleared`); render(); }); } else toast(`${b.dataset.ifStop} stopped — the schedule stays configured on the connector.`); });
-      v.querySelectorAll("[data-if-run]").forEach((b) => b.onclick = () => { const f = feeds.find((x) => x.name === b.dataset.ifRun); if (f && f.tid) { toast(`Running ${f.name} now`); startScan(f.tid); } else toast(`${b.dataset.ifRun} will refresh on its next scheduled window — static sample feeds have no live target to run.`); });
-      v.querySelectorAll("[data-if-edit]").forEach((b) => b.onclick = () => { const f = feeds.find((x) => x.name === b.dataset.ifEdit); if (f && f.tid) openFeedSchedule(f); else toast(`Scheduling for ${b.dataset.ifEdit} is managed on its connector — enable that connector on the Connectors page to configure a schedule.`); });
-    };
-    $("#if-q", v).oninput = (e) => { st.q = e.target.value; draw(); };
-    $("#if-x", v).onclick = () => { st.q = ""; $("#if-q", v).value = ""; draw(); };
-    v.querySelectorAll("[data-ifl]").forEach((b) => b.onclick = (e) => {
-      e.stopPropagation();
-      const opts = b.dataset.ifl === "Tags" ? ["Active", "Never run"] : ["Running", "Scheduled", "Not scheduled", "Never run"];
-      const html = `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">${esc(b.dataset.ifl)}</div>` + `<button data-ifl-v="" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#f5f6f7] flex items-center gap-2 ${!st.filter ? "text-accent font-medium" : ""}">${ph(!st.filter ? "check" : "circle", "text-[13px]")}Any</button>` + opts.map((o) => `<button data-ifl-v="${esc(o)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#f5f6f7] flex items-center gap-2 ${st.filter === o ? "text-accent font-medium" : ""}">${ph(st.filter === o ? "check" : "circle", "text-[13px]")}<span class="truncate">${esc(o)}</span></button>`).join("");
-      const pop = qsMenu(b, html); pop.querySelectorAll("[data-ifl-v]").forEach((x) => x.onclick = () => { st.filter = x.dataset.iflV; pop.remove(); draw(); });
-    });
-    draw();
-  }
-
   /* ---------------------------------------------------------------- register the views ---------------------------------------------------------------- */
   const R7_ROUTES = ["assets", "identities", "certificates", "domains", "vector", "workspace", "savedqueries", "referencelists", "workflows", "connectors", "importfeeds"];
   Object.assign(VIEWS, {
@@ -1622,8 +1862,6 @@
     vector: r7vector, workspace: r7workspace, savedqueries: r7savedqueries, referencelists: r7referencelists,
     workflows: r7workflows, connectors: r7connectors, importfeeds: r7importfeeds,
   });
-  // let the overview derive real identity counts from recon (no fabricated numbers)
-  try { window.r7identityRows = r7identityRows; } catch (e) {}
 
   /* app.js boots (shell → parseHash → render) before this file runs, so a direct deep link into one of
      these routes painted “Page not found” first — re-render now that the views are registered. */

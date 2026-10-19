@@ -14,6 +14,7 @@ Each finding is graded:  vulnerable -> high   edge (manual-verify) -> medium.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import socket
 import ssl
@@ -94,15 +95,44 @@ def _resolves(name: str) -> bool:
         return False
 
 
+def _public_address(host: str) -> bool:
+    """True only when the name resolves to at least one global address. A discovered sub-domain can point at an
+    internal host, and this check runs on the scan box — without it the check becomes a way to reach inside the
+    network (SSRF)."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError, OSError):
+        return False
+    for info in infos:
+        try:
+            if ipaddress.ip_address(info[4][0]).is_global:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is not evidence of anything; following it would let a public host bounce the request to an internal one."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
 def _http_body(host: str, timeout: float = 6.0) -> str:
-    """Fetch the sub-domain over https then http; return the body (first 20 KB), '' on failure."""
+    """Fetch the sub-domain over https then http; return the body (first 20 KB), '' on failure.
+    The page is attacker-controlled either way, so TLS is not verified — what protects the scan host is
+    _public_address() and not following redirects. A TLS error just means "try the next scheme"."""
+    if not _public_address(host):
+        return ""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(_NoRedirect)
     for scheme in ("https", "http"):
         try:
             req = urllib.request.Request(f"{scheme}://{host}/", headers={"User-Agent": _UA})
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx if scheme == "https" else None) as r:
+            with opener.open(req, timeout=timeout) as r:
                 return r.read(20000).decode("utf-8", "replace")
         except Exception:  # noqa: BLE001 - any network/TLS/HTTP error just means "try the next scheme / give up"
             continue

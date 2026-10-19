@@ -36,6 +36,7 @@
       api("/ai/insights").catch(() => ({ rows: [] })),
       api("/ai/anomaly").catch(() => ({ anomalies: [], burst_days: [], severity_mix: {} })),
     ]);
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const score = sum.score || 0, col = scoreColor(score), lvl = sum.risk_level || "Low";
     const mix = an.severity_mix || {};
     v.innerHTML = `<div class="space-y-4 anim">
@@ -158,6 +159,7 @@
       api("/ai/anomaly").catch(() => ({ anomalies: [], burst_days: [], severity_mix: {} })),
       api("/changes?size=200").catch(() => ({ rows: [] })),
     ]);
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const mix = an.severity_mix || {};
     const kinds = {}; (ch.rows || []).forEach((c) => { kinds[c.kind] = (kinds[c.kind] || 0) + 1; });
     const topKinds = Object.entries(kinds).sort((a, b) => b[1] - a[1]).slice(0, 8);

@@ -53,7 +53,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # treats that as fatal.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       -o APT::Acquire::Retries=10 -o Acquire::Retries-Sleep=10 -o Acquire::http::Timeout=600 \
-      nmap masscan libpcap0.8 ca-certificates git perl \
+      nmap masscan libpcap0.8 ca-certificates git perl libxml-writer-perl libjson-perl \
       whatweb testssl.sh sslscan whois bind9-dnsutils openssl \
     && rm -rf /var/lib/apt/lists/*
 # Chromium is only used by the screenshot stage, and the app degrades gracefully without it (server.py
@@ -78,8 +78,14 @@ RUN for i in 1 2 3 4 5 6; do \
         -r requirements.txt python-gvm wafw00f && break || { echo "pip retry $i"; sleep 15; }; \
     done
 # theHarvester: pinned to tag 4.9.2 — master requires Python >=3.14, and this image runs 3.12.
-RUN pip install --no-cache-dir --timeout 120 --retries 10 \
-      "git+https://github.com/laramies/theHarvester.git@4.9.2" || echo "WARN: theHarvester install failed (optional tool)"
+# OPT-IN (--build-arg INSTALL_THEHARVESTER=1): it drags in Playwright and ~100 MB of wheels, which on a slow link
+# stalled the build for tens of minutes. It is an optional OSINT source — subfinder, amass, crt.sh and the keyless
+# OSINT feeds already cover sub-domain discovery, and the app skips theHarvester when it is not installed.
+ARG INSTALL_THEHARVESTER=0
+RUN if [ "$INSTALL_THEHARVESTER" = "1" ]; then \
+      pip install --no-cache-dir --timeout 120 --retries 10 \
+        "git+https://github.com/laramies/theHarvester.git@4.9.2" || echo "WARN: theHarvester install failed (optional tool)"; \
+    else echo "theHarvester skipped (build with --build-arg INSTALL_THEHARVESTER=1 to include it)"; fi
 # nikto: clone from GitHub (sullo/nikto) and symlink the Perl entry point so `nikto` is on PATH
 RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
     && ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
@@ -89,6 +95,13 @@ RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
 # python-httpx console script that pip may install there (they share the name; the app shells out to PD httpx).
 COPY --from=tools /tools/ /usr/local/bin/
 COPY --from=gotools /gotools/ /usr/local/bin/
+# nuclei template content. The nuclei binary ships without its detection templates (they are a separate download),
+# and with none installed every web scan exits rc=1 with "no templates provided for scan" — which the product would
+# otherwise show as a host with zero vulnerabilities. Best-effort like chromium: a failed download is reported, and
+# the scan then logs "nuclei skipped · no templates" instead of pretending the engine ran.
+RUN for i in 1 2 3; do nuclei -update-templates >/dev/null 2>&1 && break || { echo "nuclei-templates retry $i"; sleep 15; }; done; \
+    ls -d /root/.local/nuclei-templates /root/nuclei-templates >/dev/null 2>&1 \
+      && echo "nuclei templates OK" || echo "WARN: nuclei templates missing — web template scans will be skipped"
 COPY easm/ easm/
 RUN mkdir -p /data
 EXPOSE 8770

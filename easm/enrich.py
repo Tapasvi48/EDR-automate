@@ -136,15 +136,20 @@ def _shots_dir():
     return d
 
 
-def screenshot_probe(ip, targets, timeout=None):
+def screenshot_probe(ip, targets, hostname=None, timeout=None):
     """Capture a page screenshot of each web service with httpx + the locally installed Chrome. Best-effort and fully
-    isolated from fingerprinting: any failure just yields no image. Returns {port: filename} under the screenshots dir."""
+    isolated from fingerprinting: any failure just yields no image. Returns {port: filename} under the screenshots dir.
+
+    When a hostname is known it is used in the URL instead of the bare IP, so TLS SNI and name-based virtual hosts
+    resolve to the real site — screenshotting https://<ip> otherwise yields a cert error or a default/blank page."""
     exe = sources.tool_exe("httpx")
     if not exe or not targets:
         return {}
+    # use the hostname only when it is a real DNS name (not a reverse-PTR placeholder or the IP itself)
+    host = hostname if (hostname and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", hostname) and hostname != ip) else ip
     store = _shots_dir()
     srd = tempfile.mkdtemp(prefix="httpxss_")
-    urls = "\n".join(f"{sch}://{ip}:{port}" for port, sch in targets)
+    urls = "\n".join(f"{sch}://{host}:{port}" for port, sch in targets)
     timeout = timeout or (40 + 25 * len(targets))
     out = _run([exe, "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", srd, "-st", "12", "-sid", "1",
                 "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "20"], stdin=urls, timeout=timeout)
@@ -174,6 +179,44 @@ def screenshot_probe(ip, targets, timeout=None):
         pass
     return got
 
+
+
+def page_screenshots(ip, urls, timeout=None):
+    """Screenshot individual crawled pages of an in-scope web service (httpx + local Chromium, same engine as the
+    landing-page screenshot). Returns [{url, port, file, title, status}] for the pages that rendered."""
+    exe = sources.tool_exe("httpx")
+    urls = [u for u in dict.fromkeys(urls or []) if u.lower().startswith(("http://", "https://"))]
+    if not exe or not urls:
+        return []
+    store = _shots_dir()
+    srd = tempfile.mkdtemp(prefix="httpxpg_")
+    timeout = timeout or (40 + 15 * len(urls))
+    out = _run([exe, "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", srd, "-st", "12", "-sid", "1",
+                "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "10"], stdin="\n".join(urls), timeout=timeout)
+    got = []
+    import hashlib as _hl
+    import shutil as _sh
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        sp, url = d.get("screenshot_path"), d.get("url") or d.get("input")
+        if not sp or not url or not os.path.exists(sp):
+            continue
+        try:
+            port = int(d.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        dest = f"{ip.replace(':', '_')}_{port}_{_hl.sha1(url.encode()).hexdigest()[:12]}.png"
+        try:
+            _sh.copyfile(sp, os.path.join(store, dest))
+        except OSError:
+            continue
+        got.append({"url": url, "port": port, "file": dest, "title": (d.get("title") or "")[:200],
+                    "status": d.get("status_code") or d.get("status-code") or 0})
+    _sh.rmtree(srd, ignore_errors=True)
+    return got
 
 # ------------------------------------------------------------------ tlsx + sslscan
 def tlsx_probe(ip, port):
@@ -210,6 +253,21 @@ def sslscan_probe(ip, port):
         if c.get("strength") == "weak" or WEAK_CIPHER.search(name) or 0 < bits < 112:
             res["weak"].append(f"{name} ({c.get('sslversion')})")
     res["heartbleed"] = any(h.get("vulnerable") == "1" for h in root.iter("heartbleed"))
+    # the served certificate: sslscan reports key, signature algorithm and identity as child elements, so the
+    # inventory can show measured values (and still name the issuer when tlsx did not run).
+    short = next((c for c in root.iter("certificate") if (c.get("type") or "") == "short"), None)
+    if short is not None:
+        pk = short.find("pk")
+        if pk is not None:
+            ctype, bits = (pk.get("type") or "").strip(), int(pk.get("bits") or 0)
+            curve = (pk.get("curve_name") or "").strip()
+            if ctype and bits:
+                res["key"] = f"{bits} bit {ctype}" + (f" ({curve})" if curve else "")
+        res["sig_algo"] = (short.findtext("signature-algorithm") or "").strip()
+        res["subject"] = (short.findtext("subject") or "").strip()
+        res["issuer"] = (short.findtext("issuer") or "").strip()
+        res["self_signed"] = (short.findtext("self-signed") or "").strip().lower() == "true"
+        res["not_after"] = (short.findtext("not-valid-after") or "").strip()
     return res
 
 
@@ -302,14 +360,18 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False):
         vulns.append(_rec("CVE-2014-0160", port, "sslscan", severity="critical", kev=1, epss=0.94))
     vulns += testssl_vulns
     enabled = [k.upper().replace("SSL ", "SSLv").replace("TLS ", "TLS ") for k, v in protos.items() if v]
-    tls = {"subject": (t or {}).get("subject_cn") or "", "issuer": (t or {}).get("issuer_cn") or "", "expires": na, "days_left": days,
+    ss = ss or {}
+    tls = {"subject": (t or {}).get("subject_cn") or ss.get("subject") or "",
+           "issuer": (t or {}).get("issuer_cn") or ss.get("issuer") or "",
+           "expires": na, "days_left": days,
            "grade": _grade(expired, self_signed, ssl23, heart, tls10, weak), "protocols": enabled or ([str((t or {}).get("tls_version"))] if t else []),
-           "cipher": (t or {}).get("cipher") or "", "self_signed": self_signed}
+           "cipher": (t or {}).get("cipher") or "", "self_signed": self_signed or bool(ss.get("self_signed")),
+           "key": ss.get("key") or "", "sig_algo": ss.get("sig_algo") or ""}
     return tls, vulns
 
 
 # ------------------------------------------------------------------ nikto (bounded safe checks)
-def nikto_probe(ip, port, scheme, maxtime=25):
+def nikto_probe(ip, port, scheme, maxtime=40):
     exe = sources.tool_exe("nikto")
     if not exe:
         return []
@@ -364,7 +426,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         out["vulns"] += hv
     if web_t and out["web"] and allow_shot and s.get("screenshot_enabled", "1") == "1":
         phase(f"screenshot {ip}")
-        shots = screenshot_probe(ip, web_t)
+        shots = screenshot_probe(ip, web_t, hostname=(rec.get("hostname") or ""))
         for w in out["web"]:
             if w["port"] in shots:
                 w["screenshot"] = shots[w["port"]]
@@ -456,9 +518,10 @@ def amass_passive(domain, timeout=90):
     return names
 
 
-def subdomains(domain, s, phase=lambda m: None):
+def subdomains(domain, s, phase=lambda m: None, emails=None):
     """Passive sub-domain discovery (subfinder + OWASP Amass) and resolution (dnsx). Returns [{host, ips, source}].
-    Intelligence only — a discovered name is recorded, never auto-scanned, because it is not an authorized target."""
+    Intelligence only — a discovered name is recorded, never auto-scanned, because it is not in the seed list.
+    Pass a list as `emails` to also receive the e-mail addresses theHarvester harvested for the same domain."""
     domain = (domain or "").lower()
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
         return []
@@ -508,12 +571,11 @@ def subdomains(domain, s, phase=lambda m: None):
             found.setdefault(n, src)
         if s.get("theharvester_enabled", "1") == "1":
             phase("theHarvester OSINT")
-            th_hosts, _emails = osint.theharvester(domain)
+            th_hosts, th_emails = osint.theharvester(domain)
             for n in th_hosts:
                 found.setdefault(n, "theHarvester")
-        if s.get("reconng_enabled", "0") == "1":
-            for n in osint.recon_ng(domain):
-                found.setdefault(n, "recon-ng")
+            if emails is not None:
+                emails.extend(th_emails)
     except Exception:  # noqa: BLE001 - OSINT breadth is best-effort, never break the scan
         pass
     names = sorted(found)[:2000]
