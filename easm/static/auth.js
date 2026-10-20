@@ -1,0 +1,308 @@
+/* Aether — sign-in, the signed-in user in the top bar, role-aware controls, and the Users and Audit log pages.
+   Loaded before app.js; everything here that touches app.js helpers ($, el, esc, ph, api, toast, NAV, VIEWS, state,
+   tableView, dialogShell, askConfirm, AETHER_LOGO) runs only after app.js has loaded and calls authBoot().
+   The server enforces every rule on its own (easm/auth.py) — hiding a control here is a convenience, not a control. */
+const AUTH = { user: null, lost: false };
+
+function csrfCookie() { const m = document.cookie.match(/(?:^|;\s*)easm_csrf=([^;]+)/); return m ? decodeURIComponent(m[1]) : ""; }
+/* double-submit CSRF: every API call echoes the csrf cookie in a header (the server ignores it on GETs) */
+function authHeaders() { const t = csrfCookie(); return t ? { "X-CSRF-Token": t } : {}; }
+/* the session ended (expired, signed out elsewhere, user disabled) — start again at the sign-in page */
+function onAuthLost() { if (AUTH.lost || !AUTH.user) return; AUTH.lost = true; location.reload(); }
+
+async function authCall(path, method = "GET", body) {
+  const r = await fetch("/api/easm/auth" + path, { method, credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...authHeaders() }, body: body ? JSON.stringify(body) : undefined });
+  return { ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) };
+}
+
+const ROLE_INFO = {
+  viewer: ["Viewer", "eye", "Read-only: every inventory, finding, event and report. Cannot change anything."],
+  analyst: ["Analyst", "magnifying-glass", "Viewer, plus triage (status, owners, tags, remarks) and scanning (seeds, scans, imports)."],
+  admin: ["Admin", "shield-check", "Analyst, plus settings, connectors, users, seed deletion and the audit log."],
+};
+const rolePill = (r) => { const c = { admin: "background:#e8f1ff;color:#1e50c9;border-color:#c9dcff", analyst: "background:#e9f7f0;color:#0d7a4d;border-color:#bfe6d2", viewer: "background:#f1f4f9;color:#3f4b5a;border-color:#dfe4ec" }[r] || "";
+  return `<span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11.5px] font-medium leading-none" style="${c}">${esc((ROLE_INFO[r] || [r])[0])}</span>`; };
+
+/* ------------------------------------------------------------------ boot */
+async function authBoot(start) {
+  let r;
+  try { r = await authCall("/me"); } catch (e) { r = { ok: false, status: 0, data: {} }; }
+  if (r.status === 401) return renderLogin();
+  if (!r.ok) return renderAuthDown(r);
+  AUTH.user = r.data;
+  if (AUTH.user.must_change) return renderPasswordScreen(true);
+  document.body.dataset.role = AUTH.user.role || "";
+  addAdminPages();
+  start();
+  paintUserMenu();
+  installRoleGuard();
+}
+
+function authPage(inner) {
+  $("#app").innerHTML = "";
+  const page = el(`<main class="min-h-[100dvh] grid place-items-center px-4 py-10" style="background:radial-gradient(1200px 520px at 50% -10%, #e4ecfb 0%, rgba(244,246,250,0) 70%), #f4f6fa">
+    <div class="w-full max-w-[400px] anim">
+      <div class="flex items-center justify-center gap-2.5 mb-6">${AETHER_LOGO(34)}<span class="brandword">AETHER<span class="bw-dot">·</span>ASM</span></div>
+      ${inner}
+      <p class="text-[11.5px] text-muted text-center mt-6">© 2026. Aether — Continuous Attack Surface Assessment</p>
+    </div></main>`);
+  $("#app").append(page);
+  return page;
+}
+const authInput = "w-full h-10 rounded-lg border border-border bg-white px-3 text-[13.5px] outline-none placeholder:text-muted focus:border-[#2f6bed] transition-colors mt-1.5";
+const authField = (name, label, type = "text", ac = "", extra = "") => `<label class="block"><span class="text-[12.5px] font-medium text-fg2">${label}</span>
+  <input name="${name}" type="${type}" autocomplete="${ac}" required class="${authInput}" ${extra}/></label>`;
+
+function renderLogin() {
+  const page = authPage(`<form id="login-form" class="card p-7 space-y-4" novalidate>
+      <div><h1 class="text-[20px] font-semibold tracking-[-0.02em]">Sign in</h1>
+        <p class="text-[13px] text-muted mt-1">Use the account your Aether administrator gave you.</p></div>
+      ${authField("username", "User name", "text", "username", 'autocapitalize="none" spellcheck="false" maxlength="64"')}
+      ${authField("password", "Password", "password", "current-password", 'maxlength="256"')}
+      <p data-err role="alert" class="hidden text-[12.5px] text-crit leading-snug"></p>
+      <button type="submit" class="btn btn-accent w-full h-10 inline-flex items-center justify-center gap-2">${ph("sign-in", "text-[15px]")}<span>Sign in</span></button>
+    </form>
+    <p class="text-[12px] text-muted text-center mt-4 leading-relaxed">First run? The admin's one-time password is printed in the container log
+      (<span class="font-mono text-[11.5px]">docker logs aether-easm</span>).</p>`);
+  const f = $("#login-form", page), err = $("[data-err]", f), btn = $("button[type=submit]", f);
+  setTimeout(() => f.username.focus(), 0);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const username = f.username.value.trim(), password = f.password.value;
+    if (!username || !password) { err.textContent = "Enter your user name and password."; err.classList.remove("hidden"); return; }
+    btn.disabled = true; err.classList.add("hidden");
+    try {
+      const r = await authCall("/login", "POST", { username, password });
+      if (r.ok) { location.reload(); return; }
+      err.textContent = r.data.detail || "Sign-in failed."; err.classList.remove("hidden");
+      f.password.value = ""; f.password.focus();
+    } catch (x) { err.textContent = "The EASM service did not answer. Check that it is running."; err.classList.remove("hidden"); }
+    btn.disabled = false;
+  };
+}
+
+function renderAuthDown(r) {
+  const page = authPage(`<div class="card p-7 text-center"><span class="grid place-items-center size-11 rounded-2xl bg-crit/10 text-crit mx-auto mb-3">${ph("plugs", "text-[22px]")}</span>
+    <div class="text-[15px] font-semibold">The EASM service is not answering</div>
+    <p class="text-[13px] text-muted mt-1.5">${esc(r.data?.detail || (r.status ? `HTTP ${r.status}` : "No response"))} — check that the service is running, then try again.</p>
+    <button id="auth-retry" class="btn btn-accent h-9 px-4 mt-4">Try again</button></div>`);
+  $("#auth-retry", page).onclick = () => location.reload();
+}
+
+const pwFields = (withCurrent = true) => `${withCurrent ? authField("current", "Current password", "password", "current-password") : ""}
+  ${authField("new", "New password", "password", "new-password", 'minlength="10" maxlength="256"')}
+  ${authField("confirm", "Repeat the new password", "password", "new-password", 'maxlength="256"')}
+  <p class="text-[12px] text-muted">At least 10 characters, and not your user name.</p>`;
+function checkNewPw(f, err) {
+  const bad = (m) => { err.textContent = m; err.classList.remove("hidden"); return false; };
+  if (f.new.value.length < 10) return bad("The new password needs at least 10 characters.");
+  if (f.new.value !== f.confirm.value) return bad("The two new passwords do not match.");
+  return true;
+}
+
+/* forced (first sign-in / after an admin reset) or voluntary password change */
+function renderPasswordScreen(forced) {
+  const page = authPage(`<form id="pw-form" class="card p-7 space-y-4" novalidate>
+      <div><h1 class="text-[20px] font-semibold tracking-[-0.02em]">Choose a new password</h1>
+        <p class="text-[13px] text-muted mt-1">${forced ? `Signed in as <b class="text-fg">${esc(AUTH.user.username)}</b> with a temporary password. Set your own to continue.` : ""}</p></div>
+      ${pwFields(true)}
+      <p data-err role="alert" class="hidden text-[12.5px] text-crit leading-snug"></p>
+      <button type="submit" class="btn btn-accent w-full h-10">Save and continue</button>
+      <button type="button" id="pw-out" class="btn btn-ghost w-full h-10">Sign out</button>
+    </form>`);
+  const f = $("#pw-form", page), err = $("[data-err]", f);
+  setTimeout(() => f.current.focus(), 0);
+  $("#pw-out", page).onclick = signOut;
+  f.onsubmit = async (e) => {
+    e.preventDefault(); err.classList.add("hidden");
+    if (!checkNewPw(f, err)) return;
+    const r = await authCall("/password", "POST", { current: f.current.value, new: f.new.value }).catch(() => ({ ok: false, data: {} }));
+    if (r.ok) { location.reload(); return; }
+    err.textContent = r.data.detail || "Could not change the password."; err.classList.remove("hidden");
+  };
+}
+
+function openPasswordDialog() {
+  const d = dialogShell({ title: "Change your password", verb: "Change password", icon: "key", onCancel: () => {}, body: pwFields(true) });
+  const f = d.form, err = $("[data-err]", f);
+  setTimeout(() => f.current.focus(), 0);
+  f.onsubmit = async (e) => {
+    e.preventDefault(); err.classList.add("hidden");
+    if (!checkNewPw(f, err)) return;
+    try { await api("/auth/password", { method: "POST", body: { current: f.current.value, new: f.new.value } }); d.close(); toast("Password changed — your other sessions were signed out"); }
+    catch (x) { err.textContent = x.message; err.classList.remove("hidden"); }
+  };
+}
+
+async function signOut() {
+  AUTH.lost = true;
+  await authCall("/logout", "POST").catch(() => {});
+  location.hash = ""; location.reload();
+}
+
+/* ------------------------------------------------------------------ top bar: who is signed in */
+function paintUserMenu() {
+  const host = $("#user-menu"); if (!host || !AUTH.user) return;
+  const u = AUTH.user, name = u.username || "user";
+  host.innerHTML = `<div class="relative">
+    <button id="um-btn" class="flex items-center gap-2 h-9 pl-0.5 pr-1.5 rounded-lg hover:bg-surface2 transition-colors" aria-haspopup="menu" aria-expanded="false" title="Signed in as ${esc(name)} (${esc(u.role)})">
+      <span class="size-8 rounded-full grid place-items-center text-[13px] font-semibold shrink-0 uppercase" style="background:#2f6bed;color:#fff" aria-hidden="true">${esc(name.slice(0, 1))}</span>
+      <span class="hidden md:flex flex-col items-start leading-tight"><span class="text-[12.5px] font-semibold text-fg max-w-[140px] truncate">${esc(name)}</span><span class="text-[11px] text-muted capitalize">${esc(u.role)}</span></span>
+      ${ph("caret-down", "text-[12px] text-muted")}</button>
+    <div id="um-pop" role="menu" class="hidden absolute right-0 top-[calc(100%+8px)] w-[240px] card shadow-lg p-1.5 z-[70]">
+      <div class="px-3 py-2.5 border-b border-border mb-1"><div class="text-[13px] font-semibold truncate">${esc(name)}</div>
+        <div class="mt-1.5">${rolePill(u.role)}</div>${u.via === "token" ? `<div class="text-[11.5px] text-muted mt-1.5">Signed in with the API token</div>` : ""}</div>
+      ${u.via === "session" ? `<button role="menuitem" data-um="pw" class="w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-[13px] text-fg2 hover:bg-surface2">${ph("key", "text-[15px]")}Change password</button>` : ""}
+      ${u.role === "admin" ? `<a role="menuitem" href="#audit" data-um="nav" class="w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-[13px] text-fg2 hover:bg-surface2">${ph("scroll", "text-[15px]")}Audit log</a>` : ""}
+      <button role="menuitem" data-um="out" class="w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-[13px] text-crit hover:bg-crit/5">${ph("sign-out", "text-[15px]")}Sign out</button>
+    </div></div>`;
+  const btn = $("#um-btn", host), pop = $("#um-pop", host);
+  const close = () => { pop.classList.add("hidden"); btn.setAttribute("aria-expanded", "false"); };
+  btn.onclick = (e) => { e.stopPropagation(); const open = pop.classList.contains("hidden"); pop.classList.toggle("hidden", !open); btn.setAttribute("aria-expanded", String(open)); if (open && typeof escClose === "function") escClose(pop, close); };
+  document.addEventListener("click", (e) => { if (!host.contains(e.target)) close(); });
+  pop.onclick = (e) => { const it = e.target.closest("[data-um]"); if (!it) return; close();
+    if (it.dataset.um === "pw") openPasswordDialog(); else if (it.dataset.um === "out") signOut(); };
+}
+
+/* ------------------------------------------------------------------ role-aware controls (convenience only) */
+const ADMIN_ROUTES = new Set(["settings", "connectors", "importfeeds"]);
+const WRITE_VERB = /^(scan|rescan|re-scan|run|start|stop|cancel scan|delete|remove|save|add|new|create|accept|ack|acknowledge|close (alert|event|finding|with|all)|reopen|re-open|resolve|import|upload|retry|test|mark|assign|apply|bulk|edit|claim|dismiss|launch|deep scan|full scan|set |change|tag|untag|discard|enable|disable|connect|configure|validate|confirm|verify|update|reset|restore|clear all)/i;
+function roDisable(b, why) {
+  if (b.dataset.roGuard) return;
+  b.dataset.roGuard = "1"; b.disabled = true; b.setAttribute("aria-disabled", "true"); b.classList.add("ro-guard"); b.title = why;
+}
+function applyRoleGuard() {
+  const role = AUTH.user?.role; if (!role || role === "admin") return;
+  const why = `Read-only for the ${role} role`;
+  const label = (b) => ((b.textContent || "").trim() || b.getAttribute("aria-label") || b.title || "").replace(/\s+/g, " ");
+  // admin-only actions are off for analysts and viewers alike
+  document.querySelectorAll("[data-seed-del]").forEach((b) => roDisable(b, "Only an admin can delete a seed"));
+  const view = document.getElementById("view");
+  if (view && ADMIN_ROUTES.has(state.route)) {
+    view.querySelectorAll("[data-set], #st-save, #st-discard").forEach((b) => roDisable(b, "Only an admin can change settings and connectors"));
+    view.querySelectorAll("button").forEach((b) => { if (WRITE_VERB.test(label(b))) roDisable(b, "Only an admin can change settings and connectors"); });
+    if (!view.querySelector("#ro-banner")) view.prepend(el(`<div id="ro-banner" class="card px-4 py-3 mb-4 flex items-center gap-2.5 text-[13px] text-fg2" style="background:#f7f9fc">${ph("lock-simple", "text-[16px] text-muted")}You can view this page; only an admin can change it.</div>`));
+  }
+  if (role !== "viewer") return;
+  const rb = document.getElementById("rescan-btn"); if (rb) roDisable(rb, why);
+  document.querySelectorAll("#view button, .easm-drawer button, .evdrawer button, .assetpage button, #qs-bulk button, .qs-menu-pop button, [role=dialog] button[type=submit]")
+    .forEach((b) => { if (b.closest("#um-pop")) return; if (WRITE_VERB.test(label(b)) || b.matches("[data-seed-scan],[type=submit]")) roDisable(b, why); });
+}
+function installRoleGuard() {
+  if (!AUTH.user || AUTH.user.role === "admin") return;
+  document.head.append(el(`<style>.ro-guard{opacity:.45!important;cursor:not-allowed!important;pointer-events:auto}</style>`));
+  let queued = false;
+  new MutationObserver(() => { if (queued) return; queued = true; requestAnimationFrame(() => { queued = false; applyRoleGuard(); }); })
+    .observe(document.body, { childList: true, subtree: true });
+  applyRoleGuard();
+}
+
+/* ------------------------------------------------------------------ admin pages: Users, Audit log */
+function addAdminPages() {
+  if (AUTH.user?.role !== "admin") return;
+  const at = NAV.findIndex((n) => n[0] === "settings");
+  NAV.splice(at < 0 ? NAV.length : at + 1, 0,
+    ["users", "Users", "Administration", "user-gear", "Who can sign in to Aether, and what each role may do."],
+    ["audit", "Audit log", "Administration", "scroll", "Every change made in the console — who, what, on which object, when and from where."]);
+  VIEWS.users = usersView;
+  VIEWS.audit = auditView;
+}
+
+function showOneTimePassword(username, pw) {
+  const d = dialogShell({ title: `Temporary password for ${username}`, verb: "Done", icon: "key", onCancel: () => {},
+    body: `<p class="text-[13px] text-fg2 leading-relaxed">Give this to <b>${esc(username)}</b> over a trusted channel. It is shown once and must be changed at first sign-in.</p>
+      <div class="flex items-center gap-2"><input readonly value="${esc(pw)}" class="${authInput} font-mono mt-0" data-otp/>
+        <button type="button" data-copy class="btn btn-ghost h-10 px-3 shrink-0">${ph("copy", "text-[14px]")}</button></div>` });
+  $("[data-copy]", d.panel).onclick = async () => { try { await navigator.clipboard.writeText(pw); toast("Copied"); } catch (e) { $("[data-otp]", d.panel).select(); } };
+  d.form.onsubmit = (e) => { e.preventDefault(); d.close(); };
+}
+
+async function usersView(v) {
+  const data = await api("/auth/users");
+  if (typeof viewStale === "function" && viewStale(v)) return;
+  const meName = AUTH.user.username;
+  const sel = "h-9 rounded-lg border border-border bg-white px-2.5 text-[13px] outline-none focus:border-[#2f6bed]";
+  const status = (u) => u.disabled ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>Disabled</span>`
+    : u.must_change ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-warn"><span class="size-2 rounded-full bg-warn"></span>Must change password</span>`
+    : `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-good"><span class="size-2 rounded-full bg-good"></span>Active</span>`;
+  const row = (u) => { const me = u.username.toLowerCase() === String(meName).toLowerCase(); return `<tr class="border-b border-border/50 last:border-0">
+      <td class="pl-5 pr-2 py-3"><div class="flex items-center gap-2.5"><span class="size-8 rounded-full grid place-items-center text-[12.5px] font-semibold uppercase shrink-0" style="background:#eef3fb;color:#2f6bed">${esc(u.username.slice(0, 1))}</span>
+        <div class="min-w-0"><div class="font-medium text-fg">${esc(u.username)}${me ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</div><div class="text-[11.5px] text-muted">added ${dform(u.created_at)} by ${esc(u.created_by || "—")}</div></div></div></td>
+      <td class="px-2 py-3">${me ? rolePill(u.role) : `<select data-role="${u.id}" class="${sel}" aria-label="Role of ${esc(u.username)}">${data.roles.map((r) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select>`}</td>
+      <td class="px-2 py-3">${status(u)}</td>
+      <td class="px-2 py-3 tnum">${u.sessions || 0}</td>
+      <td class="px-2 py-3 text-fg2">${u.last_login_at ? `<span title="${esc(u.last_login_at)}">${rel(u.last_login_at)}</span>` : "never"}</td>
+      <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">${me ? `<span class="text-[12px] text-muted">Use the menu in the top bar</span>` : `
+        <button data-reset="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5">${ph("key", "text-[13px]")}Reset password</button>
+        <button data-toggle="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5">${ph(u.disabled ? "check-circle" : "prohibit", "text-[13px]")}${u.disabled ? "Enable" : "Disable"}</button>
+        <button data-del="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5 text-crit">${ph("trash", "text-[13px]")}Delete</button>`}</td></tr>`; };
+  v.innerHTML = `<div class="space-y-4 anim">
+    <div class="grid gap-3 md:grid-cols-3">${Object.entries(ROLE_INFO).map(([k, [l, icon, d]]) => `<div class="card p-4 flex items-start gap-3">
+      <span class="size-9 rounded-xl grid place-items-center shrink-0 bg-[#eef3fb] text-[#2f6bed]">${ph(icon, "text-[18px]")}</span>
+      <div><div class="text-[13.5px] font-semibold">${l} <span class="text-muted font-normal text-[12px]">· ${data.rows.filter((u) => u.role === k && !u.disabled).length} active</span></div><div class="text-[12.5px] text-muted mt-0.5 leading-snug">${esc(d)}</div></div></div>`).join("")}</div>
+    <form id="u-add" class="card p-4 flex flex-wrap items-end gap-3" novalidate>
+      <label class="block"><span class="text-[12px] font-medium text-fg2">User name</span><input name="username" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. j.doe" class="${authInput} w-[220px]"/></label>
+      <label class="block"><span class="text-[12px] font-medium text-fg2">Role</span><select name="role" class="${sel} mt-1.5 h-10 block">${data.roles.map((r) => `<option value="${r}" ${r === "viewer" ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select></label>
+      <label class="block"><span class="text-[12px] font-medium text-fg2">Temporary password <span class="text-muted font-normal">(blank = generate)</span></span><input name="password" type="password" autocomplete="new-password" maxlength="256" class="${authInput} w-[240px]"/></label>
+      <button type="submit" class="btn btn-accent h-10 px-4 inline-flex items-center gap-2">${ph("user-plus", "text-[15px]")}Add user</button>
+      <p class="basis-full text-[12px] text-muted">New users must choose their own password at first sign-in.</p>
+    </form>
+    <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[900px]"><thead><tr class="border-b border-border">
+      <th class="pl-5 pr-2 py-3">User</th><th class="px-2 py-3">Role</th><th class="px-2 py-3">Status</th><th class="px-2 py-3">Sessions</th><th class="px-2 py-3">Last sign-in</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead>
+      <tbody>${data.rows.map(row).join("")}</tbody></table></div></div></div>`;
+  const find = (id) => data.rows.find((u) => String(u.id) === String(id));
+  const f = $("#u-add", v);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { username: f.username.value.trim(), role: f.role.value };
+    if (f.password.value) body.password = f.password.value;
+    if (!body.username) { toast("Enter a user name", true); return; }
+    try { const r = await api("/auth/users", { method: "POST", body }); toast(`User ${r.username} added`); if (r.password) showOneTimePassword(r.username, r.password); usersView(v); }
+    catch (x) { toast(x.message, true); }
+  };
+  v.querySelectorAll("[data-role]").forEach((s) => s.onchange = async () => {
+    const u = find(s.dataset.role);
+    try { await api(`/auth/users/${u.id}`, { method: "PUT", body: { role: s.value } }); toast(`${u.username} is now ${ROLE_INFO[s.value][0].toLowerCase()}`); usersView(v); }
+    catch (x) { toast(x.message, true); s.value = u.role; }
+  });
+  v.querySelectorAll("[data-reset]").forEach((b) => b.onclick = async () => {
+    const u = find(b.dataset.reset);
+    if (!(await askConfirm({ title: `Reset ${u.username}'s password?`, icon: "key", verb: "Reset password",
+      body: "A new temporary password is generated and shown once. Their current sessions are signed out and they must choose a new password at next sign-in." }))) return;
+    try { const r = await api(`/auth/users/${u.id}`, { method: "PUT", body: { reset_password: true } }); showOneTimePassword(u.username, r.password); usersView(v); }
+    catch (x) { toast(x.message, true); }
+  });
+  v.querySelectorAll("[data-toggle]").forEach((b) => b.onclick = async () => {
+    const u = find(b.dataset.toggle), dis = !u.disabled;
+    if (dis && !(await askConfirm({ title: `Disable ${u.username}?`, icon: "prohibit", verb: "Disable", danger: true,
+      body: "They are signed out now and cannot sign in until an admin enables the account again." }))) return;
+    try { await api(`/auth/users/${u.id}`, { method: "PUT", body: { disabled: dis } }); toast(`${u.username} ${dis ? "disabled" : "enabled"}`); usersView(v); }
+    catch (x) { toast(x.message, true); }
+  });
+  v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+    const u = find(b.dataset.del);
+    if (!(await askConfirm({ title: `Delete ${u.username}?`, danger: true, verb: "Delete user",
+      body: "The account and its sessions are removed. Their past actions stay in the audit log." }))) return;
+    try { await api(`/auth/users/${u.id}`, { method: "DELETE" }); toast(`${u.username} deleted`); usersView(v); }
+    catch (x) { toast(x.message, true); }
+  });
+}
+
+async function auditView(v) {
+  const when = (iso) => { const d = new Date(iso); return isNaN(d) ? "—" : `<span title="${esc(iso)}" class="tnum">${d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })} ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`; };
+  const methodPill = (m) => { const c = { POST: "#2f6bed", PUT: "#c77700", PATCH: "#c77700", DELETE: "#dc2626" }[m] || "#77828f";
+    return m ? `<span class="inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-semibold font-mono mr-1.5" style="background:${c}1a;color:${c}">${esc(m)}</span>` : ""; };
+  const result = (s) => s == null ? "—" : `<span class="inline-flex items-center gap-1.5 text-[12.5px] ${s < 400 ? "text-good" : s === 403 || s === 401 || s === 429 ? "text-crit" : "text-warn"}"><span class="size-2 rounded-full ${s < 400 ? "bg-good" : s === 403 || s === 401 || s === 429 ? "bg-crit" : "bg-warn"}"></span>${s < 400 ? "OK" : s === 403 ? "Refused" : s === 401 ? "Bad sign-in" : s === 429 ? "Locked out" : "Failed"} <span class="text-muted font-mono text-[11px]">${s}</span></span>`;
+  const detail = (d) => { if (!d) return ""; const o = jparse(d, null); const t = o && typeof o === "object" ? Object.entries(o).map(([k, x]) => `${k}: ${typeof x === "object" ? JSON.stringify(x) : x}`).join(" · ") : d;
+    return `<span class="text-[12px] text-muted inline-block max-w-[260px] truncate align-bottom" title="${esc(t)}">${esc(t)}</span>`; };
+  await tableView(v, "audit", "/audit", [
+    ["at", "When", (r) => when(r.at)],
+    ["actor", "Who", (r) => `<span class="font-medium text-fg">${esc(r.actor || "—")}</span>${r.role ? ` <span class="text-[11.5px] text-muted capitalize">${esc(r.role)}</span>` : ""}${r.via === "token" ? ` <span class="text-[11px] text-muted">· API token</span>` : ""}`],
+    ["action", "Action", (r) => `${methodPill(r.method)}<span class="font-mono text-[12px] text-fg2">${esc(String(r.action || "").replace(/^(GET|POST|PUT|PATCH|DELETE) /, ""))}</span>`],
+    ["target", "Target", (r) => r.target ? `<span class="font-mono text-[12px] inline-block max-w-[220px] truncate align-bottom" title="${esc(r.target)}">${esc(r.target)}</span>` : `<span class="text-muted">—</span>`],
+    ["status", "Result", (r) => result(r.status)],
+    ["ip", "IP", (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.ip || "—")}</span>`],
+    ["detail", "Detail", (r) => detail(r.detail)],
+  ], [], null, "No changes recorded yet.", null, {}, { param: "status", label: "Outcome", options: [["", "All"], ["ok", "Succeeded"], ["denied", "Refused or failed"]] });
+}

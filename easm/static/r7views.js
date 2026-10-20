@@ -7,7 +7,7 @@
   "use strict";
 
   /* ---------------------------------------------------------------- tokens + tiny helpers ---------------------------------------------------------------- */
-  const r7ORANGE = "#f04e23", r7INK = "#17181c", r7HAIR = "#e4e6eb", r7HAIR2 = "#edeff2";
+  const r7ORANGE = "#2f6bed", r7INK = "#17181c", r7HAIR = "#e4e6eb", r7HAIR2 = "#edeff2";
   const r7INDIGO = "#3b4cc0", r7BLUE = "#2b4bf2", r7GRAY = "#6b7280", r7INK2 = "#3c4048";
   const r7PERI = "#5a67d8";
 
@@ -100,7 +100,9 @@
         <div class="flex justify-end gap-2 pt-1 sticky bottom-0" style="background:#fff"><button type="button" data-x class="r7btn h-10 px-4">${esc(o.cancelLabel || "Cancel")}</button>${o.readonly ? "" : `<button type="submit" class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">${esc(o.submitLabel || "Save")}</button>`}</div></form></div>`);
     document.body.append(back, panel);
     const close = () => { back.remove(); panel.remove(); };
-    back.onclick = close; panel.querySelectorAll("[data-x]").forEach((b) => b.onclick = close);
+    back.onclick = close; panel.querySelectorAll("[data-x]").forEach((b) => b.onclick = close); escClose(panel, close);
+    // r7inp carries a fixed h-10 for inputs; a textarea built with it collapsed to one line
+    panel.querySelectorAll("textarea").forEach((t) => { t.classList.remove("h-10"); t.classList.add("py-2", "resize-y"); });
     if (!o.readonly) panel.querySelector("[data-form]").onsubmit = (e) => { e.preventDefault(); if (o.onSubmit) o.onSubmit(panel, close); };
     const f = panel.querySelector("input:not([readonly]),select,textarea"); if (f && !o.readonly) setTimeout(() => f.focus(), 30);
     return { panel, close };
@@ -117,21 +119,22 @@
 
 
   /* ---------------------------------------------------------------- 2.3 Assets ---------------------------------------------------------------- */
-  const r7osGuess = (r, webBy) => {
+  /* OS family for the Rapid7-style grouping. Only names we actually hold (a fingerprint, a banner the host served,
+     or the OS of a correlated internal record) are grouped here — a web server string is not an operating system. */
+  const r7osGuess = (r) => {
     const a = r.asset || {};
-    const cand = [a.os, r.os_guess, (webBy[r.ip] || "").server];
+    const cand = [r.os_guess, a.os];
     const winTest = /win|windows|microsoft/i;
     for (const c of cand) { if (c && winTest.test(c)) return "Windows Server"; }
     for (const c of cand) { if (c && /cisco|junos|eos|nx-os|bigip|palo|pan-os|fortios|netgear/i.test(c)) return "Network OS"; }
-    for (const c of cand) { if (c && /linux|ubuntu|centos|debian|red hat|coreos|alpine|nginx|apache/i.test(c)) return "Linux"; }
+    for (const c of cand) { if (c && /linux|ubuntu|centos|debian|red hat|coreos|alpine/i.test(c)) return "Linux"; }
     return "Other";
   };
 
-  const r7assetRow = (r, webBy) => {
+  const r7assetRow = (r) => {
     const ip = r.ip || "";
-    const fam = r7osGuess(r, webBy);
     const ports = (r.ports || []);
-    const os = r.os_guess || (webBy[ip] && webBy[ip].server) || "—";
+    const os = r.os_guess || (r.asset && r.asset.os) || "—";
     const pub = isPublicIp(ip);
     const org = r.org || r.asn_holder || "—";
     const name = r.hostname || ip;
@@ -150,20 +153,51 @@
     if (arq.target || arq.cidr || arq.domain || arq.ips) st.scope = arq.target ? "target=" + arq.target : arq.cidr ? "cidr=" + encodeURIComponent(arq.cidr) : arq.domain ? "domain=" + encodeURIComponent(arq.domain) : "ips=" + encodeURIComponent(arq.ips);
     else if (location.hash.split("?")[0] === "#assets") st.scope = "";
     if (state.r7asTab === "seeds") {
+      // Seeds live here now: external and internal scopes in one table (the separate External Attack Surface page is retired)
       const tg = await api("/targets").catch(() => ({ rows: [] }));
       if (viewStale(v)) return;
-      const seeds = (tg.rows || []).filter((s) => s.surface === "internal");
+      const all = tg.rows || [];
+      const scope = state.r7seedScope === "internal" ? "internal" : "external";
+      const isInt = (r) => r.surface === "internal";
+      const seeds = all.filter((r) => (scope === "internal" ? isInt(r) : !isInt(r)));
+      const counts = { external: all.filter((r) => !isInt(r)).length, internal: all.filter(isInt).length };
+      const seg = (k, label) => `<button data-seed-scope="${k}" class="r7tab ${scope === k ? "on" : ""} shrink-0">${label} <span class="tnum text-muted">${fmt(counts[k])}</span></button>`;
+      const typeOf = (r) => /cidr|range/i.test(r.kind || "") ? "Network range" : /ip/i.test(r.kind || "") ? "IP address" : "Domain";
+      const rowHtml = (r) => `<tr class="border-b border-[#edeff2] last:border-0">
+        <td class="pl-5 pr-2 py-3.5 font-mono"><button data-seed-open="${r.id}" class="block truncate max-w-[200px] text-left text-accent hover:underline" title="Open seed details">${esc(r.value)}</button></td>
+        <td class="px-2 py-3.5">${typeOf(r)}</td>
+        <td class="px-2 py-3.5"><span class="block truncate max-w-[150px]">${esc(r.owner || "—")}</span></td>
+        <td class="px-2 py-3.5 font-mono"><span class="block truncate max-w-[150px]" title="${esc(r.asns || "")}">${esc(r.asns || "Pending")}</span></td>
+        <td class="px-2 py-3.5 tnum">${fmt(r.hosts_up || 0)}</td>
+        <td class="px-2 py-3.5 tnum">${fmt(r.open_ports || 0)}</td>
+        <td class="px-2 py-3.5">${r.schedule_minutes ? (r.schedule_minutes % 1440 === 0 ? `Every ${plural(r.schedule_minutes / 1440, "day")}` : `Every ${plural(Math.round(r.schedule_minutes / 60), "hour")}`) : "Manual"}</td>
+        <td class="px-2 py-3.5">${r7date(r.last_scan_at)}</td>
+        <td class="px-2 py-3.5"><a href="#assets?target=${r.id}" class="text-accent text-[13px] hover:underline">View</a></td>
+        <td class="pl-2 pr-5 py-3.5"><div class="flex items-center justify-end gap-1"><button data-seed-scan="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-accent hover:bg-[#eef3fb]" title="Scan this seed now" aria-label="Scan seed">${ph("play", "text-[14px]")}</button><button data-seed-del="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-crit hover:bg-[#fdecec]" title="Delete this seed and all its data" aria-label="Delete seed">${ph("trash", "text-[15px]")}</button></div></td></tr>`;
       v.innerHTML = `<div class="space-y-4 anim"><div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab on shrink-0">Seeds</button></div>
-        <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold">${fmt(seeds.length)} internal scan seeds</div><div class="flex gap-2"><button id="internal-seed-export" class="r7btn h-9">Export CSV</button><button id="internal-seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add Seeds</button></div></div>
-        <div class="overflow-x-auto"><table class="w-full min-w-[920px] text-[14px]"><thead><tr class="border-b border-[#e4e6eb] text-left"><th class="pl-5 pr-2 py-3">Seed</th><th class="px-2 py-3">Type</th><th class="px-2 py-3">Owner / LOB</th><th class="px-2 py-3">ASN</th><th class="px-2 py-3">Live hosts</th><th class="px-2 py-3">Open ports</th><th class="px-2 py-3">Repeat</th><th class="px-2 py-3">Last scan</th><th class="pl-2 pr-5 py-3">Assets</th></tr></thead><tbody>${seeds.map((s) => `<tr class="border-b border-[#edeff2] last:border-0"><td class="pl-5 pr-2 py-3.5 font-mono"><span class="block truncate max-w-[200px]" title="${esc(s.value)}">${esc(s.value)}</span></td><td class="px-2 py-3.5">${/cidr|range/i.test(s.kind) ? "Network range" : /ip/i.test(s.kind) ? "IP address" : "Domain"}</td><td class="px-2 py-3.5"><span class="block truncate max-w-[150px]">${esc(s.owner || "—")}</span></td><td class="px-2 py-3.5 font-mono"><span class="block truncate max-w-[150px]" title="${esc(s.asns || '')}">${esc(s.asns || "Pending")}</span></td><td class="px-2 py-3.5 tnum">${fmt(s.hosts_up || 0)}</td><td class="px-2 py-3.5 tnum">${fmt(s.open_ports || 0)}</td><td class="px-2 py-3.5">${s.schedule_minutes ? `${s.schedule_minutes / 60} hours` : "Manual"}</td><td class="px-2 py-3.5">${r7date(s.last_scan_at)}</td><td class="pl-2 pr-5 py-3.5"><a href="#assets?target=${s.id}" class="text-accent text-[13px] hover:underline">View</a></td></tr>`).join("") || emptyRow(9, "No internal seeds yet — add a seed to scan internal assets.")}</tbody></table></div></div></div>`;
+        <div class="inline-flex rounded-xl border border-border bg-surface p-0.5">${seg("external", "External")}${seg("internal", "Internal")}</div>
+        <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold">${fmt(seeds.length)} ${scope} seeds</div><div class="flex gap-2"><button id="seed-export" class="r7btn h-9">Export CSV</button><button id="seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add ${scope} seeds</button></div></div>
+        <div class="overflow-x-auto"><table class="w-full min-w-[1000px] text-[14px]"><thead><tr class="border-b border-[#e4e6eb] text-left"><th class="pl-5 pr-2 py-3">Seed</th><th class="px-2 py-3">Type</th><th class="px-2 py-3">Owner / LOB</th><th class="px-2 py-3">ASN</th><th class="px-2 py-3">Live hosts</th><th class="px-2 py-3">Open ports</th><th class="px-2 py-3">Repeat</th><th class="px-2 py-3">Last scan</th><th class="px-2 py-3">Assets</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead><tbody>${seeds.map(rowHtml).join("") || emptyRow(10, `No ${scope} seeds yet.`)}</tbody></table></div></div></div>`;
       v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; r7assets(v); });
-      $("#internal-seed-add", v).onclick = () => openAddSeedsModal(() => { state.r7asTab = "seeds"; r7assets(v); }, "internal");
-      $("#internal-seed-export", v).onclick = () => { qsDownload("internal_seeds.csv", qsCsv([["Seed", "Type", "Owner / LOB", "ASN", "Live hosts", "Open ports", "Repeat hours", "Last scan"], ...seeds.map((s) => [s.value, s.kind, s.owner || "", s.asns || "", s.hosts_up || 0, s.open_ports || 0, s.schedule_minutes ? s.schedule_minutes / 60 : "", s.last_scan_at || ""])])); toast(`Exported ${seeds.length} internal seeds`); };
+      v.querySelectorAll("[data-seed-scope]").forEach((b) => b.onclick = () => { state.r7seedScope = b.dataset.seedScope; r7assets(v); });
+      $("#seed-add", v).onclick = () => openAddSeedsModal(() => { state.r7asTab = "seeds"; r7assets(v); }, scope);
+      $("#seed-export", v).onclick = () => { qsDownload(`${scope}_seeds.csv`, qsCsv([["Seed", "Type", "Owner / LOB", "ASN", "Live hosts", "Open ports", "Repeat hours", "Last scan"], ...seeds.map((r) => [r.value, typeOf(r), r.owner || "", r.asns || "", r.hosts_up || 0, r.open_ports || 0, r.schedule_minutes ? r.schedule_minutes / 60 : "", r.last_scan_at || ""])])); toast(`Exported ${seeds.length} ${scope} seed${seeds.length === 1 ? "" : "s"}`); };
+      v.querySelectorAll("[data-seed-open]").forEach((b) => b.onclick = () => { const r = all.find((x) => String(x.id) === b.dataset.seedOpen); if (r) openSeedPanel(r); });
+      v.querySelectorAll("[data-seed-scan]").forEach((b) => b.onclick = async () => {
+        try { const r = await api("/scan", { method: "POST", body: { target_id: +b.dataset.seedScan, mode: "full", deep: !!state.deepScan } }); toast(r.ok ? "Full scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+        catch (e) { toast(e.message, true); }
+      });
+      v.querySelectorAll("[data-seed-del]").forEach((b) => b.onclick = async () => {
+        const r = seeds.find((x) => String(x.id) === b.dataset.seedDel) || all.find((x) => String(x.id) === b.dataset.seedDel);
+        if (!r || !(await askConfirm({ title: `Delete the seed ${r.value}?`, danger: true, verb: "Delete seed and its data",
+          body: "Every host, port, finding, sub-domain, scan and change this seed produced is deleted with it. This cannot be undone." }))) return;
+        try { await api(`/targets/${r.id}`, { method: "DELETE" }); toast("Seed and its data deleted"); r7assets(v); } catch (e) { toast(e.message, true); }
+      });
       return;
     }
     const COLS = 15;
     st.selected = st.selected || [];
-    const osOf = (r) => (r.asset && r.asset.os) || r.os_guess || "";
+    const osOf = (r) => r.os_guess || (r.asset && r.asset.os) || "";
     const distinct = (rows, f) => [...new Set(rows.map(f).map((x) => (x == null ? "" : String(x).trim())).filter(Boolean))].sort((a, b) => a.localeCompare(b));
     const anyFilter = () => !!st.q;
 
@@ -176,7 +210,8 @@
           <div class="text-[12px] text-muted uppercase tracking-wide mt-0.5"><span id="as-total">—</span> assets in the unified model</div></div>
         <div class="flex items-center gap-2">
           <button id="as-scan" class="btn btn-accent h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px]">${ph("play", "text-[13px]")}Scan surface</button>
-          <button id="as-nessus" ${st.selected.length ? "" : "disabled"} class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px] disabled:opacity-40 disabled:cursor-not-allowed">${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}</button></div></div>
+          <button id="as-nessus" ${st.selected.length ? "" : "disabled"} class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px] disabled:opacity-40 disabled:cursor-not-allowed">${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}</button>
+          <button id="as-wf" ${st.selected.length ? "" : "disabled"} class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px] disabled:opacity-40 disabled:cursor-not-allowed">${ph("flow-arrow", "text-[14px]")}Run workflow ${ph("caret-down", "text-[11px]")}</button></div></div>
       <div class="flex flex-wrap items-center gap-2">
         <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="as-q" value="${esc(st.q)}" placeholder="Search IP, hostname, ASN or org" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
         ${st.scope ? `<span class="inline-flex items-center gap-1.5 h-8 px-3 rounded-[14px] text-[12.5px] bg-[#e8ebf0] text-[#3c4048]">${ph("crosshair", "text-[13px]")}Scoped to ${esc(decodeURIComponent(st.scope.split("=")[1] || ""))}<button id="as-scope-x" class="ml-0.5 cursor-pointer hover:text-crit">×</button></span>` : ""}
@@ -212,7 +247,6 @@
       const ip = r.ip || "";
       const a = r.asset || {};
       const sub = r.hostname || a.name || "";
-      const os = osOf(r) || "—";
       const ports = r.ports || [];
       const portList = ports.slice(0, 4).map((p) => p.port).join(", ") + (ports.length > 4 ? ` +${ports.length - 4}` : "");
       const org = r.org || a.lobs || "—";
@@ -228,7 +262,7 @@
         <td class="px-2 py-3.5">${r7boolPill(isPublicIp(ip))}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[140px]">${esc(cloudOf(org) || "—")}</span></td>
         <td class="px-2 py-3.5"><div class="text-fg2 truncate max-w-[220px]" title="${esc(org)}">${esc(org)}</div>${meta ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]" title="${esc(meta)}">${esc(meta)}</div>` : ""}</td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]" title="${esc(os)}">${esc(os)}</span></td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: a.os })}</span></td>
         <td class="px-2 py-3.5"><span class="tnum text-fg">${fmt(r.open_ports || ports.length || 0)}</span>${portList ? `<div class="text-[11.5px] text-muted mt-0.5 font-mono">${esc(portList)}</div>` : ""}</td>
         <td class="px-2 py-3.5">${r7nessusPill(r.nessus_status)}</td>
         <td class="px-2 py-3.5"><span class="tnum ${findings ? "text-crit font-medium" : "text-muted"}">${fmt(findings)}</span></td>
@@ -252,7 +286,7 @@
       $("#as-pager", v).innerHTML = `<span class="tnum">${total ? fmt(from + 1) : 0}–${fmt(to)} of ${fmt(total)}</span><div class="flex items-center gap-2"><button id="as-prev" ${st.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${fmt(st.page)} of ${fmt(pages)}</span><button id="as-next" ${to >= total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
       $("#as-prev", v).onclick = () => { if (st.page > 1) { st.page--; draw(rows); } };
       $("#as-next", v).onclick = () => { if (st.page < pages) { st.page++; draw(rows); } };
-      const updateNessus = () => { const b = $("#as-nessus", v); if (b) { b.disabled = !st.selected.length; b.innerHTML = `${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}`; } };
+      const updateNessus = () => { const w = $("#as-wf", v); if (w) w.disabled = !st.selected.length; const b = $("#as-nessus", v); if (b) { b.disabled = !st.selected.length; b.innerHTML = `${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}`; } };
       v.querySelectorAll("[data-select-ip]").forEach((cb) => { cb.onclick = (e) => e.stopPropagation(); cb.onchange = (e) => { e.stopPropagation(); st.selected = e.target.checked ? [...new Set([...st.selected, e.target.dataset.selectIp])] : st.selected.filter((ip) => ip !== e.target.dataset.selectIp); updateNessus(); }; });
       const pageSelect = $("#as-select-page", v);
       if (pageSelect) { pageSelect.checked = slice.length > 0 && slice.every((r) => st.selected.includes(r.ip)); pageSelect.onchange = () => { const ips = slice.map((r) => r.ip); st.selected = pageSelect.checked ? [...new Set([...st.selected, ...ips])] : st.selected.filter((ip) => !ips.includes(ip)); draw(rows); }; }
@@ -278,6 +312,19 @@
       catch (e) { toast(e.message, true); }
     };
     $("#as-scan", v).onclick = () => kick("full", "Surface scan");
+    $("#as-wf", v).onclick = (e) => {
+      e.stopPropagation();
+      if (!st.selected.length) { toast("Select one or more assets first", true); return; }
+      const ips = [...st.selected];
+      const pop = qsMenu(e.currentTarget, `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Run workflow · ${ips.length} selected</div>` + WF_ITEMS.map((t) => `<button data-bw="${esc(t)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 truncate">${esc(t)}</button>`).join(""));
+      pop.querySelectorAll("[data-bw]").forEach((b) => b.onclick = () => {
+        pop.remove();
+        if (b.dataset.bw === "Scan now") scanIpsNow(ips);
+        else if (b.dataset.bw === "Set owner & LOB") setOwnerLobFor(ips);
+        else if (ips.length !== 1) toast("Tag applies to one asset at a time — select just one", true);
+        else runWorkflow("Tag Object", ips[0]);
+      });
+    };
     $("#as-nessus", v).onclick = async () => {
       if (!st.selected.length) { toast("Select one or more assets first", true); return; }
       try { const r = await api("/scan", { method: "POST", body: { mode: "nessus", ips: st.selected } }); toast(r.ok ? `Nessus scan started for ${st.selected.length} selected assets` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
@@ -313,7 +360,7 @@
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.first)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(r.last)}</td>
         <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("IDENTITY", r.ip || r.name, !r.ip)}</td></tr>`; },
-      "No identities collected yet — this app derives identities from external reconnaissance (theHarvester e-mail harvest on a domain target) and imported breach data, and has no directory or agent integration.");
+      "No identities yet. Identities come from e-mail addresses found by OSINT on a domain seed, e-mail addresses printed on web pages a scan reaches, and breach data you import under Import Feeds. Add a domain seed to start.");
   }
 
   /* ---------------------------------------------------------------- 2.6 Certificates ---------------------------------------------------------------- */
@@ -368,7 +415,7 @@
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.first)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.last)}</td>
         <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("CERTIFICATE", c.ip)}</td></tr>`; },
-      "No SSL certificates on external hosts yet — certificates are read from HTTPS services during an active scan.");
+      "No SSL certificates yet. A certificate is read from every HTTPS service a full scan reaches. Run a full scan on a seed that exposes port 443 or another TLS service to start.");
   }
 
   /* ---------------------------------------------------------------- 2.7 Domains ---------------------------------------------------------------- */
@@ -505,7 +552,7 @@
     const dayAgo = Date.now() - 864e5;
     const sameDay = camps.filter((c) => c.last_run_at && new Date(c.last_run_at).getTime() >= dayAgo).length;
     const coverage = assets ? Math.max(6, Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100))) : 0;
-    const stat = (n, l, go) => `<button ${go ? `data-vgo="${go}"` : "disabled"} class="text-left ${go ? "group cursor-pointer" : "cursor-default"}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 inline-flex items-center gap-1 ${go ? "group-hover:text-[#f04e23]" : ""} transition-colors">${l}${go ? ph("caret-right", "text-[11px]") : ""}</div></button>`;
+    const stat = (n, l, go) => `<button ${go ? `data-vgo="${go}"` : "disabled"} class="text-left ${go ? "group cursor-pointer" : "cursor-default"}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 inline-flex items-center gap-1 ${go ? "group-hover:text-accent" : ""} transition-colors">${l}${go ? ph("caret-right", "text-[11px]") : ""}</div></button>`;
     const kpis = `<div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5 gap-x-4">
       ${stat(assets, "Assets under continuous validation", "assets")}
       ${stat(validated, "Exposures validated", "qservices")}
@@ -629,9 +676,8 @@
     }
     if (key === "machine") {
       const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
-      const wb = {};
-      const rows = (d.rows || []).map((r) => { const a = r7assetRow(r, wb), s = vi.byIp[a.ip] || { count: 0, max_cvss: 0, kev: false };
-        return { name: a.name, ip: a.ip, os_family: r7osGuess(r, wb), class: "Machine", asset_type: a.pub ? "Internet-facing host" : "Private-range host",
+      const rows = (d.rows || []).map((r) => { const a = r7assetRow(r), s = vi.byIp[a.ip] || { count: 0, max_cvss: 0, kev: false };
+        return { name: a.name, ip: a.ip, os_family: r7osGuess(r), class: "Machine", asset_type: a.pub ? "Internet-facing host" : "Private-range host",
           network: a.network, public: a.pub, organization: a.org, risk: a.risk, open_ports: (r.ports || []).length || r.open_ports || 0,
           first_seen: r.first_seen, last_seen: a.last, seen_days: ageDays(r.first_seen), idle_days: ageDays(a.last),
           vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
@@ -810,14 +856,13 @@
         const ord = panel.querySelector("[data-ord]").value, dirn = panel.querySelector("[data-dirn]").value, lim = +panel.querySelector("[data-lim]").value || 50;
         const ret = (fs.length ? fs : ["m"]).join(", ");
         const lit = /^[\d.]+$/.test(val) ? val : `'${val}'`;
-        const where = (f1 && val) ? ` WHERE ${f1} ${op === "CONTAINS" ? "CONTAINS `'${val}'`" : `${op} ${lit}`}` : "";
+        const where = (f1 && val) ? ` WHERE ${f1} ${op === "CONTAINS" ? `CONTAINS '${val}'` : `${op} ${lit}`}` : "";
         const order = ord ? ` ORDER BY ${ord} ${dirn.toUpperCase()}` : "";
         const q = `MATCH (m:${lab})${where} RETURN ${ret}${order} LIMIT ${lim}`;
         st.sel = pick; st.q = q; st.ran = false;
-        const ta = $("#ws-q", v); if (ta) ta.value = q; $("#ws-run", v).click(); close(); toast("Query built and run");
+        const ta = $("#ws-q", v); if (ta) ta.value = q; close(); $("#ws-run", v)?.click();
       } });
     m.panel.querySelector("[data-type]").onchange = (e) => { pick = e.target.value; build(); };
-    build();
     build();
   }
 
@@ -844,7 +889,6 @@
           <div class="flex flex-wrap items-center gap-2 mt-3">
             <button id="ws-run" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("play-circle", "text-[15px]")}Run query</button>
             <button id="ws-save" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("bookmark-simple", "text-[14px]")}Save</button>
-            <button id="ws-dash" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("chart-bar", "text-[14px]")}Add to Dashboard</button>
             <span id="ws-meta" class="ml-auto text-[12.5px] tnum" style="color:#8b94a3">No results yet</span></div></div>
         <div id="ws-out" class="border-t border-[#e4e6eb]"></div></div></div>`;
     const out = $("#ws-out", v), meta = $("#ws-meta", v);
@@ -888,13 +932,12 @@
     });
     $("#ws-q", v).oninput = (e) => { st.q = e.target.value; };
     $("#ws-run", v).onclick = run;
-    $("#ws-save", v).onclick = () => {
+    $("#ws-save", v).onclick = async () => {
       const label = (R7_QUERIES.find((x) => x.k === st.sel) || {}).label || "Assets";
-      const name = (prompt("Name this saved query", `${label} query — ${st.sel}`) || "").trim(); if (!name) return;
+      const name = await askText({ title: "Save this query", label: "Query name", value: `${label} query`, verb: "Save query", icon: "bookmark-simple", hint: "Saved queries are kept in this browser and listed under Saved Queries." }); if (!name) return;
       const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type: label, q: st.q, by: "aether.admin", vis: "Private", last: new Date().toISOString() }); store.set(SQ_KEY, c.slice(0, 100));
-      toast("Saved to Saved Queries");
+      toast(`Saved “${name}” to Saved Queries`);
     };
-    $("#ws-dash", v).onclick = () => { const pins = store.get("aether.dashpins", []); pins.unshift({ label: (R7_QUERIES.find((x) => x.k === st.sel) || {}).label || st.sel, q: st.q, at: new Date().toISOString() }); store.set("aether.dashpins", pins.slice(0, 40)); toast("Query pinned — open Dashboards to review"); };
     $("#ws-builder", v).onclick = () => openQueryBuilder(st, v);
     $("#ws-types", v).onclick = () => {
       const body = `<div class="text-[12.5px] text-[#6b7280]">Every object type in the unified asset model. Pick one to load its list query.</div>
@@ -1022,8 +1065,15 @@
               const name = panel.querySelector("[data-name]").value.trim(); if (!name) { toast("Name is required.", true); return; }
               const type = panel.querySelector("[data-type]").value;
               const typed = panel.querySelector("[data-vals]").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
-              const c = store.get(RL_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type, vals: typed, mod: new Date().toISOString() }); store.set(RL_KEY, c.slice(0, 60));
-              close(); toast(`Reference list “${name}” created`); render();
+              const save = (vals) => { const c = store.get(RL_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type, vals: [...new Set(vals)], mod: new Date().toISOString() }); store.set(RL_KEY, c.slice(0, 60));
+                close(); toast(`Reference list “${name}” created with ${vals.length} value${vals.length === 1 ? "" : "s"}`); render(); };
+              // the attached file was ignored before — its values now join the typed ones
+              const fi = panel.querySelector("[data-file]").files[0];
+              if (!fi) return save(typed);
+              const rd = new FileReader();
+              rd.onload = () => save(typed.concat(String(rd.result || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean).slice(0, 500)));
+              rd.onerror = () => toast(`Could not read ${fi.name} — paste its values instead.`, true);
+              rd.readAsText(fi);
             } });
         };
         host.querySelectorAll("[data-rl]").forEach((a) => a.onclick = (e) => {
@@ -1046,7 +1096,8 @@
                 const pasted = panel.querySelector("[data-vals]").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
                 const fi = panel.querySelector("[data-file]").files[0];
                 const finish = (arr) => { setExtra(r.name, (EXTRA[r.name] || []).concat(arr)); close(); toast(`Added ${arr.length} value${arr.length === 1 ? "" : "s"} to ${r.name}`); render(); };
-                if (fi) { const rd = new FileReader(); rd.onload = () => finish(pasted.concat(String(rd.result || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean).slice(0, 500))); rd.onerror = () => finish(pasted); rd.readAsText(fi); if (pasted.length) setTimeout(() => { if (document.body.contains(panel)) { /* if read slow */ } }, 0); }
+                if (fi) { const rd = new FileReader(); rd.onload = () => finish(pasted.concat(String(rd.result || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean).slice(0, 500))); rd.onerror = () => toast(`Could not read ${fi.name} — paste its values instead.`, true); rd.readAsText(fi); }
+                else if (!pasted.length) toast("Paste at least one value or choose a file.", true);
                 else finish(pasted);
               } });
           }
@@ -1090,7 +1141,7 @@
         <label class="block"><span class="text-[12px] text-[#3c4048]">Tags (comma-separated)</span><input data-tags value="${esc((c.tags || []).join(", "))}" class="${r7inp} mt-1.5" placeholder="remediation, itsm"/></label>`,
       onSubmit: (panel, close) => {
         const name = panel.querySelector("[data-name]").value.trim(); if (!name) { toast("Name is required.", true); return; }
-        const rec = { name, desc: panel.querySelector("[data-desc]").value.trim(), types: panel.querySelector("[data-types]").value.split(",").map((s) => s.trim()).filter(Boolean) || ["Any type"], tags: panel.querySelector("[data-tags]").value.split(",").map((s) => s.trim()).filter(Boolean) };
+        const rec = { name, desc: panel.querySelector("[data-desc]").value.trim(), types: (() => { const t = panel.querySelector("[data-types]").value.split(",").map((s) => s.trim()).filter(Boolean); return t.length ? t : ["Any type"]; })(), tags: panel.querySelector("[data-tags]").value.split(",").map((s) => s.trim()).filter(Boolean) };
         const list = store.get(WF_KEY, []);
         if (c.id && !c.lock) { list.splice(list.findIndex((x) => x.id === c.id), 1, Object.assign({}, c, rec)); }
         else { list.unshift(Object.assign({ id: "usr" + Date.now() }, rec)); }
@@ -1404,7 +1455,7 @@
       <div id="cn-body" class="flex-1 overflow-y-auto px-5 py-4 text-[13.5px] text-[#3c4048]"></div></div>`);
     document.body.append(back, panel);
     const close = () => { back.remove(); panel.remove(); };
-    back.onclick = close;
+    back.onclick = close; escClose(panel, close);
     $("#cn-x", panel).onclick = close;
     const field = (l, val) => `<div class="py-2.5 border-b border-[#edeff2] last:border-0 flex items-start justify-between gap-4">
       <div class="text-[13px] text-[#6b7280] shrink-0 inline-flex items-center gap-1.5">${esc(l)}${ph("info", "text-[12px]")}</div>
@@ -1427,7 +1478,8 @@
     const reopen = (tab) => { close(); r7connPanel(r7connList(ctx.s, ctx.ig).find((x) => x.id === c.id) || c, ctx, tab); };
     const flip = async (on) => {
       const patch = c.psrc ? { __on: on } : c.swKey ? { [c.swKey]: on ? (ctx.s[c.swKey] === "off" ? "nessus" : ctx.s[c.swKey]) : "off" } : { [c.sw]: on ? "1" : "0" };
-      if (c.sw === "fast_enabled" && !on) { if (!confirm(`"${c.n}" shares its switch with the fast discovery phase — turning it off stops naabu/masscan port discovery for every seed. Turn off anyway?`)) return; }
+      if (c.sw === "fast_enabled" && !on && !(await askConfirm({ title: `Turn off ${c.n}?`, danger: true, verb: "Turn off fast discovery",
+        body: `${c.n} shares its switch with the fast discovery phase. Turning it off stops naabu and masscan port discovery for every seed.` }))) return;
       try { await commit(patch); toast(`${c.n} turned ${on ? "on" : "off"}`); reopen("Summary"); } catch (e) { toast(e.message, true); }
     };
     const collect = (scope) => { const body = {}; scope.querySelectorAll("[data-ck]").forEach((e) => { body[e.dataset.ck] = e.type === "checkbox" ? (e.checked ? "1" : "0") : e.value; }); return body; };
@@ -1616,7 +1668,8 @@
     const turnOff = async (cs) => {
       if (!cs.length) return;
       const lines = cs.map((c) => `• ${c.n}${!c.psrc && !c.sw ? " (clears its saved API key)" : ""}`).join("\n");
-      if (!confirm(`Turn off ${cs.length} connector${cs.length === 1 ? "" : "s"} that failed the live test?\n\n${lines}\n\nScans stop calling them until you turn them back on.`)) return;
+      if (!(await askConfirm({ title: `Turn off ${cs.length} failing connector${cs.length === 1 ? "" : "s"}?`, danger: true, verb: "Turn off",
+        body: `${lines}\n\nScans stop calling them until you turn them back on.` }))) return;
       try {
         ctx.s = await api("/settings", { method: "PUT", body: offPatch(cs) });
         cs.forEach((c) => { if (c.test) delete st.results[c.test]; });
@@ -1812,7 +1865,7 @@
         <div class="flex justify-end gap-2 pt-1"><button type="button" data-x2 class="r7btn h-10 px-4">Cancel</button><button type="submit" class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">Save schedule</button></div></form></div>`);
     document.body.append(back, panel);
     const close = () => { back.remove(); panel.remove(); };
-    back.onclick = close; panel.querySelectorAll("[data-x],[data-x2]").forEach((b) => b.onclick = close);
+    back.onclick = close; panel.querySelectorAll("[data-x],[data-x2]").forEach((b) => b.onclick = close); escClose(panel, close);
     panel.querySelector("[data-form]").onsubmit = async (e) => { e.preventDefault(); const m = +panel.querySelector("[data-mins]").value; try { await api("/targets/" + f.tid, { method: "PUT", body: { schedule_minutes: m, enabled: 1 } }); toast(m ? `Scheduled — ${f.name} now runs ${m >= 1440 ? "daily" : m >= 60 ? "hourly" : "every " + m + " min"}` : `${f.name} set to manual only`); close(); render(); } catch (err) { toast(err.message, true); } };
   }
 
@@ -1848,7 +1901,7 @@
       try {
         const tid = $("#nf-target", v).value;
         const r = await api("/import/nessus", { method: "POST", body: { csv: text, target_id: tid || undefined } });
-        $("#nf-result", v).innerHTML = `<span style="color:#1e7f4f">Imported ${fmt(r.findings)} finding(s) across ${fmt(r.hosts)} host(s). <a href="#vulns" class="underline">View in Vulnerabilities</a></span>`;
+        $("#nf-result", v).innerHTML = `<span style="color:#1e7f4f">Imported ${plural(r.findings || 0, "finding")} across ${plural(r.hosts || 0, "host")}. <a href="#vulns" class="underline">View in Vulnerabilities</a></span>`;
         toast(`Imported ${r.findings} Nessus findings`);
       } catch (err) { toast(err.message, true); }
       btn.disabled = false; btn.innerHTML = prev;

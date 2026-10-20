@@ -27,14 +27,14 @@ ENV GOTOOLCHAIN=auto GOBIN=/gotools
 RUN mkdir -p /gotools
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     for mod in \
-      github.com/projectdiscovery/asnmap/cmd/asnmap@latest \
-      github.com/projectdiscovery/tlsx/cmd/tlsx@latest \
-      github.com/projectdiscovery/mapcidr/cmd/mapcidr@latest \
-      github.com/projectdiscovery/cdncheck/cmd/cdncheck@latest \
-      github.com/lc/gau/v2/cmd/gau@latest ; do \
+      github.com/projectdiscovery/asnmap/cmd/asnmap@v1.1.1 \
+      github.com/projectdiscovery/tlsx/cmd/tlsx@v1.4.2 \
+      github.com/projectdiscovery/mapcidr/cmd/mapcidr@v1.1.97 \
+      github.com/projectdiscovery/cdncheck/cmd/cdncheck@v1.3.2 \
+      github.com/lc/gau/v2/cmd/gau@v2.2.4 ; do \
       echo ">> go install $mod"; go install "$mod" || echo "WARN: failed $mod"; \
     done; \
-    (echo ">> go install amass"; go install github.com/owasp-amass/amass/v4/...@master || echo "WARN: amass failed"); \
+    (echo ">> go install amass"; go install github.com/owasp-amass/amass/v4/...@v4.2.0 || echo "WARN: amass failed"); \
     ls -l /gotools
 
 # ---- 2. runtime: Python app + system scanners + the Go tools ----
@@ -107,6 +107,6 @@ RUN mkdir -p /data
 EXPOSE 8770
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
-  CMD python -c "import urllib.request,os; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"EASM_PORT\",\"8770\")}/api/easm/overview', timeout=4)" || exit 1
+  CMD python -c "import urllib.request,os; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"EASM_PORT\",\"8770\")}/api/easm/health', timeout=4)" || exit 1
 # Runs as root so nmap SYN / masscan can open raw sockets inside the sandbox.
 CMD ["sh", "-c", "exec uvicorn easm.server:app --host 0.0.0.0 --port ${EASM_PORT}"]

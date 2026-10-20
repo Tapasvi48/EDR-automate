@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Aether attack surface management: discover, verify and track your external and internal assets, services and findings." />
+  <meta name="theme-color" content="#2f6bed" />
   <title>Aether — Continuous Attack Surface & AI Assessment</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='2' y1='2' x2='30' y2='30' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%233b63f2'/%3E%3Cstop offset='1' stop-color='%231a37c0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Ccircle cx='16' cy='16' r='9.2' stroke='%23fff' stroke-opacity='.85' stroke-width='1.5' fill='none'/%3E%3Cpath d='M16 16 L16 6.8 A9.2 9.2 0 0 1 24.1 11.5 Z' fill='%23fff' fill-opacity='.8'/%3E%3Ccircle cx='16' cy='16' r='1.7' fill='%23fff'/%3E%3Ccircle cx='22.6' cy='9.4' r='1.9' fill='%23ff7a45'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -61,7 +63,15 @@
     .btn-accent:hover { background: #245cd4; }
     .btn-ghost { background: #ffffff; color: #3f4b5a; border: 1px solid #dfe4ec; }
     .btn-ghost:hover { border-color: #b9c3d0; color: #16202c; background: #f8fafc; }
+    html { scroll-behavior: smooth; }
+    /* no single orphaned word on the last line of descriptions; headings stay balanced */
+    p, .text-muted, [data-desc] { text-wrap: pretty; }
+    h1, h2, h3, #page-title { text-wrap: balance; }
     *:focus-visible { outline: 2px solid #2f6bed; outline-offset: 2px; border-radius: 8px; }
+    /* utility `outline-none` must not hide the keyboard ring on buttons, links, menu items and form controls */
+    button:focus-visible, a:focus-visible, [role="button"]:focus-visible, [data-bw]:focus-visible, [data-seed-scope]:focus-visible,
+    select:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible, label:focus-within > input:focus-visible {
+      outline: 2px solid #2f6bed !important; outline-offset: 2px !important; }
     table { border-collapse: collapse; width: 100%; }
     th { text-align: left; font-weight: 500; color: #77828f; font-size: 12px; letter-spacing: .01em; white-space: nowrap; background: #f7f9fc; }
     /* Rapid7-style tables: every cell stays on one line; long-text cells carry truncate/max-w at render (add .cell-wrap to opt out) */
@@ -125,32 +135,36 @@
     .pill-amber { display: inline-flex; align-items: center; border-radius: 4px; padding: 2px 10px; font-size: 13px; font-weight: 500; background: #f9edcb; color: #7a5a00; }
     .pill-grey { display: inline-flex; align-items: center; border-radius: 4px; padding: 2px 10px; font-size: 13px; font-weight: 500; background: #e8ebf0; color: #3c4048; }
     /* app shell: section nav, peach active item, indigo links, blue tabs, assist pill */
-    .nav-sec { padding: 14px 12px 4px; font-size: 14px; font-weight: 700; color: #17181c; display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
-    .nav-sec:hover { color: #f04e23; }
-    .nav-sec.on { color: #f04e23; }
+    .nav-sec { padding: 13px 10px 3px; font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: #9aa3b0; display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; transition: color .15s var(--ease); }
+    .nav-sec:hover { color: #5a6472; }
+    .nav-sec.on { color: #2f6bed; }
     /* collapsible sidebar sections: caret rotates when a heading is collapsed */
-    .nt-ic { font-size: 12px; color: #9aa1ab; flex: none; transition: transform .15s ease; }
+    .nt-ic { font-size: 11px; color: #b4bbc5; flex: none; transition: transform .15s ease; }
     .ncol .nt-ic { transform: rotate(-90deg); }
     [data-ntoggle]:focus-visible { outline: 2px solid #2f6bed; outline-offset: 1px; border-radius: 6px; }
     .nav-region[hidden] { display: none; }
     .nav-actions { margin-top: 6px; }
     /* top-level section bands: split platform features from AI features */
-    .nav-band { display: flex; align-items: center; gap: 8px; margin: 16px 4px 6px; padding: 9px 8px 0; font-size: 11px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: #6b7280; border-top: 1px solid #e4e6eb; cursor: pointer; user-select: none; }
+    .nav-band { display: flex; align-items: center; gap: 8px; margin: 14px 2px 6px; padding: 12px 8px 0; font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #8a93a1; border-top: 1px solid #eceef2; cursor: pointer; user-select: none; transition: color .15s var(--ease); }
     .nav-band:hover { color: #17181c; }
-    .nav-band:first-of-type { margin-top: 8px; border-top: 0; padding-top: 2px; }
-    .nav-band .nb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-    .nav-item.r7 { border-radius: 6px; color: #17181c; font-size: 14px; padding: 0 12px 0 24px; height: 40px; display: flex; align-items: center; gap: 10px; margin: 1px 0; }
-    .nav-item.r7:hover { background: #f5f6f7; color: #17181c; }
-    .nav-item.r7.r7active { background: #fbe9e1; border-left: 3px solid #f04e23; padding-left: 21px; color: #17181c; font-weight: 500; }
-    .nav-item.r7 .ph { color: #3c4048; font-size: 18px; }
+    .nav-band:first-of-type { margin-top: 4px; border-top: 0; padding-top: 2px; }
+    .nav-band .nb-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; box-shadow: 0 0 0 3px rgba(240,78,35,.10); }
+    .nav-item.r7 { position: relative; border-radius: 8px; color: #49525f; font-size: 13.5px; font-weight: 500; padding: 0 10px; height: 37px; display: flex; align-items: center; gap: 11px; margin: 2px 0; transition: background .14s var(--ease), color .14s var(--ease); }
+    .nav-item.r7:hover { background: #f1f5fb; color: #16202c; }
+    .nav-item.r7.r7active { background: #e9f1ff; color: #2563eb; font-weight: 600; }
+    .nav-item.r7.r7active::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 0 3px 3px 0; background: #2563eb; }
+    .nav-item.r7 .nav-ico { color: #8a93a1; font-size: 17px; flex: none; transition: color .14s var(--ease); }
+    .nav-item.r7:hover .nav-ico { color: #4b5768; }
+    .nav-item.r7.r7active .nav-ico { color: #2563eb; }
     .r7link { color: #3b4cc0; cursor: pointer; }
     .r7link:hover { text-decoration: underline; }
     .r7tab { font-size: 16px; color: #6b7280; padding: 12px 2px; border-bottom: 2px solid transparent; margin-right: 40px; white-space: nowrap; }
     .r7tab:hover { color: #17181c; }
     .r7tab.on { color: #17181c; font-weight: 600; border-color: #2b4bf2; }
     .stat-indigo { font-size: 28px; font-weight: 700; color: #3b4cc0; font-variant-numeric: tabular-nums; line-height: 1; }
-    .brandword { font-weight: 800; font-size: 18px; letter-spacing: .06em; color: #17181c; }
-    .brandword .bw-dot { color: #f04e23; margin: 0 1px; font-weight: 800; }
+    .brandword { font-weight: 800; font-size: 18px; letter-spacing: .04em; color: #17181c; }
+    .brandword .bw-dot { color: #f04e23; margin: 0 1.5px; font-weight: 800; }
+    .nav-head { border-bottom: 1px solid #eceef2; }
     .r7chip { display: inline-flex; align-items: center; gap: 6px; background: #e8ebf0; border-radius: 14px; padding: 3px 12px; font-size: 13px; color: #17181c; }
     .r7chip.clear { background: #dce3f0; color: #1f2a44; border-radius: 14px; padding: 3px 12px; font-size: 13px; }
     .r7pill-nr { display: inline-flex; align-items: center; border-radius: 4px; padding: 2px 10px; font-size: 12px; font-weight: 500; background: #dce3f0; color: #1f2a44; }
@@ -181,7 +195,7 @@
     /* tab strip (Surface Inventory tabs, AI sub-views) */
     .fc-tab { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; font-size: 13px; color: #6b7280; border-bottom: 2px solid transparent; margin-bottom: -1px; cursor: pointer; white-space: nowrap; transition: color .15s, border-color .15s; }
     .fc-tab:hover { color: #17181c; }
-    .fc-tab.active { color: #17181c; font-weight: 600; border-bottom-color: #f04e23; }
+    .fc-tab.active { color: #17181c; font-weight: 600; border-bottom-color: #2f6bed; }
     .fc-tabn { display: inline-grid; place-items: center; min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; font-size: 11px; font-weight: 600; background: #eef0f3; color: #3c4048; }
     .fc-tab.active .fc-tabn { background: #fbe3dd; color: #b3261e; }
     @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
@@ -190,6 +204,7 @@
 <body>
   <a href="#view" class="skip-link">Skip to content</a>
   <div id="app" class="min-h-[100dvh]"></div>
+  <script src="/static/auth.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/r7views.js"></script>
   <script src="/static/aifcviews.js"></script>

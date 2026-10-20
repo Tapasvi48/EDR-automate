@@ -181,6 +181,8 @@ def gather_subdomains(domain, s, phase=lambda m: None):
     with ThreadPoolExecutor(max_workers=min(10, len(jobs))) as ex:
         for fut in as_completed([ex.submit(_one, n, fn) for n, fn in jobs]):
             name, names = fut.result()
+            if not isinstance(names, (set, list, tuple, frozenset)):   # a bad/stale cache entry must not iterate as chars
+                names = set()
             for h in names:
                 found.setdefault(h, name)
     return found

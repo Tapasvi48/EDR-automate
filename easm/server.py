@@ -19,10 +19,49 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import db, evidence, intel, ml, notify, scanner, sources
+from . import attribution, auth, db, evidence, integrations, intel, ml, notify, scanner, sources
+
+# findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
+CONF = evidence.counted_sql("source")
 from .cache import cached_call
 
 app = FastAPI(title="External ASM")
+# outside integrations (ticketing, SIEM export, scheduled export/report) and the attribution review queue
+app.include_router(integrations.router)
+app.include_router(attribution.router)
+
+
+# ------------------------------------------------------------------ security headers + optional API token
+_API_TOKEN = os.environ.get("EASM_API_TOKEN", "").strip()
+_CSP = ("default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://unpkg.com; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com https://cdnjs.cloudflare.com; "
+        "font-src 'self' https://fonts.gstatic.com https://unpkg.com data:; "
+        "img-src 'self' data: blob: https:; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+
+
+@app.middleware("http")
+async def _security_headers(request, call_next):
+    """Headers every response carries: no MIME sniffing, no framing (clickjacking), no referrer leaks."""
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if not request.url.path.startswith("/api/"):
+        # the console's own scripts and styles plus the CDNs it loads; anything else is blocked once enforced
+        resp.headers.setdefault("Content-Security-Policy", _CSP)
+    return resp
+
+
+@app.middleware("http")
+async def _api_token(request, call_next):
+    """Sign-in, roles, CSRF and the audit log (easm/auth.py). Every /api/ call needs a session cookie or, for
+    automation, `Authorization: Bearer <EASM_API_TOKEN>` when that variable is set."""
+    return await auth.middleware(request, call_next)
+
+
+app.include_router(auth.router)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -40,24 +79,14 @@ async def _static_no_cache(request: Request, call_next):
 @app.on_event("startup")
 def _startup():
     db.init_db()
+    auth.bootstrap()     # first run: create the admin (EASM_ADMIN_USER / EASM_ADMIN_PASSWORD or a one-time password)
+    auth.prune_audit()
     if os.environ.get("EASM_CONSOLE_DB"):
         db.set_settings({"console_db": os.environ["EASM_CONSOLE_DB"]})
-    _seed_demo()
     scanner.start_scheduler()
-
-
-def _seed_demo():
-    """On first run in DEMO mode only, add a few example targets (safe RFC 5737 doc ranges) so the site is
-    explorable immediately. In real mode the site starts empty — you add your own scope."""
-    if not os.environ.get("EASM_DEMO") or db.one("SELECT COUNT(*) n FROM targets")["n"]:
-        return
-    for label, value, owner in [("DMZ web range", "203.0.113.0/27", "Platform / LOB-1"),
-                                ("Edge services", "198.51.100.8-24", "Network / MSP-A"),
-                                ("Public mail gateway", "192.0.2.25", "Messaging")]:
-        kind, _, _ = db.parse_scope(value)
-        db.get_conn().execute("""INSERT OR IGNORE INTO targets(label, kind, value, owner, authorized, enabled, schedule_minutes, max_ips, profile, created_at)
-                                 VALUES (?,?,?,?,1,1,0,256,'standard',?)""", (label, kind, value, owner, db.iso()))
-    db.get_conn().commit()
+    integrations.ensure()
+    attribution.ensure()
+    integrations.start_scheduler()
 
 
 # ------------------------------------------------------------------ asset context from the main console (read-only)
@@ -125,10 +154,23 @@ def _context_summary():
     return sources.context_summary(s)
 
 
+def _int_param(v, default, lo, hi):
+    """Query/body integer with bounds; junk ("abc", "1e9", None) falls back instead of raising a 500."""
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+PAGE_SIZE_MAX = 10000
+
+
 def _paged(sql, params, p, order):
-    page = max(1, int(p.get("page") or 1))
-    # default page size stays small; callers that need the full set (client-side tables) may request up to 10000
-    size = min(10000, max(1, int(p.get("size") or 50)))
+    page = _int_param(p.get("page"), 1, 1, 10_000_000)
+    # default page size stays small; callers that need the full set (client-side tables) may request up to
+    # PAGE_SIZE_MAX. `total` is always returned, so a client can tell when a page was truncated by the cap.
+    size = _int_param(p.get("size"), 50, 1, PAGE_SIZE_MAX)
     total = db.get_conn().execute(f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0]
     rows = db.rows(f"{sql} ORDER BY {order} LIMIT ? OFFSET ?", list(params) + [size, (page - 1) * size])
     return {"total": total, "rows": rows, "page": page, "size": size}
@@ -204,7 +246,7 @@ def _tls_stats():
 def _posture_trend():
     """Posture score + direction, from the two most recent finished scans (fewer serious findings = improving)."""
     sc = db.rows("""SELECT vulns_found, ports_found FROM scans WHERE status IN ('ok','error') ORDER BY id DESC LIMIT 2""")
-    cur = db.one("""SELECT SUM(severity='critical')*8 + SUM(severity='high')*3 + SUM(kev=1)*6 s FROM vulns WHERE status='open'""")["s"] or 0
+    cur = db.one(f"""SELECT SUM(severity='critical')*8 + SUM(severity='high')*3 + SUM(kev=1)*6 s FROM vulns WHERE status='open' AND {CONF}""")["s"] or 0
     raw = cur + db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80")["n"] * 1.5
     now_score = int(round(100 * (1 - math.exp(-raw / 160)))) if raw else 4
     trend = "flat"
@@ -256,12 +298,12 @@ def _surface_split():
         like = "external" if surf == "external" else "internal"
         return {
             "targets": db.one("SELECT COUNT(*) n FROM targets WHERE enabled=1 AND surface=?", (like,))["n"],
-            "hosts": db.one(f"""SELECT COUNT(*) n FROM hosts h LEFT JOIN targets t ON t.id=h.target_id
+            "hosts": db.one("""SELECT COUNT(*) n FROM hosts h LEFT JOIN targets t ON t.id=h.target_id
                                 WHERE h.up=1 AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
-            "open_ports": db.one(f"""SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip
+            "open_ports": db.one("""SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip
                                      LEFT JOIN targets t ON t.id=h.target_id
                                      WHERE p.state='open' AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
-            "vulns": db.one(f"""SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip
+            "vulns": db.one("""SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip
                                LEFT JOIN targets t ON t.id=h.target_id
                                WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%'
                                AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
@@ -312,7 +354,7 @@ def _edr_summary(cap=500):
 
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
-    running = {j.get("target_id"): j for j in scanner.JOBS.values() if j.get("running") and j.get("target_id")}
+    running = {j.get("target_id"): j for j in scanner.jobs_snapshot() if j.get("running") and j.get("target_id")}
     rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at,
                       (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
                       (SELECT s.id FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_id
@@ -404,14 +446,15 @@ def _evidence_rollup():
     """Surface size split by evidence class: what an active scan measured versus what a third-party
     database merely claims. Drives the 'confirmed / unverified' framing across the UI."""
     out = {}
-    for key, sql in (("ports", "SELECT source FROM ports WHERE state='open'"),
+    # claimed ports are the passive side of the split: they are shown as claims, never counted as measured open ports
+    for key, sql in (("ports", "SELECT source FROM ports WHERE state IN ('open','claimed')"),
                      ("vulns", "SELECT source FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"),
                      ("web", "SELECT source FROM web")):
         out[key] = evidence.summary(db.rows(sql))
     act_sql, act_prm = evidence.clause("p.source", "active")
     pas_sql, pas_prm = evidence.clause("p.source", "passive")
     confirmed = db.one(f"SELECT COUNT(DISTINCT p.ip) n FROM ports p WHERE p.state='open' AND ({act_sql})", act_prm)["n"]
-    intel_only = db.one(f"""SELECT COUNT(DISTINCT p.ip) n FROM ports p WHERE p.state='open' AND ({pas_sql})
+    intel_only = db.one(f"""SELECT COUNT(DISTINCT p.ip) n FROM ports p WHERE p.state IN ('open','claimed') AND ({pas_sql})
                             AND p.ip NOT IN (SELECT DISTINCT p2.ip FROM ports p2 WHERE p2.state='open' AND ({act_sql}))""",
                         pas_prm + act_prm)["n"]
     out["hosts"] = {"active": confirmed, "passive": intel_only, "unverified": 0}
@@ -424,13 +467,12 @@ def _overview_build():
         "targets": db.one("SELECT COUNT(*) n, SUM(enabled) enabled FROM targets"),
         "hosts_up": db.one("SELECT COUNT(*) n FROM hosts WHERE up=1")["n"],
         "open_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"],
-        "risky_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80")["n"],
-        "vulns": db.one("""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high,
-                           SUM(severity='medium') medium, SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"""),
+        "risky_ports": db.one(f"SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80 AND {CONF}")["n"],
+        "vulns": db.one(f"""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high,
+                           SUM(severity='medium') medium, SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {CONF}"""),
         "web": db.one("SELECT COUNT(*) n FROM web")["n"],
         "evidence": _evidence_rollup(),
         "tls_stats": _tls_stats(),
-        "demo": bool(os.environ.get("EASM_DEMO")),
         "by_target": db.rows("""SELECT t.label, t.value, COUNT(h.ip) hosts, COALESCE(MAX(h.risk),0) top_risk, COALESCE(SUM(h.open_ports),0) ports
                                 FROM targets t LEFT JOIN hosts h ON h.target_id=t.id AND h.up=1 WHERE t.enabled=1 GROUP BY t.id ORDER BY hosts DESC LIMIT 8"""),
         "by_asn": db.rows("""SELECT COALESCE(NULLIF(asn,''),'—') asn, COALESCE(NULLIF(asn_holder,''),'Unknown network') holder,
@@ -467,6 +509,61 @@ def _overview_build():
 
 
 # ------------------------------------------------------------------ targets
+_TEXT_LIMITS = {"label": 200, "owner": 120, "lob": 120, "tags": 500, "note": 2000, "created_by": 120}
+
+
+def _bool01(v):
+    if isinstance(v, bool):
+        return 1 if v else 0
+    if isinstance(v, (int, float)) and v in (0, 1):
+        return int(v)
+    t = str(v).strip().lower()
+    if t in ("1", "true", "yes", "on"):
+        return 1
+    if t in ("0", "false", "no", "off", ""):
+        return 0
+    raise HTTPException(400, f"expected a boolean, got {v!r}")
+
+
+def _target_fields(data, keys):
+    """Validate the editable seed fields present in `data` (only `keys`). Raises 400 on bad input instead of storing
+    junk that later crashes the scanner (e.g. schedule_minutes='abc' → int() in the scheduler, max_ips=-5)."""
+    out = {}
+    for k in keys:
+        if k not in data:
+            continue
+        v = data[k]
+        if k in _TEXT_LIMITS:
+            out[k] = re.sub(r"[\x00-\x1f]", " ", str(v if v is not None else "")).strip()[:_TEXT_LIMITS[k]]
+        elif k in ("authorized", "enabled"):
+            out[k] = _bool01(v)
+        elif k == "schedule_minutes":
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "schedule_minutes must be a whole number of minutes (0 = no schedule)")
+            if not 0 <= n <= 525600:
+                raise HTTPException(400, "schedule_minutes must be between 0 and 525600 (one year)")
+            out[k] = n
+        elif k == "max_ips":
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "max_ips must be a whole number")
+            if not 1 <= n <= 1048576:
+                raise HTTPException(400, "max_ips must be between 1 and 1048576")
+            out[k] = n
+        elif k == "profile":
+            out[k] = str(v) if str(v) in scanner.PROFILES else "standard"
+        elif k == "surface":
+            if str(v) not in ("external", "internal"):
+                raise HTTPException(400, "surface must be external or internal")
+            out[k] = str(v)
+    if "label" in out and not out["label"]:
+        raise HTTPException(400, "label must not be empty")
+    return out
+
+
 @app.get("/api/easm/targets")
 def targets():
     rows = db.rows("""SELECT t.*, (SELECT COUNT(*) FROM hosts h WHERE h.target_id=t.id AND h.up=1) hosts_up,
@@ -482,15 +579,23 @@ def targets():
 
 
 @app.post("/api/easm/targets")
-def add_target(data: dict = Body(...)):
+def add_target(request: Request, data: dict = Body(...)):
     value = str(data.get("value") or "").strip()
+    if len(value) > 260:
+        raise HTTPException(400, "Target value too long")
+    auth.set_audit(request, target=value)
     s = db.get_settings()
+    v = _target_fields({"schedule_minutes": 10080, "max_ips": 1024, **data},
+                       ("label", "owner", "tags", "lob", "note", "schedule_minutes", "max_ips", "surface"))
+    # who added the seed is the signed-in caller, never a value the request body claims
+    data = {**data, **v, "created_by": auth.actor_name(request)[:120]}
     kind, _, size = db.parse_scope(value)
     # ASN (AS9498) or org-name seed → expand to announced CIDRs with asnmap; each becomes a CIDR target
     is_asn = bool(re.fullmatch(r"(?i)as\d+", value))
     if value and (is_asn or kind is None) and s.get("asnmap_enabled", "1") == "1":
         from . import enrich
-        cidrs = [c for c in enrich.asn_cidrs(value, s) if db.parse_scope(c)[0] == "cidr"]
+        max_scope_asn = int(s.get("max_scope") or 1048576)
+        cidrs = [c for c in enrich.asn_cidrs(value, s) if db.parse_scope(c)[0] == "cidr" and db.parse_scope(c)[2] <= max_scope_asn]
         if cidrs:
             created = []
             for cidr in cidrs[:256]:
@@ -498,7 +603,7 @@ def add_target(data: dict = Body(...)):
                     cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
                                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                   (f"{value} · {cidr}", "cidr", cidr, data.get("owner", ""), data.get("tags", ""), data.get("lob", ""),
-                                   1, 1, max(0, int(data.get("schedule_minutes", 1440))), int(data.get("max_ips") or 1024),
+                                   1, 1, max(0, int(data.get("schedule_minutes", 10080))), int(data.get("max_ips") or 1024),
                                    "standard", f"Expanded from {value} via asnmap", db.iso(),
                                    "internal" if data.get("surface") == "internal" else "external",
                                    str(data.get("created_by") or "aether.admin")))
@@ -523,7 +628,7 @@ def add_target(data: dict = Body(...)):
         cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
                                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                               (data.get("label") or value, kind, value, data.get("owner", ""), data.get("tags", ""), data.get("lob", ""),
-                               1, 1, max(0, int(data.get("schedule_minutes", 1440))), int(data.get("max_ips") or 1024),
+                               1, 1, max(0, int(data.get("schedule_minutes", 10080))), int(data.get("max_ips") or 1024),
                                "standard", data.get("note", ""), db.iso(), "internal" if data.get("surface") == "internal" else "external",
                                str(data.get("created_by") or "aether.admin")))
         tid = cur.lastrowid
@@ -540,7 +645,9 @@ def add_target(data: dict = Body(...)):
 
 @app.put("/api/easm/targets/{tid}")
 def edit_target(tid: int, data: dict = Body(...)):
-    fields = {k: data[k] for k in ("label", "owner", "tags", "lob", "authorized", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface") if k in data}
+    if not db.one("SELECT 1 FROM targets WHERE id=?", (tid,)):
+        raise HTTPException(404, "No such target")
+    fields = _target_fields(data, ("label", "owner", "tags", "lob", "authorized", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface"))
     if not fields:
         return {"ok": True}
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -580,7 +687,22 @@ def del_target(tid: int):
 @app.post("/api/easm/scan")
 def start_scan(data: dict = Body(default={})):
     tid = data.get("target_id")
-    asset_ips = sorted({str(ip).strip() for ip in (data.get("ips") or ([data.get("ip")] if data.get("ip") else [])) if str(ip).strip()})
+    if tid not in (None, "", 0):
+        try:
+            tid = int(tid)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "target_id must be an integer")
+    else:
+        tid = None
+    raw_ips = data.get("ips") or ([data.get("ip")] if data.get("ip") else [])
+    if not isinstance(raw_ips, list):
+        raise HTTPException(400, "ips must be a list of IP addresses")
+    if len(raw_ips) > 4096:
+        raise HTTPException(400, "Too many assets in one scan (max 4096)")
+    asset_ips = sorted({str(ip).strip() for ip in raw_ips if str(ip).strip()})
+    bad = [ip for ip in asset_ips if db.ip_to_num(ip) is None and db.parse_scope(ip)[0] != "ip"]
+    if bad:
+        raise HTTPException(400, f"Not an IP address: {bad[0][:60]}")
     if not tid and asset_ips:   # asset-level scan resolves the host(s) to the scope they were found in
         hosts = [db.one("SELECT target_id FROM hosts WHERE ip=?", (ip,)) for ip in asset_ips]
         targets_found = {h["target_id"] for h in hosts if h and h["target_id"] is not None}
@@ -593,11 +715,16 @@ def start_scan(data: dict = Body(default={})):
         t = db.one("SELECT * FROM targets WHERE id=?", (tid,))
         if not t:
             raise HTTPException(404, "No such target")
+        if not t.get("enabled"):
+            raise HTTPException(400, "That target is disabled — enable it before scanning")
     elif not db.rows("SELECT 1 FROM targets WHERE enabled=1"):
         raise HTTPException(400, "No target to scan")
     mode = data.get("mode") or "full"
     if mode not in ("passive", "fast", "full", "nessus", "openvas"):
         mode = "full"
+    deep = bool(data.get("deep"))
+    if deep and mode in ("passive", "fast"):
+        mode = "full"   # a deep scan is always on top of the full scan
     scan_settings = db.get_settings()
     if mode == "nessus" and (scan_settings.get("nessus_enabled") != "1" or not scan_settings.get("nessus_url")):
         raise HTTPException(400, "Nessus is not connected — add its URL and API keys in Settings → Connectors first")
@@ -611,13 +738,9 @@ def start_scan(data: dict = Body(default={})):
             h = db.one("SELECT target_id FROM hosts WHERE ip=? AND up=1", (ip,))
             if not h or h["target_id"] != tid:
                 raise HTTPException(400, f"{ip} is not a live host in the selected scope")
-    job_id = scanner.run_scan(tid, data.get("profile"), trigger="manual", mode=mode, asset_ips=asset_ips or None)
+    job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep)
     if job_id is None:
-        cap = db.get_settings().get("max_concurrent_scans") or 3
-        running = scanner.any_running()
-        msg = (f"Scan queue is full — {cap} scans already running." if running
-               else "This target is already being scanned.")
-        return {"ok": False, "message": msg}
+        return {"ok": False, "message": scanner.refusal_reason(tid)}
     return {"ok": True, "mode": mode, "job_id": job_id}
 
 
@@ -669,7 +792,7 @@ def _job_view(job):
 
 @app.get("/api/easm/scan/status")
 def scan_status():
-    jobs = sorted(scanner.JOBS.values(), key=lambda j: j.get("job_id", 0), reverse=True)
+    jobs = sorted(scanner.jobs_snapshot(), key=lambda j: j.get("job_id", 0), reverse=True)
     views = [_job_view(j) for j in jobs]
     running = [v for v in views if v.get("running")]
     return {"running": bool(running), "running_count": len(running), "jobs": views,
@@ -729,7 +852,14 @@ def baseline_accept():
 @app.get("/api/easm/ports")
 def ports(request: Request):
     p = dict(request.query_params)
-    w, prm = ["p.state=?"], [p.get("state", "open")]
+    # state: open (default) | claimed | unverified | closed, several joined with "|", or "live" = every state that is
+    # still reported (open + claimed + unverified). A claimed port is listed with its state, never counted as open.
+    st_raw = str(p.get("state") or "open").strip().lower()
+    states = ["open", "claimed", "unverified"] if st_raw == "live" else [x for x in st_raw.split("|") if x] or ["open"]
+    w, prm = [f"p.state IN ({','.join('?' * len(states))})"], list(states)
+    if p.get("ip"):
+        w.append("p.ip=?")
+        prm.append(p["ip"])
     if p.get("q"):
         w.append("(p.ip LIKE ? OR p.service LIKE ? OR p.product LIKE ? OR CAST(p.port AS TEXT) LIKE ? OR h.hostname LIKE ?)")
         prm += [f"%{p['q']}%"] * 5
@@ -746,7 +876,7 @@ def ports(request: Request):
         prm += ep
     sort = {"ip": "p.ip", "port": "p.port", "risk": "p.risk", "last_seen": "p.last_seen"}.get(p.get("sort"), "p.risk")
     d = "ASC" if p.get("dir") == "asc" else "DESC"
-    out = _paged(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.http, p.risk, p.baselined, p.tls, p.source, p.first_seen, p.last_seen, p.last_scan_id,
+    out = _paged(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.http, p.risk, p.baselined, p.tls, p.source, p.state, p.first_seen, p.last_seen, p.last_scan_id,
                      h.hostname, h.os_guess, h.asn, h.asn_holder, h.country, h.org, (SELECT COUNT(*) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') findings,
                      (SELECT GROUP_CONCAT(DISTINCT v.source) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') finding_sources
                      FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, f"{sort} {d}, p.port")
@@ -761,8 +891,13 @@ def ports(request: Request):
 @app.get("/api/easm/vulns")
 def vulns(request: Request):
     p = dict(request.query_params)
+    st = str(p.get("status") or "open").strip().lower()
+    if st == "":
+        st = "open"
+    show_all = st not in _VULN_STATUSES
     # Telecom exposure classifications are useful inventory context, not vulnerability findings.
-    w, prm = ["v.status=?", "v.vuln_id NOT LIKE 'telco-exposure-%'"], [p.get("status", "open")]
+    w, prm = (["v.status=?"], [st]) if not show_all else ([], [])
+    w.append("v.vuln_id NOT LIKE 'telco-exposure-%'")
     if p.get("severity"):
         sevs = p["severity"].split("|")
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
@@ -779,9 +914,9 @@ def vulns(request: Request):
     if p.get("new") == "1":
         w.append("v.baselined=0")
     if p.get("source"):
-        srcs = p["source"].split("|")
-        w.append("(" + " OR ".join("instr('+'||replace(COALESCE(v.source,''),',','+')||'+','+'||?||'+')>0" for _ in srcs) + ")")
-        prm += srcs
+        eq, ep = evidence.source_clause("v.source", [x.strip().lower() for x in p["source"].split("|") if x.strip()])
+        w.append(eq)
+        prm += ep
     if p.get("category"):
         w.append("v.category=?")
         prm.append(p["category"])
@@ -800,10 +935,14 @@ def vulns(request: Request):
         r["asset"] = ctx.get(r["ip"])
     _annotate_evidence(out["rows"])
     out["evidence"] = evidence.summary(db.rows(f"SELECT v.source FROM vulns v WHERE {' AND '.join(base_where)}", base_prm))
-    st = p.get("status", "open")
-    out["counts"] = db.one("""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high, SUM(severity='medium') medium,
-                              SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status=? AND vuln_id NOT LIKE 'telco-exposure-%'""", (st,))
-    out["sources"] = sorted({src for r in db.rows("SELECT source FROM vulns WHERE COALESCE(source,'')<>'' AND vuln_id NOT LIKE 'telco-exposure-%'") for src in re.split(r"[+,]", str(r["source"])) if src})
+    cw = (["status=?"] if not show_all else []) + ["vuln_id NOT LIKE 'telco-exposure-%'", CONF]
+    out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high, SUM(severity='medium') medium,
+                              SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns
+                              WHERE {' AND '.join(cw)}""", ((st,) if not show_all else ()))
+    out["status"] = st
+    # one token per engine, never a transport variant or a repeat — the UI offers these as filter choices
+    out["sources"] = sorted({t.split("-", 1)[0] for r in db.rows(
+        "SELECT source FROM vulns WHERE COALESCE(source,'')<>'' AND vuln_id NOT LIKE 'telco-exposure-%'") for t in evidence.tokens(r)})
     out["categories"] = [r["category"] for r in db.rows("SELECT DISTINCT category FROM vulns WHERE COALESCE(category,'')<>'' AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY category")]
     return out
 
@@ -813,20 +952,25 @@ _VULN_STATUSES = ("open", "in-progress", "fixed", "accepted")
 
 @app.put("/api/easm/vulns/{vid}")
 def vuln_status(vid: int, data: dict = Body(...)):
-    st = data.get("status")
-    if st in _VULN_STATUSES:
-        remark = str(data.get("remark") or "").strip()
-        db.get_conn().execute("UPDATE vulns SET status=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
-                              (st, remark, remark, vid))
-        db.get_conn().commit()
-    return {"ok": True}
+    """Triage one finding: open | in-progress | accepted (risk accepted — never auto-closed or auto-reopened by a
+    scan) | fixed. Unknown values are rejected (they used to be silently ignored with ok=true)."""
+    st = str(data.get("status") or "").strip().lower()
+    if st not in _VULN_STATUSES:
+        raise HTTPException(400, f"status must be one of {', '.join(_VULN_STATUSES)}")
+    remark = str(data.get("remark") or "").strip()[:2000]
+    n = db.get_conn().execute("UPDATE vulns SET status=?, miss_count=0, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                              (st, remark, remark, vid)).rowcount
+    db.get_conn().commit()
+    if not n:
+        raise HTTPException(404, "No such finding")
+    return {"ok": True, "status": st}
 
 
 @app.post("/api/easm/vulns/bulk")
 def vuln_bulk(data: dict = Body(...)):
     """Bulk-update the status (and optional remark) of many findings at once."""
-    st = data.get("status")
-    ids = [int(i) for i in (data.get("ids") or []) if str(i).isdigit()]
+    st = str(data.get("status") or "").strip().lower()
+    ids = [int(i) for i in (data.get("ids") or []) if str(i).isdigit()][:10000]
     if st not in _VULN_STATUSES:
         raise HTTPException(400, f"status must be one of {', '.join(_VULN_STATUSES)}")
     if not ids:
@@ -911,6 +1055,15 @@ def _nessus_status(ip, target_id=None):
             targeted = False
         if targeted or (not row.get("asset_ips") and target_id is not None and row.get("target_id") == target_id):
             return row
+    # Findings that were imported (CSV paste or the API result pull) are Nessus evidence too — a scan that ran
+    # through the import path never creates a scans row with kind='nessus', so without this the asset reads
+    # "pending" while its Nessus findings are listed one tab away.
+    imported = db.one("SELECT COUNT(*) n FROM vulns WHERE ip=? AND source LIKE '%nessus%'", (ip,))
+    n = (imported or {}).get("n") or 0
+    if n:
+        last = db.one("SELECT MAX(last_seen) at FROM vulns WHERE ip=? AND source LIKE '%nessus%'", (ip,))
+        return {"status": "imported", "findings": n, "started_at": (last or {}).get("at") or "",
+                "message": f"{n} finding(s) imported from a Nessus scan result"}
     return {"status": "pending" if configured else "not_configured", "message": "No Nessus scan recorded for this asset"}
 
 
@@ -939,7 +1092,13 @@ def _host_identity(h, ports=None):
     add("Reverse DNS", h.get("hostname"),
         "Pointer record read during the active scan" if measured else "Passive intelligence (never confirmed by us)",
         "measured" if measured else "claimed")
-    add("Device / OS", h.get("os_guess"), "Nmap OS fingerprint", "measured")
+    # The OS is only "measured" when nmap fingerprinted it. A name taken from a service banner is an inference about
+    # what the host runs, and the UI says so rather than lending it the scanner's authority.
+    if h.get("os_guess"):
+        if h.get("os_source") == "banner":
+            add("Device / OS", h.get("os_guess"), "Inferred from a service banner on this host", "claimed")
+        else:
+            add("Device / OS", h.get("os_guess"), "Nmap OS fingerprint", "measured")
     add("Attribution", h.get("attribution"), "Set by an operator during review", "operator")
     return facts
 
@@ -950,6 +1109,9 @@ def host_detail(ip: str):
     if not h:
         raise HTTPException(404, "Unknown host")
     h["ports"] = db.rows("SELECT * FROM ports WHERE ip=? ORDER BY state, port", (ip,))
+    # every port carries its state; claimed (third-party database only) and unverified ports are listed but never
+    # counted as open
+    h["port_counts"] = {k: sum(1 for p in h["ports"] if p.get("state") == k) for k in ("open", "claimed", "unverified", "closed")}
     h["vulns"] = db.rows("""SELECT * FROM vulns WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
                             WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, last_seen DESC""", (ip,))
     h["web"] = db.rows("SELECT * FROM web WHERE ip=? ORDER BY port", (ip,))
@@ -984,12 +1146,15 @@ def host_detail(ip: str):
             if t and t.get(k) and not h.get(k):
                 h[k] = t[k]
     sources = set()
-    for row in h["ports"]:
-        sources.update(x.strip() for x in re.split(r"[+,]", str(row.get("source") or "")) if x.strip())
+    for row in h["ports"] + h["web"]:
+        sources.update(evidence.tokens(row))
     for row in h["vulns"]:
-        sources.update(x.strip() for x in re.split(r"[+,]", str(row.get("source") or "")) if x.strip() and not str(row.get("vuln_id", "")).startswith("telco-exposure-"))
-    sources.update(str(r.get("tool") or r.get("kind") or "").strip() for r in h["scan_history"] if r.get("tool") or r.get("kind"))
-    h["scan_sources"] = sorted(sources, key=str.casefold)
+        if not str(row.get("vuln_id", "")).startswith("telco-exposure-"):
+            sources.update(evidence.tokens(row))
+    for r in h["scan_history"]:
+        sources.update(evidence.tokens(str(r.get("tool") or r.get("kind") or "")))
+    # one name per engine: "nmap-udp" is the same scanner as "nmap", and a repeat is never a second source
+    h["scan_sources"] = sorted({t.split("-", 1)[0] for t in sources if t}, key=str.casefold)
     _annotate_evidence(h["ports"])
     _annotate_evidence(h["vulns"])
     _annotate_evidence(h["web"])
@@ -1051,6 +1216,18 @@ def tags_delete(name: str):
     return {"library": _tag_library()}
 
 
+@app.put("/api/easm/host/{ip}/owner")
+def host_owner(ip: str, data: dict = Body(...)):
+    """Set the owner and line of business of one asset. Empty values clear the override and fall back to the seed's."""
+    conn = db.get_conn()
+    if not conn.execute("SELECT 1 FROM hosts WHERE ip=?", (ip,)).fetchone():
+        raise HTTPException(404, "No such asset")
+    conn.execute("UPDATE hosts SET owner=?, lob=? WHERE ip=?",
+                 (str(data.get("owner") or "").strip()[:120] or None, str(data.get("lob") or "").strip()[:120] or None, ip))
+    conn.commit()
+    return {"ok": True}
+
+
 @app.put("/api/easm/host/{ip}/tags")
 def host_tags(ip: str, data: dict = Body(...)):
     tags = data.get("tags")
@@ -1066,6 +1243,46 @@ def host_tags(ip: str, data: dict = Body(...)):
 
 
 # ------------------------------------------------------------------ web apps
+def _data_file(path, subdir):
+    """Resolve a stored artifact path, but only inside <data dir>/<subdir>. The path comes from the DB, which an
+    import, a restored backup or a future writer bug could populate with anything — '../../etc/passwd' or
+    '/data/secret.key' must never be streamed back. Returns the real path or None."""
+    if not path:
+        return None
+    base = os.path.realpath(os.path.join(os.path.dirname(db.DB_PATH), subdir))
+    real = os.path.realpath(str(path))
+    if os.path.commonpath([base, real]) != base or not os.path.isfile(real):
+        return None
+    return real
+
+
+@app.get("/api/easm/page-html")
+def page_html(url: str):
+    """The HTML a crawled page served on the last scan (site mirror). Plain text, never rendered."""
+    import gzip
+    from fastapi.responses import PlainTextResponse
+    row = db.one("SELECT html_path FROM page_shots WHERE url=?", (url,))
+    path = _data_file(row.get("html_path") if row else None, "mirror")
+    if not path:
+        raise HTTPException(404, "No HTML saved for this page yet — it is mirrored on the next scan")
+    with gzip.open(path, "rb") as fh:
+        return PlainTextResponse(fh.read().decode("utf-8", errors="replace"), media_type="text/plain; charset=utf-8")
+
+
+@app.get("/api/easm/web/snapshot")
+def web_snapshot(ip: str, port: int):
+    """The HTML a web service served on its last scan. Returned as text/plain so it is shown, never rendered."""
+    import gzip
+    from fastapi.responses import PlainTextResponse
+    row = db.one("SELECT snapshot_path FROM web WHERE ip=? AND port=?", (ip, port))
+    path = _data_file(row.get("snapshot_path") if row else None, "snapshots")
+    if not path:
+        raise HTTPException(404, "No snapshot for this service yet — it is captured on the next scan")
+    with gzip.open(path, "rb") as fh:
+        body = fh.read().decode("utf-8", errors="replace")
+    return PlainTextResponse(body, media_type="text/plain; charset=utf-8")
+
+
 @app.get("/api/easm/web")
 def web(request: Request):
     p = dict(request.query_params)
@@ -1105,8 +1322,8 @@ def findings():
             FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY 1 ORDER BY n DESC"""),
         "kev": db.rows("""SELECT vuln_id, name, severity, cvss, epss, COUNT(*) hosts, GROUP_CONCAT(DISTINCT ip) ips
                           FROM vulns WHERE status='open' AND kev=1 AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY vuln_id ORDER BY cvss DESC"""),
-        "remediation": db.rows("""SELECT COALESCE(NULLIF(remediation,''),'Review the finding') remediation, severity, COUNT(*) hosts,
-            GROUP_CONCAT(DISTINCT vuln_id) ids FROM vulns WHERE status='open' AND severity IN ('critical','high') AND vuln_id NOT LIKE 'telco-exposure-%'
+        "remediation": db.rows(f"""SELECT COALESCE(NULLIF(remediation,''),'Review the finding') remediation, severity, COUNT(*) hosts,
+            GROUP_CONCAT(DISTINCT vuln_id) ids FROM vulns WHERE status='open' AND severity IN ('critical','high') AND vuln_id NOT LIKE 'telco-exposure-%' AND {CONF}
             GROUP BY remediation ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 ELSE 1 END DESC, hosts DESC LIMIT 20"""),
         "exposed_services": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports WHERE state='open' AND risk>=75 ORDER BY risk DESC, ip LIMIT 40"""),
         "totals": db.one("""SELECT (SELECT COUNT(*) FROM hosts WHERE up=1) hosts, (SELECT COUNT(*) FROM ports WHERE state='open') ports,
@@ -1457,10 +1674,18 @@ def import_nessus_results(data: dict = Body(default={})):
         if db.ip_to_num(ip) is None:
             continue
         nhosts += 1
-        c.execute("""INSERT INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen) VALUES (?,?,?,1,?,?)
+        osname = (rec.get("os") or "").strip()
+        hostname = (rec.get("hostname") or "").strip()
+        prev_h = db.one("SELECT os_guess, os_source FROM hosts WHERE ip=?", (ip,)) or {}
+        osname, osrc = db.better_os(prev_h.get("os_guess"), prev_h.get("os_source"), osname, "nessus" if osname else "")
+        c.execute("""INSERT INTO hosts(ip, ip_num, target_id, up, hostname, os_guess, os_source, first_seen, last_seen)
+                     VALUES (?,?,?,1,?,?,?,?,?)
                      ON CONFLICT(ip) DO UPDATE SET up=1, last_seen=excluded.last_seen,
-                       target_id=COALESCE(hosts.target_id, excluded.target_id)""",
-                  (ip, db.ip_to_num(ip), tid, now, now))
+                       target_id=COALESCE(hosts.target_id, excluded.target_id),
+                       hostname=CASE WHEN COALESCE(excluded.hostname,'')='' THEN hosts.hostname ELSE excluded.hostname END,
+                       os_guess=CASE WHEN COALESCE(excluded.os_guess,'')='' THEN hosts.os_guess ELSE excluded.os_guess END,
+                       os_source=CASE WHEN COALESCE(excluded.os_guess,'')='' THEN hosts.os_source ELSE excluded.os_source END""",
+                  (ip, db.ip_to_num(ip), tid, hostname or None, osname or None, osrc or None, now, now))
         for p, pr in sorted(rec.get("ports") or []):
             # Nessus measured this port, so it is active evidence — recorded alongside whichever engine saw it first,
             # otherwise an imported port keeps a passive-only or empty source and files as unverified.
@@ -1558,17 +1783,6 @@ def ip_intel(ip: str):
     ip = ip.strip()
     if not (intel.is_ip(ip) or re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", ip)):
         raise HTTPException(400, "Enter an IP address or a host name")
-    if os.environ.get("EASM_DEMO"):
-        return {"query": ip, "ip": ip, "resolved": "", "demo": True,
-                "whois": {"handle": "203.0.113.0 - 203.0.113.255", "name": "DOC-EXAMPLE", "org": "Example Telecom (sample)",
-                          "range": "203.0.113.0 – 203.0.113.255", "cidr": "203.0.113.0/24", "country": "ZZ",
-                          "type": "ALLOCATED", "registry": "SAMPLE", "abuse": "abuse-example",
-                          "abuse_email": "abuse@example.net", "registered": "2012-01-01", "last_changed": "2024-06-01",
-                          "description": ["Example documentation range"]},
-                "routing": {"prefix": "203.0.113.0/24", "announced": True, "origin": "AS64500",
-                            "holder": "Example Telecom (sample)", "asns": [{"asn": "AS64500", "holder": "Example Telecom"}],
-                            "rir_block": "SAMPLE (Status: ALLOCATED)"},
-                "passive": {"ports": [80, 443], "vulns": [], "hostnames": [], "cpes": [], "tags": ["cdn"]}, "errors": {}}
     return cached_call("ip-intel", ip.lower(), 1800, lambda: intel.passive_profile(ip, db.get_settings()))
 
 
@@ -1581,8 +1795,6 @@ def asn_resolve(data: dict = Body(...)):
     if not m:
         raise HTTPException(400, "Enter an AS number such as AS64500")
     num = m.group(1)
-    if os.environ.get("EASM_DEMO"):
-        return {"asn": f"AS{num}", "holder": "Example Telecom (sample data)", "prefixes": ["203.0.113.0/24", "198.51.100.0/24", "192.0.2.0/24"], "total": 3, "source": "sample"}
     import requests
     try:
         r = requests.get("https://stat.ripe.net/data/announced-prefixes/data.json", params={"resource": f"AS{num}"}, timeout=20)
@@ -1686,15 +1898,18 @@ def alerts(request: Request):
 
 @app.put("/api/easm/alerts/{aid}")
 def alert_status(aid: int, data: dict = Body(...)):
-    st = data.get("status")
-    if st in ("open", "ack", "closed"):
-        remark = str(data.get("remark") or "").strip()
-        if st == "closed" and not remark:
-            raise HTTPException(400, "Add a closure remark to record why this alert was closed")
-        db.get_conn().execute("UPDATE alerts SET status=?, acked_at=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
-                              (st, db.iso() if st != "open" else None, remark, remark, aid))
-        db.get_conn().commit()
-    return {"ok": True}
+    st = str(data.get("status") or "").strip().lower()
+    if st not in ("open", "ack", "closed"):
+        raise HTTPException(400, "status must be one of open, ack, closed")
+    remark = str(data.get("remark") or "").strip()[:2000]
+    if st == "closed" and not remark:
+        raise HTTPException(400, "Add a closure remark to record why this alert was closed")
+    n = db.get_conn().execute("UPDATE alerts SET status=?, acked_at=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                              (st, db.iso() if st != "open" else None, remark, remark, aid)).rowcount
+    db.get_conn().commit()
+    if not n:
+        raise HTTPException(404, "No such alert")
+    return {"ok": True, "status": st}
 
 
 @app.post("/api/easm/alerts/ack-all")
@@ -1780,7 +1995,7 @@ def page_shots(request: Request):
     w, prm = ["1=1"], []
     if p.get("ip"):
         w.append("ip=?"); prm.append(p["ip"])
-    rows = db.rows(f"SELECT url, ip, port, file, title, status, first_seen, last_seen FROM page_shots WHERE {' AND '.join(w)} "
+    rows = db.rows(f"SELECT url, ip, port, file, title, status, first_seen, last_seen, html_path, size, content_type FROM page_shots WHERE {' AND '.join(w)} "
                    "ORDER BY ip, port, url LIMIT 2000", prm)
     return {"rows": rows, "total": len(rows)}
 
@@ -1793,6 +2008,8 @@ def connector_test(name: str):
     answered = the remote source returned data, connected = a service handshake succeeded,
     delivered = a sample alert arrived, binary = the tool is installed (no target was touched),
     binary-off = installed but its pipeline switch is off, so a real scan skips it."""
+    if name in integrations.CONNECTORS:          # ticketing / SIEM export / scheduled export + report
+        return integrations.self_test(name)
     r = _connector_probe(name)
     r.setdefault("quota", None)
     if "proves" not in r:
@@ -2047,12 +2264,85 @@ def get_settings():
     return s
 
 
+# numeric settings: (min, max). A value outside the range is rejected — "abc" or "-1" used to be stored and then
+# crash every scan at int(), or (rate 10^9, workers 10^6) turn the scanner into a flood.
+_NUM_SETTINGS = {
+    "full_sweep_days": (1, 365), "warm_top_ports": (10, 65535), "fast_rate": (100, 100000),
+    "discovery_shard_ips": (0, 16777216), "auto_scan_minutes": (0, 1), "alert_cert_days": (0, 3650),
+    "scan_target_workers": (1, 16), "passive_workers": (1, 24), "deep_workers": (1, 32), "enrich_workers": (1, 16),
+    "openvas_port": (1, 65535), "rate_limit": (10, 100000), "host_timeout": (10, 7200),
+    "passive_max_ips": (0, 1048576), "max_scope": (1, 16777216), "screenshot_cap": (0, 10000),
+    "page_shots_per_host": (0, 100), "max_concurrent_scans": (1, 16), "nvd_max_lookups": (0, 1000),
+    "port_close_misses": (1, 10), "max_tool_procs": (1, 64), "mirror_pages_per_host": (0, 2000),
+    "siem_push_minutes": (0, 1440), "export_hours": (1, 720), "export_keep": (1, 365), "report_hours": (1, 720),
+}
+_ENUM_SETTINGS = {
+    "tcp_discovery_engine": ("masscan", "naabu", "both"),
+    "alert_min_vuln_severity": ("critical", "high", "medium", "low", "info"),
+    "scan_profile": ("fast", "standard", "thorough"),
+    "ticket_auto_system": ("jira", "servicenow"),
+    "ticket_auto_min_severity": ("critical", "high", "medium", "low"),
+    "export_format": ("csv", "json", "both"),
+}
+_URL_SETTINGS = ("webhook_url", "teams_webhook_url", "splunk_hec_url", "nessus_url", "jira_url", "servicenow_url", "siem_webhook_url")
+
+
+def _validate_setting(k, v):
+    """Normalised string value for one setting, or HTTPException(400)."""
+    sv = str(v if v is not None else "").strip()
+    if k in _NUM_SETTINGS:
+        lo, hi = _NUM_SETTINGS[k]
+        try:
+            n = int(float(sv))
+        except ValueError:
+            raise HTTPException(400, f"{k} must be a number")
+        if not lo <= n <= hi:
+            raise HTTPException(400, f"{k} must be between {lo} and {hi}")
+        return str(n)
+    if k in _ENUM_SETTINGS:
+        if sv.lower() not in _ENUM_SETTINGS[k]:
+            raise HTTPException(400, f"{k} must be one of {', '.join(_ENUM_SETTINGS[k])}")
+        return sv.lower()
+    if k == "deep_scan_engine":
+        parts = [x.strip().lower() for x in sv.split(",") if x.strip()]
+        if any(x not in ("nessus", "openvas", "off") for x in parts):
+            raise HTTPException(400, "deep_scan_engine must be nessus, openvas, nessus,openvas or off")
+        return ",".join(parts) or "off"
+    if k in _URL_SETTINGS:
+        if sv and not re.match(r"^https?://[^\s/]+", sv, re.I):
+            raise HTTPException(400, f"{k} must be an http(s) URL")
+        return sv
+    if k == "scan_exclusions":
+        toks = [t for t in re.split(r"[\s,;]+", sv) if t]
+        bad = [t for t in toks if db.parse_scope(t)[0] not in ("ip", "cidr", "range")]
+        if bad:
+            raise HTTPException(400, f"scan_exclusions: not an IP, CIDR or range: {bad[0][:60]}")
+        return ",".join(toks)
+    if k == "passive_sources":
+        known = {"internetdb", "crtsh", "virustotal", "alienvault", "abuseipdb", "leakix", "urlhaus"}
+        parts = [x.strip().lower() for x in sv.split(",") if x.strip()]
+        unknown = [x for x in parts if x not in known]
+        if unknown:
+            raise HTTPException(400, f"Unknown passive source: {unknown[0][:40]}")
+        return ",".join(parts)
+    if k.endswith("_enabled") or k.startswith(("alert_new_", "ctx_", "notify_", "osint_")) or k.endswith("_verify") \
+            or k in ("verify_major_ports", "first_scan_deep", "deep_scan_biweekly", "takeover_http", "cdn_skip_full_sweep"):
+        if sv.lower() in ("1", "true", "on", "yes"):
+            return "1"
+        if sv.lower() in ("0", "false", "off", "no", ""):
+            return "0"
+        raise HTTPException(400, f"{k} must be 0 or 1")
+    return sv[:4000]
+
+
 @app.put("/api/easm/settings")
 def put_settings(data: dict = Body(...)):
     allowed = set(db.DEFAULT_SETTINGS)
     # the mask is what GET handed out for an unchanged field — writing it back would store the mask, not the key
     kept = {k: v for k, v in data.items() if k in allowed and not (k in db.SECRET_SETTINGS and str(v) == db.SECRET_MASK)}
-    db.set_settings(kept)
+    # validate everything first, then write: one bad field must not leave the others half-applied
+    clean = {k: _validate_setting(k, v) for k, v in kept.items()}
+    db.set_settings(clean)
     return get_settings()
 
 
@@ -2099,7 +2389,7 @@ def dashboards():
         "kev": n("SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1"),
         "non_std": non_std,
         "critical_services": [{"name": r["ip"] + ("-" + str(r["port"]) if r["port"] is not None else ""), "id": r["vuln_id"], "cvss": r["cvss"] or 0}
-                              for r in db.rows("SELECT ip, port, vuln_id, MAX(cvss) cvss FROM vulns WHERE status='open' AND severity='critical' GROUP BY ip, port, vuln_id ORDER BY cvss DESC LIMIT 10")],
+                              for r in db.rows(f"SELECT ip, port, vuln_id, MAX(cvss) cvss FROM vulns WHERE status='open' AND severity='critical' AND {CONF} GROUP BY ip, port, vuln_id ORDER BY cvss DESC LIMIT 10")],
         "trend_cves": _daily_series("vulns.first_seen"),
     }
     risky_by_port = [{"port": r["port"], "n": r["n"]} for r in db.rows("SELECT port, COUNT(*) n FROM ports WHERE state='open' AND risk>=75 GROUP BY port ORDER BY n DESC LIMIT 12")]
@@ -2346,13 +2636,25 @@ def _event_diff(ev):
         except (ValueError, TypeError):
             pass
 
+    def _found_by(src):
+        # one readable line: the evidence class (Active/Passive) + the de-duplicated engines, never a raw
+        # "internetdb+internetdb+masscan+..." string
+        toks = evidence.tokens(src)
+        if not toks:
+            return ""
+        cls = evidence.classify(src)
+        word = {"active": "Active", "passive": "Passive"}.get(cls, "Unverified")
+        return f"{word} · {', '.join(toks)}"
+
     def pvals(p):
         if not p:
             return []
         out = [{"label": "State", "value": p.get("state")}, {"label": "Protocol", "value": f"{p.get('port')}/{p.get('proto')}"}]
-        for lab, key in (("Service", "service"), ("Product", "product"), ("Version", "version"), ("Found by", "source")):
+        for lab, key in (("Service", "service"), ("Product", "product"), ("Version", "version")):
             if p.get(key):
                 out.append({"label": lab, "value": p[key]})
+        if p.get("source"):
+            out.append({"label": "Found by", "value": _found_by(p["source"])})
         if tls.get("subject") or tls.get("issuer"):
             out.append({"label": "Certificate", "value": f"{tls.get('subject') or tls.get('cn') or ''} · issued by {tls.get('issuer') or '—'}"})
         out.append({"label": "First seen", "value": p.get("first_seen")})
@@ -2364,7 +2666,7 @@ def _event_diff(ev):
         vvals = [{"label": "Finding", "value": vr.get("name")}, {"label": "Identifier", "value": vr.get("vuln_id")},
                  {"label": "Severity", "value": vr.get("severity")}, {"label": "CVSS", "value": vr.get("cvss")},
                  {"label": "EPSS", "value": vr.get("epss")}, {"label": "CISA KEV", "value": "listed" if vr.get("kev") else "not listed"},
-                 {"label": "Port", "value": vr.get("port")}, {"label": "Found by", "value": vr.get("source")},
+                 {"label": "Port", "value": vr.get("port")}, {"label": "Found by", "value": _found_by(vr.get("source"))},
                  {"label": "Status", "value": vr.get("status")}, {"label": "First seen", "value": vr.get("first_seen")}]
     hvals = [{"label": "Reachable", "value": "yes" if (db.one("SELECT up FROM hosts WHERE ip=?", (ip,)) or {}).get("up") else "no"}] if ip else []
 
@@ -2435,7 +2737,6 @@ def events(request: Request):
     counts = {s: sum(1 for r in rows if r["severity"] == s) for s in ("critical", "high", "medium", "low", "info")}
     # weekly stacked timeline (last 12 weeks)
     weeks, wseries = [], {s: [] for s in ("critical", "high", "medium", "low", "info")}
-    base = (db.now() - timedelta(weeks=11)).strftime("%Y-%m-%d")
     for w in range(12):
         start = db.now() - timedelta(weeks=11 - w)
         lo, hi = start.strftime("%Y-%m-%dT"), (start + timedelta(weeks=1)).strftime("%Y-%m-%dT")
@@ -2457,13 +2758,14 @@ def events(request: Request):
 
 # ------------------------------------------------------------------ AI/ML autonomous assessment campaigns
 PENTEST_TECHNIQUES = {
-    "web-injection": ["Enumerate endpoints & parameters", "Differential input analysis", "Blind injection timing probe", "Confirm with read-back evidence", "Map data exposure", "Grade & file finding"],
-    "network-attack-path": ["Discover live hosts & open ports", "Fingerprint services & versions", "Match known exploited CVEs", "Check default/weak config", "Trace reachable path", "Grade & file finding"],
-    "cloud-misconfig": ["Enumerate subdomains & DNS", "Test bucket / share exposure", "Check metadata endpoints", "Assess IAM surface", "Verify data exfiltration path", "Grade & file finding"],
-    "identity-attack": ["Collect leaked credentials", "Correlate with discovered accounts", "Check MFA posture", "Test password policy", "Flag reusable credentials", "Grade & file finding"],
-    "subdomain-takeover": ["Enumerate subdomains", "Find dangling DNS records", "Fingerprint external services", "Test takeover feasibility", "Report exploitable records", "Grade & file finding"],
-    "exposed-interfaces": ["Discover HTTP(S) services", "Probe admin & API surfaces", "Check unauthenticated docs", "Inspect response headers", "Validate auth boundaries", "Grade & file finding"],
-    "telecom-signalling": ["Discover signalling ports", "Fingerprint GTP / Diameter / PFCP", "Check plane segregation", "Test unauthenticated requests", "Correlate with core elements", "Grade & file finding"],
+    # Every step reviews evidence that a scan already produced. None of them sends traffic to a target.
+    "web-injection": ["Review crawled endpoints & parameters", "Review web-app fingerprints & headers", "Review proven web vulnerabilities", "Review exposed login & admin pages", "Grade & file finding"],
+    "network-attack-path": ["Review discovered live hosts & open ports", "Review fingerprinted services & versions", "Match proven CVEs on exposed services", "Review hosts with unverified or passive-only ports", "Grade & file finding"],
+    "cloud-misconfig": ["Review subdomains & DNS records", "Review TLS & certificate posture", "Review hosts with exposed services", "Grade & file finding"],
+    "identity-attack": ["Review leaked credentials", "Review e-mail identities found", "Grade & file finding"],
+    "subdomain-takeover": ["Review discovered subdomains", "Review dangling DNS records", "Review takeover candidates", "Grade & file finding"],
+    "exposed-interfaces": ["Review discovered HTTP(S) services", "Review exposed login & admin pages", "Review missing security headers", "Grade & file finding"],
+    "telecom-signalling": ["Review signalling ports found", "Review telecom protocol fingerprints", "Review telecom exposure findings", "Grade & file finding"],
 }
 
 
@@ -2495,6 +2797,34 @@ def pentest_add(data: dict = Body(...)):
     return {"ok": True, "id": c.execute("SELECT last_insert_rowid()").fetchone()[0]}
 
 
+def _pentest_evidence(label):
+    """Count of scan results behind one review step. A step only counts as done when something backs it."""
+    l = label.lower()
+    if "endpoint" in l or "crawled" in l:
+        sql = "SELECT COUNT(*) n FROM page_shots"
+    elif "takeover" in l or "dangling" in l:
+        sql = "SELECT COUNT(*) n FROM takeovers"
+    elif "subdomain" in l or "dns" in l:
+        sql = "SELECT COUNT(*) n FROM subdomains"
+    elif "leaked" in l or "e-mail" in l or "identit" in l:
+        sql = "SELECT (SELECT COUNT(*) FROM identities) + (SELECT COUNT(*) FROM leaked_creds) n"
+    elif "login" in l or "admin" in l:
+        sql = "SELECT COUNT(*) n FROM vulns WHERE vuln_id='web-login-form' AND status='open'"
+    elif "tls" in l or "certificate" in l:
+        sql = "SELECT COUNT(*) n FROM web WHERE COALESCE(tls,'')<>''"
+    elif "header" in l:
+        sql = "SELECT COUNT(*) n FROM web WHERE COALESCE(missing_headers,'') NOT IN ('','[]')"
+    elif "telecom" in l or "signalling" in l:
+        sql = "SELECT COUNT(*) n FROM vulns WHERE vuln_id LIKE 'telco-exposure-%'"
+    elif "passive" in l or "unverified" in l:
+        sql = "SELECT COUNT(*) n FROM ports WHERE state='unverified' OR source NOT LIKE '%nmap%'"
+    elif "port" in l or "host" in l or "fingerprint" in l or "service" in l:
+        sql = "SELECT COUNT(*) n FROM ports WHERE state='open'"
+    else:   # CVEs, proven vulnerabilities, and anything that is about findings
+        sql = f"SELECT COUNT(*) n FROM vulns WHERE status='open' AND {CONF}"
+    return int((db.one(sql) or {}).get("n") or 0)
+
+
 @app.post("/api/easm/pentest/{cid}/run")
 def pentest_run(cid: int):
     """Advance a campaign one attack-flow step. Steps chain proven scan evidence — nothing is exploited."""
@@ -2512,8 +2842,14 @@ def pentest_run(cid: int):
         findings = int(r["findings"] or 0)
     if idx >= len(steps):
         idx = len(steps) - 1
-    steps[idx]["status"] = "done"
-    ev = db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND severity IN ('critical','high')" + (" AND ip=?" if r["target"] else ""),
+    cur = steps[idx] if isinstance(steps[idx], dict) else {"label": str(steps[idx])}
+    label = cur.get("label") or cur.get("name") or ""
+    if idx < len(steps) - 1:   # a review step is "done" only when scan evidence backs it, otherwise "no evidence"
+        n = _pentest_evidence(label)
+        steps[idx] = {"label": label, "status": "done" if n else "no evidence", "evidence": n}
+    else:
+        steps[idx] = {"label": label, "status": "done"}
+    ev = db.one(f"SELECT COUNT(*) n FROM vulns WHERE status='open' AND severity IN ('critical','high') AND {CONF}" + (" AND ip=?" if r["target"] else ""),
                 ((r["target"],) if r["target"] else ()))["n"]
     if idx == len(steps) - 1:
         findings = int(ev or 0)

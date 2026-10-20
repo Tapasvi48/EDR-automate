@@ -30,6 +30,65 @@ naabu is **TCP-only**; UDP always uses `nmap -sU`.
 
 ---
 
+## How an operating system gets named
+
+Stage 4 runs `nmap -sV -sC -O --osscan-guess` (`os_detect_enabled`). `--osscan-limit` is deliberately **not**
+used: it makes nmap skip OS detection unless the host offers both an open and a closed port, so a host behind a
+stateful filter that answers only on 22/80 returns no OS at all. When nmap gives several candidate matches the
+first is not the best under `--osscan-guess`, so the pipeline takes the highest-confidence one.
+
+An address can legitimately have no fingerprint — a filtered, load-balanced or cloud-NAT address often exposes
+nothing nmap can match. Rather than leaving the field blank when the *services* do name their OS, the scanner
+also reads the banners (`easm/osmap.py`): nmap's `version`/`extrainfo` columns and the web `server`/`tech`
+fields. A result from that path is stored with `hosts.os_source='banner'` and the UI labels it
+**inferred** with the tooltip "Inferred from a service banner — not a fingerprint", because a banner is a vendor
+claim about what it *thinks* it runs, not something we measured.
+
+| `os_source` | Meaning | UI |
+|---|---|---|
+| `nmap` | nmap's own `-O` fingerprint match | plain name, tooltip "Nmap OS fingerprint" |
+| `banner` | an OS named by a service/web banner on this host | name + `inferred` badge |
+| `''` | no OS identified | `—`, never a guess |
+
+`db.backfill_os()` re-derives `banner` matches from the rows already stored, so hosts discovered before this
+logic existed gain an OS **without a rescan**. It runs at container startup and after every scan; it only ever
+fills an empty `os_guess`, so a real fingerprint is never overwritten by an inference.
+
+---
+
+## Evidence: what we measured vs what third parties claim
+
+Every port, finding and web row stores the engines that observed it in a `source` column (`+`-joined, e.g.
+`internetdb+masscan+naabu+nessus`). `easm/evidence.py` turns that string into one of three classes, and the UI
+only ever shows that class — the raw string is never printed:
+
+- **Active** — at least one engine that sent packets to the target and answered for itself (nmap, masscan, naabu,
+  httpx, tlsx, sslscan, testssl, nuclei, nikto, whatweb, wafw00f, cdncheck, Nessus, OpenVAS …). This is truth.
+- **Passive** — third-party intelligence about the asset, gathered without touching it (Shodan InternetDB,
+  crt.sh, OTX, VirusTotal, URLhaus, Wayback, RapidDNS …). This is an unverified delta, not a measurement.
+- **No engine** — a row with no recorded engine. Shown honestly as unverified; the demo/simulated generators
+  that used to produce rows fall here.
+
+Rules the implementation holds to:
+
+- **One name per engine.** `nmap-udp` is the same scanner as `nmap` (the transport suffix is folded away by both
+  `classify()` and the SQL filters), and a repeat is never a second source. Writes go through `evidence.merge()`
+  so a port swept by five scans does not accumulate `internetdb+internetdb+masscan+naabu+…`; rows stored before
+  that guard existed are collapsed once at startup.
+- **One verdict per row.** Each table cell shows a single Active/Passive pill. The engines behind the verdict are
+  revealed on click ("4 engines" → tiles with names); a row seen by exactly one engine shows that engine directly,
+  because clicking to learn what was already visible is not information.
+- **Filters agree with the pill.** `#ports`/`#web` offer the Source segment (All / Active / Passive);
+  `#vulns` filters by **engine** (from `GET /api/easm/vulns` → `sources`, one token per engine), category, triage
+  state (Open / In progress / Fixed / **All states**) and KEV-only. Selecting `nmap` also finds rows stored as
+  `nmap-udp`, so the filter can never hide a result the pill called active.
+- **A finding is only "fixed" by the engines that reported it.** The final apply of a scan closes what it did not
+  re-see, which is honest only for the engines that actually ran: the scan records its own engine set
+  (`nmap`, `nuclei`, `httpx`, the enabled passive providers, plus a deep engine that completed) and a finding is
+  marked fixed only when *every* engine in its `source` is in that set. A Nessus finding therefore survives an
+  indefinite number of full scans that never reached Nessus — silence from an engine that was not run is not
+  evidence of remediation. Same rule for UDP: a port is only closed if this scan probed UDP.
+
 ## Turning individual sources on and off
 
 Every source maps to a setting the pipeline actually reads. Two places to control them:
@@ -98,6 +157,25 @@ Then Settings / Connectors → set `deep_scan_engine=openvas`, `openvas_enabled=
 handshake. Until a reachable Greenbone server is configured, the deep-scan stage is skipped (the rest of the
 scan is unaffected). Nessus is the paid alternative (`nessus_enabled=1` + URL + API keys).
 
+### Nessus results, imported or run
+
+Nessus reaches the platform two ways, and both write the same rows: an authenticated **run** from the scanner
+(`nessus_run`), an **import of a Nessus CSV export** (`POST /api/easm/import/nessus`), and a **pull of results
+already sitting in a connected Nessus** (Connectors → *Import results*, `nessus_import_all` — the working path on
+Nessus Essentials, where the API blocks scan creation and every export format but leaves the JSON result
+endpoints readable). Either way a finding lands in `vulns` with
+`source='nessus'` — so it is labelled **Active** (an authenticated scanner really queried the host) and appears:
+
+- on the asset page and the IP drawer, under the **Vulnerabilities** tab, selectable with the *Tenable Nessus*
+  engine chip;
+- on `#vulns`, via the engine filter;
+- as `nessus_status: "imported"` with the finding count on `GET /api/easm/host/{ip}` and in the asset list's
+  Nessus column.
+
+The status is derived from the stored findings, not only from a `scans` row: an import never creates a Nessus
+scan row, so a host whose findings came from an uploaded result used to read as "no Nessus scan". That is now
+reported as `imported · 6 finding(s) imported from a Nessus scan result` rather than a false "unknown".
+
 ---
 
 
@@ -128,3 +206,65 @@ scan is unaffected). Nessus is the paid alternative (`nessus_enabled=1` + URL + 
 - `theHarvester` is optional and off by default (`theharvester_enabled`, an opt-in build arg).
 - Every measured engine command, its output volume and its wall time — plus what each tool could still do better
   and what the scan misses — is in [docs/scan-tool-audit.md](scan-tool-audit.md).
+
+## Sweep tiers and recurring scans
+
+Each seed keeps the date of its last full 1–65,535 TCP sweep (`targets.last_full_sweep_at`). Every scan then chooses:
+
+- **Full sweep** when the seed's last full sweep is older than `full_sweep_days` (default 30), or it has never run.
+- **Top-port sweep** otherwise (`warm_top_ports`, default 1,000, plus the major and telecom ports).
+- A host that answers a top-port sweep but has never had a full sweep gets one straight away.
+- Known open ports are re-verified with nmap on every scan. A port nmap does not confirm gets one more, more
+  persistent pass before it can be closed.
+
+Recurring scans use each seed's **repeat** (default weekly for new seeds). The background scheduler is on by default
+(`auto_scan_minutes` = 1). It runs a seed when its repeat is due, so a weekly seed gets a top-port sweep each week
+and a full sweep each month. Deep scans (Nessus / OpenVAS) never start on their own; they run only when a user asks
+for them (Include deep scan).
+
+## Closure, honesty and scope rules (scan-pipeline hardening)
+
+**When something is closed / fixed / offline**
+- A port is closed, a finding fixed and a live host marked offline only after `port_close_misses` (default 2)
+  *consecutive authoritative* scans failed to re-observe it. A single lost probe no longer flaps a port closed → open
+  → "new port" alert. The counters are `ports.miss_count`, `vulns.miss_count`, `hosts.miss_count`.
+- A miss only counts when the scan really measured that thing: nmap verification that crashed, timed out
+  (`--host-timeout`, truncated XML) or failed marks the host *unreliable* and nothing on it closes; a fast-only scan
+  whose discovery lane failed (after one retry) closes nothing and marks no host offline; a UDP pass that failed
+  closes no UDP port; a finding is fixed only by the engines that reported it, when they ran and did not fail for
+  that host (passive source error, nuclei timeout, tool not installed, no passive lookup for that address).
+- Only active evidence keeps a host up: an InternetDB record no longer revives a host our scans found offline.
+- User triage wins: `accepted` and `in-progress` findings are never reopened or auto-fixed by a scan; a `fixed`
+  finding that is seen again is reopened and logged as a `vuln_reopened` change. (Start-up no longer rewrites
+  `accepted` to `in-progress`.)
+- First-scan baseline is per seed: a new seed's first scan stores its baseline silently even on a populated DB.
+- Scan messages lead with `DEGRADED: …` when an engine failed, so a partial measurement never reads as clean.
+
+**Scope guard (what active engines may touch)**
+- Seeds with `authorized=0` get passive lookups only.
+- `scan_exclusions` (IPs, CIDRs, a-b ranges) plus hosts attributed `out-of-scope` / `third-party` are never sent
+  packets: passed to masscan `--exclude`, naabu `-eh`, nmap `--exclude`, and filtered out of every later phase.
+- Crawled URLs (katana) are kept only when they point at the scanned host; page snapshots / site mirror follow
+  redirects only on the same host name (no off-host / metadata-service fetches); a host name is used for SNI /
+  virtual-host fetches only when it resolves to the scanned address.
+- CDN / shared-edge addresses (cdncheck, run before the sweep) get the top-port sweep only, never a full
+  65,535-port sweep, and are stored in `hosts.cdn`.
+- nuclei never runs `dos, fuzz, intrusive, default-login, brute` templates, writes results to a file (findings
+  survive the 300 s timeout) and reports `timeout` distinctly from "0 findings".
+
+**Concurrency**
+- Starting a scan is atomic: one seed is never scanned by two jobs at once (an all-seeds job covers every seed),
+  and `max_concurrent_scans` cannot be exceeded by racing requests.
+- `max_tool_procs` (default 12) caps concurrently running nmap/masscan/naabu/nuclei processes across all scans.
+- The scheduler backs off on the last *attempt* (a failing seed is retried once per its interval, not every minute),
+  skips busy seeds without stopping the pass, and starts only once per process.
+
+**Not implemented yet (recommended)**
+- `first_scan_deep` / `deep_scan_biweekly` settings are not wired: deep (Nessus/OpenVAS) scans only run on request.
+  Wiring them means an automatic, long, credential-free deep scan on new seeds — a product decision.
+- Passive-only ports (InternetDB claims) are stored with state `open` and so count in open-port totals; a separate
+  `claimed` state would keep third-party claims out of counts entirely.
+- Per-target packet-rate budgets across concurrent scans (today: per-scan rate split across lanes + the global
+  process cap); a token-bucket per seed would bound the offered load exactly.
+- katana / httpx / enrichment subprocesses are not cancellable mid-run (they finish within their own timeouts
+  after Cancel); `requests` timeouts are per-socket-operation, not a total deadline.

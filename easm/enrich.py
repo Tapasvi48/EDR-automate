@@ -367,6 +367,15 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False):
            "grade": _grade(expired, self_signed, ssl23, heart, tls10, weak), "protocols": enabled or ([str((t or {}).get("tls_version"))] if t else []),
            "cipher": (t or {}).get("cipher") or "", "self_signed": self_signed or bool(ss.get("self_signed")),
            "key": ss.get("key") or "", "sig_algo": ss.get("sig_algo") or ""}
+    # certificate identity for attribution pivots (easm/attribution.py): the SAN list and the subject organisation
+    sans = (t or {}).get("subject_an") or []
+    if isinstance(sans, list) and sans:
+        tls["sans"] = [str(x).strip().lower() for x in sans if x][:100]
+    org = (t or {}).get("subject_org") or ""
+    if isinstance(org, list):
+        org = org[0] if org else ""
+    if org:
+        tls["org"] = str(org)[:200]
     return tls, vulns
 
 
@@ -490,7 +499,8 @@ def _augment_web_fingerprint(ip, web_rows, s, phase):
             _stamp_web_source(primary, "whatweb")
     if s.get("cdncheck_enabled", "1") == "1" and sources.tool_exe("cdncheck"):
         phase(f"cdncheck {ip}")
-        o = _run([sources.tool_exe("cdncheck"), "-silent", "-resp", "-i", ip], timeout=20)
+        # -nc: cdncheck colours its output even with -silent, and the ANSI codes broke this match (it never hit)
+        o = re.sub(r"\x1b\[[0-9;]*m", "", _run([sources.tool_exe("cdncheck"), "-silent", "-resp", "-nc", "-duc", "-i", ip], timeout=20))
         m = re.search(r"\[(cdn|waf|cloud)\]\s*\[([^\]]+)\]", o)
         if m:
             for w in web_rows:
@@ -680,3 +690,245 @@ def katana_crawl(base_urls, s, timeout=180, cap=1000):
             os.remove(tf.name)
         except OSError:
             pass
+
+
+# ------------------------------------------------------------------ page snapshots (HTML, favicon, login form, e-mails)
+_SNAP_BYTES = 300_000      # cap per page: a snapshot is evidence, not a crawl
+_FAV_BYTES = 200_000
+_UA = "Mozilla/5.0 (compatible; AetherEASM/1.0; +attack-surface-inventory)"
+
+
+def _murmur3_32(data: bytes, seed: int = 0) -> int:
+    """MurmurHash3 x86_32 — the favicon hash format used by Shodan and Censys (hash of the base64 of the icon)."""
+    c1, c2 = 0xCC9E2D51, 0x1B873593
+    h = seed & 0xFFFFFFFF
+    n = len(data)
+    rounded = n & ~3
+    for i in range(0, rounded, 4):
+        k = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24)
+        k = (k * c1) & 0xFFFFFFFF
+        k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
+        k = (k * c2) & 0xFFFFFFFF
+        h ^= k
+        h = ((h << 13) | (h >> 19)) & 0xFFFFFFFF
+        h = (h * 5 + 0xE6546B64) & 0xFFFFFFFF
+    k = 0
+    tail = n & 3
+    if tail >= 3:
+        k ^= data[rounded + 2] << 16
+    if tail >= 2:
+        k ^= data[rounded + 1] << 8
+    if tail >= 1:
+        k ^= data[rounded]
+        k = (k * c1) & 0xFFFFFFFF
+        k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
+        k = (k * c2) & 0xFFFFFFFF
+        h ^= k
+    h ^= n
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
+    h ^= h >> 16
+    return h
+
+
+def favicon_hash(content: bytes):
+    """Shodan-style favicon hash: signed murmur3 of the base64 (with newlines) of the icon bytes."""
+    import base64
+    h = _murmur3_32(base64.encodebytes(content))
+    return h - 0x100000000 if h >= 0x80000000 else h
+
+
+def _text_of(html: str) -> str:
+    """Visible text only (scripts, styles and tags removed, whitespace collapsed) — the basis of change detection."""
+    t = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", html)
+    t = re.sub(r"(?s)<[^>]+>", " ", t)
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def _get_same_host(url, timeout=8, max_redirects=5):
+    """GET that follows redirects ONLY while they stay on the same host name (scheme / port may change).
+
+    requests' allow_redirects=True follows a Location anywhere — a scanned service answering 302 to
+    http://169.254.169.254/latest/meta-data/ (cloud metadata), to localhost, or to any third party would have been
+    fetched from inside the scanner and its body stored and served back by /api/easm/page-html (SSRF). A redirect
+    off the host ends the fetch. Returns the final streamed Response, or None."""
+    import requests
+    from urllib.parse import urljoin, urlparse
+    host = (urlparse(url).hostname or "").lower()
+    cur = url
+    for _ in range(max_redirects + 1):
+        r = requests.get(cur, timeout=timeout, verify=False, allow_redirects=False, headers={"User-Agent": _UA}, stream=True)
+        if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+            nxt = urljoin(cur, r.headers["location"])
+            p = urlparse(nxt)
+            r.close()
+            if p.scheme not in ("http", "https") or (p.hostname or "").lower() != host:
+                return None
+            cur = nxt
+            continue
+        return r
+    return None
+
+
+def page_snapshot(ip, port, scheme, hostname=None, domains=(), snap_dir=None, timeout=8):
+    """Fetch one web service's landing page once and record what it shows: a hash of its visible text (change
+    detection), a gzipped HTML copy, the favicon hash, whether it presents a login form, and any e-mail addresses on
+    it that belong to the seed's domains. Passive-safe: one GET per URL, no forms submitted, no credentials tried.
+    Returns a dict, or None when the service did not answer."""
+    import gzip
+    import urllib3
+    from urllib.parse import urljoin, urlparse
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    host = hostname or ip
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    base = f"{scheme}://{host}:{port}/"
+    try:
+        r = _get_same_host(base, timeout=timeout)
+        if r is None:
+            return None
+        raw = r.raw.read(_SNAP_BYTES, decode_content=True) if r.raw else b""
+        r.close()
+    except Exception:  # noqa: BLE001
+        return None
+    html = raw.decode("utf-8", errors="ignore")
+    text = _text_of(html)
+    out = {"url": r.url or base, "status": r.status_code, "body_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+           "login_form": 1 if re.search(r"<input[^>]+type\s*=\s*[\"']?password", html, re.I) else 0,
+           "favicon_hash": None, "snapshot_path": None, "emails": []}
+    # favicon: the declared icon, else the conventional /favicon.ico
+    m = re.search(r"<link[^>]+rel\s*=\s*[\"'](?:shortcut )?icon[\"'][^>]*href\s*=\s*[\"']([^\"']+)", html, re.I)
+    fav_url = urljoin(out["url"], m.group(1)) if m else urljoin(out["url"], "/favicon.ico")
+    try:
+        # the favicon may be declared on any host (a CDN); only fetch it from the scanned service itself
+        fr = _get_same_host(fav_url, timeout=timeout) if (urlparse(fav_url).hostname or "").lower() == (urlparse(base).hostname or "").lower() else None
+        if fr is None:
+            raise ValueError("off-host favicon")
+        fbytes = fr.raw.read(_FAV_BYTES, decode_content=True) if fr.raw else b""
+        fr.close()
+        if fr.status_code == 200 and fbytes and not fbytes.lstrip().startswith(b"<"):
+            out["favicon_hash"] = favicon_hash(fbytes)
+    except Exception:  # noqa: BLE001
+        pass
+    # e-mail addresses printed on the page, kept only when they belong to one of the seed's domains
+    doms = {d.lower().lstrip("@") for d in domains if d}
+    found = set()
+    for em in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", html):
+        dom = em.split("@", 1)[1].lower().rstrip(".")
+        if any(dom == d or dom.endswith("." + d) for d in doms):
+            found.add(em.lower())
+    out["emails"] = sorted(found)[:50]
+    # the HTML itself, gzipped, so the operator can look at exactly what was served
+    if snap_dir:
+        try:
+            os.makedirs(snap_dir, exist_ok=True)
+            path = os.path.join(snap_dir, f"{ip.replace(':', '_')}_{port}.html.gz")
+            with gzip.open(path, "wb") as fh:
+                fh.write(raw)
+            out["snapshot_path"] = path
+        except OSError:
+            pass
+    return out
+
+
+# ------------------------------------------------------------------ site mirror: every HTML page a site serves
+_LINK_RE = re.compile(r"""(?:href|src|action)\s*=\s*["']([^"'#>]+)""", re.I)
+_SKIP_EXT = re.compile(r"\.(css|m?js|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|otf|eot|pdf|zip|gz|json|xml|txt|mp4|mp3|avi|mov)(\?|$)", re.I)
+
+
+def _norm_url(u):
+    """Comparable form of a URL: lower-case scheme and host, default port and fragment dropped, no trailing slash."""
+    from urllib.parse import urlparse
+    p = urlparse(u)
+    scheme = p.scheme.lower()
+    netloc = p.netloc.lower()
+    if (scheme == "http" and netloc.endswith(":80")) or (scheme == "https" and netloc.endswith(":443")):
+        netloc = netloc.rsplit(":", 1)[0]
+    path = p.path or "/"
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    return f"{scheme}://{netloc}{path}" + (f"?{p.query}" if p.query else "")
+
+
+def _fetch_html(url, snap_dir, timeout=8):
+    """One GET of a page. Returns (info, html): info is None when the URL is not an HTML page or did not answer."""
+    import gzip
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    try:
+        r = _get_same_host(url, timeout=timeout)
+        if r is None:
+            return None, ""
+        raw = r.raw.read(_SNAP_BYTES, decode_content=True) if r.raw else b""
+        r.close()
+    except Exception:  # noqa: BLE001
+        return None, ""
+    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if r.status_code >= 400:   # an error page is not the site's content: never mirror it
+        return None, ""
+    if not raw or ("html" not in ctype and not raw.lstrip()[:15].lower().startswith((b"<!doctype", b"<html"))):
+        return None, ""
+    html = raw.decode("utf-8", errors="ignore")
+    m = re.search(r"(?is)<title[^>]*>(.*?)</title>", html)
+    path = None
+    try:
+        os.makedirs(snap_dir, exist_ok=True)
+        path = os.path.join(snap_dir, f"{hashlib.sha1(_norm_url(r.url or url).encode()).hexdigest()}.html.gz")
+        with gzip.open(path, "wb") as fh:
+            fh.write(raw)
+    except OSError:
+        path = None
+    info = {"url": url, "final_url": r.url or url, "html_path": path, "body_hash": hashlib.sha256(_text_of(html).encode()).hexdigest(),
+            "size": len(raw), "status": r.status_code, "title": (m.group(1).strip() if m else "")[:200],
+            "content_type": ctype or "text/html"}
+    return info, html
+
+
+def mirror_site(start, snap_dir, max_pages=100, max_depth=3, timeout=8):
+    """Follow a site's own links (same host only, HTML pages only, no forms submitted) from `start`, up to `max_depth`
+    clicks deep and `max_pages` pages, and keep each page's HTML. Returns {url: info}."""
+    from collections import deque
+    from urllib.parse import urljoin, urlparse
+    host = urlparse(start).netloc.lower()
+    seen, out = set(), {}
+    queue = deque([(start, 0)])
+    while queue and len(out) < max_pages:
+        url, depth = queue.popleft()
+        key = _norm_url(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        info, html = _fetch_html(url, snap_dir, timeout)
+        if not info:
+            continue
+        out[url] = info
+        if depth >= max_depth:
+            continue
+        for m in _LINK_RE.finditer(html):
+            href = m.group(1).strip()
+            if not href or href.lower().startswith(("javascript:", "mailto:", "tel:", "data:")):
+                continue
+            absu = urljoin(info["final_url"], href)
+            p = urlparse(absu)
+            if p.scheme not in ("http", "https") or p.netloc.lower() != host or _SKIP_EXT.search(p.path or ""):
+                continue
+            if _norm_url(absu) not in seen:
+                queue.append((absu, depth + 1))
+    return out
+
+
+def mirror_pages(urls, snap_dir, workers=4):
+    """HTML for a list of already-known page URLs (for example what katana found). Returns {url: info}."""
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    def one(url):
+        info, _html = _fetch_html(url, snap_dir)
+        return url, info
+    out = {}
+    with _TPE(max_workers=max(1, min(workers, len(urls) or 1))) as ex:
+        for url, info in ex.map(one, list(dict.fromkeys(urls))):
+            if info:
+                out[url] = info
+    return out

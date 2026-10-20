@@ -22,6 +22,12 @@ services:
     environment:
       EASM_PORT: "8770"
       TZ: ${TZ:-UTC}
+      # first-run admin: without EASM_ADMIN_PASSWORD a one-time password is printed to `docker logs aether-easm`
+      EASM_ADMIN_USER: ${EASM_ADMIN_USER:-admin}
+      EASM_ADMIN_PASSWORD: ${EASM_ADMIN_PASSWORD:-}
+      EASM_API_TOKEN: ${EASM_API_TOKEN:-}          # optional bearer token for automation (acts as admin)
+      EASM_COOKIE_SECURE: ${EASM_COOKIE_SECURE:-auto}   # set 1 behind an HTTPS reverse proxy
 
 volumes:
   easm-data:
+    name: easm-data   # keep the existing data volume name regardless of project directory

@@ -1,0 +1,26 @@
+# Runs the EASM unit tests on every push and pull request that touches the EASM code.
+# The tests use a throw-away SQLite file and mock every scanner tool, so no scanning tools are needed here.
+name: easm-tests
+
+on:
+  push:
+    paths: ["easm/**", "requirements.txt", ".github/workflows/easm-tests.yml"]
+  pull_request:
+    paths: ["easm/**", "requirements.txt", ".github/workflows/easm-tests.yml"]
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt httpx pyflakes
+      - name: Lint (pyflakes on EASM code)
+        run: python -m pyflakes easm/*.py easm/tests/*.py
+      - name: Unit tests
+        run: python -m unittest discover -s easm/tests -t . -v
