@@ -157,6 +157,17 @@ Built-in speed behaviour:
   ran-engines-only closure rule as every other source). A fingerprint is only recorded when the slow engines
   actually ran and answered: a host whose nuclei timed out or errored is never baselined, so it is re-measured next
   time, and a pass with all three engines switched off records nothing.
+- **A nuclei run that finished but dropped targets still baselines — and closes nothing on those ports.** nuclei
+  exits 0 while printing `Skipped 45.33.32.156:22 from target list as found unresponsive permanently` for the
+  targets a loaded host stopped answering (measured on scanme: `:22` and some crawled URLs, `:80` answered with 7
+  findings). That is a *partial* run, not a failed one: the ports it dropped are read back with
+  `skipped_port_set()`, recorded per host, and any finding whose source includes nuclei on exactly those ports is
+  left open — the same "silence proves nothing" rule as an engine that did not run. Everything else it measured may
+  close normally, and the host gets its deep fingerprint, so the next scan skips the slow pass. Before this,
+  treating `partial` as a failure denied the baseline forever: the host re-ran nuclei + crawl + web/TLS on *every*
+  scan and *every* scan said `DEGRADED … nuclei` for skips that recur identically. The scan now reports
+  `nuclei gave up on N target(s) across M host(s) (unresponsive under load) · findings on those ports stay open` as
+  a note, and reserves `DEGRADED:` for the runs that truly timed out or errored.
 
 Measured, 2026-10-20, on the `easm-verify` container:
 
@@ -165,6 +176,7 @@ Measured, 2026-10-20, on the `easm-verify` container:
 | `airtel.com`, passive | 1053 s | **195 s** | BBOT 900 s → 180 s budget, extra-only modules, recon ∥ BBOT |
 | `45.33.32.156`, full scan of an unchanged host, cold cache | 400 s | **220 s** | deep pass skipped on an identical fingerprint (`nuclei · 0 hosts`), BBOT not run on an address seed |
 | the same host again, same day | — | **105 s** | the skipped deep pass plus the day's cached external answers; the host's 154 open findings stayed open and were re-seen |
+| the same host, deep baseline cleared, nuclei `partial` on `:22` (2026-10-20) | every scan re-ran the slow engines and said DEGRADED | **301 s then 47 s** | scan 41 finished the partial nuclei pass and recorded the fingerprint; scan 42 skipped the deep pass, `0 change(s)`, all 159 open findings (7 of them nuclei's) stayed open, nothing called fixed |
 
 To trim a scan: turn off UDP for pure-web targets, lower `page_shots_per_host`, lower `bbot_timeout`, raise
 `deep_recheck_hours`, or raise `scan_target_workers` on a strong host.
@@ -266,7 +278,8 @@ for them (Include deep scan).
   (`--host-timeout`, truncated XML) or failed marks the host *unreliable* and nothing on it closes; a fast-only scan
   whose discovery lane failed (after one retry) closes nothing and marks no host offline; a UDP pass that failed
   closes no UDP port; a finding is fixed only by the engines that reported it, when they ran and did not fail for
-  that host (passive source error, nuclei timeout, tool not installed, no passive lookup for that address).
+  that host (passive source error, nuclei timeout, tool not installed, no passive lookup for that address) — and
+  not on a port that particular engine gave up on (a nuclei target skipped as unresponsive keeps its findings open).
 - Only active evidence keeps a host up: an InternetDB record no longer revives a host our scans found offline.
 - User triage wins: `accepted` and `in-progress` findings are never reopened or auto-fixed by a scan; a `fixed`
   finding that is seen again is reopened and logged as a `vuln_reopened` change. (Start-up no longer rewrites

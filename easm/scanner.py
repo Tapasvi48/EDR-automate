@@ -499,6 +499,21 @@ def nuclei_skipped_targets(stderr):
     return list(dict.fromkeys(_NUCLEI_SKIP_RE.findall(text)))
 
 
+def skipped_port_set(targets):
+    """The port numbers inside nuclei's skipped targets. A target is either a bare ip:port (IPv6 included) or a URL,
+    so the port is whatever follows the LAST colon of the host part — never a colon inside an address."""
+    out = set()
+    for t in targets:
+        t = str(t).strip()
+        if not t:
+            continue
+        netloc = urlparse(t if "//" in t else "http://" + t).netloc
+        port = netloc.rsplit(":", 1)[-1] if ":" in netloc else ""
+        if port.isdigit() and 0 < int(port) <= 65535:
+            out.add(int(port))
+    return out
+
+
 def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=None):
     """Non-intrusive nuclei templates against discovered web services (+ any katana-crawled URLs). Returns vuln dicts.
 
@@ -1092,7 +1107,8 @@ def _open_alert_exists(kind, ip, port):
 
 
 def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, target_id=None,
-                close_vulns=True, udp_probed=False, ran_engines=None, close_ports=True, failed_engines=None):
+                close_vulns=True, udp_probed=False, ran_engines=None, close_ports=True, failed_engines=None,
+                nuclei_skipped=()):
     """Merge one host's findings into the current state, diff against the baseline, and raise changes/alerts.
     `partial=True` is used for the progressive applies between pipeline phases: results land immediately, but
     nothing is marked closed/fixed until the final apply of the scan (so a port seen by the passive phase is not
@@ -1102,7 +1118,8 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
     UDP port is left open unless `udp_probed` says this scan sent UDP probes at it, and `ran_engines` limits
     finding-closing to the engines that ran — a Nessus finding is never called fixed by a scan that never reached
     Nessus; `failed_engines` are engines that ran but failed for THIS host (their silence proves nothing either).
-    Ports and findings close only after `port_close_misses` consecutive authoritative misses."""
+    Ports and findings close only after `port_close_misses` consecutive authoritative misses. `nuclei_skipped` is
+    the set of ports an otherwise finished nuclei run gave up on: findings from those ports are left open."""
     c = db.get_conn()
     t = db.iso()
     failed = set(failed_engines or ())
@@ -1277,11 +1294,14 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
     # User triage is respected: an 'accepted' (risk-accepted) finding is never auto-closed.
     if not partial and close_vulns:
         need = _miss_threshold(settings)
-        stale = c.execute("SELECT id, source, COALESCE(miss_count,0) mc FROM vulns WHERE ip=? AND status IN ('open','in-progress') "
+        stale = c.execute("SELECT id, port, source, COALESCE(miss_count,0) mc FROM vulns WHERE ip=? AND status IN ('open','in-progress') "
                           "AND COALESCE(last_scan_id,-1)<>?", (ip, scan_id)).fetchall()
         for row in stale:
             if ran_engines is not None and not _vuln_engines_ran(row["source"], ran_engines, failed):
                 # Silence from an engine that never ran (this scan did not reach Nessus) or failed proves nothing.
+                continue
+            if row["port"] in nuclei_skipped and "nuclei" in evidence.tokens(row["source"] or ""):
+                # nuclei ran on this host but gave up on this exact target — its silence is not a fix
                 continue
             mc = row["mc"] + 1
             if mc >= need:
@@ -1659,6 +1679,8 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
     cdn_ips = {}             # ip -> CDN / shared-edge provider (cdncheck)
     unreliable_tids = set()  # seeds whose whole active pass failed
     nuclei_failed = []       # "ip timeout|error" for hosts whose nuclei run did not complete
+    nuclei_skipped_by_ip = {}  # ip -> ports nuclei gave up on inside an otherwise finished run (per-port suppression)
+    nuclei_partial = []      # "ip n" for hosts whose nuclei run finished but dropped n targets
     active_seen = set()      # hosts an ACTIVE engine got an answer from in this scan (drives host-down)
     net_ran = False
     deep_ran = set()  # deep engines that completed a pass this scan — only they may close their own findings
@@ -2192,16 +2214,25 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                             except Exception:  # noqa: BLE001 - one host failing never aborts the batch
                                 vulns = []
                                 nuc_status[ip]["status"] = "error"
-                            if nuc_status[ip].get("status") in ("timeout", "error", "partial"):
-                                # timed out / failed / skipped targets is not "0 findings": its silence must not fix
-                                # nuclei findings. `partial` counts too — a run that dropped a target never measured
-                                # this host's service set, so storing its fingerprint as a deep baseline (below) would
-                                # make the NEXT scan skip nuclei believing it had just completed. Measured on scan 38:
-                                # a partial nuclei pass rewrote hosts.deep_fp and deep_at.
+                            st = nuc_status[ip].get("status")
+                            if st in ("timeout", "error"):
+                                # timed out / failed is not "0 findings": its silence must not fix nuclei findings,
+                                # and a host whose slow engines never answered has no fingerprint worth skipping on.
                                 with _apply_lock:
                                     failed_by_ip.setdefault(ip, set()).add("nuclei")
-                                    nuclei_failed.append(f"{ip} {nuc_status[ip]['status']}")
+                                    nuclei_failed.append(f"{ip} {st}")
                                 deep_hard.add(ip)
+                            elif st == "partial":
+                                # The run finished; it dropped the specific targets it judged unresponsive. Measured
+                                # on scanme (scan 40): `Skipped 45.33.32.156:22 … unresponsive permanently` while :80
+                                # answered with 7 findings. That is not a failed pass — treating it as one denied the
+                                # host a deep baseline forever, so every scan re-ran nuclei + crawl + web/TLS and every
+                                # scan reported DEGRADED on a host that skips the same ports every time. Its silence
+                                # proves nothing about exactly those ports, so closure is suppressed per port instead.
+                                ports = skipped_port_set(nuc_status[ip].get("skipped") or ())
+                                with _apply_lock:
+                                    nuclei_skipped_by_ip.setdefault(ip, set()).update(ports)
+                                    nuclei_partial.append(f"{ip} {len(ports)}")
                             if vulns:
                                 merge_into(ip, {"ports": [], "vulns": vulns})
                             apply_ip(ip, partial=True)   # DB write stays in the main thread
@@ -2546,20 +2577,27 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             with _apply_lock:
                 probed_udp = ip in udp_probe_ips
                 failed = set(failed_by_ip.get(ip, set()))
+                nuc_skip = set(nuclei_skipped_by_ip.get(ip, ()))
             if ip not in passive_ips:
                 failed |= passive_names   # no passive lookup for this address this scan (large range / scoped)
             if not measured(ip):
                 failed |= {"nmap", "discovery", "active", "telecom", "naabu", "masscan"}
             _apply_host(sid, ip, r, s, fb(ip), partial=final_partial, target_id=tid,
                         close_vulns=close_vulns, udp_probed=probed_udp and measured(ip), ran_engines=ran,
-                        close_ports=measured(ip), failed_engines=failed)
+                        close_ports=measured(ip), failed_engines=failed, nuclei_skipped=nuc_skip)
             if i % 10 == 0:
                 c.commit()
         c.commit()
         if unreliable_ips:
             degraded.append(f"nmap verification incomplete on {len(unreliable_ips)} host(s) — their ports were not closed")
         if nuclei_failed:
-            degraded.append(f"nuclei timed out / failed / skipped targets on {len(nuclei_failed)} host(s) — partial results kept")
+            degraded.append(f"nuclei timed out / failed on {len(nuclei_failed)} host(s) — their findings stay open")
+        if nuclei_partial:
+            n_skips = sum(int(x.split()[-1]) for x in nuclei_partial)
+            # leads the notes: the summary keeps only the first few, and "these ports were not re-measured" is
+            # exactly the caveat that must not be pushed off the message by an informational one.
+            notes[:0] = [f"nuclei gave up on {n_skips} target(s) across {len(nuclei_partial)} host(s) "
+                         f"(unresponsive under load) · findings on those ports stay open"]
         # ---------------- identity: ASN + owner (whois/RDAP/routing) for every host that lacks it, so no table shows blanks ----------------
         stale = "COALESCE(identity_at,'')='' OR COALESCE(asn,'')=''"
         if by_target:

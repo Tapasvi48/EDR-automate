@@ -288,6 +288,18 @@ class ApplyHostTests(DBTestCase):
         self.apply(7, self.IP, [self.port(self.IP, 80)], ran_engines=ran)
         self.assertEqual(st(), "fixed")
 
+    def test_a_target_nuclei_gave_up_on_is_never_called_fixed(self):
+        # a finished nuclei run that skipped :22 under load still measured :80, so closure is per port, not per host
+        ran = {"nmap", "nuclei"}
+        self.apply(1, self.IP, [self.port(self.IP, 80), self.port(self.IP, 22, service="ssh")],
+                   [self._vuln(), self._vuln(vid="CVE-2017-16074", port=22)], first=True, ran_engines=ran)
+        st = lambda vid: db.one("SELECT status FROM vulns WHERE vuln_id=?", (vid,))["status"]
+        for sid in (2, 3):
+            self.apply(sid, self.IP, [self.port(self.IP, 80), self.port(self.IP, 22, service="ssh")],
+                       ran_engines=ran, nuclei_skipped={22})
+        self.assertEqual(st("CVE-2021-41773"), "fixed")
+        self.assertEqual(st("CVE-2017-16074"), "open")
+
     def test_accepted_finding_is_not_reopened_or_auto_fixed(self):
         self.apply(1, self.IP, [self.port(self.IP, 80)], [self._vuln()], first=True)
         self.c.execute("UPDATE vulns SET status='accepted'")
