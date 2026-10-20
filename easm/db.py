@@ -125,8 +125,7 @@ CREATE INDEX IF NOT EXISTS ix_vulns_ip_status ON vulns(ip, status);
 CREATE TABLE IF NOT EXISTS web (
   ip TEXT, port INTEGER, scheme TEXT, url TEXT, status INTEGER, title TEXT, server TEXT, tech TEXT, headers TEXT,
   missing_headers TEXT, tls_grade TEXT, tls TEXT, cdn TEXT, waf TEXT, screenshot TEXT, source TEXT,
-  first_seen TEXT, last_seen TEXT,
-  last_scan_id INTEGER, PRIMARY KEY (ip, port));
+  first_seen TEXT, last_seen TEXT, last_scan_id INTEGER, miss_count INTEGER DEFAULT 0, PRIMARY KEY (ip, port));
 CREATE INDEX IF NOT EXISTS ix_web_ip ON web(ip);
 
 CREATE TABLE IF NOT EXISTS changes (
@@ -455,6 +454,13 @@ def init_db():
     for col, decl in (("body_hash", "TEXT"), ("favicon_hash", "INTEGER"), ("snapshot_path", "TEXT"), ("login_form", "INTEGER DEFAULT 0")):
         if col not in wcols:   # page snapshot: text hash for change detection, favicon hash, HTML copy, login form
             c.execute(f"ALTER TABLE web ADD COLUMN {col} {decl}")
+    if "miss_count" not in wcols:  # a fingerprint not re-observed by a scan that ran httpx ages out, like a port
+        c.execute("ALTER TABLE web ADD COLUMN miss_count INTEGER DEFAULT 0")
+        # one-time backlog: the table is upsert-only, so fingerprints left on ports a later scan closed were still
+        # counted as live web surface. Only rows whose port is explicitly closed count: a missing, 'claimed' or
+        # 'unverified' port row proves nothing about the service.
+        c.execute("""DELETE FROM web WHERE EXISTS (SELECT 1 FROM ports p WHERE p.ip=web.ip AND p.port=web.port
+                     AND p.proto='tcp' AND p.state='closed')""")
     pcols = {r[1] for r in c.execute("PRAGMA table_info(page_shots)")}
     for col, decl in (("html_path", "TEXT"), ("body_hash", "TEXT"), ("size", "INTEGER"), ("content_type", "TEXT")):
         if col not in pcols:   # site mirror: each crawled page's HTML (gzipped), its text hash and size

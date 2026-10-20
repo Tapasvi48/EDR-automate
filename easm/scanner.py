@@ -1059,6 +1059,10 @@ def _miss_ports(scan_id, ip, keys, settings, first_baseline, t=None):
             c.execute("UPDATE ports SET state='closed', miss_count=?, last_scan_id=? WHERE ip=? AND port=? AND proto=?",
                       (mc, scan_id, ip, port, proto))
             closed += 1
+            if proto == "tcp":
+                # The web table is upsert-only, so a fingerprint outlived its service: the port closed, nothing answered
+                # HTTP any more, yet the row kept the asset counted as exposed web surface with last week's title.
+                c.execute("DELETE FROM web WHERE ip=? AND port=?", (ip, port))
             # an unverified (discovery-only) port was never counted open, so retiring it is not a closure event
             if not first_baseline and row["state"] == "open":
                 _change(scan_id, ip, port, "closed_port", "info",
@@ -1237,7 +1241,15 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                 _raise_alert("vuln_reopened", sev, ip, v["port"], f"{sev.capitalize()} {what} reappeared on {ip}", f"{v['vuln_id']}: {v.get('name')}{tag}", cid)
     # web fingerprints
     for w in rec.get("web", []):
-        wsrc = evidence.merge((db.one("SELECT source FROM web WHERE ip=? AND port=?", (ip, w["port"])) or {}).get("source"),
+        was_web = db.one("SELECT source FROM web WHERE ip=? AND port=?", (ip, w["port"]))
+        if not isinstance(w.get("status"), int) or w["status"] <= 0:
+            # No response code: nothing measured an HTTP answer on that port. BBOT's non-active modules report a URL
+            # they only heard of with status None, and storing one made a site that never reply into "web surface",
+            # a title-less row in the Web view and a line in every aggregate. A fingerprint already on the books is
+            # still refreshed (the engine did look), but a claim alone does not create one.
+            if not was_web:
+                continue
+        wsrc = evidence.merge((was_web or {}).get("source"),
                               w.get("source") or "httpx")
         c.execute("""INSERT INTO web(ip, port, scheme, url, status, title, server, tech, headers, missing_headers, tls_grade, tls, cdn, waf, screenshot, source, first_seen, last_seen, last_scan_id)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -1255,7 +1267,7 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                      waf=CASE WHEN COALESCE(excluded.waf,'')<>'' THEN excluded.waf ELSE web.waf END,
                      source=CASE WHEN COALESCE(excluded.source,'')='' THEN web.source ELSE excluded.source END,
                      screenshot=CASE WHEN COALESCE(excluded.screenshot,'')<>'' THEN excluded.screenshot ELSE web.screenshot END,
-                     last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
+                     last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id, miss_count=0""",
                   (ip, w["port"], w["scheme"], f"{w['scheme']}://{ip}:{w['port']}", w.get("status"), w.get("title", ""), w.get("server", ""),
                    json.dumps(w.get("tech") or []), json.dumps(w.get("headers") or {}), json.dumps(w.get("missing_headers") or []),
                    w.get("tls_grade"), json.dumps(w.get("tls")) if w.get("tls") else None, w.get("cdn", ""), w.get("waf", ""),
@@ -1276,6 +1288,22 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                 c.execute("UPDATE vulns SET status='fixed', miss_count=? WHERE id=?", (mc, row["id"]))
             else:
                 c.execute("UPDATE vulns SET miss_count=? WHERE id=?", (mc, row["id"]))
+    # A web fingerprint ages like a finding: the table is upsert-only, so a site that stopped answering HTTP kept its
+    # row — and with it the exposed-web count, the Web view and every "runs nginx" aggregate — indefinitely. Only a
+    # scan whose httpx pass answered for this host may prove the page is gone (a skipped deep pass records httpx as
+    # having failed), and only for a port this scan actually measured open; a port that vanished is closed by the
+    # port rule above, which drops the fingerprint with it.
+    if not partial and close_ports and ran_engines is not None and _vuln_engines_ran("httpx", ran_engines, failed):
+        age = _miss_threshold(settings)
+        for row in c.execute("SELECT port, COALESCE(miss_count,0) mc FROM web WHERE ip=? AND COALESCE(last_scan_id,-1)<>?",
+                             (ip, scan_id)).fetchall():
+            if (row["port"], "tcp") not in seen:
+                continue
+            mc = row["mc"] + 1
+            if mc >= age:
+                c.execute("DELETE FROM web WHERE ip=? AND port=?", (ip, row["port"]))
+            else:
+                c.execute("UPDATE web SET miss_count=? WHERE ip=? AND port=?", (mc, ip, row["port"]))
     num = ipaddress_num(ip)
     was_host = db.one("SELECT up, first_seen FROM hosts WHERE ip=?", (ip,))
     # An OS is only ever learned, never un-learned: a scan that got no fingerprint keeps the previous one instead of
