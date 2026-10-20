@@ -19,7 +19,6 @@ carries on):
      poll, import. The feed/edition is reported so you can see which one you are on.
    * OpenVAS / Greenbone — GMP over OSP against a scanner daemon you run yourself (see openvas_run).
 """
-import glob
 import hashlib
 import os
 import re
@@ -244,12 +243,29 @@ def _post(url, data=None, timeout=12, headers=None, retries=3):
 
 
 # ------------------------------------------------------------------ passive internet databases
+_IDB_COOLDOWN = {"until": 0.0}
+
+
 def internetdb(ip):
-    """Shodan InternetDB — keyless. Returns ({ports, vulns, cpes, hostnames, tags}, err). {} means 'not seen'."""
-    data, err = _get(f"https://internetdb.shodan.io/{ip}", timeout=10, retries=2)
-    if err:
-        return None, err
-    return data or {}, None
+    """Shodan InternetDB — keyless. Returns ({ports, vulns, cpes, hostnames, tags}, err). {} means 'not seen'.
+    A 403/429 means we are rate-limited: back off for 6 h instead of hammering the endpoint on every scan."""
+    if time.time() < _IDB_COOLDOWN["until"]:
+        return None, "InternetDB rate-limited — backing off, using cached data only"
+    try:
+        r = _session().get(f"https://internetdb.shodan.io/{ip}", timeout=10)
+    except Exception as e:  # noqa: BLE001
+        return None, str(e)[:200]
+    if r.status_code in (403, 429):
+        _IDB_COOLDOWN["until"] = time.time() + 6 * 3600
+        return None, f"InternetDB HTTP {r.status_code} — rate-limited, backing off 6 h"
+    if r.status_code == 404:
+        return {}, None
+    if r.status_code >= 400:
+        return None, f"HTTP {r.status_code}"
+    try:
+        return r.json() or {}, None
+    except ValueError:
+        return None, "InternetDB returned non-JSON"
 
 
 def crtsh_names(host, limit=5):
@@ -284,27 +300,9 @@ def virustotal_ip(ip, key):
             "country": a.get("country") or "", "asn": a.get("as_owner") or "", "flagged": flagged}, None
 
 
-def _demo_passive(ip):
-    """Deterministic sample answers for demo mode (offline, documentation ranges)."""
-    h = int(hashlib.md5(ip.encode()).hexdigest(), 16)
-    if h % 4 == 0:
-        return {"ports": [], "vulns": [], "hostnames": [], "source": "demo"}
-    pool = [22, 25, 53, 80, 443, 3389, 8080, 8443, 6379, 161]
-    picks = sorted({pool[(h >> (k * 4)) % len(pool)] for k in range(1 + h % 4)})
-    ports = [{"port": p, "proto": "tcp", "service": "", "product": "", "version": "", "source": "demo"} for p in picks]
-    cves = ["CVE-2023-48795", "CVE-2021-44228", "CVE-2024-6387", "CVE-2019-0708"]
-    vulns = [{"port": 0, "vuln_id": c, "name": c, "severity": "unknown", "cvss": 0, "source": "demo",
-              "category": "Known CVE (passive intel)", "kev": 0, "epss": 0, "remediation": "",
-              "info": {"found_by": "demo data"}}
-             for c in sorted({cves[(h >> (k * 3)) % len(cves)] for k in range((h >> 9) % 3)})]
-    return {"ports": ports, "vulns": vulns, "hostnames": [], "source": "demo"}
-
-
 def passive_lookup(ip, s, sources=None):
     """One passive lookup across the enabled internet databases. Returns a scanner-style record:
     {"ports": [...], "vulns": [...], "hostnames": [...], "errors": {...}}. Never touches the target."""
-    if os.environ.get("EASM_DEMO"):
-        return _demo_passive(ip)
     want = {str(x).strip().lower() for x in sources} if sources is not None else \
            {x.strip().lower() for x in (s.get("passive_sources") or "internetdb").split(",") if x.strip()}
     out = {"ports": [], "vulns": [], "hostnames": [], "source": "passive", "errors": {}}
@@ -343,7 +341,8 @@ def passive_lookup(ip, s, sources=None):
                                  "info": {"found_by": "passive internet DB", "port": port}})
 
     if "internetdb" in want:
-        data, err = cached_call("provider-internetdb", ip, 1800, lambda: internetdb(ip))
+        # InternetDB changes slowly: cache a day, and never cache a failure (cached_call skips error pairs)
+        data, err = cached_call("provider-internetdb", ip, 86400, lambda: internetdb(ip))
         if err:
             out["errors"]["internetdb"] = err
         elif data:
@@ -365,7 +364,7 @@ def passive_lookup(ip, s, sources=None):
                                  "kev": 0, "epss": 0, "remediation": "Review why VirusTotal vendors flag this address; verify it is genuinely yours and expected.",
                                  "info": {"malicious": data.get("malicious"), "suspicious": data.get("suspicious"),
                                           "flagged_by": data.get("flagged"), "country": data.get("country"), "asn": data.get("asn")}})
-    if "alienvault" in want:
+    if "alienvault" in want and s.get("otx_key"):   # OTX's IP endpoints need a key; unkeyed calls only time out
         data, err = cached_call("provider-otx-ip", ip, 1800,
                                 lambda: _get(f"https://otx.alienvault.com/api/v1/indicators/IPv4/{ip}/passive_dns",
                                              timeout=15, retries=2,
@@ -373,7 +372,7 @@ def passive_lookup(ip, s, sources=None):
         if err:
             out["errors"]["alienvault"] = err
         elif data:
-            pd = (data.get("data") or {}).get("passive_dns") or []
+            pd = data.get("passive_dns") or (data.get("data") or {}).get("passive_dns") or []
             names = sorted({r.get("hostname") for r in pd if r.get("hostname")})
             out["hostnames"] = out["hostnames"] or names[:2]
             for n in names:
@@ -466,7 +465,7 @@ def passive_lookup(ip, s, sources=None):
     # ---- Wire KEV, EPSS, NVD into every CVE found by any passive source ----
     cves = sorted({v["vuln_id"] for v in out["vulns"] if re.fullmatch(r"CVE-\d{4}-\d{4,7}", str(v["vuln_id"]))})
     if cves:
-        enrich = _kev_epss_nvd(cves, s)
+        enrich = _kev_epss_nvd(cves, s, nvd=False)
         for v in out["vulns"]:
             vid = str(v.get("vuln_id") or "")
             if vid in enrich:
@@ -555,7 +554,23 @@ def _nvd_lookup(cve, s):
     return None, None, None, None
 
 
-def _kev_epss_nvd(cves, s):
+def _epss_batch(cves):
+    """EPSS for many CVEs in one request per 100 (FIRST's API takes a comma list). Returns {cve: score}."""
+    import requests
+    got = {}
+    for i in range(0, len(cves), 100):
+        chunk = cves[i:i + 100]
+        try:
+            r = requests.get("https://api.first.org/data/v1/epss", params={"cve": ",".join(chunk)}, timeout=20)
+            if r.status_code == 200:
+                for rec in (r.json() or {}).get("data", []):
+                    got[str(rec.get("cve", "")).upper()] = float(rec.get("epss") or 0)
+        except Exception:  # noqa: BLE001
+            pass
+    return got
+
+
+def _kev_epss_nvd(cves, s, nvd=True):
     """Enrich CVE IDs with the KEV flag, an EPSS score and an NVD CVSS record. Returns {cve: {...}}.
 
     Both score lookups are one request per CVE and NVD rate-limits hard (measured from its own 429 body: 5 requests
@@ -567,9 +582,15 @@ def _kev_epss_nvd(cves, s):
     source gave them; only the CVSS line stays unknown."""
     out = {}
     kev_set = _kev_feed(s)
+    missing = [c for c in cves if peek("epss", c) is None]
+    fetched = _epss_batch(missing) if missing else {}
     for cve in cves:
-        epss = cached_call("epss", cve, 86400, lambda cve=cve: _epss_lookup(cve)[0]) or 0
+        if cve in fetched:   # cache only real answers, never a failed batch as 0
+            cached_call("epss", cve, 86400, lambda cve=cve: fetched[cve])
+        epss = peek("epss", cve) or 0
         out[cve] = {"kev": 1 if cve in kev_set else 0, "epss": epss, "cvss": None, "severity": None, "description": None}
+    if not nvd:   # passive claims: KEV + EPSS only; NVD's rate limit is spent on confirmed findings, never on claims
+        return out
     key = s.get("nvd_api_key") or ""
     spacing = 0.7 if key else 6.0
     cap = max(0, int(s.get("nvd_max_lookups") or 25))
@@ -600,7 +621,8 @@ def passive_many(ips, s, sources=None, workers=None):
     ips = list(ips)
     if not ips:
         return
-    with ThreadPoolExecutor(max_workers=min(workers, max(1, len(ips)))) as ex:
+    ex = ThreadPoolExecutor(max_workers=min(workers, max(1, len(ips))))
+    try:
         futs = {ex.submit(passive_lookup, ip, s, sources): ip for ip in ips}
         for f in as_completed(futs):
             ip = futs[f]
@@ -609,6 +631,10 @@ def passive_many(ips, s, sources=None, workers=None):
             except Exception as e:  # noqa: BLE001
                 rec = {"ports": [], "vulns": [], "hostnames": [], "errors": {"passive": str(e)[:200]}}
             yield ip, rec
+    finally:
+        # The consumer may stop early (a cancelled scan raises out of its loop and closes this generator). A `with`
+        # block would then wait for every queued lookup — thousands of HTTP calls — before the cancel took effect.
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 # ------------------------------------------------------------------ Nessus (Community / Professional REST API)
@@ -951,10 +977,17 @@ def _nessus_read_scan(s, sid, want, merged, phase=lambda m: None, budget=400):
         matched = True
         phase(f"nessus: reading {ip or hostname}")
         rec = merged.setdefault(ip or hostname, {"ports": set(), "vulns": []})
+        # carry Nessus's host facts so the caller can store OS + hostname (Nessus fingerprints the OS natively)
+        osname = (hinfo.get("operating-system") or "").strip()
+        if osname and not rec.get("os"):
+            rec["os"] = osname
+            rec["os_source"] = "nessus"
+        if hostname and hostname != ip and not rec.get("hostname"):
+            rec["hostname"] = hostname
         for v in hd.get("vulnerabilities") or []:
             sev = _nessus_sev(v.get("severity"))
-            if sev in ("info", "unknown"):
-                continue
+            if sev == "unknown":
+                sev = "info"  # Nessus "info" plugins (severity 0) are kept — they carry the host's recon facts
             pid = v.get("plugin_id") or v.get("pluginID")
             ports, cves, cvss, solution = (set(), [], 0.0, "")
             if pid and budget > 0:

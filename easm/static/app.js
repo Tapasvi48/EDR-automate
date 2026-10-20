@@ -6,7 +6,9 @@ const el = (h) => { const t = document.createElement("template"); t.innerHTML = 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmt = (n) => (n ?? 0).toLocaleString();
 const api = async (path, opts) => {
-  const r = await fetch("/api/easm" + path, { headers: { "Content-Type": "application/json" }, ...opts, body: opts?.body ? JSON.stringify(opts.body) : undefined });
+  // auth.js adds the CSRF header to writes and sends the reader back to the sign-in page when the session ends
+  const r = await fetch("/api/easm" + path, { headers: { "Content-Type": "application/json", ...(typeof authHeaders === "function" ? authHeaders() : {}) }, ...opts, body: opts?.body ? JSON.stringify(opts.body) : undefined });
+  if (r.status === 401 && typeof onAuthLost === "function") onAuthLost();
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
   return r.json();
 };
@@ -42,8 +44,11 @@ const ENGINE = {
   simulated: ["Demo data", "DE", "#a3aab5", "unverified"], simulator: ["Demo data", "DE", "#a3aab5", "unverified"],
   demo: ["Demo data", "DE", "#a3aab5", "unverified"],
   scanner: ["Unattributed", "??", "#a3aab5", "unverified"], unknown: ["Unattributed", "??", "#a3aab5", "unverified"],
+  snapshot: ["Page snapshot", "PS", "#0f766e", "active"],
 };
-const engTokens = (s) => String(s || "").split(/[+,]/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+/* "1 host" / "3 hosts": the number and the word agree */
+const plural = (n, word, many) => `${fmt(n)} ${n === 1 ? word : (many || word + "s")}`;
+const engTokens = (s) => [...new Set(String(s || "").split(/[+,]/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
 /* a token can carry its transport ("nmap-udp"); the engine is the part before the dash, so a UDP port we scanned
    ourselves does not render as an unknown grey chip. Mirrors evidence.classify(). */
 const engMeta = (t) => ENGINE[t] || ENGINE[String(t || "").split("-")[0]] || [t, String(t || "??").slice(0, 2).toUpperCase(), "#a3aab5", "unverified"];
@@ -51,21 +56,76 @@ const engClass = (s) => { const t = engTokens(s);
   return t.some((x) => engMeta(x)[3] === "active") ? "active" : t.some((x) => engMeta(x)[3] === "passive") ? "passive" : "unverified"; };
 
 /* one engine drawn as its monogram tile — hover/tooltip carries the real name */
-const evClassLabel = (c) => ({ active: "confirmed by an active scan", passive: "passive intelligence · unconfirmed", unverified: "no engine recorded" }[c] || c);
-const engTile = (t, withLabel) => { const [label, mono, color] = engMeta(t);
-  return `<span class="inline-flex items-center gap-1.5 min-w-0" title="${esc(label)} · ${evClassLabel(engMeta(t)[3])}">
-    <span class="size-[18px] shrink-0 rounded-[5px] grid place-items-center text-white font-semibold text-[9.5px] leading-none tracking-tight" style="background:${color}">${esc(mono)}</span>
-    ${withLabel ? `<span class="truncate text-[11.5px] text-fg2">${esc(label)}</span>` : ""}</span>`; };
-const EV_TONE = { active: ["text-good", "border-good/30", "bg-good/8", "check-circle", "Measured"],
-  passive: ["text-info", "border-info/30", "bg-info/8", "binoculars", "Passive intel"],
-  unverified: ["text-muted", "border-border", "bg-surface2", "question", "Unverified"] };
+const evClassLabel = (c) => ({
+  active: "Active — one of our engines sent packets to this asset and measured the answer. Counted as confirmed.",
+  passive: "Passive — a third-party database claims this. No packet we sent has confirmed it, so it is not counted.",
+  unverified: "No engine recorded — shown for transparency only. Not counted, and re-run a scan to attribute it.",
+}[c] || c);
+/* Real icons, never letter monograms: the vendor logo where we have one, otherwise a Phosphor glyph. */
+const ENGINE_LOGO = { nmap: "nmap.png", internetdb: "shodan.png", shodan: "shodan.png", nessus: "tenable.png", openvas: "greenbone.png",
+  greenbone: "greenbone.png", osp: "greenbone.png", nikto: "nikto.gif", testssl: "testssl.png", wafw00f: "wafw00f.png",
+  nuclei: "projectdiscovery.png", httpx: "projectdiscovery.png", katana: "projectdiscovery.png", naabu: "projectdiscovery.png",
+  subfinder: "projectdiscovery.png", tlsx: "projectdiscovery.png", cdncheck: "projectdiscovery.png", alienvault: "otx.ico",
+  otx: "otx.ico", virustotal: "virustotal.png", urlscan: "urlscan.png", securitytrails: "securitytrails.png",
+  hackertarget: "hackertarget.ico", wayback: "archive.png", certspotter: "sslmate.png", urlhaus: "abusech.png",
+  abuseipdb: "abuseipdb.png", leakix: "leakix.png", gau: "archive.png" };
+const ENGINE_ICON = { masscan: "lightning", naabu: "radar", discovery: "magnifying-glass", active: "crosshair", sslscan: "lock-key",
+  tlsx: "lock-simple", katana: "spider", whatweb: "fingerprint", telecom: "cell-signal-high", "crt.sh": "certificate", crtsh: "certificate",
+  anubis: "globe", rapiddns: "globe", riddler: "globe", threatcrowd: "globe", dnsdumpster: "globe", chaos: "shuffle",
+  amass: "tree-structure", passive: "binoculars", censys: "globe", simulated: "flask", simulator: "flask", demo: "flask",
+  scanner: "question", unknown: "question", cloud: "cloud", snapshot: "camera" };
+const engIcon = (t, size = "16px") => {
+  const raw = String(t || "").toLowerCase(), k = engKey(raw), base = raw.split("-")[0];
+  const logo = ENGINE_LOGO[k] || ENGINE_LOGO[base];
+  if (logo) return `<img src="/static/logos/${logo}" alt="" class="shrink-0 object-contain" style="width:${size};height:${size}"/>`;
+  return ph(ENGINE_ICON[k] || ENGINE_ICON[base] || "plug", "shrink-0 text-muted").replace("<i ", `<i style="font-size:${size}" `);
+};
+const engTile = (t, withLabel) => { const [label] = engMeta(t);
+  return `<span class="inline-flex items-center gap-1.5 min-w-0" title="${esc(label)} · ${evClassLabel(engMeta(t)[3])}">${engIcon(t)}${withLabel ? `<span class="truncate text-[12px] text-fg2">${esc(label)}</span>` : ""}</span>`; };
+const EV_TONE = { active: ["text-good", "border-good/30", "bg-good/8", "check-circle", "Active"],
+  passive: ["text-info", "border-info/30", "bg-info/8", "binoculars", "Passive"],
+  unverified: ["text-muted", "border-border", "bg-surface2", "question", "No engine"] };
 /* the evidence pill: what class of proof backs this record */
 const evPill = (r, long) => { const c = r.evidence || engClass(r.source); const m = EV_TONE[c] || EV_TONE.unverified;
-  return `<span class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${m[0]} ${m[1]} ${m[2]}" title="${esc(evClassLabel(c))}">${ph(m[3], "text-[11px]")} ${long ? esc(m[4]) : esc(c === "active" ? "Measured" : c === "passive" ? "Passive" : "Unverified")}</span>`; };
-/* every engine that saw this record, as logo tiles (labels only where the row has room) */
-const srcTiles = (source, withLabel) => engTokens(source).map((t) => engTile(t, withLabel)).join(`<span class="text-border">·</span>`) || `<span class="text-[11.5px] text-muted">—</span>`;
+  return `<span class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${m[0]} ${m[1]} ${m[2]}" title="${esc(evClassLabel(c))}">${ph(m[3], "text-[11px]")} ${long ? esc(m[4]) : esc(c === "active" ? "Active" : c === "passive" ? "Passive" : "No engine")}</span>`; };
+/* the engines that saw this record, de-duplicated. A token can carry the transport it was found with ("nmap-udp");
+   that is folded back to its engine so one scanner is never drawn twice. */
+const engKey = (t) => (ENGINE[t.split("-")[0]] ? t.split("-")[0] : t);
+const engineList = (r) => [...new Set(engTokens((r.engines || []).length ? r.engines.join("+") : r.source).map(engKey))];
+/* One row, one verdict: Active or Passive. The engines behind the verdict are folded away — a port seen by five
+   engines must not turn its cell into a logo wall — and open on click when you want the provenance.
+   `noPill` is for rows that already carry their own verdict, so the same word never appears twice. */
+const srcCell = (r, width, noPill) => (noPill ? "" : evPill(r));
+/* in a detail view: the verdict plus the real engines that reported it, with their icons */
+const engChips = (r) => {
+  const t = engineList(r);
+  return `<span class="inline-flex flex-wrap items-center gap-1.5">${evPill(r)}${t.map((x) => `<span class="inline-flex items-center gap-1.5 h-6 px-2 rounded-md border border-border bg-surface" title="${esc(engMeta(x)[0])}">${engIcon(x, "14px")}<span class="text-[12px] text-fg2">${esc(engMeta(x)[0])}</span></span>`).join("")}</span>`;
+};
 /* the evidence filter every inventory table offers: measured by us, or only claimed about us */
-const EV_SEG = { param: "evidence", label: "Evidence", options: [["", "All evidence"], ["active", "Measured"], ["passive", "Passive intel"]] };
+const EV_SEG = { param: "evidence", label: "Source", options: [["", "All sources"], ["active", "Active"], ["passive", "Passive"]] };
+/* port state: open is measured by us; claimed is only reported by a third-party database (never counted as open);
+   unverified is a discovery-only sighting nmap did not confirm */
+const PORT_STATE_TIP = { claimed: "Reported by a third-party database, not confirmed by our scans",
+  unverified: "Seen by fast discovery only — our service scan did not confirm it open. Not counted as open.",
+  open: "Confirmed open by one of our scans", closed: "Was open before; our scans no longer see it" };
+const portStatePill = (st) => {
+  const s = st || "open";
+  if (s === "open") return `<span class="inline-flex items-center gap-1.5 text-good text-[11.5px]" title="${esc(PORT_STATE_TIP.open)}"><span class="size-1.5 rounded-full bg-good"></span>open</span>`;
+  if (s === "claimed") return `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-surface2 px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-muted" title="${esc(PORT_STATE_TIP.claimed)}">${ph("binoculars", "text-[11px]")} Claimed</span>`;
+  if (s === "unverified") return `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-surface2 px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-muted" title="${esc(PORT_STATE_TIP.unverified)}">${ph("question", "text-[11px]")} Unverified</span>`;
+  return `<span class="text-muted text-[11.5px]" title="${esc(PORT_STATE_TIP[s] || "")}">${esc(s)}</span>`;
+};
+const PORT_STATE_SEG = { param: "state", label: "State", options: [["open", "Open"], ["claimed", "Claimed"], ["unverified", "Unverified"], ["live", "All"]] };
+
+/* An OS name is a claim of differing strength: a fingerprint we ran, a guess read from a service banner, or the OS of
+   an internal record this address correlates to. The table shows the name; the tooltip says how it was learned. */
+const OS_HOW = { nmap: "Nmap OS fingerprint", banner: "Inferred from a service banner — not a fingerprint" };
+const osNote = (r) => (r.os_guess ? (OS_HOW[r.os_source] || "Reported by a scan") : r.os ? "From the correlated internal asset record" : "");
+const osCell = (r) => {
+  const v = r.os_guess || r.os || "";
+  if (!v) return `<span class="text-muted" title="No operating system identified — nmap -O runs on the next scan">—</span>`;
+  return `<span title="${esc(osNote(r))}">${esc(v)}${r.os_source === "banner" ? `<span class="ml-1 text-[10.5px] uppercase tracking-wide text-muted align-middle">inferred</span>` : ""}</span>`;
+};
 
 /* Chart.js follows the console palette: Inter, cool greys, one blue accent, light tooltip */
 if (window.Chart) {
@@ -116,6 +176,64 @@ function toast(msg, bad, detail) {
   return t;
 }
 
+/* One Escape key for every overlay: each drawer, modal and menu registers itself here when it opens, and Escape
+   closes only the topmost one still on the page. Per-overlay document listeners closed everything at once (a
+   modal and the drawer under it) and leaked after the overlay was removed some other way. */
+const _escStack = [];
+function escClose(node, close) { _escStack.push({ node, close }); }
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  for (let i = _escStack.length - 1; i >= 0; i--) {
+    const t = _escStack[i]; _escStack.splice(i, 1);
+    if (!t.node.isConnected) continue;                  // closed by a button or a route change — skip the stale entry
+    e.preventDefault(); e.stopImmediatePropagation(); t.close(); return;
+  }
+  // nothing registered: fold away any open row menu instead
+  document.querySelectorAll("[data-qmpop]:not(.hidden),#asd-menu-pop:not(.hidden)").forEach((p) => p.classList.add("hidden"));
+}, true);
+
+/* In-app replacements for confirm() / prompt(): same chrome as the owner & LOB form, keyboard-first
+   (Enter confirms, Escape cancels), focus returns to where it was. Both resolve, never reject. */
+function dialogShell(o) {
+  const prevFocus = document.activeElement;
+  const back = el(`<div class="fixed inset-0 z-[96]" style="background:rgba(23,24,28,.42)"></div>`);
+  const panel = el(`<div role="dialog" aria-modal="true" aria-label="${esc(o.title)}" class="fixed z-[97] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(460px,94vw)] card p-0 overflow-hidden shadow-2xl">
+    <div class="px-5 py-4 border-b border-border flex items-center gap-2.5">${ph(o.icon || "question", "text-[18px] " + (o.danger ? "text-crit" : "text-accent"))}<div class="text-[15px] font-semibold min-w-0 truncate">${esc(o.title)}</div>
+      <button type="button" data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-surface2 text-muted" aria-label="Close">${ph("x", "text-[16px]")}</button></div>
+    <form data-form class="p-5 space-y-3">${o.body}
+      <p data-err role="alert" class="hidden text-[12.5px] text-crit"></p>
+      <div class="flex justify-end gap-2 pt-1"><button type="button" data-cancel class="btn btn-ghost h-10 px-4">${esc(o.cancel || "Cancel")}</button>
+        <button type="submit" class="btn h-10 px-4 ${o.danger ? "text-white bg-crit hover:brightness-110" : "btn-accent"}">${esc(o.verb || "OK")}</button></div></form></div>`);
+  document.body.append(back, panel);
+  const close = () => { back.remove(); panel.remove(); if (prevFocus && prevFocus.isConnected) prevFocus.focus(); };
+  escClose(panel, () => { close(); o.onCancel(); });
+  back.onclick = () => { close(); o.onCancel(); };
+  panel.querySelectorAll("[data-x],[data-cancel]").forEach((b) => b.onclick = () => { close(); o.onCancel(); });
+  return { panel, close, form: panel.querySelector("[data-form]") };
+}
+function askConfirm({ title, body = "", verb = "Confirm", danger = false, icon }) {
+  return new Promise((resolve) => {
+    const d = dialogShell({ title, verb, danger, icon: icon || (danger ? "warning" : "question"),
+      body: `<div class="text-[13px] text-fg2 leading-relaxed whitespace-pre-line">${esc(body)}</div>`, onCancel: () => resolve(false) });
+    d.form.onsubmit = (e) => { e.preventDefault(); d.close(); resolve(true); };
+    setTimeout(() => d.form.querySelector("[type=submit]").focus(), 0);
+  });
+}
+function askText({ title, label, value = "", placeholder = "", verb = "Save", hint = "", multiline = false, required = true, icon = "pencil-simple" }) {
+  return new Promise((resolve) => {
+    const cls = "w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors mt-1.5";
+    const d = dialogShell({ title, verb, icon, onCancel: () => resolve(null),
+      body: `${hint ? `<div class="text-[12.5px] text-muted">${esc(hint)}</div>` : ""}<label class="block"><span class="text-[12px] text-fg2">${esc(label)}</span>
+        ${multiline ? `<textarea data-v rows="3" placeholder="${esc(placeholder)}" class="${cls} py-2 resize-y">${esc(value)}</textarea>` : `<input data-v value="${esc(value)}" placeholder="${esc(placeholder)}" class="${cls} h-10"/>`}</label>` });
+    const inp = d.form.querySelector("[data-v]"), err = d.form.querySelector("[data-err]");
+    if (multiline) inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); d.form.requestSubmit(); } });
+    d.form.onsubmit = (e) => { e.preventDefault(); const v = inp.value.trim();
+      if (required && !v) { err.textContent = `Enter ${label.toLowerCase()} to continue.`; err.classList.remove("hidden"); inp.focus(); return; }
+      d.close(); resolve(v); };
+    setTimeout(() => { inp.focus(); if (!multiline) inp.select(); }, 0);
+  });
+}
+
 /* severity: pill with tinted fill + hairline, sentence case */
 const SEV = { critical: "bg-crit/10 text-crit border-crit/25", high: "bg-serious/10 text-serious border-serious/25", medium: "bg-warn/10 text-warn border-warn/25", low: "bg-info/10 text-info border-info/25", info: "bg-surface2 text-fg2 border-border", unknown: "bg-surface2 text-fg2 border-border" };
 const SEVC = { critical: "#dc2626", high: "#ea580c", medium: "#c77700", low: "#2563eb", info: "#77828f" };
@@ -134,14 +252,13 @@ const ipLink = (ip, extra = "") => `<a href="#" data-host="${esc(ip)}" class="fo
 const NAV = [
   ["overview", "Overview", "", "compass", "Your attack surface at a glance — the ASM overview."],
   ["dashboards", "Dashboards", "", "chart-pie-left", "External attack-surface insights — summary, vulnerabilities, risky services, applications."],
-  ["dashboard", "Scan Console", "", "radar", "Dashboard 2 — every scan task: active, processing, scheduled, recurring, failed and completed."],
-  ["attacksurface", "External Attack Surface", "", "globe-hemisphere-west", "Add seeds and explore the external surface — domains, IPs, ports, apps and more."],
+  ["dashboard", "Scan Console", "", "radar", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
   ["assets", "Assets", "Inventory", "monitor", "Every asset with its owner and running services."],
   ["qips", "IP Addresses", "Inventory", "wifi-high", "Every external IP address — the unified query view."],
   ["qservices", "Network Services", "Inventory", "plugs-connected", "Every service endpoint exposed on the surface."],
   ["domains", "Domains", "Inventory", "globe-hemisphere-west", "Domains and subdomains across seeds and discoveries."],
   ["certificates", "Certificates", "Inventory", "certificate", "SSL certificates observed on external hosts."],
-  ["screenshots", "Screenshots", "Inventory", "camera", "Captured page screenshots of every web service on the surface."],
+  ["screenshots", "Screenshots", "Inventory", "camera", "Site mirror of every web service — each page with its screenshot and the HTML it served."],
   ["identities", "Identities", "Inventory", "users-three", "E-mail identities from OSINT recon and accounts from imported breach data — no directory source."],
   ["vulns", "Vulnerabilities", "Risk", "warning", "Findings from passive and active scans, ranked by risk."],
   ["takeover", "Takeover Risk", "Risk", "link-break", "Dangling sub-domains that point at claimable third-party services."],
@@ -161,22 +278,26 @@ const NAV = [
 const ic = Object.fromEntries(NAV.map((n) => [n[0], n[3]]));
 // routes still reachable from the overview / drawers but kept out of the rail
 Object.assign(ic, { findings: "clipboard-text", changes: "git-diff", map: "graph", ports: "plugs-connected", web: "globe-hemisphere-west", telecom: "cell-signal-high", qips: "wifi-high", qservices: "plugs-connected" });
-const MODES = [
-  ["passive", "Passive", "Internet databases only — seconds, no packets reach the target"],
-  ["fast", "Fast", "Passive + fast port discovery — open ports in seconds to a minute"],
-  ["full", "Full", "Passive + ports + active detail, nuclei and the configured engines"],
-];
-const state = { route: "dashboard", scan: null, charts: {}, mode: "full", collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false) };
+/* one full scan every time — the only choice is whether to add the deep scan (Connectors / Scan Console) */
+const state = { route: "dashboard", scan: null, charts: {}, deepScan: store.get("aether.deepScan", false), collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false) };
 // Brand mark: a radar sweeping concentric rings (the external surface) with one orange "detected asset" blip —
 // brand-blue with a single accent, scales crisply at 24–32px. `s` sizes the square in px.
 const AETHER_LOGO = (s = 28) => `<svg width="${s}" height="${s}" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0" aria-hidden="true">
-  <defs><linearGradient id="aeg" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#3b63f2"/><stop offset="1" stop-color="#1a37c0"/></linearGradient></defs>
-  <rect width="32" height="32" rx="9" fill="url(#aeg)"/>
-  <circle cx="16" cy="16" r="9.2" stroke="#fff" stroke-opacity=".85" stroke-width="1.5"/>
-  <circle cx="16" cy="16" r="5.3" stroke="#fff" stroke-opacity=".45" stroke-width="1.3"/>
-  <path d="M16 16 L16 6.8 A9.2 9.2 0 0 1 24.1 11.5 Z" fill="#fff" fill-opacity=".8"/>
-  <circle cx="16" cy="16" r="1.7" fill="#fff"/>
-  <circle cx="22.6" cy="9.4" r="1.9" fill="#ff7a45"/>
+  <defs>
+    <linearGradient id="aeg" x1="4" y1="2" x2="28" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#4b74ff"/><stop offset=".55" stop-color="#2f58f0"/><stop offset="1" stop-color="#1630ad"/></linearGradient>
+    <linearGradient id="aeHi" x1="6" y1="3" x2="20" y2="18" gradientUnits="userSpaceOnUse"><stop stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="aeSweep" x1="16" y1="16" x2="24.4" y2="10.6" gradientUnits="userSpaceOnUse"><stop stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity=".06"/></linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="9.5" fill="url(#aeg)"/>
+  <rect width="32" height="32" rx="9.5" fill="url(#aeHi)"/>
+  <rect x=".6" y=".6" width="30.8" height="30.8" rx="9" stroke="#fff" stroke-opacity=".14"/>
+  <circle cx="16" cy="16" r="9.3" stroke="#fff" stroke-opacity=".9" stroke-width="1.5"/>
+  <circle cx="16" cy="16" r="5.4" stroke="#fff" stroke-opacity=".4" stroke-width="1.2"/>
+  <path d="M16 16 L16 6.7 A9.3 9.3 0 0 1 24.4 10.6 Z" fill="url(#aeSweep)"/>
+  <circle cx="16" cy="16" r="1.8" fill="#fff"/>
+  <circle cx="22.7" cy="9.3" r="3.2" fill="#ff7a45" fill-opacity=".28"/>
+  <circle cx="22.7" cy="9.3" r="1.9" fill="#ff7a45"/>
+  <circle cx="22.7" cy="9.3" r="1.9" stroke="#fff" stroke-opacity=".5" stroke-width=".7"/>
 </svg>`;
 
 function applySidebar() {
@@ -218,7 +339,8 @@ function toggleNavSection(slug) {
 /* expand every section that contains the active route so it is never hidden behind a collapsed heading */
 function expandToRoute() {
   const side = $("#side"); if (!side) return;
-  const sel = (window.CSS && CSS.escape) ? CSS.escape(state.route) : state.route;
+  const rt = (typeof NAV_PARENT !== "undefined" && NAV_PARENT[state.route]) || state.route;
+  const sel = (window.CSS && CSS.escape) ? CSS.escape(rt) : rt;
   const lf = side.querySelector(`[data-route="${sel}"]`); if (!lf) return;
   let r = lf.closest("[data-nregion]"), changed = false;
   while (r) { if (state.navCollapsed.delete(r.dataset.nregion)) changed = true; r = r.parentElement ? r.parentElement.closest("[data-nregion]") : null; }
@@ -239,18 +361,15 @@ function shell() {
         <a href="#alerts" id="bell" class="btn size-9 grid place-items-center relative text-fg2 bg-surface2 hover:bg-elevated" title="Alerts" aria-label="Alerts">${ph("bell", "text-[16px]")}<span id="bell-dot" class="hidden absolute top-1.5 right-1.5 size-2 rounded-full bg-[#ff5f7e]"></span></a>
         <a href="#dashboard" id="scan-ind" class="hidden items-center gap-2 h-9 pl-3 pr-1 rounded-lg bg-[#eef3fb] border border-[#d5e2f8] text-[12.5px] text-fg2 hover:border-borderStrong transition-colors" title="A scan is running — open the scan console">${ph("circle-notch", "spin text-accent text-[14px]")}<span id="scan-ind-txt" class="max-w-[170px] truncate">Scanning…</span><span class="w-14 h-1 rounded-full bg-[#d7e3f7] overflow-hidden shrink-0"><span id="scan-ind-bar" class="block h-full bg-accent rounded-full transition-[width] duration-700" style="width:3%"></span></span><button id="scan-ind-hide" class="size-7 grid place-items-center rounded-md text-muted hover:text-fg hover:bg-white/70" title="Hide the scan indicator" aria-label="Hide scan indicator">${ph("x", "text-[12px]")}</button></a>
         <button id="scan-ind-mini" class="hidden size-9 grid place-items-center relative text-fg2 bg-surface2 hover:bg-elevated" title="Scan running — click to show the indicator" aria-label="Show scan indicator">${ph("circle-notch", "spin text-accent text-[16px]")}<span class="absolute top-1.5 right-1.5 size-2 rounded-full bg-accent"></span></button>
-        <div class="flex items-center gap-2.5 pl-3 ml-1 border-l border-border">
-          <span class="size-8 rounded-full grid place-items-center text-[13px] font-semibold shrink-0" style="background:#2f6bed;color:#fff">D</span>
-          <button class="btn size-8 grid place-items-center text-fg2 hover:text-fg" title="Account" aria-label="Account menu">${ph("dots-three-vertical", "text-[16px]")}</button>
-        </div>
+        <div id="user-menu" class="flex items-center gap-2.5 pl-3 ml-1 border-l border-border"></div>
       </div></header>`);
   /* ---- sidebar: Shell B — back link, product header, bold sections, indented text items, peach active with orange left bar ---- */
   /* build a two-level tree: band (Rapid7 / FireCompass) → optional sub-heading → items; each heading is collapsible */
-  const leaf = (n) => { const [id, label, , , , act] = n; return act
-    ? `<button type="button" data-act="${act}" data-label="${esc(label)}" class="nav-item r7 w-full text-left"><span class="nav-label truncate">${esc(label)}</span></button>`
-    : `<a href="#${id}" data-route="${id}" data-label="${esc(label)}" class="nav-item r7"><span class="nav-label truncate">${esc(label)}</span><span data-badge="${id}" class="nav-label ml-auto"></span></a>`; };
+  const leaf = (n) => { const [id, label, , icon, , act] = n; const ico = ph(icon || ic[id] || "circle", "nav-ico text-[17px]"); return act
+    ? `<button type="button" data-act="${act}" data-label="${esc(label)}" class="nav-item r7 w-full text-left">${ico}<span class="nav-label truncate">${esc(label)}</span></button>`
+    : `<a href="#${id}" data-route="${id}" data-label="${esc(label)}" class="nav-item r7">${ico}<span class="nav-label truncate">${esc(label)}</span><span data-badge="${id}" class="nav-label ml-auto"></span></a>`; };
   const bands = [
-    { slug: "b:r7", label: "Attack Surface Management", dot: "#f04e23", kids: [] },
+    { slug: "b:r7", label: "Modules", dot: "#2f6bed", kids: [] },
     { slug: "b:fc", label: "Labs · Experimental", dot: "#2f6bed", kids: [] },
   ];
   const actions = [];
@@ -267,7 +386,10 @@ function shell() {
   const renderKids = (kids) => kids.map((k) => k.t === "sec" ? renderSec(k) : leaf(k.n)).join("");
   const renderBand = (b) => { const col = state.navCollapsed.has(b.slug); return `<div class="nav-band nav-label${col ? " ncol" : ""}" data-ntoggle="${b.slug}" role="button" tabindex="0" aria-expanded="${!col}">${ph("caret-down", "nt-ic")}<span class="nb-dot" style="background:${b.dot}"></span><span class="flex-1 truncate">${b.label}</span></div>
       <div class="nav-region" data-nregion="${b.slug}"${col ? " hidden" : ""}>${renderKids(b.kids)}</div>`; };
-  let navHtml = `<div class="px-3 pt-4 pb-1"><div class="text-[17px] font-bold text-[#17181c] leading-tight">Attack Surface</div><div class="text-[12px] italic text-muted mt-0.5">Aether ASM</div></div>`
+  let navHtml = `<div class="nav-head px-2.5 pt-3.5 pb-3 mb-1 flex items-center gap-2.5">
+      ${AETHER_LOGO(30)}
+      <div class="min-w-0 nav-label"><div class="text-[14px] font-bold text-[#17181c] leading-tight tracking-[-0.01em] truncate">Attack Surface</div><div class="text-[11px] text-muted mt-0.5 truncate">Aether ASM · Continuous</div></div>
+    </div>`
     + bands.map(renderBand).join("");  // left-panel Search removed — the top-bar search (⌘K) covers it
   const side = el(`<aside id="side" class="sticky top-[56px] shrink-0 bg-white border-r border-[#e4e6eb] flex flex-col z-40 transition-[width,transform] duration-200" style="width:230px;height:calc(100dvh - 96px)">
       <nav class="flex-1 px-3 py-2 overflow-y-auto">${navHtml}</nav>
@@ -290,7 +412,14 @@ function shell() {
   side.addEventListener("keydown", (e) => { if (e.key !== "Enter" && e.key !== " ") return; const h = e.target.closest("[data-ntoggle]"); if (h) { e.preventDefault(); toggleNavSection(h.dataset.ntoggle); } });
   $("#open-cmd").onclick = openCmd;
   document.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); } });
-  $("#rescan-btn").onclick = async () => { if (confirm("Accept the current state as the new baseline? Future scans will alert only on changes from here.")) { await api("/baseline/accept", { method: "POST" }); toast("Baseline updated"); render(); } };
+  $("#rescan-btn").onclick = async () => {
+    if (!(await askConfirm({ title: "Accept the current baseline?", icon: "seal-check", verb: "Accept baseline",
+      body: "Everything on the surface right now becomes the expected state. Future scans raise alerts only for changes from here." }))) return;
+    try { await api("/baseline/accept", { method: "POST" }); toast("Baseline accepted"); render(); }
+    catch (e) { toast(`Could not accept the baseline: ${e.message}`, true); }
+  };
+  // the skip link jumps to the content; as a plain #view href it was routed as a page and showed "Page not found"
+  document.querySelector(".skip-link")?.addEventListener("click", (e) => { e.preventDefault(); const vw = $("#view"); if (vw) { vw.tabIndex = -1; vw.focus(); } });
   $("#scan-ind-hide").onclick = (e) => { e.preventDefault(); e.stopPropagation(); state.hideScanInd = true; store.set("aether.hideScanInd", true); renderProgress(state.scan || {}); toast("Scan indicator hidden — click the pulsing icon in the top bar to show it again"); };
   $("#scan-ind-mini").onclick = () => { state.hideScanInd = false; store.set("aether.hideScanInd", false); renderProgress(state.scan || {}); };
   document.addEventListener("click", (e) => {
@@ -301,27 +430,23 @@ function shell() {
   applySidebar();
   pollStatus();
 }
-function drawModes() {
-  const box = $("#mode-menu"); if (!box) return;
-  box.innerHTML = `<div class="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Scan depth</div>`
-    + MODES.map(([k, l, tip]) => `<button data-mode="${k}" class="w-full text-left rounded-lg px-2.5 py-2 flex items-start gap-2.5 transition-colors ${state.mode === k ? "bg-surface2" : "hover:bg-surface2"}">
-        <span class="mt-0.5 ${state.mode === k ? "text-accent" : "text-transparent"}">${ph("check", "text-[14px]")}</span>
-        <span class="min-w-0"><span class="block text-[13px] font-medium text-fg">${l}</span><span class="block text-[11.5px] text-muted leading-snug">${tip}</span></span></button>`).join("");
-  box.insertAdjacentHTML("beforeend", `<div class="mt-1 pt-1.5 border-t border-border px-2.5 py-1.5">
-      <a href="#connectors" data-nessus-link class="flex items-center gap-2 text-[12.5px] text-fg2 hover:text-accent"><span class="text-accent">${ph("shield-check", "text-[14px]")}</span><span>Deep vulnerability scan — ${state.nessusOn ? "Nessus connected" : "connect Nessus"}</span></a></div>`);
-  box.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { state.mode = b.dataset.mode; box.classList.add("hidden"); drawModes(); toast(`Scan depth: ${b.dataset.mode}`); });
-  box.querySelector("[data-nessus-link]").onclick = () => box.classList.add("hidden");
-}
-const FOLDED = { findings: ["Findings & report", "A prioritised assessment you can hand to the owners."], changes: ["Changes", "Everything that moved since the baseline."], map: ["Attack map", "How the perimeter looks from the outside in."], ports: ["Ports & services", "Open ports with service, version and TLS state."], web: ["Web apps", "Fingerprinted HTTP(S) services, headers and TLS grade."], telecom: ["Telecom exposure", "Signalling, core and OAM services reachable from the internet."], attacksurface: ["External Attack Surface", "Seeds, discoveries, services and certificates — the tabbed overview."], hosts: ["Live hosts", "Every host the engines proved is up right now."], assetgraph: ["Relationship graph", "How a discovered asset connects to networks, ASNs and services."], pentest: ["AI Pentest", "Autonomous assessment campaigns — ML-chained attack flows."] };
+const FOLDED = { findings: ["Findings & report", "A prioritised assessment you can hand to the owners."], changes: ["Changes", "Everything that moved since the baseline."], map: ["Attack map", "How the perimeter looks from the outside in."], ports: ["Ports & services", "Open ports with service, version and TLS state."], web: ["Web apps", "Fingerprinted HTTP(S) services, headers and TLS grade."], telecom: ["Telecom exposure", "Signalling, core and OAM services reachable from the internet."], attacksurface: ["External Attack Surface", "Seeds, discoveries, services and certificates — the tabbed overview."], hosts: ["Live hosts", "Every host the engines proved is up right now."], assetgraph: ["Relationship graph", "How a discovered asset connects to networks, ASNs and services."], pentest: ["AI Pentest", "Evidence review — attack paths built from proven scan results. Sends no traffic to targets."], alerts: ["Alerts", "Deviation alerts raised by scans — acknowledge, close with a remark, or reopen."], nlquery: ["Ask the surface", "Plain-language questions turned into a structured findings query."], surface: ["Surface inventory", "Per-seed domains, sub-domains, addresses, ports, web apps, DNS and leaks."] };
+/* pages kept out of the rail light up the rail item they belong to, so the reader always knows where they are */
+const NAV_PARENT = { alerts: "events", changes: "events", hosts: "assets", ports: "qservices", web: "screenshots", findings: "vulns", map: "assetgraph", telecom: "qservices", pentest: "vector", assetgraph: "workspace", nlquery: "ai", surface: "domains" };
 function setActive() {
-  document.querySelectorAll("[data-route]").forEach((a) => a.classList.toggle("r7active", a.dataset.route === state.route));
+  const navRoute = NAV_PARENT[state.route] || state.route;
+  document.querySelectorAll("[data-route]").forEach((a) => a.classList.toggle("r7active", a.dataset.route === navRoute));
   const cur = NAV.find((n) => n[0] === state.route);
   document.querySelectorAll(".nav-sec").forEach((s) => s.classList.toggle("on", !!cur && s.dataset.sec === cur[2]));
   const f = cur, fb = FOLDED[state.route];
   $("#page-title").textContent = f ? f[1] : fb ? fb[0] : ""; $("#page-sub").textContent = f ? f[4] : fb ? fb[1] : "";
   expandToRoute();
 }
+let _pollTimer = null;
 async function pollStatus() {
+  // single-flight: clear any pending run so manual callers (start/cancel scan) don't stack a second loop on top of
+  // the self-scheduled one — stacked loops multiplied into hundreds of /overview + /scan-status requests a second.
+  if (_pollTimer) { clearTimeout(_pollTimer); _pollTimer = null; }
   try {
     const s = await api("/scan/status"); state.scan = s; renderProgress(s);
     const dp = $("#dash-scan"); if (dp) renderJobs(dp, (s.jobs || []).filter((j) => j.running));
@@ -343,7 +468,7 @@ async function pollStatus() {
       seedRunEls.forEach((elm) => { const j = live[+elm.dataset.seedrun]; const next = j ? seedRunHtml(j) : ""; if (elm.innerHTML !== next) elm.innerHTML = next; });
     }
   } catch (e) {}
-  setTimeout(pollStatus, state.scan?.running ? 1200 : 6000);
+  _pollTimer = setTimeout(pollStatus, state.scan?.running ? 1200 : 6000);
 }
 function seedRunHtml(job) { return `<span class="inline-flex items-center gap-1 text-[11px] text-accent ml-2 align-middle">${ph("circle-notch", "spin text-[11px]")}${esc((job.phase || "scanning").split(" · ")[0])}</span>`; }
 /* Live-results pill: a fixed, dismissible chip shown during a scan on an inventory view. It updates its counts
@@ -351,9 +476,9 @@ function seedRunHtml(job) { return `<span class="inline-flex items-center gap-1 
 function liveRefreshPill(show, ov) {
   let pill = document.getElementById("live-pill");
   if (!show) { pill?.remove(); return; }
-  const n = ov ? `${fmt(ov.hosts_up || 0)} hosts · ${fmt(ov.open_ports || 0)} ports · ${fmt(ov.vulns?.total || 0)} findings` : "updating…";
+  const n = ov ? `${plural(ov.hosts_up || 0, "host")} · ${plural(ov.open_ports || 0, "port")} · ${plural(ov.vulns?.total || 0, "finding")}` : "updating…";
   if (!pill) {
-    pill = el(`<button id="live-pill" class="fixed bottom-5 left-1/2 -translate-x-1/2 z-[55] inline-flex items-center gap-2.5 h-10 pl-3.5 pr-2 rounded-full bg-[#17181c] text-white shadow-lg text-[12.5px] hover:bg-black transition-colors" title="New scan results are available — click to refresh this view">
+    pill = el(`<button id="live-pill" class="fixed bottom-14 right-5 z-[55] inline-flex items-center gap-2.5 h-10 pl-3.5 pr-2 rounded-full bg-[#17181c] text-white shadow-lg text-[12.5px] hover:bg-black transition-colors" title="New scan results are available — click to refresh this view">
       ${ph("circle-notch", "spin text-accent text-[14px]")}<span>Scan running · <b id="live-pill-n" class="tnum font-medium"></b></span>
       <span class="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-white/15 font-medium">${ph("arrows-clockwise", "text-[13px]")}Refresh</span></button>`);
     pill.onclick = () => { if (VIEWS[state.route]) render(); };
@@ -364,7 +489,7 @@ function liveRefreshPill(show, ov) {
 // Inventory routes worth auto-refreshing during a live scan (results land incrementally in these tables).
 // NOTE: "attacksurface" is intentionally excluded — its Seeds tab holds inputs/selection and a full re-render
 // every few seconds flickers. Seed-row spinners are patched in place by pollStatus instead (no re-render).
-const LIVE_ROUTES = new Set(["assets", "domains", "hosts", "ports", "web", "vulns", "changes", "map"]);
+const LIVE_ROUTES = new Set(["assets", "qips", "qservices", "domains", "certificates", "screenshots", "identities", "hosts", "ports", "web", "vulns", "takeover", "events", "changes", "map"]);
 function setBadge(id, n, tone) { const b = document.querySelector(`[data-badge="${id}"]`); const col = tone === "crit" ? "background:rgba(220,38,38,.12);color:#dc2626" : "background:rgba(234,88,12,.12);color:#ea580c"; if (b) b.innerHTML = n > 0 ? `<span class="rounded-full px-1.5 py-0.5 text-[10.5px] font-medium tnum" style="${col}">${n > 99 ? "99+" : n}</span>` : ""; }
 function renderProgress(s) {
   const jobs = (s.jobs || []).filter((j) => j.running);
@@ -377,9 +502,9 @@ function renderProgress(s) {
     if (show) {
       const avg = jobs.reduce((a, j) => a + (j.overall || 0), 0) / jobs.length, pct = Math.max(3, Math.round(avg * 100));
       const eta = jobs.length === 1 ? jobs[0].eta : Math.max(0, ...jobs.map((j) => j.eta || 0));
-      $("#scan-ind-txt").textContent = jobs.length === 1 ? `${jobs[0].target || "Scan"} · ${pct}%` : `${jobs.length} scans · ${pct}%`;
+      $("#scan-ind-txt").textContent = jobs.length === 1 ? `${jobs[0].target || "Scan"} · ${pct}%` : `${plural(jobs.length, "scan")} · ${pct}%`;
       $("#scan-ind-bar").style.width = pct + "%";
-      ind.title = (jobs.length === 1 ? `${jobs[0].phase || "scanning"} · ${jobs[0].target || ""}` : `${jobs.length} scans running`)
+      ind.title = (jobs.length === 1 ? `${jobs[0].phase || "scanning"} · ${jobs[0].target || ""}` : `${plural(jobs.length, "scan")} running`)
         + (eta ? ` · ~${fmtDur(eta)} left` : "") + " — click to open the scan console";
     }
   }
@@ -387,7 +512,7 @@ function renderProgress(s) {
   state._wasRunning = jobs.length > 0;
 }
 async function startScan(targetId) {
-  try { const r = await api("/scan", { method: "POST", body: targetId ? { target_id: targetId, mode: state.mode } : { mode: state.mode } }); toast(r.ok ? `${state.mode[0].toUpperCase() + state.mode.slice(1)} scan started` : r.message, !r.ok); state._etaHist = null; pollStatus(); if (state.route !== "dashboard") location.hash = "#dashboard"; }
+  try { const body = { mode: "full", deep: !!state.deepScan }; if (targetId) body.target_id = targetId; const r = await api("/scan", { method: "POST", body }); toast(r.ok ? `Full scan started${state.deepScan ? " + deep scan" : ""}` : r.message, !r.ok); state._etaHist = null; pollStatus(); if (state.route !== "dashboard") location.hash = "#dashboard"; }
   catch (e) { toast(e.message, true); }
 }
 
@@ -550,19 +675,12 @@ async function openHost(ip) {
         <button class="asset-close btn btn-ghost size-9 grid place-items-center" aria-label="Close asset">${ph("x", "text-[16px]")}</button></div></div>`;
   page.innerHTML = topbar + `<div class="flex-1 overflow-y-auto"><div class="p-6 text-muted flex items-center gap-2">${ph("circle-notch", "spin text-accent text-[16px]")}Loading ${esc(ip)}…</div></div>`;
   document.body.appendChild(page);
-  const close = () => { page.remove(); document.removeEventListener("keydown", onKey); };
-  const onKey = (e) => {  // esc closes the page only when it is the topmost overlay (a vuln drawer above it wins)
-    if (e.key !== "Escape" || !page.isConnected) return;
-    if (document.querySelector(".evdrawer")) return;   // an event drawer is on top of the asset page
-    const ds = [...document.querySelectorAll(".easm-drawer")];
-    if (ds.length && ds[ds.length - 1] !== page) return;
-    close();
-  };
-  document.addEventListener("keydown", onKey);
+  const close = () => { page.remove(); };
+  escClose(page, close);   // the shared Escape stack closes whatever opened last (a vuln or event drawer above it wins)
   $(".asset-back", page).onclick = close;
   $(".asset-close", page).onclick = close;
   try {
-    const h = await api("/host/" + ip);
+    const h = await api("/host/" + encodeURIComponent(ip));
     if (!page.isConnected) return;
     const openV = h.vulns.filter((v) => v.status === "open");
     const sevSort = (a, b) => (({ critical: 5, high: 4, medium: 3, low: 2, info: 1 })[b.severity] || 0) - (({ critical: 5, high: 4, medium: 3, low: 2, info: 1 })[a.severity] || 0);
@@ -575,7 +693,8 @@ async function openHost(ip) {
     // Start every newly opened asset at its overview so the port inventory and source provenance
     // are immediately visible; the findings tab remains one click away.
     state.assetTab = "overview";
-    state.assetSev = state.assetSev || "";
+    state.assetSev = "";   // a severity or engine chosen on one asset means nothing on the next
+    state.assetEng = "";
     // Every identity fact carries the system that produced it. The backend classifies the authority
     // (registry / measured / claimed / operator) so the UI can say whether we saw it or take it on trust.
     const ID_TONE = {
@@ -606,7 +725,7 @@ async function openHost(ip) {
                 <div class="font-mono text-[30px] md:text-[36px] leading-none font-bold tracking-tight break-all">${esc(ip)}</div>
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 mt-3 text-[13px] text-fg2">
                   ${h.hostname ? `<span class="font-mono">${esc(h.hostname)}</span>` : ""}
-                  ${h.os_guess ? chip(h.os_guess) : ""}
+                  ${h.os_guess ? `<span title="${esc(OS_HOW[h.os_source] || "Reported by a scan")}">${chip(h.os_guess)}</span>` : ""}
                   ${h.asset && h.asset.name ? chip(h.asset.name, "text-accent border-accent/30") : ""}
                   ${h.asset && h.asset.lobs ? chip(h.asset.lobs) : ""}
                   ${h.asn ? `<span class="text-muted">${esc(h.asn)} ${esc(h.asn_holder || "")}</span>` : ""}
@@ -622,7 +741,7 @@ async function openHost(ip) {
               </div>
             </div>
             <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-6">
-              ${kpi("Open ports", openPorts.length, `${h.ports.filter((p) => p.state !== "open").length} closed / filtered`)}
+              ${kpi("Open ports", openPorts.length, [[h.ports.filter((p) => p.state === "claimed").length, "claimed (not confirmed)"], [h.ports.filter((p) => p.state === "unverified").length, "unverified"], [h.ports.filter((p) => !["open", "claimed", "unverified"].includes(p.state)).length, "closed / filtered"]].filter(([n], i) => n || i === 2).map(([n, l]) => `${n} ${l}`).join(" · "))}
               ${kpi("Web services", h.web.length, h.web.filter((w) => (jparse(w.missing_headers, []) || []).length).length ? `<span class="text-warn">${h.web.filter((w) => (jparse(w.missing_headers, []) || []).length).length} with missing headers</span>` : "headers ok")}
               ${kpi("Services at risk", openPorts.filter((p) => p.risk >= 75).length, `risk ≥ 75 · ${openPorts.length} total`, openPorts.some((p) => p.risk >= 75) ? "text-serious" : "")}
               ${kpi("First / last seen", dshort(h.first_seen), `→ ${dshort(h.last_seen)}`)}
@@ -675,11 +794,9 @@ async function openHost(ip) {
             </div></div>`; })() : ""}
             ${identityCard}
             <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-semibold">Open ports & services</span><button data-goto="ports" class="text-accent text-[12px] font-medium">View all ${openPorts.length}</button></div>
-              <div class="divide-y divide-border/50">${openPorts.slice(0, 8).map((p) => `<div class="px-5 py-3 flex items-center gap-3 text-[12.5px]"><span class="font-mono font-semibold text-accent w-24 shrink-0">${p.port}/${esc(p.proto || "tcp")}</span><span class="min-w-0 flex-1 truncate">${esc(p.service || SVCNAME[p.port] || "Unknown service")}${p.product || p.version ? ` · ${esc([p.product,p.version].filter(Boolean).join(" "))}` : ""}</span>${riskPill(p.risk || 0)}<span class="shrink-0">${evPill(p)}</span><span class="shrink-0">${srcTiles(p.source, false)}</span></div>`).join("") || `<div class="px-5 py-5 text-[12.5px] text-muted">No open ports recorded.</div>`}</div></div>
-            <div class="card p-5"><div class="flex items-center gap-2 text-[13.5px] font-semibold mb-1">${ph("engine", "text-[16px] text-accent")}Engines that touched this asset</div>
-              <div class="text-[11.5px] text-muted mb-3">Measured = an engine sent packets here and saw the answer. Passive = a third-party database claims it, and we have not confirmed it.</div>
-              <div class="flex flex-wrap gap-2">${(h.scan_sources || []).map((s) => engTile(s, true)).join("") || `<span class="text-[12.5px] text-muted">No scan-source metadata recorded yet.</span>`}</div>
-              <div class="mt-3 text-[11.5px] text-muted">Nessus status: ${esc(String(h.nessus_status || "unknown").replaceAll("_", " "))}${h.nessus_last_scan?.started_at ? ` · last run ${esc(rel(h.nessus_last_scan.started_at))}` : ""}</div></div>
+              <div class="divide-y divide-border/50">${openPorts.slice(0, 8).map((p) => `<div class="px-5 py-3 flex items-center gap-3 text-[12.5px]"><span class="font-mono font-semibold text-accent w-24 shrink-0">${p.port}/${esc(p.proto || "tcp")}</span><span class="min-w-0 flex-1 truncate">${esc(p.service || SVCNAME[p.port] || "Unknown service")}${p.product || p.version ? ` · ${esc([p.product,p.version].filter(Boolean).join(" "))}` : ""}</span>${riskPill(p.risk || 0)}<span class="shrink-0">${srcCell(p, "max-w-[170px]")}</span></div>`).join("") || `<div class="px-5 py-5 text-[12.5px] text-muted">No open ports recorded.</div>`}
+              ${h.ports.filter((p) => p.state === "claimed").slice(0, 8).map((p) => `<div class="px-5 py-3 flex items-center gap-3 text-[12.5px] opacity-75"><span class="font-mono font-semibold text-muted w-24 shrink-0">${p.port}/${esc(p.proto || "tcp")}</span><span class="min-w-0 flex-1 truncate text-muted">${esc(p.service || SVCNAME[p.port] || "Unknown service")}</span>${portStatePill("claimed")}</div>`).join("")}</div></div>
+            
             <div class="card p-5"><div class="flex items-center gap-2 text-[13.5px] font-semibold mb-3">${ph("lightbulb", "text-[16px] text-accent")}Intelligence <span class="text-muted font-normal">· passive, no packets sent</span></div><div id="host-intel"></div></div>
           </div>
           <div class="space-y-4">
@@ -698,13 +815,13 @@ async function openHost(ip) {
       } else if (t === "ports") {
         const COLS = `<th class="pl-5 pr-2 py-3">State</th><th class="px-2 py-3">Port</th><th class="px-2 py-3">Service</th><th class="px-2 py-3">Product / version</th><th class="px-2 py-3">TLS</th><th class="px-2 py-3">Risk</th><th class="px-2 py-3">Observed by</th><th class="px-2 py-3">Seen</th>`;
         const prows = (list) => list.map((p) => `<tr class="border-b border-border/50 last:border-0 asset-row ${p.state === "open" ? "" : "opacity-60"}">
-              <td class="pl-5 pr-2 py-3">${p.state === "open" ? `<span class="inline-flex items-center gap-1.5 text-good text-[11.5px]"><span class="size-1.5 rounded-full bg-good"></span>open</span>` : `<span class="text-muted text-[11.5px]">${esc(p.state || "closed")}</span>`}</td>
+              <td class="pl-5 pr-2 py-3">${portStatePill(p.state || "closed")}</td>
               <td class="px-2 py-3 font-semibold font-mono">${p.port}/${esc(p.proto)} ${p.baselined ? "" : '<span class="text-[10px] text-warn ml-1">NEW</span>'}</td>
               <td class="px-2 py-3 text-fg2">${esc(p.service || "—")}</td>
               <td class="px-2 py-3 text-fg2">${esc([p.product, p.version].filter(Boolean).join(" ") || "—")}</td>
               <td class="px-2 py-3">${p.tls ? gradePill(jparse(p.tls, {}).grade) : '<span class="text-muted">—</span>'}</td>
               <td class="px-2 py-3">${riskPill(p.risk)}</td>
-              <td class="px-2 py-3 whitespace-nowrap">${srcTiles(p.source, false)}</td>
+              <td class="px-2 py-3">${srcCell(p, "max-w-[180px]")}</td>
               <td class="px-2 py-3 text-muted whitespace-nowrap">${rel(p.last_seen)}</td></tr>`).join("");
         const shell = (title, note, list, tone) => `<div class="card overflow-hidden">
           <div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -724,17 +841,26 @@ async function openHost(ip) {
             ${w.screenshot ? shotThumb(ip, w) : `<div class="w-40 h-28 shrink-0 rounded-xl border border-border bg-surface2 grid place-items-center text-muted">${ph("image", "text-[22px]")}</div>`}
             <div class="min-w-0 flex-1"><div class="flex items-center flex-wrap gap-2 text-[14px]"><a href="${esc(w.scheme)}://${esc(ip)}:${w.port}" target="_blank" rel="noopener" class="font-mono hover:text-accent">${esc(w.scheme)}://${esc(ip)}:${w.port}</a>
               <span class="${w.status < 400 ? "text-good" : "text-warn"} tnum">${w.status || ""}</span><span class="text-muted truncate">${esc(w.title || "")}</span></div>
-              <div class="flex items-center flex-wrap gap-1.5 mt-2">${w.tls_grade ? gradePill(w.tls_grade) : ""}${w.waf ? chip(w.waf, "text-info") : ""}${w.cdn && w.cdn !== w.waf ? chip(w.cdn) : ""}${(jparse(w.tech, []) || []).map((x) => chip(x)).join("")}</div>
-              <div class="flex flex-wrap items-center gap-1.5 mt-2 text-[11.5px] text-muted">${evPill(w)}<span>${srcTiles(w.source, true)}</span></div>
+              <div class="flex items-center flex-wrap gap-1.5 mt-2">${w.login_form ? `<span class="inline-flex items-center gap-1 rounded-full border border-warn/30 bg-warn/5 px-2 py-0.5 text-[11px] text-warn">${ph("lock-key", "text-[12px]")}Login form</span>` : ""}${w.favicon_hash != null ? `<span class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-mono text-fg2" title="Favicon hash (Shodan-compatible)">favicon ${esc(String(w.favicon_hash))}</span>` : ""}${w.snapshot_path ? `<a href="/api/easm/web/snapshot?ip=${encodeURIComponent(ip)}&port=${w.port}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11px] text-accent hover:underline">${ph("file-code", "text-[12px]")}View HTML snapshot</a>` : ""}${w.tls_grade ? gradePill(w.tls_grade) : ""}${w.waf ? chip(w.waf, "text-info") : ""}${w.cdn && w.cdn !== w.waf ? chip(w.cdn) : ""}${(jparse(w.tech, []) || []).map((x) => chip(x)).join("")}</div>
+              <div class="flex flex-wrap items-center gap-1.5 mt-2 text-[11.5px] text-muted">${srcCell(w, "max-w-[320px]")}</div>
               ${w.server ? `<div class="text-[12px] text-muted mt-2">${ph("server", "text-[13px] mr-1")} ${esc(w.server)}</div>` : ""}
-              <div class="mt-2 text-[11.5px]">${mh.length ? `<span class="text-warn">⚠ Missing headers: ${mh.join(", ")}</span>` : `<span class="text-good">✓ Security headers present</span>`}</div>
+              <div class="mt-2 text-[11.5px]">${mh.length ? `<span class="text-warn inline-flex items-start gap-1">${ph("warning", "text-[13px] mt-px")}Missing headers: ${esc(mh.join(", "))}</span>` : `<span class="text-good inline-flex items-center gap-1">${ph("check-circle", "text-[13px]")}Security headers present</span>`}</div>
               ${tls ? `<div class="mt-3">${certHtml(tls)}</div>` : ""}</div></div></div>`; }).join("")}</div>`
           : `<div class="card p-10 text-center anim"><span class="inline-grid place-items-center size-11 rounded-2xl bg-surface2 border border-border text-muted mb-3">${ph("globe-hemisphere-west", "text-[22px]")}</span><div class="text-[14px] font-medium">No web services fingerprinted</div><div class="text-[12.5px] text-muted mt-1">Run a full scan to probe HTTP(S) on the open ports.</div></div>`;
       } else if (t === "vulns") {
 
         const sevN = (s) => h.vulns.filter((v) => v.severity === s && v.status === "open").length;
         const fixedN = h.vulns.filter((v) => v.status !== "open").length;
-        const list = h.vulns.filter((v) => (state.assetSev ? v.severity === state.assetSev : v.status === "open")).sort(sevSort);
+        // source filter: the evidence class (Active = we measured it, Passive = third-party intel) is primary;
+        // the individual engines are a secondary detail so a finding seen by several tools isn't a chip wall.
+        state.assetEng = state.assetEng || "";
+        state.assetEvidence = state.assetEvidence || "";
+        const vev = (v) => v.evidence || engClass(v.source);
+        const activeN = h.vulns.filter((v) => vev(v) === "active").length;
+        const passiveN = h.vulns.filter((v) => vev(v) === "passive").length;
+        const srcBtn = (label, val, on, n, tone) => `<button data-aev="${esc(val)}" class="inline-flex items-center gap-1.5 h-7 px-3 rounded-full border text-[12px] font-medium transition-colors ${on ? "border-accent/50 bg-accent/10 text-accent" : "border-border bg-surface text-fg2 hover:border-borderStrong"}">${val === "active" ? ph("check-circle", "text-[12px] " + (on ? "" : tone)) : val === "passive" ? ph("binoculars", "text-[12px] " + (on ? "" : tone)) : ""}${esc(label)}${n != null ? `<span class="tnum text-[11px] opacity-70">${n}</span>` : ""}</button>`;
+        const list = h.vulns.filter((v) => (state.assetSev ? v.severity === state.assetSev : v.status === "open")
+          && (!state.assetEvidence || vev(v) === state.assetEvidence)).sort(sevSort);
         const sevBtn = (k, label, n) => `<button data-sev="${k}" class="text-left rounded-xl border px-3.5 py-2.5 transition-colors ${state.assetSev === k ? "border-accent/50 bg-accent/10" : "border-border bg-bg/40 hover:border-borderStrong"}">
           <div class="text-[11px] text-muted">${label}</div><div class="text-[22px] font-semibold tnum leading-tight mt-0.5 ${k === "critical" ? "text-crit" : k === "high" ? "text-serious" : k === "medium" ? "text-warn" : "text-info"}">${n}</div></button>`;
         body.innerHTML = `<div class="space-y-4 anim">
@@ -743,19 +869,25 @@ async function openHost(ip) {
             <button data-sev="" class="text-left rounded-xl border px-3.5 py-2.5 transition-colors ${!state.assetSev ? "border-accent/50 bg-accent/10" : "border-border bg-bg/40 hover:border-borderStrong"}">
               <div class="text-[11px] text-muted">All open / triage</div><div class="text-[22px] font-semibold tnum leading-tight mt-0.5">${h.vulns.length}<span class="text-[12px] text-muted font-medium"> · ${fixedN} closed</span></div></button>
           </div>
+          ${(activeN || passiveN) ? `<div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11.5px] uppercase tracking-wide text-muted font-semibold mr-1">Source</span>
+            ${srcBtn("All", "", !state.assetEvidence, h.vulns.length)}${activeN ? srcBtn("Active", "active", state.assetEvidence === "active", activeN, "text-good") : ""}${passiveN ? srcBtn("Passive", "passive", state.assetEvidence === "passive", passiveN, "text-info") : ""}
+            <span class="text-[11px] text-muted ml-1">Active = our scanners measured it · Passive = third-party intel</span></div>` : ""}
+
           <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
               <span class="text-[13.5px] font-medium">${state.assetSev ? state.assetSev[0].toUpperCase() + state.assetSev.slice(1) + " findings" : "Open findings"}</span>
               <span class="text-[12px] text-muted tnum">${list.length} shown</span></div>
-            <div class="divide-y divide-border/60">${list.map((v) => `<button data-vuln-open="${v.id}" class="w-full text-left px-5 py-4 asset-row flex items-start gap-3">
+              <div class="divide-y divide-border/60">${list.map((v) => `<button data-vuln-open="${v.id}" class="w-full text-left px-5 py-4 asset-row flex items-start gap-3">
               <span class="shrink-0 mt-0.5">${badge(v.severity)}</span>
               <span class="min-w-0 flex-1"><span class="flex items-center flex-wrap gap-x-2 gap-y-1 text-[13.5px] font-medium">${v.kev ? kev() : ""}${esc(v.name)}
                 <span class="font-mono text-[11px] rounded-md border border-border bg-surface2 px-1.5 py-0.5 text-fg2">${esc(v.vuln_id)}</span>
                 ${v.status !== "open" ? `<span class="text-[11px] capitalize text-muted">· ${esc(v.status)}</span>` : ""}</span>
-                <span class="flex flex-wrap items-center gap-1.5 mt-1.5">${v.port ? chip(":" + v.port) : ""}${v.category ? chip(v.category) : ""}${v.cvss ? chip("CVSS " + v.cvss) : ""}${v.epss ? chip("EPSS " + Math.round(v.epss * 100) + "%") : ""}${evPill(v)}${srcTiles(v.source, false)}</span>
+                <span class="flex flex-wrap items-center gap-1.5 mt-1.5">${v.port ? chip(":" + v.port) : ""}${v.category ? chip(v.category) : ""}${v.cvss ? chip("CVSS " + v.cvss) : ""}${v.epss ? chip("EPSS " + Math.round(v.epss * 100) + "%") : ""}${srcCell(v)}</span>
                 ${v.remediation ? `<span class="block text-[12px] text-fg2 mt-1.5">↳ ${esc(v.remediation)}</span>` : ""}</span>
               <span class="shrink-0 text-muted pt-1">${ph("caret-right", "text-[14px]")}</span></button>`).join("") || `<div class="px-5 py-12 text-center text-[13.5px] text-muted">No findings${state.assetSev ? " at this severity" : ""}.</div>`}</div></div>
         </div>`;
         body.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { state.assetSev = b.dataset.sev; draw(); });
+        body.querySelectorAll("[data-aev]").forEach((b) => b.onclick = () => { state.assetEvidence = b.dataset.aev === state.assetEvidence ? "" : b.dataset.aev; draw(); });
       } else if (t === "triage") {
         body.innerHTML = `<div id="asset-triage" class="card p-6 text-muted flex items-center gap-2 anim">${ph("circle-notch", "spin text-accent text-[16px]")}Loading triage history…</div>`;
         const box = $("#asset-triage", body);
@@ -850,9 +982,8 @@ async function openEvent(eid, tab) {
     <div data-eb class="flex-1 overflow-y-auto px-5 py-4 text-[13.5px] text-[#3c4048]">
       <div class="flex items-center gap-2 text-muted">${ph("circle-notch", "spin text-[16px]")}Loading event…</div></div></div>`);
   document.body.append(back, panel);
-  const close = () => { back.remove(); panel.remove(); document.removeEventListener("keydown", onEsc); };
-  const onEsc = (e) => { if (e.key === "Escape") close(); };
-  back.onclick = close; document.addEventListener("keydown", onEsc);
+  const close = () => { back.remove(); panel.remove(); };
+  back.onclick = close; escClose(panel, close);
   let D;
   try { D = await api("/events/" + encodeURIComponent(eid)); }
   catch (e) { $("[data-eb]", panel).innerHTML = `<div class="r7card p-4 text-crit">${esc(e.message)}</div>`; return; }
@@ -879,13 +1010,13 @@ async function openEvent(eid, tab) {
     if (p) bits.push(`<div class="mt-4"><div class="text-[14px] font-semibold text-[#17181c] mb-1.5">Current port record</div><div class="r7card p-4">
       ${evProp("Port", `<span class="font-mono">${p.port}/${esc(p.proto || "tcp")}</span>`)}${evProp("State", evTxt(p.state))}
       ${evProp("Service", evTxt([p.service, p.product, p.version].filter(Boolean).join(" ")))}
-      ${evProp("Found by", `${evPill(p)} ${srcTiles(p.source, true)}`)}${evProp("Risk", p.risk ? riskPill(p.risk) : "")}
+      ${evProp("Found by", engChips(p))}${evProp("Risk", p.risk ? riskPill(p.risk) : "")}
       ${evProp("First seen", p.first_seen ? dshort(p.first_seen) : "")}${evProp("Last seen", p.last_seen ? rel(p.last_seen) : "")}
       ${evProp("Baselined", p.baselined ? "yes" : "no")}</div></div>`);
     if (v) bits.push(`<div class="mt-4"><div class="text-[14px] font-semibold text-[#17181c] mb-1.5">Current finding</div><div class="r7card p-4">
       <button data-ev-vuln="${v.id}" class="text-left w-full">${v.kev ? kev() : ""}<span class="font-medium">${esc(v.name)}</span> <span class="font-mono text-[11.5px] text-[#6b7280]">${esc(v.vuln_id)}</span></button>
       ${evProp("Severity", badge(v.severity))}${evProp("CVSS", v.cvss == null ? "" : String(v.cvss))}${evProp("EPSS", v.epss ? Math.round(v.epss * 100) + "%" : "")}
-      ${evProp("Found by", `${evPill(v)} ${srcTiles(v.source, true)}`)}${evProp("Status", evTxt(v.status))}
+      ${evProp("Found by", engChips(v))}${evProp("Status", evTxt(v.status))}
       ${evProp("Remediation", evTxt(v.remediation))}</div></div>`);
     if (w) bits.push(`<div class="mt-4"><div class="text-[14px] font-semibold text-[#17181c] mb-1.5">Web service on this port</div><div class="r7card p-4 flex gap-4">
       ${w.screenshot ? shotThumb(as.ip, w) : ""}
@@ -901,7 +1032,7 @@ async function openEvent(eid, tab) {
       <div class="flex items-start gap-3">
         <span class="size-10 rounded-lg grid place-items-center shrink-0 text-white" style="background:${SEVC[ev.severity] || SEVC.info}">${ph(df.family === "vuln" ? "bug" : df.family === "host_down" || df.family === "host_up" ? "pulse" : df.family === "cert" ? "certificate" : "lightning", "text-[18px]")}</span>
         <div class="min-w-0 flex-1">
-          <div class="text-[11px] font-semibold uppercase tracking-wide text-[#f04e23]">${esc(ev.event_type || "Event")}</div>
+          <div class="text-[11px] font-semibold uppercase tracking-wide text-accent">${esc(ev.event_type || "Event")}</div>
           <div class="text-[18px] font-semibold text-[#17181c] leading-[1.25] mt-0.5 break-words">${esc(eventTitle(ev))}</div>
           <div class="flex flex-wrap items-center gap-2 mt-2">${badge(ev.severity)}
             ${ev.status === "closed" ? `<span class="state-pill" style="background:#e6f6ee;color:#0f9d63;border-color:#bfe6cf">Closed</span>` : `<span class="state-pill">Open</span>`}
@@ -919,7 +1050,7 @@ async function openEvent(eid, tab) {
         <div class="mt-4"><div class="text-[14px] font-semibold text-[#17181c] mb-1.5">Detected by</div><div class="r7card p-4">
           ${pr ? `${evProp("Scan run", `<span class="font-mono">#${pr.id}</span> ${esc(pr.kind || "")}`)}${evProp("Engine", engTile(pr.tool || "scanner", true))}${evProp("Profile", evTxt(pr.profile))}
             ${evProp("Window", `${dshort(pr.started_at)} → ${pr.finished_at ? dshort(pr.finished_at) : "running"}${pr.started_at ? ` <span class="text-[12px] text-[#6b7280]">(${fmtDur(Math.round(((pr.finished_at ? new Date(pr.finished_at) : new Date()) - new Date(pr.started_at)) / 1000))})</span>` : ""}`)}
-            ${evProp("Coverage", `${fmt(pr.ips_up || 0)} of ${fmt(pr.ips_total || 0)} hosts answered`)}
+            ${evProp("Coverage", `${fmt(pr.ips_up || 0)} of ${plural(pr.ips_total || 0, "host")} answered`)}
             ${evProp("Message", evTxt(pr.message))}`
             : evProp("Provenance", "Raised outside a scan run (scheduled check or manual import).")}
         </div></div>
@@ -994,7 +1125,9 @@ const NVD = (id) => /^CVE-/i.test(id) ? `https://nvd.nist.gov/vuln/detail/${id.t
 function openVuln(r) {
   const back = el(`<div class="fixed inset-0 z-[90] anim easm-drawer" style="background:rgba(0,0,0,.55)"></div>`);
   const panel = el(`<div class="fixed right-0 top-0 h-screen border-l border-border z-[91] overflow-y-auto shadow-2xl easm-drawer bg-white" style="width:min(680px,96vw);animation:slide .24s cubic-bezier(.22,.8,.3,1);box-shadow:-30px 0 60px -30px rgba(16,24,40,.35)"></div>`);
-  document.body.append(back, panel); back.onclick = () => { back.remove(); panel.remove(); };
+  document.body.append(back, panel);
+  const closeV = () => { back.remove(); panel.remove(); };
+  back.onclick = closeV; escClose(panel, closeV);
   const info = jparse(r.info, {}) || {};
   const ev = [];
   if (info.matched) ev.push(["Matched at", `<span class="font-mono text-[11.5px] break-all">${esc(info.matched)}</span>`]);
@@ -1007,7 +1140,7 @@ function openVuln(r) {
   if (info.ciphers && info.ciphers.length) ev.push(["Weak ciphers", info.ciphers.map((c) => chip(c, "text-warn")).join("")]);
   if (info.affects) ev.push(["Affects", esc(info.affects)]);
   if (info.refs) ev.push(["References", `<span class="text-[11.5px] break-all">${esc(String(info.refs).slice(0, 300))}</span>`]);
-  if (info.found_by) ev.push(["Found by", esc(info.found_by)]);
+  if (info.found_by) ev.push(["Found by", engChips(r)]);
   const meta = (k, val) => val || val === 0 ? `<div><div class="text-[11px] text-muted">${k}</div><div class="text-[13px] mt-0.5">${val}</div></div>` : "";
   const nvd = NVD(r.vuln_id);
   // FireCompass-style "Evidences" — each finding renders numbered Figure blocks
@@ -1020,7 +1153,7 @@ function openVuln(r) {
   };
   const figs = Array.isArray(info.evidence) ? info.evidence : [];
   const evidenceHtml = figs.length ? `<div><div class="flex items-center gap-2 mb-2.5"><div class="text-[13px] font-semibold">Evidences</div><span class="ai-badge">${ph("camera", "text-[11px]")}Captured by the assessment engine</span></div><div class="space-y-3.5">${figs.map((f, i) => {
-    const head = `<div class="flex items-center gap-2.5 mb-2.5"><span class="text-[10.5px] font-bold uppercase tracking-wider text-accent shrink-0">Figure ${i + 1}</span><span class="text-[12.5px] font-medium text-fg min-w-0 truncate">${esc(f.title || "Evidence")}</span><button class="ml-auto text-muted/50 hover:text-crit transition-colors shrink-0" title="Detach evidence">${ph("trash", "text-[14px]")}</button></div>`;
+    const head = `<div class="flex items-center gap-2.5 mb-2.5"><span class="text-[10.5px] font-bold uppercase tracking-wider text-accent shrink-0">Figure ${i + 1}</span><span class="text-[12.5px] font-medium text-fg min-w-0 truncate">${esc(f.title || "Evidence")}</span></div>`;
     const body = f.kind === "term" ? codeBlock("Console output", f.output, "dark")
       : `<div class="grid md:grid-cols-2 gap-3">${codeBlock("Request", f.request)}${codeBlock("Response", f.response)}</div>`;
     return `<div class="card p-4">${head}${body}</div>`;
@@ -1029,9 +1162,9 @@ function openVuln(r) {
       <div class="pt-0.5">${badge(r.severity)}</div>
       <div class="min-w-0"><div class="text-[16px] font-semibold leading-tight text-[#17181c]">${r.kev ? kev() : ""}${esc(r.name)}</div>
         <div class="text-[11.5px] text-muted font-mono mt-1">${esc(r.vuln_id)}</div></div>
-      <button id="dc" class="ml-auto text-muted hover:text-fg text-xl leading-none shrink-0">&times;</button></div>
+      <button id="dc" class="ml-auto btn btn-ghost size-9 grid place-items-center shrink-0" aria-label="Close finding">${ph("x", "text-[16px]")}</button></div>
     <div class="p-6 space-y-5">
-      <div class="card p-4 grid grid-cols-2 md:grid-cols-4 gap-4">${meta("CVSS", r.cvss ? `<span class="tnum font-semibold">${r.cvss}</span>` : "—")}${meta("EPSS", r.epss ? `<span class="tnum">${Math.round(r.epss * 100)}%</span>` : "—")}${meta("Category", esc(r.category || "—"))}${meta("Evidence", `${evPill(r)} ${srcTiles(r.source, true)}`)}${meta("Exploited", r.kev ? `<span class="text-crit font-medium">CISA KEV</span>` : "not in KEV")}${meta("Status", `<span class="capitalize">${esc(r.status)}</span>`)}${meta("First seen", dshort(r.first_seen))}${meta("Last seen", dshort(r.last_seen))}</div>
+      <div class="card p-4 grid grid-cols-2 md:grid-cols-4 gap-4">${meta("CVSS", r.cvss ? `<span class="tnum font-semibold">${r.cvss}</span>` : "—")}${meta("EPSS", r.epss ? `<span class="tnum">${Math.round(r.epss * 100)}%</span>` : "—")}${meta("Category", esc(r.category || "—"))}${meta("Source", `${srcCell(r, "max-w-[320px]")}`)}${meta("Exploited", r.kev ? `<span class="text-crit font-medium">CISA KEV</span>` : "not in KEV")}${meta("Status", `<span class="capitalize">${esc(r.status)}</span>`)}${meta("First seen", dshort(r.first_seen))}${meta("Last seen", dshort(r.last_seen))}</div>
       <div><div class="text-[13px] font-semibold mb-2">Affected asset</div><div class="card p-3.5 flex items-center justify-between"><div>${ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")}<div class="text-[11.5px] text-muted mt-0.5">${esc(r.hostname || "")}</div></div><button id="v-host" class="btn btn-ghost h-8 px-3 text-[12px]">Open host</button></div></div>
       ${r.remediation ? `<div><div class="text-[13px] font-semibold mb-2">Remediation</div><div class="card p-3.5 text-[13px] text-fg2">${esc(r.remediation)}</div></div>` : ""}
       ${evidenceHtml}
@@ -1039,9 +1172,15 @@ function openVuln(r) {
       ${nvd ? `<a href="${nvd}" target="_blank" rel="noopener" class="inline-flex items-center gap-2 text-accent text-[13px] font-medium hover:underline">${ph("arrow-square-out", "text-[15px]")}NVD detail for ${esc(r.vuln_id)}</a>` : ""}
       <div class="flex items-center gap-2 pt-1"><span class="text-[12px] text-muted mr-1">Triage:</span>${["open", "accepted", "fixed"].map((s) => `<button data-st="${s}" class="btn ${s === r.status ? "btn-accent" : "btn-ghost"} h-9 px-4 text-[12.5px] capitalize">${s === "accepted" ? "Accept risk" : s === "fixed" ? "Mark fixed" : "Reopen"}</button>`).join("")}</div>
     </div>`;
-  $("#dc", panel).onclick = () => { back.remove(); panel.remove(); };
-  $("#v-host", panel).onclick = () => { back.remove(); panel.remove(); openHost(r.ip); };
-  panel.querySelectorAll("[data-st]").forEach((b) => b.onclick = async () => { await api("/vulns/" + r.id, { method: "PUT", body: { status: b.dataset.st } }); toast("Status updated"); back.remove(); panel.remove(); if (VIEWS[state.route]) render(); });
+  $("#dc", panel).onclick = closeV;
+  $("#v-host", panel).onclick = () => { closeV(); openHost(r.ip); };
+  const ST_DONE = { open: "Finding reopened", accepted: "Risk accepted", fixed: "Finding marked fixed" };
+  panel.querySelectorAll("[data-st]").forEach((b) => b.onclick = async () => {
+    if (b.dataset.st === r.status) return;
+    panel.querySelectorAll("[data-st]").forEach((x) => { x.disabled = true; });
+    try { await api("/vulns/" + r.id, { method: "PUT", body: { status: b.dataset.st } }); r.status = b.dataset.st; toast(ST_DONE[b.dataset.st] || "Status updated"); closeV(); if (VIEWS[state.route]) render(); }
+    catch (e) { toast(`Could not update the finding: ${e.message}`, true); panel.querySelectorAll("[data-st]").forEach((x) => { x.disabled = false; }); }
+  });
 }
 
 /* ---------- Configure & Launch — AI pentest campaign creation (attack technique + target + region) ---------- */
@@ -1052,13 +1191,13 @@ function ptModal(d, tg) {
   const panel = el(`<div class="fixed z-[75] inset-0 m-auto w-[min(640px,calc(100vw-24px))] max-h-[calc(100dvh-40px)] overflow-y-auto rounded-2xl bg-white shadow-2xl">
     <div class="px-6 py-4 border-b border-border flex items-center gap-3 sticky top-0 bg-white rounded-t-2xl">
       <span class="size-9 rounded-xl bg-accent/10 text-accent grid place-items-center shrink-0">${ph("rocket-launch", "text-[19px]")}</span>
-      <div><div class="text-[15px] font-semibold">Configure &amp; Launch</div><div class="text-[11.5px] text-muted">Autonomous assessment campaign — pick a technique, a target and a region.</div></div>
+      <div><div class="text-[15px] font-semibold">New evidence review</div><div class="text-[11.5px] text-muted">Evidence review: pick a technique and a target. It reads your scan results and sends no traffic to targets</div></div>
       <button id="pt-x" class="ml-auto btn btn-ghost size-9 grid place-items-center" aria-label="Close">${ph("x", "text-[16px]")}</button></div>
     <form id="pt-form" class="p-6 grid sm:grid-cols-2 gap-4">
       <div class="sm:col-span-2">${lbl("Campaign name")}<input id="pt-name" required placeholder="e.g. Edge services — attack path review" class="${selCls}"/></div>
       <div>${lbl("Attack technique")}<select id="pt-tech" class="${selCls}">${d.techniques.map((t) => `<option value="${esc(t.key)}">${esc(t.label)} · ${t.steps.length} steps</option>`).join("")}</select></div>
       <div>${lbl("Target (optional)")}<input id="pt-target" list="pt-tgts" placeholder="entire surface / an IP / a domain" class="${selCls}"/><datalist id="pt-tgts">${(tg.rows || []).map((t) => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join("")}</datalist></div>
-      <div>${lbl("Execution mode")}<select id="pt-mode" class="${selCls}"><option>Fully Automated</option><option>One Time</option></select></div>
+      <div>${lbl("Execution mode")}<select id="pt-mode" class="${selCls}"><option>Run to completion</option><option>One Time</option></select></div>
       <div>${lbl("Launch region")}<select id="pt-region" class="${selCls}"><option value="auto">Auto — closest</option><option value="us">United States</option><option value="eu">Europe</option><option value="apac">Asia Pacific</option><option value="me">Middle East</option></select></div>
       <div>${lbl("Timeout (minutes)")}<input id="pt-timeout" type="number" min="10" max="720" value="120" class="${selCls}"/></div>
       <div>${lbl("Access key (optional)")}<input id="pt-key" placeholder="for credentialed depth checks" class="${selCls}"/></div>
@@ -1070,16 +1209,18 @@ function ptModal(d, tg) {
     </form></div>`);
   document.body.append(back, panel);
   const close = () => { back.remove(); panel.remove(); };
-  back.onclick = close; $("#pt-x", panel).onclick = close; $("#pt-cancel", panel).onclick = close;
+  back.onclick = close; $("#pt-x", panel).onclick = close; $("#pt-cancel", panel).onclick = close; escClose(panel, close);
+  setTimeout(() => $("#pt-name", panel)?.focus(), 0);
   const techSel = $("#pt-tech", panel);
   const preview = () => { const t = d.techniques.find((x) => x.key === techSel.value); $("#pt-steps", panel).textContent = t ? `Flow: ${t.steps.join(" → ")}. The engine chains scan evidence only — nothing is exploited.` : ""; };
   techSel.onchange = preview; preview();
   $("#pt-form", panel).onsubmit = async (e) => {
     e.preventDefault();
+    const sb = e.currentTarget.querySelector("[type=submit]"); if (sb) sb.disabled = true;   // one click, one campaign
     try {
       const r = await api("/pentest", { method: "POST", body: { name: $("#pt-name", panel).value.trim(), technique: techSel.value, target: $("#pt-target", panel).value.trim(), mode: $("#pt-mode", panel).value, region: $("#pt-region", panel).value, timeout_minutes: +$("#pt-timeout", panel).value || 120, access_key: $("#pt-key", panel).value.trim() } });
       toast("Campaign created — ready to launch"); state.ptSel = r.id; close(); render();
-    } catch (err) { toast(err.message, true); }
+    } catch (err) { toast(`Could not create the campaign: ${err.message}`, true); if (sb) sb.disabled = false; }
   };
 }
 
@@ -1096,23 +1237,24 @@ async function asIpPanel(ip) {
           <div id="asd-menu-pop" class="hidden absolute right-0 top-10 z-10 w-[300px] card p-1.5 text-[13px] max-h-[60vh] overflow-y-auto">
             <button data-wf="__fullhost" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2.5">${ph("arrows-out", "text-[15px] text-muted")}Open Full Asset View<span class="shrink-0 ml-auto text-muted">${ph("arrow-square-out", "text-[13px]")}</span></button>
             <div class="px-3 pt-2.5 pb-1 text-[10.5px] uppercase tracking-wide text-muted font-semibold">External IP address actions</div>
-            ${[["Add to Surface Inventory", "database"], ["Send Email", "envelope"], ["Create ServiceNow Ticket", "gear"], ["Tag Object", "tag"], ["Send User Request", "user-plus"]].map(([t, i]) => `<button data-wf="${esc(t)}" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2.5">${ph(i, "text-[15px] text-muted")}<span class="flex-1 truncate">${t}</span><span class="shrink-0 inline-flex items-center gap-1 text-muted">${ph("play-circle", "text-[14px]")}${ph("arrow-square-out", "text-[13px]")}</span></button>`).join("")}
+            ${[["Tag Object", "tag"], ["Scan now", "play"], ["Set owner & LOB", "user"]].map(([t, i]) => `<button data-wf="${esc(t)}" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2.5">${ph(i, "text-[15px] text-muted")}<span class="flex-1 truncate">${t}</span><span class="shrink-0 inline-flex items-center gap-1 text-muted">${ph("play-circle", "text-[14px]")}${ph("arrow-square-out", "text-[13px]")}</span></button>`).join("")}
           </div></div>
         <button id="asd-x" class="size-9 grid place-items-center shrink-0 rounded-md hover:bg-[#f5f6f7]" style="color:#6b7280" aria-label="Close">${ph("x", "text-[18px]")}</button></div>
       <div class="relative mt-2.5">${ph("magnifying-glass", "text-[16px] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none")}<input id="asd-q" placeholder="Search" class="h-10 w-full pl-9 pr-3 outline-none" style="background:#fff;border:1px solid #d6d9e0;border-radius:10px;font-size:14px;color:#17181c"/></div>
       <div class="flex items-end mt-1 -mb-px overflow-x-auto whitespace-nowrap" style="scrollbar-width:thin">
         <button data-dtab="gen" class="asd-tab h-11 shrink-0 inline-flex items-center gap-2 bg-transparent" style="font-size:16px;padding:0 2px;margin-right:40px;border:0;border-bottom:2px solid #17181c;color:#17181c;font-weight:600">${ph("target", "text-[15px]")}General</button>
         <button data-dtab="vulns" class="asd-tab h-11 shrink-0 inline-flex items-center gap-2 bg-transparent" style="font-size:16px;padding:0 2px;margin-right:40px;border:0;border-bottom:2px solid transparent;color:#6b7280;font-weight:400">${ph("warning", "text-[14px]")}Vulnerabilities</button>
-        <button data-dtab="dns" class="asd-tab h-11 shrink-0 inline-flex items-center gap-2 bg-transparent" style="font-size:16px;padding:0 2px;margin-right:40px;border:0;border-bottom:2px solid transparent;color:#6b7280;font-weight:400"><span class="size-4 shrink-0 rounded-full grid place-items-center text-white" style="background:#f04e23;font-size:8.5px;font-weight:700">IP</span>DNS and Whois (RDAP)</button>
+        <button data-dtab="dns" class="asd-tab h-11 shrink-0 inline-flex items-center gap-2 bg-transparent" style="font-size:16px;padding:0 2px;margin-right:40px;border:0;border-bottom:2px solid transparent;color:#6b7280;font-weight:400"><span class="size-4 shrink-0 rounded-full grid place-items-center text-white" style="background:#2f6bed;font-size:8.5px;font-weight:700">IP</span>DNS and Whois (RDAP)</button>
         <button data-dtab="r7cp" class="asd-tab h-11 shrink-0 inline-flex items-center gap-2 bg-transparent" style="font-size:16px;padding:0 2px;margin-right:40px;border:0;border-bottom:2px solid transparent;color:#6b7280;font-weight:400">${ph("link-simple", "text-[14px]")}Correlation</button>
         <button data-dtab="vt" class="asd-tab h-11 shrink-0 inline-flex items-center gap-2 bg-transparent" style="font-size:16px;padding:0 2px;margin-right:40px;border:0;border-bottom:2px solid transparent;color:#6b7280;font-weight:400">${ph("shield-check", "text-[14px]")}VirusTotal</button></div></div>
     <div id="asd-body" class="flex-1 overflow-y-auto px-5 py-4"></div></div>`);
   document.body.append(back, panel);
   const close = () => { back.remove(); panel.remove(); };
-  back.onclick = close;
+  back.onclick = close; escClose(panel, close);
   $("#asd-x", panel).onclick = close;
   $("#asd-menu", panel).onclick = (e) => { e.stopPropagation(); $("#asd-menu-pop", panel).classList.toggle("hidden"); };
-  document.addEventListener("click", () => $("#asd-menu-pop", panel)?.classList.add("hidden"), { once: true });
+  // any click outside the menu folds it — a { once: true } document listener only ever worked for the first click
+  panel.addEventListener("click", (e) => { if (!e.target.closest("#asd-menu-pop,#asd-menu")) $("#asd-menu-pop", panel)?.classList.add("hidden"); });
   panel.querySelectorAll("[data-wf]").forEach((b) => b.onclick = () => {
     $("#asd-menu-pop", panel).classList.add("hidden");
     if (b.dataset.wf === "__fullhost") { close(); openHost(ip); }
@@ -1124,6 +1266,7 @@ async function asIpPanel(ip) {
     <div class="inline-flex items-start gap-2" style="font-size:15px;color:#17181c"><span class="shrink-0 mt-[3px]" style="color:#9aa1ab">${ph("copy", "text-[13px]")}</span><span class="min-w-0 break-words">${val}</span></div></div>`;
   const linkVal = (t) => `<span class="text-[#2f6bed] underline decoration-dotted underline-offset-2">${esc(t)}</span>`;
   let h = null, intel = null, mode = "gen";
+  let vf = { eng: "" };   // engine filter on the drawer's Vulnerabilities tab — "" is every engine
   const draw = () => {
     const b = $("#asd-body", panel);
     if (mode === "gen") {
@@ -1131,10 +1274,16 @@ async function asIpPanel(ip) {
       const nb = (...vals) => vals.find((x) => x != null && String(x).trim() && x !== "—") || "—";
       const org = nb(h.org, h.asn_holder, sw.org, srt.holder);
       const cp = cloudOf(org);
-      const osVal = nb(h.os_guess, h.asset && h.asset.os, (h.web || []).map((x) => x.server).find(Boolean));
       const open = (h.ports || []).filter((p) => p.state === "open");
-      const sourceIcon = (s) => /nessus|tenable/i.test(s) ? "shield-check" : /nuclei/i.test(s) ? "crosshair" : /nmap|masscan|naabu/i.test(s) ? "radar" : /internetdb|shodan|censys/i.test(s) ? "globe" : /ssl|tls|testssl/i.test(s) ? "lock-key" : /nikto|httpx/i.test(s) ? "browser" : "engine";
+      const claimedP = (h.ports || []).filter((p) => p.state === "claimed" || p.state === "unverified");
+      const openConfirmed = open.filter((p) => (p.evidence || engClass(p.source)) === "active").length;
+      const openPassive = open.length - openConfirmed;
       const sources = h.scan_sources || [];
+      // never present a guess as a measurement: the label says how the OS was learned
+      const osHow = h.os_guess ? (OS_HOW[h.os_source] || "Reported by a scan") : "";
+      const osVal = h.os_guess ? `${esc(h.os_guess)}${osHow ? ` <span class="text-[12px] text-muted whitespace-nowrap">· ${esc(osHow)}</span>` : ""}`
+        : (h.asset && h.asset.os) ? `${esc(h.asset.os)} <span class="text-[12px] text-muted">· ${esc(osNote({ os: h.asset.os }))}</span>`
+        : "—";
       b.innerHTML = `<button id="asd-tag" class="mb-3 inline-flex items-center gap-1.5 hover:bg-[#e4e7ec]" style="background:#eef0f3;color:#17181c;border:0;border-radius:14px;padding:4px 12px;font-size:13px;font-weight:500">${ph("plus", "text-[13px]")}Tag</button>
         ${prop("IP Address", `<span class="font-mono">${esc(h.ip)}</span>`)}
         ${prop("Description", esc(org))}
@@ -1142,20 +1291,25 @@ async function asIpPanel(ip) {
         ${prop("Network", h.netname || sw.name ? linkVal(nb(h.netname, sw.name)) : "—")}
         ${prop("ASN", nb(h.asn, [srt.origin, srt.holder].filter(Boolean).join(" ")) === "—" ? "—" : linkVal(nb(h.asn, [srt.origin, srt.holder].filter(Boolean).join(" "))))}
         ${prop("Country", nb(h.country, sw.country))}
-        ${prop("Operating system", esc(osVal))}
+        ${prop("Operating system", osVal)}
         ${prop("Public?", isPublicIp(h.ip) ? "True" : "False")}
         ${prop("Cloud Provider", cp ? linkVal(cp) : "—")}
         ${prop("Cloud Account", `None <span class="italic" style="font-size:13px;color:#6b7280">(reference currently not resolved)</span>`)}
         ${prop("Nessus scan", `<span class="capitalize">${esc(String(h.nessus_status || "unknown").replaceAll("_", " "))}</span>${h.nessus_last_scan?.started_at ? ` <span class="text-muted text-[12px]">· ${esc(rel(h.nessus_last_scan.started_at))}</span>` : ""}`)}
         <details class="asd-det mt-4"><summary class="inline-flex items-center gap-2 cursor-pointer py-1.5 select-none list-none" style="font-size:15px;font-weight:600;color:#17181c"><span class="ph ph-caret-right" data-caret style="font-size:12px;color:#6b7280"></span>Additional properties</summary><div class="pl-1">
-          ${prop("Hostname", esc(h.hostname || "—"))}${prop("OS / device fingerprint", h.os_guess ? esc(h.os_guess) : `<span class="text-muted">not identified${h.up ? " (nmap -O runs on the next scan)" : ""}</span>`)}${prop("Seed", `<span class="font-mono">${esc(nb(h.seed && h.seed.value, "—"))}</span>`)}${prop("Open ports", fmt(h.open_ports))}${prop("Risk", riskPill(h.risk))}${prop("Owner", esc(nb(h.owner, h.org, h.asn_holder)))}${prop("LOB", esc(nb(h.lob)))}${prop("Tags", (h.tags || []).length ? h.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : "—")}${prop("Identity resolved", h.identity_at ? esc(rel(h.identity_at)) : "not yet — runs on the next scan")}</div></details>
+          ${prop("Hostname", esc(h.hostname || "—"))}${prop("OS / device fingerprint", h.os_guess ? esc(osHow || "reported by the scan") : `<span class="text-muted">not identified${h.up ? " (nmap -O runs on the next scan)" : ""}</span>`)}${prop("Seed", `<span class="font-mono">${esc(nb(h.seed && h.seed.value, "—"))}</span>`)}${prop("Open ports", fmt(h.open_ports))}${prop("Risk", riskPill(h.risk))}${prop("Owner", esc(nb(h.owner, h.org, h.asn_holder)))}${prop("LOB", esc(nb(h.lob)))}${prop("Tags", (h.tags || []).length ? h.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : "—")}${prop("Identity resolved", h.identity_at ? esc(rel(h.identity_at)) : "not yet — runs on the next scan")}</div></details>
         <details class="asd-det mt-1"><summary class="inline-flex items-center gap-2 cursor-pointer py-1.5 select-none list-none" style="font-size:15px;font-weight:600;color:#17181c"><span class="ph ph-caret-right" data-caret style="font-size:12px;color:#6b7280"></span>System properties</summary><div class="pl-1">
           ${prop("First discovered", dform(h.first_seen))}${prop("Last discovered", dform(h.last_seen))}${prop("Last scanned", h.last_seen ? `${dform(h.last_seen)}${h.last_scan_id ? ` <span class="text-muted text-[12px]">· scan #${h.last_scan_id}</span>` : ""}` : "—")}</div></details>
         <div class="mt-5 py-1.5" style="font-size:16px;font-weight:600;color:#17181c">Correlation information</div>
-        <div class="text-[12.5px] text-muted mb-1">Observed by scan engines:</div>
-        ${sources.length ? `<div class="flex flex-wrap gap-2 mb-4">${sources.map((s) => `<span title="Scan or evidence source" class="inline-flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-[12px] text-fg2">${ph(sourceIcon(s), "text-[14px] text-accent")}${esc(s)}</span>`).join("")}</div>` : `<div class="text-[12.5px] text-muted py-1 mb-3">No scan-source metadata recorded yet.</div>`}
-        <div class="flex items-center justify-between mt-4 py-1.5"><div style="font-size:16px;font-weight:600;color:#17181c">Open ports</div><span class="text-[12px] text-muted">${open.length} observed</span></div>
-        ${open.length ? `<div class="rounded-xl border border-border overflow-hidden">${open.map((p) => `<div class="px-3 py-2.5 border-b border-border/50 last:border-0"><div class="flex items-center gap-2"><span class="font-mono text-[13px] font-semibold text-[#2f6bed]">${esc(String(p.port))}/${esc(p.proto || "tcp")}</span><span class="font-medium text-[13px]">${esc(p.service || SVCNAME[p.port] || "Unknown service")}</span><span class="ml-auto">${riskPill(p.risk || 0)}</span></div><div class="mt-1 text-[11.5px] text-muted">${esc([p.product, p.version].filter(Boolean).join(" ") || "Product/version not identified")}${p.source ? ` · source ${esc(p.source)}` : ""}${p.last_seen ? ` · last observed ${esc(rel(p.last_seen))}` : ""}</div></div>`).join("")}</div>` : `<div class="text-[12.5px] text-muted py-2">No open ports recorded.</div>`}`;
+        <div class="text-[12.5px] text-muted mb-1">How the scans saw this host:</div>
+        ${sources.length ? `<div class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4 px-2.5 py-2 rounded-xl border border-border bg-bg/40">${[...new Set(sources.map((x) => engClass(x)))].map((c) => evPill({ evidence: c })).join("")}</div>` : `<div class="text-[12.5px] text-muted py-1 mb-3">No scan-source metadata recorded yet.</div>`}
+        <div class="flex items-center justify-between mt-4 py-1.5"><div style="font-size:16px;font-weight:600;color:#17181c">Open ports</div><span class="text-[12px] text-muted tnum">${openConfirmed} confirmed${openPassive ? ` · ${openPassive} passive` : ""}</span></div>
+        ${open.length ? `<div class="rounded-xl border border-border overflow-hidden divide-y divide-border/50">${open.map((p) => `<div class="px-3.5 py-3">
+            <div class="flex items-center gap-2 min-w-0"><span class="font-mono text-[13px] font-semibold text-[#2f6bed] shrink-0">${esc(String(p.port))}/${esc(p.proto || "tcp")}</span><span class="text-[13px] font-medium truncate">${esc(p.service || SVCNAME[p.port] || "Unknown service")}</span><span class="ml-auto shrink-0">${riskPill(p.risk || 0)}</span></div>
+            <div class="mt-1.5 flex items-center gap-2 min-w-0"><span class="text-[12px] text-muted truncate flex-1">${esc([p.product, p.version].filter(Boolean).join(" ") || "Product / version not identified")}</span><span class="shrink-0">${srcCell(p)}</span></div>
+            ${p.last_seen ? `<div class="mt-1 text-[11.5px] text-muted">Last observed ${esc(rel(p.last_seen))}</div>` : ""}</div>`).join("")}</div>` : `<div class="text-[12.5px] text-muted py-2">No open ports recorded.</div>`}
+        ${claimedP.length ? `<div class="flex items-center justify-between mt-4 py-1.5"><div style="font-size:14px;font-weight:600;color:#17181c">Claimed &amp; unverified ports</div><span class="text-[12px] text-muted tnum" title="${esc(PORT_STATE_TIP.claimed)}">${claimedP.length} not counted as open</span></div>
+        <div class="rounded-xl border border-border overflow-hidden divide-y divide-border/50 opacity-80">${claimedP.map((p) => `<div class="px-3.5 py-2.5 flex items-center gap-2 min-w-0"><span class="font-mono text-[13px] font-semibold text-muted shrink-0">${esc(String(p.port))}/${esc(p.proto || "tcp")}</span><span class="text-[13px] text-muted truncate">${esc(p.service || SVCNAME[p.port] || "Unknown service")}</span><span class="ml-auto shrink-0">${portStatePill(p.state)}</span></div>`).join("")}</div>` : ""}`;
       $("#asd-tag", b).onclick = () => runWorkflow("Tag Object", ip);
     } else if (mode === "r7cp") {
       const a = h.asset;
@@ -1178,17 +1332,21 @@ async function asIpPanel(ip) {
               <div class="text-[12.5px] mt-1 max-w-[320px]" style="color:#6b7280">This external address has not yet correlated to an internal inventory, endpoint or scan record.</div></div></div>`;
     } else if (mode === "vulns") {
       const SEVR = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
-      const vs = (h.vulns || []).filter((x) => !x.status || x.status === "open").sort((a, b) => (SEVR[b.severity] || 0) - (SEVR[a.severity] || 0));
+      const all = (h.vulns || []).filter((x) => !x.status || x.status === "open").sort((a, b) => (SEVR[b.severity] || 0) - (SEVR[a.severity] || 0));
+      const vs = all;
+      const chips = "";
       const sevN = (s) => vs.filter((v) => v.severity === s).length;
-      b.innerHTML = vs.length ? `<div class="grid grid-cols-2 md:grid-cols-4 gap-2 mb-4">
+      const list = vs.length ? `<div class="grid grid-cols-2 md:grid-cols-4 gap-2 mb-4">
           ${[["critical", "text-crit"], ["high", "text-serious"], ["medium", "text-warn"], ["low", "text-info"]].map(([s, c]) => `<div class="rounded-xl border border-border px-3 py-2.5"><div class="text-[11px] text-muted capitalize">${s}</div><div class="text-[20px] font-semibold tnum ${c}">${sevN(s)}</div></div>`).join("")}</div>
         <div class="space-y-2">${vs.map((v) => `<button data-vuln-open="${v.id}" class="w-full text-left rounded-xl border border-border bg-bg/40 px-3.5 py-2.5 hover:border-borderStrong">
-          <div class="flex items-start gap-2">${badge(v.severity)}<span class="text-[12.5px] font-medium min-w-0 flex-1">${v.kev ? kev() : ""}${esc(v.name)}</span></div>
-          <div class="text-[11px] text-muted font-mono mt-1">${esc(v.vuln_id)}${v.cvss ? " · CVSS " + v.cvss : ""}${v.port ? " · :" + v.port : ""}${v.source ? " · from " + esc(v.source) : ""}</div></button>`).join("")}</div>`
+          <div class="flex items-start gap-2">${badge(v.severity)}<span class="text-[12.5px] font-medium min-w-0 flex-1">${v.kev ? kev() : ""}${esc(v.name)}</span>${evPill(v)}</div>
+          <div class="text-[11px] text-muted font-mono mt-1 flex flex-wrap items-center gap-x-2">${esc(v.vuln_id)}${v.cvss ? "<span>· CVSS " + v.cvss + "</span>" : ""}${v.port ? "<span>· :" + v.port + "</span>" : ""}<span class="font-sans">${srcCell(v, "max-w-[240px]", true)}</span></div></button>`).join("")}</div>`
         : `<div class="py-14 flex flex-col items-center justify-center text-center gap-3">
             <div class="grid place-items-center w-14 h-14 rounded-2xl" style="background:#e8f5ee;color:#1e7f4f">${ph("shield-check", "text-[26px]")}</div>
-            <div><div class="text-[14px] font-semibold" style="color:#17181c">No open vulnerabilities</div>
-              <div class="text-[12.5px] mt-1" style="color:#6b7280">No findings are currently open on this address.</div></div></div>`;
+            <div><div class="text-[14px] font-semibold" style="color:#17181c">${vf.eng ? "No findings from " + esc(engMeta(vf.eng)[0]) : "No open vulnerabilities"}</div>
+              <div class="text-[12.5px] mt-1" style="color:#6b7280">${vf.eng ? "This engine reported nothing open on this address." : "No findings are currently open on this address."}</div></div></div>`;
+      b.innerHTML = chips + list;
+      b.querySelectorAll("[data-vf]").forEach((x) => x.onclick = () => { vf.eng = x.dataset.vf === vf.eng ? "" : x.dataset.vf; draw(); });
       b.querySelectorAll("[data-vuln-open]").forEach((x) => x.onclick = () => { const v = (h.vulns || []).find((y) => String(y.id) === x.dataset.vulnOpen); if (v) openVuln(v); });
     } else if (mode === "vt") {
       const open = (h.ports || []).filter((p) => p.state === "open").length;
@@ -1196,7 +1354,7 @@ async function asIpPanel(ip) {
       b.innerHTML = `<div class="rounded-xl border p-4 mb-4" style="border-color:#e4e6eb;background:#f9fafb">
           <div class="flex items-start gap-2.5 text-[12.5px]" style="color:#3c4048">${ph("info", "text-[15px] shrink-0 mt-0.5")}<span>VirusTotal cross-checks this address against community detection engines. It is an optional third-party lookup; results open on virustotal.com in a new tab.</span></div></div>
         ${dprop("Address", `<span class="font-mono">${esc(ip)}</span>`)}
-        ${dprop("Detection signals", `<span class="tnum">${vulnCt}</span> open finding(s) · <span class="tnum">${open}</span> open port(s) observed by Aether`)}
+        ${dprop("Detection signals", `<span class="tnum">${plural(vulnCt, "open finding")}</span> · <span class="tnum">${plural(open, "open port")}</span> observed by Aether`)}
         <div class="mt-4"><a href="https://www.virustotal.com/gui/ip-address/${encodeURIComponent(ip)}" target="_blank" rel="noopener" class="btn btn-accent inline-flex items-center gap-2 h-10 px-4">${ph("arrow-square-out", "text-[14px]")}Open in VirusTotal</a></div>`;
     } else if (mode === "dns") {
       if (!intel) { b.innerHTML = `<div class="skel h-40 rounded-xl"></div><div class="text-[12px] text-muted mt-2">Refreshing whois / RDAP and routing intelligence…</div>`; return; }
@@ -1227,14 +1385,17 @@ async function asIpPanel(ip) {
         <table class="w-full text-[12.5px] mt-4 border border-border rounded-xl overflow-hidden">
           ${[["CIDR Range", nonEmpty(w.cidr, rt.prefix)], ["Cloud Provider", cloudOf(w.org || h.org || h.asn_holder || "") || "—"], ["Origin AS", nonEmpty(rt.origin)], ["Announced prefix", nonEmpty(rt.prefix)]].map(([k, val]) => `<tr class="border-b border-border/60 last:border-0"><td class="px-3 py-2.5 bg-surface2/60 font-medium w-[38%] text-fg2">${k}</td><td class="px-3 py-2.5">${esc(val)}</td></tr>`).join("")}</table>
         ${dnsNames.length ? `<div class="mt-4 text-[13px] font-medium mb-1.5">DNS records (passive)</div>${dnsNames.slice(0, 12).map((n) => `<div class="py-1.5 border-b border-border/50 last:border-0 text-[12.5px] font-mono break-all">${esc(n)}</div>`).join("")}` : `<div class="mt-4 text-[13px] font-medium mb-1.5">DNS records (passive)</div><div class="text-[12.5px] text-muted py-1">No hostnames recorded for this address yet — they appear after a scan with a passive source enabled.</div>`}
-        ${(intel.errors && Object.keys(intel.errors).length) ? `<div class="mt-3 text-[11.5px] text-muted">${Object.entries(intel.errors).map(([k, e]) => `${k}: ${e}`).join(" · ")}</div>` : ""}`;
+        ${(intel.errors && Object.keys(intel.errors).length) ? `<div class="mt-3 text-[11.5px] text-muted">${Object.entries(intel.errors).map(([k, e]) => `${esc(k)}: ${esc(String(e))}`).join(" · ")}</div>` : ""}`;
     }
     /* §6.3: the caret follows the open/closed state of each collapsible section */
     b.querySelectorAll("details").forEach((det) => det.addEventListener("toggle", () => {
       const c = det.querySelector("[data-caret]"); if (c) c.className = "ph " + (det.open ? "ph-caret-down" : "ph-caret-right");
     }));
   };
-  try { h = await api("/host/" + encodeURIComponent(ip)); } catch { close(); toast("Unknown host", true); return; }
+  $("#asd-body", panel).innerHTML = `<div class="flex items-center gap-2 text-[13px] text-muted py-6">${ph("circle-notch", "spin text-accent text-[16px]")}Loading ${esc(ip)}…</div>`;
+  try { h = await api("/host/" + encodeURIComponent(ip)); }
+  catch (e) { close(); toast(`Could not open ${ip}: ${e.message}`, true); return; }
+  if (!panel.isConnected) return;
   if (h.hostname && !h.hostname.includes(ip)) $("#asd-title", panel).textContent = `${h.hostname} · ${ip}`;
   draw();
   const paintTabs = (active) => panel.querySelectorAll(".asd-tab").forEach((x) => { const on = x.dataset.dtab === active;
@@ -1264,15 +1425,14 @@ function slideOver(o) {
     <div class="px-5 pt-4 pb-3 shrink-0" style="border-bottom:1px solid #e4e6eb">
       <div class="flex items-start gap-1.5">
         <div class="min-w-0 flex-1 pt-1">
-          <div class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide" style="color:#f04e23">${ph(o.icon || "identification-card", "text-[13px]")}${esc(o.eyebrow || "")}</div>
+          <div class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide" style="color:#2f6bed">${ph(o.icon || "identification-card", "text-[13px]")}${esc(o.eyebrow || "")}</div>
           <div class="truncate mt-1" style="font-size:20px;font-weight:600;line-height:1.25;letter-spacing:-0.015em;color:#17181c" title="${esc(o.title)}">${esc(o.title)}</div></div>
         <button data-sx class="size-9 grid place-items-center shrink-0 rounded-md hover:bg-[#f5f6f7]" style="color:#6b7280" aria-label="Close">${ph("x", "text-[18px]")}</button></div>
       <div class="relative mt-2.5">${ph("magnifying-glass", "text-[16px] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none")}<input data-sq placeholder="Search properties" class="h-10 w-full pl-9 pr-3 outline-none" style="background:#fff;border:1px solid #d6d9e0;border-radius:10px;font-size:14px;color:#17181c"/></div></div>
     <div data-sbody class="flex-1 overflow-y-auto px-5 py-4"></div></div>`);
   document.body.append(back, panel);
-  const close = () => { back.remove(); panel.remove(); document.removeEventListener("keydown", onEsc); };
-  const onEsc = (e) => { if (e.key === "Escape") close(); };
-  back.onclick = close; panel.querySelector("[data-sx]").onclick = close; document.addEventListener("keydown", onEsc);
+  const close = () => { back.remove(); panel.remove(); };
+  back.onclick = close; panel.querySelector("[data-sx]").onclick = close; escClose(panel, close);
   panel.querySelector("[data-sq]").oninput = (e) => { const t = e.target.value.trim().toLowerCase(); panel.querySelectorAll("[data-prop]").forEach((r) => { r.style.display = !t || r.dataset.prop.includes(t) ? "" : "none"; }); };
   panel.querySelector("[data-sbody]").innerHTML = o.body;
   panel.querySelectorAll("[data-dip]").forEach((b) => b.onclick = () => { close(); asIpPanel(b.dataset.dip); });
@@ -1303,7 +1463,11 @@ function openIdentityPanel(r) {
   slideOver({ eyebrow: "Identity", icon: "identification-card", title: r.name || "Identity", body });
 }
 async function openDomainPanel(r) {
-  const ips = (r.ips && r.ips !== "—") ? String(r.ips).split(",").map((x) => x.trim()) : (r.ip ? [r.ip] : []);
+  // the list cell abbreviates to "a, b +3"; only real addresses are looked up
+  const ips = ((r.ips && r.ips !== "—") ? String(r.ips).split(",").map((x) => x.trim().replace(/\s*\+\d+$/, "")) : (r.ip ? [r.ip] : [])).filter(Boolean);
+  // open the drawer at once: the per-address lookups below can take a few seconds on a large domain
+  const d = slideOver({ eyebrow: "Domain", icon: "globe-hemisphere-west", title: r.name || "Domain",
+    body: `<div class="flex items-center gap-2 text-[13px] text-muted py-6">${ph("circle-notch", "spin text-accent text-[16px]")}Loading ${esc(r.name || "domain")}…</div>` });
   const hostDetails = (await Promise.all(ips.map((ip) => api("/host/" + encodeURIComponent(ip)).catch(() => null)))).filter(Boolean);
   const vulns = hostDetails.flatMap((h) => (h.vulns || []).filter((x) => !x.status || x.status === "open"));
   const certs = hostDetails.flatMap((h) => (h.web || []).filter((w) => w.tls && w.tls !== "{}"));
@@ -1322,8 +1486,9 @@ async function openDomainPanel(r) {
     <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Resolved IP addresses</div>
     ${ips.length ? `<div class="mt-2 space-y-1.5">${ips.map((x) => `<div class="text-[13.5px] font-mono">${esc(x)}</div>`).join("")}</div>` : `<div class="text-[12.5px] mt-1.5" style="color:#6b7280">No addresses resolved yet — run a scan to resolve this domain.</div>`}
     <div class="mt-4 flex flex-wrap gap-2"><a href="#qips?ips=${ipsParam}&domain=${encodeURIComponent(r.name || "")}" class="btn btn-ghost h-9 px-3.5 text-[13px]">${ph("wifi-high", "text-[14px]")} View this domain's IPs</a><a href="#certificates?ips=${ipsParam}&domain=${encodeURIComponent(r.name || "")}" class="btn btn-ghost h-9 px-3.5 text-[13px]">${ph("certificate", "text-[14px]")} View these certificates</a><a href="#vulns?q=${encodeURIComponent(r.name || "")}" class="btn btn-ghost h-9 px-3.5 text-[13px]">${ph("warning", "text-[14px]")} Review findings</a></div>
-    ${vulns.length ? `<div class="mt-4 text-[14px] font-semibold">Recent findings</div><div class="mt-2 space-y-2">${vulns.slice(0, 8).map((x) => `<div class="rounded-xl border border-border p-3 flex items-start gap-2">${badge(x.severity)}<span class="text-[12.5px]">${esc(x.name)}<span class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted mt-1">${esc(x.ip)}${evPill(x)}${srcTiles(x.source, false)}</span></span></div>`).join("")}</div>` : ""}`;
-  const d = slideOver({ eyebrow: "Domain", icon: "globe-hemisphere-west", title: r.name || "Domain", body });
+    ${vulns.length ? `<div class="mt-4 text-[14px] font-semibold">Recent findings</div><div class="mt-2 space-y-2">${vulns.slice(0, 8).map((x) => `<div class="rounded-xl border border-border p-3 flex items-start gap-2">${badge(x.severity)}<span class="text-[12.5px]">${esc(x.name)}<span class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted mt-1">${esc(x.ip)}${srcCell(x)}</span></span></div>`).join("")}</div>` : ""}`;
+  if (!d.panel.isConnected) return;
+  d.panel.querySelector("[data-sbody]").innerHTML = body;
   d.panel.querySelectorAll('a[href^="#qips?"],a[href^="#certificates?"],a[href^="#vulns?"]').forEach((a) => a.onclick = (e) => { e.preventDefault(); location.hash = a.getAttribute("href"); });
 }
 function openSubnetPanel(r) {
@@ -1361,10 +1526,10 @@ async function openServicePanel(ip, proto, port) {
   const vulns = (host.vulns || []).filter((x) => +x.port === +port && (!x.status || x.status === "open"));
   const body = `${dprop("Endpoint", `<span class="font-mono">${esc(ip)}:${esc(port)}/${esc(proto)}</span>`)}
     ${dprop("Service", esc(svc.service || SVCNAME[svc.port] || "Unknown service"))}${dprop("Product / version", esc([svc.product, svc.version].filter(Boolean).join(" ") || "Not identified"))}
-    ${dprop("State", esc(svc.state || "open"))}${dprop("Risk", riskPill(svc.risk || 0))}${dprop("Observed by", `${evPill(svc)} ${srcTiles(svc.source, true)}`)}${dprop("ASN", esc(host.asn || "—"))}
+    ${dprop("State", esc(svc.state || "open"))}${dprop("Risk", riskPill(svc.risk || 0))}${dprop("Observed by", engChips(svc))}${dprop("ASN", esc(host.asn || "—"))}
     ${dprop("First seen", dform(svc.first_seen))}${dprop("Last seen", dform(svc.last_seen))}
     <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Service findings <span class="text-muted font-normal">· ${vulns.length}</span></div>
-    ${vulns.length ? `<div class="mt-2 space-y-2">${vulns.map((x) => `<button data-service-vuln="${x.id}" class="w-full text-left rounded-xl border border-border p-3 hover:bg-surface2"><span>${badge(x.severity)} ${esc(x.name)}</span><span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-1">${esc(x.vuln_id)}${evPill(x)}${srcTiles(x.source, false)}</span></button>`).join("")}</div>` : `<div class="text-[12.5px] text-muted mt-1.5">No open findings are currently attached to this service.</div>`}
+    ${vulns.length ? `<div class="mt-2 space-y-2">${vulns.map((x) => `<button data-service-vuln="${x.id}" class="w-full text-left rounded-xl border border-border p-3 hover:bg-surface2"><span>${badge(x.severity)} ${esc(x.name)}</span><span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-1">${esc(x.vuln_id)}${srcCell(x)}</span></button>`).join("")}</div>` : `<div class="text-[12.5px] text-muted mt-1.5">No open findings are currently attached to this service.</div>`}
     <div class="mt-4"><button data-service-host class="btn btn-ghost h-9 px-3">Open host details</button></div>`;
   const d = slideOver({ eyebrow: "Network service", icon: "plugs-connected", title: `${svc.service || "Service"} · ${ip}:${port}`, body });
   d.panel.querySelectorAll("[data-service-vuln]").forEach((b) => b.onclick = () => { const r = vulns.find((x) => String(x.id) === b.dataset.serviceVuln); if (r) openVuln(r); });
@@ -1378,9 +1543,19 @@ async function render() {
   const route = state.route;
   v.innerHTML = skeleton();
   v.dataset.rt = String(token);                    // views compare this before painting after an await
+  v.onclick = v.onkeydown = v.oninput = v.onchange = null;   // delegated handlers a previous page hung on #view
+  if (state._scTimer && route !== "dashboard") { clearInterval(state._scTimer); state._scTimer = null; }
   const view = VIEWS[route];
   if (!view) { if (token === render._t) v.innerHTML = notFound(route); return; }
-  try { await view(v); } catch (e) { if (token === render._t) v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; }
+  try { await view(v); } catch (e) { if (token === render._t) v.innerHTML = viewError(e); }
+}
+/* a page that failed to load says what failed and offers the one useful next step */
+function viewError(e) {
+  return `<div class="card p-8 text-center anim max-w-xl mx-auto mt-4">
+    <span class="grid place-items-center size-11 rounded-2xl bg-crit/10 text-crit mx-auto mb-3">${ph("warning-octagon", "text-[22px]")}</span>
+    <div class="text-[15px] font-semibold">This page could not load</div>
+    <p class="text-[13px] text-muted mt-1.5 break-words">${esc((e && e.message) || "The server did not answer.")} — check that the EASM service is running, then try again.</p>
+    <button onclick="render()" class="btn btn-accent inline-flex items-center gap-2 h-9 px-4 mt-4">${ph("arrows-clockwise", "text-[14px]")}Try again</button></div>`;
 }
 render._t = 0;
 
@@ -1478,7 +1653,7 @@ function topology(d, o = {}) {
 
 /* ---------- Surface Command query pages — "All IP Addresses" / "All Network Services" (r7_7 / r7_12) ---------- */
 const cloudOf = (o) => /amazon|\baws\b/i.test(o || "") ? "AWS" : /google|\bgcp\b/i.test(o || "") ? "Google Cloud" : /azure|microsoft/i.test(o || "") ? "Azure" : /cloudflare/i.test(o || "") ? "Cloudflare" : /oracle/i.test(o || "") ? "Oracle Cloud" : "";
-const WF_ITEMS = ["Add to Surface Inventory", "Send Email", "Create ServiceNow Ticket", "Tag Object", "Send User Request"];
+const WF_ITEMS = ["Tag Object", "Scan now", "Set owner & LOB"];
 /* RFC1918 / loopback / link-local / CGNAT classifier — the Internet-facing column must not call private addresses public. */
 function isPublicIp(ip) {
   const s = String(ip || "").trim(); if (!s) return false;
@@ -1503,21 +1678,143 @@ function wfMenu(type, ip, noHost) {
 document.addEventListener("click", () => document.querySelectorAll("[data-qmpop]").forEach((p) => p.classList.add("hidden")));
 /* functional workflow runner — each action opens a real modal, records the action against the target and proves it landed. */
 function wfLog(entry) { const l = store.get("aether.wflog", []); l.unshift(Object.assign({ at: new Date().toISOString() }, entry)); store.set("aether.wflog", l.slice(0, 200)); }
+/* Full view of one captured page: its screenshot, the HTML it served (as text, never rendered), or the live page.
+   Layout is inline so it never depends on utility classes being compiled for a dynamically built element. */
+function openShotViewer(items, index, tab) {
+  let i = index, cur = tab || "shot";
+  const btn = (extra) => `style="background:transparent;border:1px solid rgba(255,255,255,.18);color:#fff;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;${extra || ""}"`;
+  const back = el(`<div role="dialog" aria-modal="true" aria-label="Page viewer" style="position:fixed;inset:0;z-index:1000;background:rgba(16,20,24,.94);display:flex;flex-direction:column;color:#fff;font-family:Inter,system-ui,sans-serif">
+    <div style="display:flex;align-items:center;gap:12px;padding:10px 18px;border-bottom:1px solid rgba(255,255,255,.1)">
+      <div style="min-width:0;flex:1"><div data-t style="font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div><div data-u style="font-family:'JetBrains Mono',monospace;font-size:11.5px;color:rgba(255,255,255,.65);overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div></div>
+      <span data-n style="font-size:12px;color:rgba(255,255,255,.65)"></span>
+      <button data-prev ${btn()} aria-label="Previous page">Prev</button>
+      <button data-next ${btn()} aria-label="Next page">Next</button>
+      <button data-close aria-label="Close" style="background:transparent;border:0;color:#fff;font-size:22px;line-height:1;padding:4px 8px;cursor:pointer">&times;</button>
+    </div>
+    <div style="display:flex;gap:4px;padding:0 18px;border-bottom:1px solid rgba(255,255,255,.1)">
+      <button data-tab="shot" style="background:none;border:0;color:#fff;padding:10px 12px;font-size:13px;cursor:pointer">Screenshot</button>
+      <button data-tab="html" style="background:none;border:0;color:#fff;padding:10px 12px;font-size:13px;cursor:pointer">HTML source</button>
+      <button data-tab="live" style="background:none;border:0;color:#fff;padding:10px 12px;font-size:13px;cursor:pointer">Live page</button>
+    </div>
+    <div data-body style="flex:1;min-height:0;overflow:auto;padding:16px;display:flex;align-items:flex-start;justify-content:center"></div>
+    <div data-meta style="padding:8px 18px;border-top:1px solid rgba(255,255,255,.1);font-size:12px;color:rgba(255,255,255,.7)"></div></div>`);
+  document.body.appendChild(back);
+  const body = back.querySelector("[data-body]");
+  const paintTabs = () => back.querySelectorAll("[data-tab]").forEach((b) => {
+    const on = b.dataset.tab === cur;
+    b.style.color = on ? "#fff" : "rgba(255,255,255,.6)";
+    b.style.borderBottom = on ? "2px solid #2f6bed" : "2px solid transparent";
+  });
+  const show = async () => {
+    const it = items[i];
+    back.querySelector("[data-t]").textContent = it.title || "Untitled page";
+    back.querySelector("[data-u]").textContent = it.url;
+    back.querySelector("[data-n]").textContent = `${i + 1} of ${items.length}`;
+    back.querySelector("[data-meta]").textContent = `${it.kind} · ${it.ip} port ${it.port} · HTTP ${it.status || "—"}${it.size ? " · " + Math.round(it.size / 1024) + " KB" : ""}${it.server ? " · " + it.server : ""}`;
+    back.querySelector("[data-prev]").disabled = i <= 0;
+    back.querySelector("[data-next]").disabled = i >= items.length - 1;
+    paintTabs();
+    body.style.alignItems = cur === "shot" ? "center" : "flex-start";
+    if (cur === "shot") {
+      body.innerHTML = it.file
+        ? `<img src="/shots/${encodeURIComponent(it.file)}" alt="Screenshot of ${esc(it.url)}" style="max-width:100%;max-height:calc(100vh - 210px);object-fit:contain;border-radius:8px;background:#fff;box-shadow:0 20px 50px rgba(0,0,0,.5)"/>`
+        : `<div style="color:rgba(255,255,255,.7);font-size:13px;padding:24px">No screenshot was taken for this page.</div>`;
+    } else if (cur === "html") {
+      body.innerHTML = `<div style="color:rgba(255,255,255,.6);font-size:12.5px">Loading the HTML this page served…</div>`;
+      if (!it.htmlUrl) { body.innerHTML = `<div style="color:rgba(255,255,255,.7);font-size:13px;padding:24px">No HTML was saved for this page.</div>`; return; }
+      try {
+        const r = await fetch(`/api/easm/page-html?url=${encodeURIComponent(it.htmlUrl || it.url)}`);
+        if (cur !== "html" || items[i] !== it) return;
+        if (!r.ok) { const d = await r.json().catch(() => ({})); body.innerHTML = `<div style="color:rgba(255,255,255,.7);font-size:13px;padding:24px">${esc(d.detail || "No HTML saved for this page yet.")}</div>`; return; }
+        body.innerHTML = `<pre style="width:100%;margin:0;white-space:pre-wrap;word-break:break-all;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.55;color:rgba(255,255,255,.92);background:rgba(0,0,0,.3);border-radius:8px;padding:16px"></pre>`;
+        body.querySelector("pre").textContent = await r.text();   // text, never rendered
+      } catch (e) { body.innerHTML = `<div style="color:rgba(255,255,255,.7);font-size:13px;padding:24px">Could not load the HTML: ${esc(e.message)}</div>`; }
+    } else {
+      body.innerHTML = `<div style="color:rgba(255,255,255,.85);font-size:13px;padding:24px;display:flex;flex-direction:column;gap:12px;align-items:flex-start">
+        <span>The page is served live by the target. Opening it sends your browser to that address.</span>
+        <a href="${esc(it.url)}" target="_blank" rel="noopener noreferrer" style="color:#fff;background:#2f6bed;border-radius:8px;padding:8px 14px;text-decoration:none;font-size:13px">Open ${esc(it.url)}</a></div>`;
+    }
+  };
+  const close = () => { back.remove(); document.removeEventListener("keydown", key); };
+  escClose(back, close);
+  const key = (e) => {
+    if (!back.isConnected) return;
+    if (e.key === "ArrowLeft" && i > 0) { i--; show(); }
+    else if (e.key === "ArrowRight" && i < items.length - 1) { i++; show(); }
+  };
+  document.addEventListener("keydown", key);
+  back.querySelector("[data-close]").onclick = close;
+  back.querySelector("[data-prev]").onclick = () => { if (i > 0) { i--; show(); } };
+  back.querySelector("[data-next]").onclick = () => { if (i < items.length - 1) { i++; show(); } };
+  back.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { cur = b.dataset.tab; show(); });
+  show();
+  back.querySelector("[data-close]").focus();
+}
+
+/* Owner and line of business: one small form, reused for assets and seeds. */
+function openOwnerLobModal(title, current, onSave) {
+  const inp = "h-10 w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors mt-1.5";
+  const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+  const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] card p-0 overflow-hidden">
+    <div class="px-5 py-4 border-b border-border flex items-center gap-2.5">${ph("user", "text-[18px] text-accent")}<div class="text-[15px] font-semibold truncate">${esc(title)}</div>
+      <button type="button" data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-surface2 text-muted">${ph("x", "text-[16px]")}</button></div>
+    <form data-form class="p-5 space-y-3">
+      <label class="block"><span class="text-[12px] text-fg2">Owner</span><input name="owner" value="${esc(current.owner || "")}" placeholder="e.g. Platform team" class="${inp}"/></label>
+      <label class="block"><span class="text-[12px] text-fg2">LOB / business unit</span><input name="lob" value="${esc(current.lob || "")}" placeholder="e.g. Core Network" class="${inp}"/></label>
+      <p data-err role="alert" class="hidden text-[12.5px] text-crit"></p>
+      <div class="flex justify-end gap-2 pt-1"><button type="button" data-cancel class="btn btn-ghost h-10 px-4">Cancel</button><button type="submit" class="btn btn-accent h-10 px-4">Save</button></div>
+    </form></div>`);
+  document.body.append(back, panel);
+  const close = () => { back.remove(); panel.remove(); };
+  back.onclick = close; escClose(panel, close);
+  panel.querySelectorAll("[data-x],[data-cancel]").forEach((b) => b.onclick = close);
+  const form = panel.querySelector("[data-form]");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const owner = form.owner.value.trim(), lob = form.lob.value.trim();
+    const errBox = form.querySelector("[data-err]"), sb = form.querySelector("[type=submit]");
+    errBox.classList.add("hidden"); sb.disabled = true;
+    try { await onSave({ owner, lob }); close(); }
+    catch (err) { errBox.textContent = `Could not save: ${err.message}. Check the connection and try again.`; errBox.classList.remove("hidden"); sb.disabled = false; }
+  };
+  setTimeout(() => form.owner.focus(), 0);
+}
+/* Owner & LOB for one or more addresses (asset panel, Run workflow, or the selection bar). */
+async function setOwnerLobFor(ips) {
+  ips = (ips || []).filter(Boolean);
+  if (!ips.length) { toast("Select at least one address.", true); return; }
+  const cur = ips.length === 1 ? (await api(`/host/${encodeURIComponent(ips[0])}`).catch(() => ({}))) : {};
+  openOwnerLobModal(`Owner & LOB · ${ips.length === 1 ? ips[0] : ips.length + " addresses"}`, cur, async ({ owner, lob }) => {
+    for (const ip of ips) await api(`/host/${encodeURIComponent(ip)}/owner`, { method: "PUT", body: { owner, lob } });
+    toast(`Owner & LOB saved for ${ips.length} address${ips.length === 1 ? "" : "es"}`);
+    if (state.route && VIEWS[state.route]) render();
+  });
+}
+/* Owner & LOB for a seed. */
+function setSeedOwnerLob(t, after) {
+  openOwnerLobModal(`Owner & LOB · ${t.value}`, t, async ({ owner, lob }) => {
+    await api(`/targets/${t.id}`, { method: "PUT", body: { owner, lob } });
+    toast("Seed owner & LOB saved");
+    if (after) after();
+  });
+}
+
+/* Full scan on the given addresses now. Deep scan only when the "Include deep scan" switch is on. */
+async function scanIpsNow(ips) {
+  ips = (ips || []).filter(Boolean);
+  if (!ips.length) { toast("Select at least one address.", true); return; }
+  try { const r = await api("/scan", { method: "POST", body: { mode: "full", ips, deep: !!state.deepScan } }); toast(r.ok ? `Full scan started for ${ips.length} address${ips.length === 1 ? "" : "es"}` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+  catch (e) { toast(e.message, true); }
+}
 async function runWorkflow(label, target) {
   target = target || "";
+  if (label === "Scan now") { await scanIpsNow([target]); return; }
+  if (label === "Set owner & LOB") { await setOwnerLobFor([target]); return; }
   const inp = "h-10 w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors";
   const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(target) || target.includes(":");
   const spec = {
-    "Add to Surface Inventory": { icon: "database", verb: "Add to inventory", hint: "Confirms this object belongs to your external attack surface and registers it in the inventory.", field: ["LOB / business unit (optional)", "e.g. Core Network"],
-      run: async (v) => { if (!isIp) throw new Error(`Surface inventory tracks discovered addresses — “${target || "this object"}” is not one. Open the asset it was observed on and attribute that address instead.`); await api("/attribution", { method: "POST", body: { ip: target, attribution: "owned" } }); return `${target} added to the surface inventory${v ? ` · ${v}` : ""}`; } },
-    "Send Email": { icon: "envelope", verb: "Send", hint: "Notify an owner about this object.", field: ["Recipient", "analyst@example.com"],
-      run: async () => { throw new Error("This build delivers alerts over webhook / Teams / Splunk, not email — no message was sent."); } },
-    "Create ServiceNow Ticket": { icon: "gear", verb: "Create ticket", hint: "Opens a ServiceNow ticket pre-filled with this object's context.", field: ["Short description", "Remediation for " + (target || "asset")],
-      run: async () => { throw new Error("ServiceNow is not connected in this app — no ticket was created."); } },
     "Tag Object": { icon: "tag", verb: "Apply tags", hint: "Tags group assets across queries and workflows. Choose from the Settings tag library or type your own.", field: ["Tags", "comma separated"], tags: true,
       run: async (v) => { if (!isIp) throw new Error(`Tags are stored against assets by address — “${target || "this object"}” has no address to tag.`); await api(`/host/${encodeURIComponent(target)}/tags`, { method: "PUT", body: { tags: v } }); regTags(v); state.tagCatalog = null; return `Tagged ${target} “${v}”`; } },
-    "Send User Request": { icon: "user-plus", verb: "Request", hint: "Ask the owner to confirm or remediate.", field: ["Owner / email", "owner@example.com"],
-      run: async () => { throw new Error("No user-request endpoint in this build — nothing was sent to the owner."); } },
   }[label];
   if (!spec) { toast(`Workflow “${label}” has no handler in this build.`); return; }
   const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
@@ -1527,11 +1824,11 @@ async function runWorkflow(label, target) {
     <form data-form class="p-5 space-y-3">
       <div class="text-[12.5px] text-muted">${esc(spec.hint)}</div>
       ${target ? `<div class="text-[12.5px]">Object: <span class="font-mono text-fg2">${esc(target)}</span></div>` : ""}
-      <label class="block"><span class="text-[12px] text-fg2">${esc(spec.field[0])}</span><input data-f ${spec.tags ? 'list="wf-taglib"' : ""} placeholder="${esc(spec.field[1])}" class="${inp} mt-1.5" ${spec.run && ["Add to Surface Inventory"].includes(label) ? "" : "required"}/></label>
+      <label class="block"><span class="text-[12px] text-fg2">${esc(spec.field[0])}</span><input data-f ${spec.tags ? 'list="wf-taglib"' : ""} placeholder="${esc(spec.field[1])}" class="${inp} mt-1.5" required/></label>
       <div class="flex justify-end gap-2 pt-1"><button type="button" data-x class="btn btn-ghost h-10 px-4">Cancel</button><button type="submit" class="btn btn-accent h-10 px-5">${esc(spec.verb)}</button></div></form></div>`);
   document.body.append(back, panel);
   const close = () => { back.remove(); panel.remove(); };
-  back.onclick = close; panel.querySelectorAll("[data-x]").forEach((b) => b.onclick = close);
+  back.onclick = close; panel.querySelectorAll("[data-x]").forEach((b) => b.onclick = close); escClose(panel, close);
   if (spec.tags) {
     const dl = el(`<datalist id="wf-taglib"></datalist>`);
     panel.append(dl);
@@ -1577,15 +1874,17 @@ function openSeedPanel(t) {
     ${dprop("Last scan", `${t.last_scan_at ? rel(t.last_scan_at) : "never"}${t.last_scan_status ? ` <span class="text-[12px] ml-1 ${t.last_scan_status === "error" ? "text-crit" : "text-good"}">(${esc(t.last_scan_status)})</span>` : ""}`)}
     <div class="mt-4 flex flex-wrap gap-2">
       <button data-seedscan="${t.id}" class="btn btn-accent inline-flex items-center gap-2 h-10 px-4">${ph("play", "text-[13px]")}Scan now</button>
+      <button data-seedown="${t.id}" class="btn btn-ghost inline-flex items-center gap-2 h-10 px-4">${ph("user", "text-[14px]")}Edit owner &amp; LOB</button>
       <a href="${seedAssetsUrl(t)}" class="btn btn-ghost h-10 px-4 inline-flex items-center gap-2">${ph("globe-hemisphere-west", "text-[14px]")}View assets in this seed</a></div>`;
   const d = slideOver({ eyebrow: "Seed", icon: "crosshair", title: t.value || "Seed", body });
   d.panel.querySelectorAll("[data-seedscan]").forEach((b) => b.onclick = () => { d.close(); startScan(+b.dataset.seedscan); });
+  d.panel.querySelectorAll("[data-seedown]").forEach((b) => b.onclick = () => setSeedOwnerLob(t, () => { d.close(); if (state.route === "assets") render(); }));
 }
 function openAddSeedsModal(onDone, surface = "external") {
   const seedKinds = [["domain", "Domain"], ["subdomain", "Sub-domain"], ["ip", "IP address"], ["cidr", "CIDR / subnet"], ["range", "IP range"]];
   const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
   const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(620px,94vw)] max-h-[88vh] overflow-y-auto card p-0">
-    <div class="px-6 py-4 border-b border-border flex items-center gap-2.5 sticky top-0 bg-white z-10">${ph("crosshair", "text-[18px] text-accent")}<div class="text-[16px] font-semibold">Add Seeds</div>
+    <div class="px-6 py-4 border-b border-border flex items-center gap-2.5 sticky top-0 bg-white z-10">${ph("crosshair", "text-[18px] text-accent")}<div class="text-[16px] font-semibold">Add seeds</div>
       <button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-surface2 text-muted">${ph("x", "text-[18px]")}</button></div>
     <div class="p-6 space-y-4">
       <details class="rounded-xl border border-border bg-surface2/40 px-4 py-3 text-[12.5px] text-fg2 open:mb-1">
@@ -1606,12 +1905,13 @@ function openAddSeedsModal(onDone, surface = "external") {
         <label class="block"><span class="text-[12px] text-fg2">Detect type as</span><select data-kind class="mt-1.5 h-10 w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none cursor-pointer"><option value="auto">Auto-detect</option>${seedKinds.map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}<option value="asn">ASN</option></select></label></div>
       <div data-stat class="text-[12.5px] text-muted tnum">0 seeds added</div>
       <div data-err class="hidden rounded-xl border border-crit/30 bg-crit/8 px-3.5 py-2.5 text-[12.5px] text-crit"></div>
-      <div class="flex justify-end gap-2 pt-1"><button type="button" data-x2 class="btn btn-ghost h-10 px-5">Cancel</button><button type="button" data-add class="btn btn-accent h-10 px-5 inline-flex items-center gap-2">${ph("plus", "text-[14px]")}Add Seeds</button></div></div></div>`);
+      <div class="flex justify-end gap-2 pt-1"><button type="button" data-x2 class="btn btn-ghost h-10 px-5">Cancel</button><button type="button" data-add class="btn btn-accent h-10 px-5 inline-flex items-center gap-2">${ph("plus", "text-[14px]")}Add seeds</button></div></div></div>`);
   document.body.append(back, panel);
   const dl = el(`<datalist id="seed-taglib"></datalist>`); panel.append(dl);
   api("/tags").then((d) => { dl.innerHTML = (d.library || []).map((t) => `<option value="${esc(t)}"></option>`).join(""); }).catch(() => {});
   const close = () => { back.remove(); panel.remove(); };
-  back.onclick = close; panel.querySelectorAll("[data-x],[data-x2]").forEach((b) => b.onclick = close);
+  back.onclick = close; panel.querySelectorAll("[data-x],[data-x2]").forEach((b) => b.onclick = close); escClose(panel, close);
+  setTimeout(() => panel.querySelector("[data-txt]")?.focus(), 0);
   const detect = (v) => /^as[n:]?\d+$/i.test(v.replace(/[\s.]/g, "")) && !/^(\d{1,3}\.){3}/.test(v) ? "asn" : /^(\d{1,3}\.){3}\d{1,3}$/.test(v) ? "ip" : /^(\d{1,3}\.){3}\d{1,3}\/(\d{1,2})$/.test(v) ? "cidr" : /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}-\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/.test(v) ? "range" : /^\d+\.\d+\.\d+\.\d+\/\d+/.test(v) ? "cidr" : (v.match(/\./g) || []).length >= 1 ? "host" : "host";
   const errB = panel.querySelector("[data-err]"), stat = panel.querySelector("[data-stat]");
   panel.querySelector("[data-add]").onclick = async () => {
@@ -1650,7 +1950,13 @@ function qsCells(trHtml) { const tpl = document.createElement("template"); tpl.i
 function qsSortVals(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map((td) => { const sv = td.getAttribute("data-sv"); return sv != null ? sv : (td.textContent || "").replace(/\s+/g, " ").trim(); }); }
 function qsCsv(rows) { const q = (x) => { x = String(x == null ? "" : x); return /[",\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; }; return rows.map((r) => r.map(q).join(",")).join("\n"); }
 function qsDownload(name, text) { const blob = new Blob(["\ufeff" + text], { type: "text/csv;charset=utf-8" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1500); }
-function qsMenu(anchor, html) { document.querySelectorAll(".qs-menu-pop").forEach((m) => m.remove()); const pop = el(`<div class="qs-menu-pop card p-1.5 text-[13px] bg-white z-[95]" style="width:270px">${html}</div>`); pop.style.position = "fixed"; document.body.appendChild(pop); const r = anchor.getBoundingClientRect(); pop.style.top = (r.bottom + 6) + "px"; pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 282)) + "px"; const off = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) { pop.remove(); document.removeEventListener("mousedown", off, true); } }; setTimeout(() => document.addEventListener("mousedown", off, true), 0); return pop; }
+function qsMenu(anchor, html) { document.querySelectorAll(".qs-menu-pop").forEach((m) => m.remove());
+  const pop = el(`<div class="qs-menu-pop card p-1.5 text-[13px] bg-white z-[95]" style="width:270px">${html}</div>`); pop.style.position = "fixed"; document.body.appendChild(pop); const r = anchor.getBoundingClientRect(); // open below the anchor when there is room; otherwise flip above it, so a menu on a bottom bar is never off-screen
+  const ph_ = pop.offsetHeight || 240, below = r.bottom + 6, above = r.top - ph_ - 6;
+  pop.style.top = (below + ph_ > window.innerHeight - 8 && above >= 8 ? above : Math.min(below, window.innerHeight - ph_ - 8)) + "px";
+  pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 282)) + "px"; const off = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) { pop.remove(); document.removeEventListener("mousedown", off, true); } }; setTimeout(() => document.addEventListener("mousedown", off, true), 0);
+  escClose(pop, () => { pop.remove(); document.removeEventListener("mousedown", off, true); if (anchor.isConnected) anchor.focus(); });
+  return pop; }
 const qsNum = (s) => { const x = String(s == null ? "" : s).replace(/[,%\s]/g, ""); return /^-?\d+(\.\d+)?$/.test(x) ? parseFloat(x) : NaN; };
 function qsCmp(a, b) { const na = qsNum(a), nb = qsNum(b); if (!isNaN(na) && !isNaN(nb)) return na - nb; return String(a == null ? "" : a).localeCompare(String(b == null ? "" : b), undefined, { numeric: true, sensitivity: "base" }); }
 /* scrape a rendered <table> into a CSV download — used by the r7 card tables (Assets/Vector/etc.) */
@@ -1777,7 +2083,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
     <div class="overflow-x-auto"><table id="${tid}" data-native-filters="1" class="text-[13px] w-full min-w-[980px]"><thead>${headRow()}</thead>
       <tbody id="q-body"><tr><td colspan="${heads.length + 2}" class="px-5 py-10 text-center text-muted text-[13px]"><span class="animate-pulse">Loading…</span></td></tr></tbody></table></div>
     <div id="q-foot" class="px-5 py-3 border-t border-border flex items-center justify-between gap-3 text-[12.5px] text-muted"></div></div></div>`;
-  const bulk = el(`<div id="qs-bulk" class="hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] card px-3.5 py-2.5 flex items-center gap-3 text-[13px]" style="box-shadow:0 10px 30px rgba(16,24,40,.18)">
+  const bulk = el(`<div id="qs-bulk" class="hidden fixed bottom-14 left-1/2 -translate-x-1/2 z-[60] card px-3.5 py-2.5 flex items-center gap-3 text-[13px]" style="box-shadow:0 10px 30px rgba(16,24,40,.18)">
     <span class="tnum font-medium text-fg" data-bsel="0 selected">0 selected</span>
     <button data-bexp class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5">${ph("download-simple", "text-[14px]")}Export selected</button>
     <button data-bwf class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5">${ph("flow-arrow", "text-[14px]")}Run workflow ${ph("caret-down", "text-[11px]")}</button>
@@ -1810,7 +2116,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   const paintHead = () => { v.querySelector("thead").innerHTML = headRow(); $("#q-all", v).onchange = (e) => { v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => { c.checked = e.target.checked; }); syncBulk(); }; v.querySelectorAll("[data-sort]").forEach((th) => th.onclick = () => { const i = +th.dataset.sort; st.sort = (st.sort && st.sort.i === i) ? { i, dir: -st.sort.dir } : { i, dir: 1 }; paintHead(); applyHide(); load(); }); v.querySelectorAll("[data-qfilter]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openColFilter(b, +b.dataset.qfilter); }); $("#q-cols", v).onclick = (e) => { e.stopPropagation(); openCols(e.currentTarget); }; };
   const openCols = (anchor) => { const html = `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Manage columns</div>` + heads.map((h, i) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-surface2 cursor-pointer"><input type="checkbox" data-hc="${i}" ${st.hidden[plainHeads[i]] ? "" : "checked"} class="size-3.5 accent-[#2b4bf2]"/><span class="truncate">${esc(plainHeads[i])}</span></label>`).join("") + `<div class="mt-1 border-t border-border pt-1"><button data-hreset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 text-accent">Show all columns</button></div>`; const pop = qsMenu(anchor, html); pop.querySelectorAll("[data-hc]").forEach((cb) => cb.onchange = () => { const i = +cb.dataset.hc; if (cb.checked) delete st.hidden[plainHeads[i]]; else st.hidden[plainHeads[i]] = true; applyHide(); }); pop.querySelector("[data-hreset]").onclick = () => { st.hidden = {}; applyHide(); pop.remove(); }; };
   const vk = "aether.views." + key; const getSv = () => store.get(vk, []);
-  const openSv = (anchor) => { const list = getSv(); const html = `<button data-svnew class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2 text-accent">${ph("plus", "text-[14px]")}Save current view</button>` + (list.length ? `<div class="mt-1 border-t border-border pt-1 text-[11px] uppercase tracking-wide text-muted font-semibold px-2 py-1">Saved views</div>` + list.map((s, si) => `<div class="flex items-center gap-1 px-2 py-1.5 rounded-lg hover:bg-surface2"><button data-svapply="${si}" class="flex-1 text-left truncate">${esc(s.name)}</button><button data-svdel="${si}" class="text-muted hover:text-crit grid place-items-center size-6">${ph("trash", "text-[13px]")}</button></div>`).join("") : `<div class="px-2 py-2 text-[12px] text-muted">No saved views yet.</div>`); const pop = qsMenu(anchor, html); pop.querySelector("[data-svnew]").onclick = () => { const name = (prompt("Name this view", "") || "").trim(); if (!name) return; const l = getSv(); l.unshift({ name, q: st.q, sort: st.sort, hidden: st.hidden, colFilters: st.colFilters }); store.set(vk, l.slice(0, 20)); pop.remove(); toast("View saved — reapply it from Saved views"); }; pop.querySelectorAll("[data-svapply]").forEach((b) => b.onclick = () => { const s = getSv()[+b.dataset.svapply]; st.q = s.q || ""; st.sort = s.sort || null; st.hidden = s.hidden || {}; st.colFilters = s.colFilters || {}; st.page = 1; $("#q-q", v).value = st.q; $("#q-clear", v).classList.toggle("hidden", !st.q); paintHead(); applyHide(); updateChip(); load(); pop.remove(); }); pop.querySelectorAll("[data-svdel]").forEach((b) => b.onclick = () => { const l = getSv(); l.splice(+b.dataset.svdel, 1); store.set(vk, l); pop.remove(); openSv(anchor); }); };
+  const openSv = (anchor) => { const list = getSv(); const html = `<button data-svnew class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2 text-accent">${ph("plus", "text-[14px]")}Save current view</button>` + (list.length ? `<div class="mt-1 border-t border-border pt-1 text-[11px] uppercase tracking-wide text-muted font-semibold px-2 py-1">Saved views</div>` + list.map((s, si) => `<div class="flex items-center gap-1 px-2 py-1.5 rounded-lg hover:bg-surface2"><button data-svapply="${si}" class="flex-1 text-left truncate">${esc(s.name)}</button><button data-svdel="${si}" class="text-muted hover:text-crit grid place-items-center size-6">${ph("trash", "text-[13px]")}</button></div>`).join("") : `<div class="px-2 py-2 text-[12px] text-muted">No saved views yet.</div>`); const pop = qsMenu(anchor, html); pop.querySelector("[data-svnew]").onclick = async () => { pop.remove(); const name = await askText({ title: "Save this view", label: "View name", placeholder: "e.g. Public hosts in AWS", verb: "Save view", icon: "bookmark-simple", hint: "Keeps the current search, sort, column filters and hidden columns." }); if (!name) return; const l = getSv(); l.unshift({ name, q: st.q, sort: st.sort, hidden: st.hidden, colFilters: st.colFilters }); store.set(vk, l.slice(0, 20)); pop.remove(); toast("View saved — reapply it from Saved views"); }; pop.querySelectorAll("[data-svapply]").forEach((b) => b.onclick = () => { const s = getSv()[+b.dataset.svapply]; st.q = s.q || ""; st.sort = s.sort || null; st.hidden = s.hidden || {}; st.colFilters = s.colFilters || {}; st.page = 1; $("#q-q", v).value = st.q; $("#q-clear", v).classList.toggle("hidden", !st.q); paintHead(); applyHide(); updateChip(); load(); pop.remove(); }); pop.querySelectorAll("[data-svdel]").forEach((b) => b.onclick = () => { const l = getSv(); l.splice(+b.dataset.svdel, 1); store.set(vk, l); pop.remove(); openSv(anchor); }); };
   const load = async () => {
     const bodyEl = $("#q-body", v); if (!bodyEl) return;
     bodyEl.innerHTML = `<tr><td colspan="${heads.length + 2}" class="px-5 py-10 text-center text-muted text-[13px]"><span class="animate-pulse">Loading…</span></td></tr>`;
@@ -1833,7 +2139,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
     const from = dispTotal ? (st.page - 1) * size + 1 : 0, to = Math.min(dispTotal, st.page * size);
     $("#q-foot", v).innerHTML = `<span class="tnum inline-flex items-center gap-1.5">${fmt(from)} – ${fmt(to)} of ${fmt(dispTotal)} ${ph("info", "text-[13px]")}</span>
       <span class="inline-flex items-center gap-1"><button data-pg="-1" ${st.page <= 1 ? "disabled" : ""} class="btn btn-ghost size-7 grid place-items-center disabled:opacity-30">${ph("caret-left", "text-[13px]")}</button>
-      <span class="size-7 grid place-items-center rounded-full bg-[#dce3f0] text-[#1f2a44] text-[12px] tnum font-medium">${st.page}</span><span class="tnum px-1.5">of ${fmt(pages)} pages</span>
+      <span class="size-7 grid place-items-center rounded-full bg-[#dce3f0] text-[#1f2a44] text-[12px] tnum font-medium">${st.page}</span><span class="tnum px-1.5">of ${plural(pages, "page")}</span>
       <button data-pg="1" ${to >= dispTotal ? "disabled" : ""} class="btn btn-ghost size-7 grid place-items-center disabled:opacity-30">${ph("caret-right", "text-[13px]")}</button></span>`;
     $("#q-foot", v).querySelectorAll("[data-pg]").forEach((b) => b.onclick = () => { st.page = Math.min(pages, Math.max(1, st.page + +b.dataset.pg)); load(); });
     $("#q-count", v).textContent = dispTotal ? `${fmt(dispTotal)} matching` : "";
@@ -1847,7 +2153,8 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   $("#q-builder", v).onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const pop = qsMenu(anchor, `<button data-bcols class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[14px]")}Manage columns</button><button data-bexp class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("download-simple", "text-[14px]")}Export CSV</button><button data-breset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("arrows-clockwise", "text-[14px]")}Reset view</button>`); pop.querySelector("[data-bcols]").onclick = () => { pop.remove(); openCols($("#q-cols", v)); }; pop.querySelector("[data-bexp]").onclick = () => { pop.remove(); exportCsv(allBuilt); }; pop.querySelector("[data-breset]").onclick = () => { pop.remove(); st.q = ""; st.sort = null; st.hidden = {}; st.colFilters = {}; st.page = 1; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); paintHead(); applyHide(); updateChip(); load(); }; };
   bulk.querySelector("[data-bexp]").onclick = () => exportCsv(selBuilt());
   bulk.querySelector("[data-bclear]").onclick = () => { v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => { c.checked = false; }); const all = $("#q-all", v); if (all) all.checked = false; syncBulk(); };
-  bulk.querySelector("[data-bwf]").onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const target = (selBuilt()[0] || {}).key || ""; const pop = qsMenu(anchor, `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Run workflow</div>` + WF_ITEMS.map((t) => `<button data-bw="${esc(t)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 truncate">${esc(t)}</button>`).join("")); pop.querySelectorAll("[data-bw]").forEach((b) => b.onclick = () => { pop.remove(); runWorkflow(b.dataset.bw, target); }); };
+  const scanSelectedNow = () => scanIpsNow(selBuilt().map((b) => b.key));
+  bulk.querySelector("[data-bwf]").onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const target = (selBuilt()[0] || {}).key || ""; const pop = qsMenu(anchor, `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Run workflow</div>` + WF_ITEMS.map((t) => `<button data-bw="${esc(t)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 truncate">${esc(t)}</button>`).join("")); pop.querySelectorAll("[data-bw]").forEach((b) => b.onclick = () => { pop.remove(); if (b.dataset.bw === "Scan now") scanSelectedNow(); else if (b.dataset.bw === "Set owner & LOB") setOwnerLobFor(selBuilt().map((x) => x.key)); else runWorkflow(b.dataset.bw, target); }); };
   let tm; $("#q-q", v).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { st.q = e.target.value.trim(); st.page = 1; $("#q-clear", v).classList.toggle("hidden", !st.q); updateChip(); load(); }, 260); };
   await load();
 }
@@ -1875,7 +2182,7 @@ const VIEWS = {
     const nIds = idRows.length, nAdm = idRows.filter((r) => r.privileged || PRIV_LOCAL.includes(String(r.name || "").split("@")[0].toLowerCase())).length;
     const tls = ov.tls_stats || {};
     const chev = `<span class="ml-1">›</span>`;
-    const statLink = (n, l, go) => `<button data-ovgo="${go}" class="text-right group shrink-0"><div class="text-[26px] leading-none font-semibold tnum text-[#17181c]">${fmt(n)}</div><div class="text-[14px] text-[#6b7280] mt-1.5 inline-flex items-center group-hover:text-[#f04e23] transition-colors">${l}${chev}</div></button>`;
+    const statLink = (n, l, go, cap) => `<button data-ovgo="${go}" class="text-right group shrink-0"><div class="text-[26px] leading-none font-semibold tnum text-[#17181c]">${fmt(n)}</div><div class="text-[14px] text-[#6b7280] mt-1.5 inline-flex items-center group-hover:text-accent transition-colors">${l}${chev}</div>${cap ? `<div class="text-[11.5px] text-muted mt-0.5">${cap}</div>` : ""}</button>`;
     const prioCard = (i, num, label, desc, href) => `<a href="${href}" class="r7card block p-6 hover:shadow-md transition-shadow">
       <div class="flex items-center gap-2.5 flex-wrap"><span style="color:${ORANGE}">${ph(i, "text-[22px]")}</span><span class="text-[28px] leading-none font-bold tnum text-[#17181c]">${fmt(num)}</span><span class="text-[15px] text-[#6b7280]">${label}</span></div>
       <div class="text-[14px] text-[#3c4048] mt-3 leading-snug">${desc}</div></a>`;
@@ -1908,10 +2215,10 @@ const VIEWS = {
     const ev = ov.evidence || {};
     const evNum = (n, unit) => `<span class="font-semibold tnum">${fmt(n || 0)}</span> <span class="text-[#6b7280]">${unit}</span>`;
     const evStrip = `<div class="r7card px-5 py-3 flex flex-wrap items-center gap-x-7 gap-y-2 text-[12.5px] text-[#3c4048]">
-        <span class="eyebrow">Evidence</span>
-        <button data-ev="active" class="inline-flex items-center gap-1.5 text-good hover:underline" title="Open the services we proved with an active scan">${ph("check-circle", "text-[14px]")} Measured by our scans · ${evNum((ev.ports || {}).active, "services")} · ${evNum((ev.vulns || {}).active, "findings")}</button>
-        <button data-ev="passive" class="inline-flex items-center gap-1.5 text-info hover:underline" title="Open the services only a third-party database claims">${ph("binoculars", "text-[14px]")} Passive intel, not confirmed by us · ${evNum((ev.ports || {}).passive, "services")} · ${evNum((ev.vulns || {}).passive, "findings")}</button>
-        <span class="ml-auto text-muted">${ph("hard-drives", "text-[13px]")} ${(ev.hosts || {}).active || 0} hosts proved live · ${(ev.hosts || {}).passive || 0} known only from databases</span></div>`;
+        <span class="eyebrow">Source</span>
+        <button data-ev="active" class="inline-flex items-center gap-1.5 text-good hover:underline" title="Open the services we proved with an active scan">${ph("check-circle", "text-[14px]")} Active · measured by our scans · ${evNum((ev.ports || {}).active, "services")} · ${evNum((ev.vulns || {}).active, "findings")}</button>
+        <button data-ev="passive" class="inline-flex items-center gap-1.5 text-info hover:underline" title="Open the services only a third-party database claims">${ph("binoculars", "text-[14px]")} Passive · claimed by a database, not confirmed by us · ${evNum((ev.ports || {}).passive, "services")} · ${evNum((ev.vulns || {}).passive, "findings")}</button>
+        <span class="ml-auto text-muted">${ph("hard-drives", "text-[13px]")} ${plural((ev.hosts || {}).active || 0, "host")} proved live · ${plural((ev.hosts || {}).passive || 0, "host")} known only from databases</span></div>`;
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="r7card relative overflow-hidden">
         <div class="absolute inset-0 pointer-events-none" style="background:linear-gradient(105deg,#ffffff 0%,#fdf1ea 55%,rgba(245,198,165,.3) 100%)"></div>
@@ -1931,15 +2238,15 @@ const VIEWS = {
                 <div class="h-full rounded-r-full" style="width:${pctCloud}%;background:#8c3a1b"></div></div>
               <div class="mt-2 flex justify-between text-[13px] text-[#3c4048]"><span>On-Premises Assets</span><span>Cloud Assets</span></div></div>
             <div class="flex items-start gap-10 flex-wrap">
-              ${statLink(ov.hosts_up, "Total Assets", "assets")}
-              ${statLink(nIds, "Total Identities", "identities")}
-              ${statLink(nAdm, "Privileged Identities", "identities")}
+              ${statLink(ov.hosts_up, "Total Assets", "assets", "measured by scans")}
+              ${statLink(nIds, "Total Identities", "identities", "claimed, not verified")}
+              ${statLink(nAdm, "Privileged Identities", "identities", "claimed, not verified")}
             </div></div></div></div>
       ${evStrip}
       <div class="flex items-center justify-between mt-7"><div class="text-[20px] font-semibold text-[#17181c]">Priority Actions</div><a href="#dashboards" class="r7btn">View Dashboards</a></div>
       <div class="grid md:grid-cols-2 xl:grid-cols-4 gap-6">
-        ${prioCard("shield-warning", (ov.vulns || {}).kev || 0, "Known-exploited vulnerabilities", "CISA KEV findings on your surface — remediate these first", "#vulns?kev=1")}
-        ${prioCard("plugs-connected", ov.risky_ports || 0, "High-risk services exposed", "Risky services reachable from the internet — review and restrict", "#qservices")}
+        ${prioCard("shield-warning", (ov.vulns || {}).kev || 0, "Known-exploited vulnerabilities", "Confirmed by an active scan — CISA KEV findings on your surface, remediate these first", "#vulns?kev=1")}
+        ${prioCard("plugs-connected", ov.risky_ports || 0, "High-risk services exposed", "Confirmed open services with a high risk score — review and restrict", "#qservices")}
         ${prioCard("certificate", (tls.expired || 0) + (tls.month || 0), "Certificates expired or expiring", "TLS certificates expired or expiring within 30 days — renew them", "#certificates")}
         ${prioCard("git-diff", ov.changes_7d || 0, "Changes / deviations (7d)", "Ports, hosts and findings that moved since the baseline — review the deltas", "#changes")}
       </div>
@@ -1954,14 +2261,12 @@ const VIEWS = {
       <div class="flex items-center justify-between mt-7"><div class="text-[20px] font-semibold text-[#17181c]">Internal Attack Surface</div><a href="#assets" class="r7btn">View All</a></div>
       ${surfCard(SF.internal || {})}
       <div class="flex flex-wrap items-center justify-between gap-3 pt-6 mt-4 border-t border-[#e4e6eb]">
-        <div class="flex items-center gap-3 text-[14px] text-[#3c4048]">Need assistance?<a href="#settings" class="r7btn !rounded-[14px]">Contact your Platform Administrator</a></div>
-        <div class="flex items-center gap-3 text-[14px] text-[#3c4048]">Thoughts on this experience?<button id="ov-fb" class="r7btn !rounded-[14px]">Give Feedback</button></div></div></div>`;
+        <div class="flex items-center gap-3 text-[14px] text-[#3c4048]">Need assistance?<a href="#settings" class="r7btn !rounded-[14px]">Open platform settings</a></div></div></div>`;
     v.querySelectorAll("[data-ovgo]").forEach((b) => b.onclick = () => { location.hash = b.dataset.ovgo; });
     v.querySelectorAll("[data-aigo]").forEach((b) => b.onclick = () => { location.hash = b.dataset.aigo; });
     $("#ov-query", v).onclick = () => { location.hash = "qips"; };
     v.querySelectorAll("[data-ev]").forEach((b) => b.onclick = () => { location.hash = `#ports?evidence=${b.dataset.ev}`; });
-    $("#ov-info", v).onclick = () => toast("Understanding your data — counts group every unified object by type: assets, identities, and external discoveries.");
-    $("#ov-fb", v).onclick = () => toast("Thanks — feedback captured for this view.");
+    $("#ov-info", v).onclick = () => toast("How these numbers are counted", false, "Total assets are hosts an active scan proved live. Identities are e-mail addresses found by reconnaissance or imported breach data — claimed, not verified. Active counts were measured by our own engines; passive counts are what third-party databases report and are not confirmed.");
   },
 
   async dashboard(v) {
@@ -1993,7 +2298,7 @@ const VIEWS = {
       return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 align-middle">
         <td class="pl-5 pr-2 py-3"><a href="#assets?target=${r.id}" class="block text-[12.5px] font-medium text-fg hover:text-accent truncate max-w-[240px]" title="${esc(r.label || r.value)}">${esc(r.label || r.value)}</a><span class="block font-mono text-[11px] text-muted truncate max-w-[240px]">${esc(r.value)}</span></td>
         <td class="px-2 py-3"><div class="flex items-center gap-2.5">${r.live === "running" ? ring(pct) : `<span class="size-9 shrink-0 grid place-items-center text-muted">${ph(r.live === "scheduled" ? "calendar-dots" : r.live === "pending" ? "hourglass-medium" : "pause-circle", "text-[17px]")}</span>`}<span class="min-w-0">${pill(st)}<span class="block text-[11px] text-muted mt-1 truncate max-w-[170px]">${phase}</span></span></div></td>
-        <td class="px-2 py-3 text-fg2 whitespace-nowrap text-[12px] capitalize">${esc((r.job && r.job.mode) || r.profile || "full")}</td>
+        <td class="px-2 py-3 text-fg2 whitespace-nowrap text-[12px] capitalize">${esc((r.job && r.job.mode) || r.kind || "full")}</td>
         <td class="px-2 py-3 whitespace-nowrap">${pill(LST[r.lastSt] || LST.never)}<span class="block text-[11px] text-muted mt-1">${r.last_scan_at ? rel(r.last_scan_at) : "—"}</span></td>
         <td class="px-2 py-3">${cadSel}</td>
         <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">
@@ -2010,7 +2315,8 @@ const VIEWS = {
         <div class="px-4 pt-3.5 flex flex-wrap items-center gap-2 border-b border-border">
           <div class="flex items-center gap-1 flex-wrap pb-3" id="sc-tabs"></div>
           <div class="ml-auto flex items-center gap-2 pb-3">
-            <select id="sc-mode" class="h-8 rounded-lg border border-border bg-white px-2 text-[12px] outline-none cursor-pointer">${MODES.map(([k, l]) => `<option value="${k}" ${state.mode === k ? "selected" : ""}>${l} scan</option>`).join("")}</select>
+            <label class="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-border bg-white text-[12.5px] text-fg2 cursor-pointer select-none" title="The full scan always runs. Turn this on to also run the deep vulnerability scan (Nessus / OpenVAS) with it.">
+              <input id="sc-deep" type="checkbox" class="size-4 accent-[#2b4bf2]" ${state.deepScan ? "checked" : ""}/>Include deep scan</label>
             <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
         <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1080px] w-full"><thead><tr class="border-b border-border text-left text-muted">
           <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
@@ -2032,13 +2338,13 @@ const VIEWS = {
       $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
         const dur = r.started_at ? fmtDur(Math.round(((r.finished_at ? new Date(r.finished_at) : new Date()) - new Date(r.started_at)) / 1000)) : "—";
         const st = (r.status || "").toLowerCase();
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${fmt(r.ports_found || 0)} ports · ${fmt(r.vulns_found || 0)} vulns${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}</td></tr>`;
+        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}</td></tr>`;
       }).join("") : emptyRow(7, "No scans have run yet.");
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
       v.querySelectorAll("[data-sc-tab]").forEach((b) => b.onclick = () => { state.scTab = b.dataset.scTab; paint(); });
       v.querySelectorAll("[data-sc-run]").forEach((b) => b.onclick = () => startScan(+b.dataset.scRun));
       v.querySelectorAll("[data-sc-cancel]").forEach((b) => b.onclick = async () => { b.disabled = true; try { const r = await api(`/scan/${b.dataset.scCancel}/cancel`, { method: "POST" }); toast(r.message || "Cancellation requested"); load(); } catch (e) { toast(e.message, true); b.disabled = false; } });
-      v.querySelectorAll("[data-sc-cad]").forEach((sel) => sel.onchange = async () => { try { await api(`/targets/${sel.dataset.scCad}`, { method: "PUT", body: { schedule_minutes: +sel.value, enabled: 1 } }); toast(+sel.value ? `Recurring scan set — every ${Math.round(sel.value / 60)}h` : "Periodic scanning turned off (manual only)"); load(); } catch (e) { toast(e.message, true); } });
+      v.querySelectorAll("[data-sc-cad]").forEach((sel) => sel.onchange = async () => { try { await api(`/targets/${sel.dataset.scCad}`, { method: "PUT", body: { schedule_minutes: +sel.value, enabled: 1 } }); const lbl = sel.options[sel.selectedIndex]?.text || ""; toast(+sel.value ? `Recurring scan set — ${lbl.toLowerCase()}` : "Recurring scan turned off — this seed now scans only on demand"); load(); } catch (e) { toast(`Could not change the schedule: ${e.message}`, true); load(); } });
     };
     const load = async () => {
       const [o2, s2] = await Promise.all([api("/overview").catch(() => null), api("/scan/status").catch(() => null)]);
@@ -2047,12 +2353,14 @@ const VIEWS = {
       if (s2) { state.scan = s2; s = s2; }
       paint();
     };
-    $("#sc-mode", v).onchange = (e) => { state.mode = e.target.value; };
+    $("#sc-deep", v).onchange = (e) => { state.deepScan = e.target.checked; store.set("aether.deepScan", state.deepScan); };
     $("#sc-run-all", v).onclick = () => startScan(null);
     await load();
     if (state._scTimer) clearInterval(state._scTimer);
     state._scTimer = setInterval(() => {
       if (state.route !== "dashboard" || !document.getElementById("sc-rows")) { clearInterval(state._scTimer); state._scTimer = null; return; }
+      // a repaint replaces the rows — never pull a Repeat dropdown out from under the reader while it is open
+      const fa = document.activeElement; if (fa && fa.tagName === "SELECT" && v.contains(fa)) return;
       load();
     }, 2500);
   },
@@ -2101,49 +2409,73 @@ const VIEWS = {
   async screenshots(v) {
     const [d, pg] = await Promise.all([api("/web?size=1000").catch(() => ({ rows: [] })), api("/page-shots").catch(() => ({ rows: [] }))]);
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    const rows = (d.rows || []).filter((w) => w.screenshot);
-    const pages = pg.rows || [];
+    // every captured page, once, grouped under the web service it belongs to (ip:port)
+    const pages = [];
+    const seen = new Set();
+    // the same page can be reported as http://ip/ and http://ip:80/ — compare with the default port and slash removed
+    // one page = one service and one path, however it was reached (by IP or by host name)
+    const pathOf = (u) => { try { const p = new URL(u).pathname.replace(/\/+$/, ""); return p || "/"; } catch (e) { return String(u || ""); } };
+    // a duplicate is merged, not dropped: it may carry the screenshot or the saved HTML the first copy lacks
+    const byKey = {};
+    const add = (x) => {
+      if (!x.url) return;
+      const k = `${x.ip}:${x.port}${pathOf(x.url)}`;
+      const ex = byKey[k];
+      if (!ex) { byKey[k] = x; pages.push(x); return; }
+      ex.file = ex.file || x.file; ex.size = ex.size || x.size; ex.title = ex.title || x.title;
+      ex.htmlUrl = ex.htmlUrl || x.htmlUrl; ex.html = !!ex.htmlUrl;
+    };
+    (d.rows || []).forEach((w) => add({ ip: w.ip, port: w.port, url: `${w.scheme || "http"}://${w.ip}:${w.port}/`, file: w.screenshot || null,
+      title: w.title || "", status: w.status, server: w.server || "", tls: w.tls_grade || "", size: null, kind: "Landing page", order: 0, html: false, htmlUrl: null }));
+    (pg.rows || []).forEach((x) => add({ ip: x.ip, port: x.port, url: x.url, file: x.file || null, title: x.title || "", status: x.status,
+      server: "", tls: "", size: x.size || null, kind: "Crawled page", order: 1, html: !!x.html_path, htmlUrl: x.html_path ? x.url : null }));
     const st = state.f_shots = Object.assign({ q: "" }, state.f_shots || {});
-    v.innerHTML = `<div class="space-y-4 anim">
+    v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex flex-wrap items-center gap-3">
-        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sh-q" value="${esc(st.q)}" placeholder="Search screenshots — IP, title, server" class="h-9 w-[320px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong transition-colors"/></div>
-        <span id="sh-count" class="ml-auto text-[12.5px] text-muted"></span></div>
-      <div id="sh-grid"></div>
-      <div id="sh-pages"></div></div>`;
-    const card = (w) => { const u = "/shots/" + encodeURIComponent(w.screenshot), url = `${w.scheme || "http"}://${w.ip}:${w.port}`;
-      return `<div class="card overflow-hidden flex flex-col">
-        <a href="${u}" target="_blank" rel="noopener" class="block bg-black/5 border-b border-border" title="Open full screenshot"><img src="${u}" alt="Screenshot of ${esc(url)}" loading="lazy" class="w-full h-44 object-cover object-top"/></a>
-        <div class="p-3.5">
-          <div class="flex items-center gap-2"><span class="inline-flex items-center text-[11px] font-medium rounded-[4px] px-1.5 py-0.5 ${w.status && w.status < 400 ? "text-good bg-good/10" : "text-warn bg-warn/10"}">${w.status || "—"}</span><a href="#" data-shot-host="${esc(w.ip)}" class="font-mono text-[12.5px] text-fg hover:text-accent truncate">${esc(w.ip)}:${w.port}</a></div>
-          <div class="text-[13px] font-medium mt-1.5 truncate" title="${esc(w.title || "")}">${esc(w.title || "Untitled page")}</div>
-          <div class="text-[11.5px] text-muted mt-0.5 truncate">${esc(w.server || "unknown server")}${w.tls_grade ? ` · TLS ${esc(w.tls_grade)}` : ""}</div>
-          <a href="${url}" target="_blank" rel="noopener" class="mt-2 text-[11px] text-accent hover:underline inline-flex items-center gap-1 truncate max-w-full">${ph("arrow-square-out", "text-[12px]")}${esc(url)}</a>
-        </div></div>`; };
+        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sh-q" value="${esc(st.q)}" placeholder="Search — IP, path, title" class="h-8 w-[300px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
+        <span id="sh-count" class="ml-auto text-[12px] text-muted tnum"></span></div>
+      <div id="sh-list" class="space-y-3"></div></div>`;
+    const path = (u) => { try { return new URL(u).pathname + new URL(u).search; } catch (e) { return u; } };
+    const kb = (n) => n == null ? "" : n < 1024 ? `${n} B` : `${Math.round(n / 1024)} KB`;
+    const row = (it) => {
+      const idx = pages.indexOf(it);
+      const tone = it.status && it.status < 400 ? "text-good bg-good/10" : "text-warn bg-warn/10";
+      const thumb = it.file
+        ? `<button data-shot="${idx}" data-tab="shot" class="shrink-0 w-24 h-14 rounded overflow-hidden border border-border bg-black/5" aria-label="View screenshot of ${esc(it.url)}"><img src="/shots/${encodeURIComponent(it.file)}" alt="" loading="lazy" class="w-full h-full object-cover object-top"/></button>`
+        : `<div class="shrink-0 w-24 h-14 rounded border border-dashed border-border grid place-items-center text-muted">${ph("image", "text-[16px]")}</div>`;
+      return `<div class="flex items-center gap-3 px-3 py-1.5 border-t border-border/60 first:border-t-0 hover:bg-surface2/50">
+        ${thumb}
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2 min-w-0"><span class="font-mono text-[12px] truncate" title="${esc(it.url)}">${esc(path(it.url))}</span>
+            <span class="inline-flex items-center text-[10.5px] font-medium rounded-[4px] px-1.5 py-px shrink-0 ${tone}">${it.status || "—"}</span></div>
+          <div class="text-[11.5px] text-muted truncate">${esc(it.title || "Untitled page")}${it.server ? ` · ${esc(it.server)}` : ""}</div></div>
+        <span class="text-[11px] text-muted tnum shrink-0 w-14 text-right">${kb(it.size)}</span>
+        <div class="flex items-center gap-1 shrink-0">
+          ${it.file ? `<button data-shot="${idx}" data-tab="shot" class="h-7 px-2 rounded-md text-[11.5px] text-fg2 border border-border hover:bg-surface2">View</button>` : ""}
+          ${it.html ? `<button data-shot="${idx}" data-tab="html" class="h-7 px-2 rounded-md text-[11.5px] text-fg2 border border-border hover:bg-surface2">HTML</button>` : ""}
+        </div></div>`;
+    };
     const paint = () => {
       const q = (st.q || "").toLowerCase();
-      const list = rows.filter((w) => !q || `${w.ip} ${w.title || ""} ${w.server || ""} ${w.port}`.toLowerCase().includes(q));
-      $("#sh-count", v).textContent = `${fmt(list.length)} of ${fmt(rows.length)} web service${rows.length === 1 ? "" : "s"} with a screenshot`;
-      $("#sh-grid", v).innerHTML = !rows.length && pages.length ? ""   // only crawled pages so far — they render below
-        : list.length
-        ? `<div class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">${list.map(card).join("")}</div>`
-        : `<div class="card p-12 text-center text-muted text-[13px]">${ph("camera", "text-[26px] text-border block mb-2")}${rows.length ? "No screenshots match that search." : "No screenshots yet — run a scan with screenshot capture enabled (Settings) on a target that exposes web services."}</div>`;
-      $("#sh-grid", v).querySelectorAll("[data-shot-host]").forEach((a) => a.onclick = (e) => { e.preventDefault(); openHost(a.dataset.shotHost); });
-      // crawled pages, grouped per host:port — each thumbnail opens the full image, the link opens the live page
-      const plist = pages.filter((x) => !q || `${x.ip} ${x.url} ${x.title || ""}`.toLowerCase().includes(q));
-      const groups = {}; plist.forEach((x) => { (groups[`${x.ip}:${x.port}`] = groups[`${x.ip}:${x.port}`] || []).push(x); });
-      const keys = Object.keys(groups).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-      $("#sh-pages", v).innerHTML = !pages.length ? "" : `<div class="card overflow-hidden">
-        <div class="px-5 py-3.5 border-b border-border flex items-center gap-2">${ph("files", "text-[16px] text-accent")}<span class="text-[13.5px] font-semibold">Crawled pages</span>
-          <span class="text-[12px] text-muted">${fmt(plist.length)} page${plist.length === 1 ? "" : "s"} across ${fmt(keys.length)} web service${keys.length === 1 ? "" : "s"} · pages katana found, captured per host</span></div>
-        ${keys.length ? keys.map((k) => `<details class="border-b border-border/60 last:border-0" open>
-          <summary class="px-5 py-3 cursor-pointer select-none flex items-center gap-2 text-[13px]"><span class="font-mono font-medium">${esc(k)}</span><span class="text-muted">· ${groups[k].length} page${groups[k].length === 1 ? "" : "s"}</span></summary>
-          <div class="px-5 pb-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">${groups[k].map((x) => { const u = "/shots/" + encodeURIComponent(x.file); let path = x.url; try { path = new URL(x.url).pathname + new URL(x.url).search; } catch (e) {}
-            return `<div class="rounded-lg border border-border overflow-hidden bg-white">
-              <a href="${u}" target="_blank" rel="noopener" title="Open full screenshot"><img src="${u}" alt="Screenshot of ${esc(x.url)}" loading="lazy" class="w-full h-28 object-cover object-top bg-black/5"/></a>
-              <div class="px-2 py-1.5"><div class="text-[11.5px] font-medium truncate" title="${esc(x.title || "")}">${esc(x.title || "Untitled")}</div>
-                <a href="${esc(x.url)}" target="_blank" rel="noopener" class="block text-[10.5px] font-mono text-accent truncate hover:underline" title="${esc(x.url)}">${esc(path || "/")}</a>
-                <div class="text-[10.5px] text-muted tnum">${x.status || "—"}</div></div></div>`; }).join("")}</div></details>`).join("")
-        : `<div class="px-5 py-8 text-center text-muted text-[13px]">No crawled pages match that search.</div>`}</div>`;
+      const list = pages.filter((it) => !q || `${it.ip} ${it.url} ${it.title} ${it.server} ${it.port}`.toLowerCase().includes(q));
+      $("#sh-count", v).textContent = `${fmt(list.length)} of ${plural(pages.length, "page")} captured`;
+      if (!pages.length) { $("#sh-list", v).innerHTML = `<div class="card p-10 text-center text-muted text-[13px]">${ph("camera", "text-[26px] text-border block mb-2")}No pages captured yet. A full scan captures each web service's landing page, and mirrors every page the crawler reaches on it (its HTML and a screenshot). Add a seed or run a full scan on a web-facing asset to start.</div>`; return; }
+      if (!list.length) { $("#sh-list", v).innerHTML = `<div class="card p-10 text-center text-muted text-[13px]">No pages match that search.</div>`; return; }
+      // IP → web service (ip:port) → its pages, landing page first, then by path
+      const byIp = {};
+      list.forEach((it) => { ((byIp[it.ip] = byIp[it.ip] || {})[it.port] = byIp[it.ip][it.port] || []).push(it); });
+      $("#sh-list", v).innerHTML = Object.keys(byIp).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((ip) => {
+        const svcs = Object.keys(byIp[ip]).map(Number).sort((a, b) => a - b);
+        const count = Object.values(byIp[ip]).reduce((n, a) => n + a.length, 0);
+        return `<section class="card overflow-hidden">
+          <header class="px-4 py-2 bg-surface2/60 border-b border-border flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span class="font-mono text-[13px] font-semibold">${esc(ip)}</span>
+            <span class="text-[11.5px] text-muted tnum">${plural(svcs.length, "web service")} · ${plural(count, "page")}</span></header>
+          ${svcs.map((port) => `<div>
+            <div class="px-4 py-1.5 text-[11.5px] text-muted font-mono bg-surface/60 border-b border-border/60">${esc(ip)}:${port}</div>
+            ${byIp[ip][port].sort((a, b) => a.order - b.order || path(a.url).localeCompare(path(b.url))).map(row).join("")}</div>`).join("")}</section>`;
+      }).join("");
+      $("#sh-list", v).querySelectorAll("[data-shot]").forEach((b) => b.onclick = () => openShotViewer(pages, +b.dataset.shot, b.dataset.tab));
     };
     $("#sh-q", v).oninput = (e) => { st.q = e.target.value.trim(); paint(); };
     paint();
@@ -2172,7 +2504,7 @@ const VIEWS = {
           <div class="min-w-0 flex-1"><div class="text-[13.5px]">${esc(r.remediation)}</div><div class="text-[11.5px] text-muted font-mono mt-1 truncate">${esc((r.ids || "").split(",").slice(0, 4).join(" · "))}</div></div>${badge(r.severity)}<span class="text-[12.5px] tnum text-fg2 w-16 text-right shrink-0">${r.hosts} host${r.hosts > 1 ? "s" : ""}</span></li>`).join("") || `<li class="px-5 py-12 text-center text-muted text-[13px]">${ph("check-circle", "text-[24px] text-good block mb-2")}No critical or high findings.</li>`}</ol></div></div>`;
     $("#copy-sum")?.addEventListener("click", async () => {
       const t = `External attack surface — ${T.hosts} live hosts, ${T.ports} open ports, ${T.vulns} open findings (${T.kev} known exploited).\n` + f.remediation.map((r, i) => `${i + 1}. [${r.severity}] ${r.remediation} — ${r.hosts} host(s)`).join("\n");
-      try { await navigator.clipboard.writeText(t); toast("Summary copied"); } catch { toast("Copy failed", true); }
+      try { await navigator.clipboard.writeText(t); toast("Summary copied to the clipboard"); } catch { toast("The browser blocked clipboard access — allow it for this site and try again.", true); }
     });
   },
 
@@ -2181,213 +2513,17 @@ const VIEWS = {
     location.replace("#attacksurface?tab=seeds");
   },
 
-  /* ---------- External Attack Surface — Surface Command layout: "Your Attack Surface" hero, Priority Actions,
-     surface cards and the four tabs (Seeds · IPs & Domains · Network Services & Certificates · Vector Command) ---------- */
+  /* External Attack Surface is retired: seeds (external + internal) live under Assets → Seeds, the inventory pages
+     hold IPs / services / domains / certificates, and Vector Command lives under Labs. Old links are redirected. */
   async attacksurface(v) {
-    const TABS = [["seeds", "Seeds"], ["ips", "IPs & Domains"], ["svc", "Network Services & Certificates"], ["vector", "Vector Command"]];
-    // Shareable tab deep-link: #attacksurface?tab=ips|seeds|svc|vector (Rapid7 parity).
-    if (state.routeQuery && state.routeQuery.tab && TABS.some(([k]) => k === state.routeQuery.tab)) state.asTab = state.routeQuery.tab;
-    const tab = state.asTab && TABS.some(([k]) => k === state.asTab) ? state.asTab : "seeds";
-    state.asTab = tab;
-    state.as = Object.assign({ q: "", page: 1, size: 50, sdQ: "", svcQ: "", svcType: "Service", fdQ: "", bannerOff: false }, state.as || {});
-    const A = state.as;
-    const [ov, dash, tg, dm] = await Promise.all([
-      api("/overview"), api("/dashboards").catch(() => null), api("/targets"), api("/domains").catch(() => ({ rows: [], total: 0 })),
-    ]);
-    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    const S = (dash && dash.summary) || {};
-    const nIps = S.external_ips ?? ov.hosts_up, nSvc = S.network_services ?? ov.open_ports, nCerts = S.certs ?? (ov.tls_stats || {}).total ?? 0;
-    const nDoms = (S.domains ?? dm.total ?? 0) + (S.subdomains ?? 0);
-    /* on-prem vs cloud split — owners whose name matches a hyperscaler count as cloud */
-    const CLOUDY = /amazon|\baws\b|google|azure|microsoft|cloudflare|oracle|alibaba|digitalocean|hetzner|ibm/i;
-    let cloudN = 0; (ov.by_owner || []).forEach((r) => { if (CLOUDY.test(r.org || "")) cloudN += r.hosts; });
-    cloudN = Math.min(cloudN, ov.hosts_up || 0);
-    const onPrem = Math.max(0, (ov.hosts_up || 0) - cloudN);
-    const cloudPct = ov.hosts_up ? Math.max(4, Math.min(96, Math.round((cloudN / ov.hosts_up) * 100))) : 12;
-    const ORANGE = "#F04E23";
-    v.innerHTML = `<div class="anim">
-      <div class="flex gap-1 overflow-x-auto border-b border-[#e4e6eb] mb-5">${TABS.map(([k, l]) => `<button data-astab="${k}" class="r7tab shrink-0 ${tab === k ? "on" : ""}">${l}</button>`).join("")}</div>
-      <div id="as-body"></div></div>`;
-    v.querySelectorAll("[data-astab]").forEach((b) => b.onclick = () => { state.asTab = b.dataset.astab; render(); });
-    const body = $("#as-body");
-    /* shared table chrome — spec §2/§3: 48px rows, funnel+sort header icons, indigo links, centered footer */
-    const unspec = `<span class="inline-flex items-center gap-1.5 text-[#3c4048]">${ph("prohibit", "text-[13px] text-muted")}Unspecified</span>`;
-    const notRev = `<span class="r7pill-nr">Not Reviewed</span>`;
-    const nameLink = (txt, attrs = "") => `<a href="#" ${attrs} class="r7link hover:underline block max-w-[340px] truncate" title="${esc(txt)}">${esc(txt)}</a>`;
-    const statRow = (items) => `<div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-4">
-      ${items.map(([n, l, href]) => href ? `<a href="${href}" class="block hover:opacity-80 transition-opacity cursor-pointer" title="View ${esc(l)}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 underline decoration-transparent hover:decoration-[#2b4bf2] decoration-2 underline-offset-4 transition-all">${l}</div></a>` : `<div><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5">${l}</div></div>`).join("")}</div>`;
-    const infoIcon = `<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
-    const th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5">${c[0]}<span class="ml-1.5 inline-flex gap-1 text-muted align-middle">${c[2] ? infoIcon : ""}${ph("funnel", "text-[12px]")}${ph("arrows-down-up", "text-[12px]")}</span></th>`;
-    const tableShell = (title, ctrl, cols, rows, foot) => `<div class="r7card overflow-hidden">
-      <div class="px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b border-[#e4e6eb]">
-        <div class="text-[18px] font-semibold text-[#17181c]">${title}</div><div class="flex flex-wrap items-center gap-2">${ctrl}</div></div>
-      <div class="overflow-x-auto"><table class="text-[14px] w-full min-w-[900px]"><thead><tr class="border-b border-[#e4e6eb] text-left">${cols.map((c) => th(c)).join("")}</tr></thead>
-      <tbody>${rows}</tbody></table></div>
-      <div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280] flex items-center justify-center gap-3">${foot}</div></div>`;
-    const tools = (qid, val, withSize, expHref) => `${withSize ? `<span class="text-[14px] text-[#6b7280]">Rows Per Page:</span><input id="as-size" type="number" min="1" max="500" value="${A.size}" class="h-9 w-[72px] rounded-md border border-[#e4e6eb] bg-white px-2 text-[13px] outline-none tnum"/>` : ""}
-      <div class="relative"><input id="${qid}" value="${esc(val)}" placeholder="Search..." class="h-9 w-[210px] rounded-[16px] border border-[#e4e6eb] bg-white pl-3.5 pr-8 text-[13px] outline-none focus:border-[#b9bfcc] transition-colors"/><span class="text-[14px] text-muted absolute right-2.5 top-1/2 -translate-y-1/2">${ph("magnifying-glass", "text-[14px]")}</span></div>
-      <button id="as-refresh" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
-      <a id="as-export" href="${expHref || "#"}" class="r7btn h-9 inline-flex items-center gap-1.5">Export ${ph("caret-down", "text-[12px]")}</a>`;
-    const pager = (total, from, to) => `<span class="tnum">${total ? `${fmt(from)} to ${fmt(to)} of ${fmt(total)} entries.` : "0 entries."}</span>`;
-    const wireTools = (qid, key, redraw, withPager) => {
-      let tm; $("#" + qid, body).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { A[key] = e.target.value; A.page = 1; redraw(); }, 280); };
-      $("#as-refresh", body).onclick = () => render();
-      $("#as-size", body) && ($("#as-size", body).onchange = (e) => { A.size = Math.max(1, +e.target.value || 50); A.page = 1; redraw(); });
-      $("#as-export", body).onclick = (e) => { if (!e.currentTarget.getAttribute("href") || e.currentTarget.getAttribute("href") === "#") { e.preventDefault(); toast("Export queued — CSV will download when the snapshot is ready."); } };
-      if (withPager) { $("#as-prev", body) && ($("#as-prev", body).onclick = () => { if (A.page > 1) { A.page--; redraw(); } }); $("#as-next", body) && ($("#as-next", body).onclick = () => { A.page++; redraw(); }); }
-    };
-
-    /* ---------------- Seeds — the seeds table only, exactly like the Surface Command Seeds tab (desktop_2) ---------------- */
-    const drawSeeds = () => {
-      const externalSeeds = (tg.rows || []).filter((r) => r.surface !== "internal");
-      const rows = externalSeeds.filter((r) => !A.sdQ || ((r.value || "") + (r.label || "") + (r.owner || "")).toLowerCase().includes(A.sdQ.toLowerCase()));
-      const typeOf = (r) => /cidr|range/i.test(r.kind || "") ? "Network range" : /ip/i.test(r.kind || "") ? "IP Address" : "Domain";
-      // seeds with a scan currently running — show a spinner + phase so the table reflects live activity
-      const liveJobs = {}; (state.scan?.jobs || []).filter((j) => j.running && j.target_id).forEach((j) => { liveJobs[+j.target_id] = j; });
-      const trs = rows.map((r) => { const rk = qreg("seed", r.value, r); const job = liveJobs[+r.id];
-        const run = job ? seedRunHtml(job) : ""; return `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">
-        <td class="pl-5 pr-2 py-3.5"><input data-seed-check="${r.id}" type="checkbox" ${A.selectedSeeds?.includes(+r.id) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/></td>
-        <td class="px-2 py-3.5">${nameLink(r.value, `data-seed="${esc(rk)}"`)}<span data-seedrun="${r.id}">${run}</span></td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${typeOf(r)}</td>
-        <td class="px-2 py-3.5">${unspec}</td>
-        <td class="px-2 py-3.5 text-[#17181c]">${esc(r.created_by || "aether.admin")}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum whitespace-nowrap">${dform(r.created_at)}</td></tr>`; }).join("");
-      const selected = A.selectedSeeds || [];
-      const addBtn = `<button id="as-addseed" class="r7btn h-9 inline-flex items-center gap-1.5 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add Seeds</button><button id="as-seed-export" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("download-simple", "text-[14px]")}Export${selected.length ? ` ${selected.length} selected` : ""}</button><button id="as-seed-scan" ${selected.length ? "" : "disabled"} class="r7btn h-9 inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed">${ph("play", "text-[14px]")}Scan selected</button>`;
-      body.innerHTML = tableShell(`${fmt(rows.length)} Seeds`, addBtn + tools("sd-q", A.sdQ, false), [["", 0, 0, 1], ["Name", 1], ["Type", 1], ["Severity", 1, 1], ["Created By", 1], ["Creation Date", 1]],
-        trs || emptyRow(6, "No seeds yet — add a target to seed the surface."), rows.length ? `1 to ${fmt(rows.length)} of ${fmt(rows.length)} entries.` : "0 entries.");
-      wireTools("sd-q", "sdQ", drawSeeds, false);
-      $("#as-addseed", body).onclick = () => openAddSeedsModal(() => render());
-      body.querySelectorAll("[data-seed-check]").forEach((cb) => cb.onchange = () => { const id = +cb.dataset.seedCheck; A.selectedSeeds = cb.checked ? [...new Set([...(A.selectedSeeds || []), id])] : (A.selectedSeeds || []).filter((x) => x !== id); drawSeeds(); });
-      $("#as-seed-export", body).onclick = () => {
-        const picked = A.selectedSeeds?.length ? externalSeeds.filter((r) => A.selectedSeeds.includes(+r.id)) : rows;
-        const csvRows = [["Name", "Type", "Owner", "Tags", "LOB", "Created", "Live hosts", "Open ports"], ...picked.map((r) => [r.value, typeOf(r), r.owner || "", r.tags || "", r.lob || "", r.created_at || "", r.hosts_up || 0, r.open_ports || 0])];
-        qsDownload("external_seeds.csv", qsCsv(csvRows)); toast(`Exported ${picked.length} seed${picked.length === 1 ? "" : "s"}`);
-      };
-      $("#as-seed-scan", body).onclick = async () => {
-        const picked = externalSeeds.filter((r) => A.selectedSeeds?.includes(+r.id));
-        if (!picked.length) { toast("Select at least one seed before scanning.", true); return; }
-        let started = 0; for (const r of picked) { try { const result = await api("/scan", { method: "POST", body: { target_id: r.id, mode: "full" } }); if (result.ok) started++; else toast(`${r.value}: ${result.message || "scan not started"}`, true); } catch (e) { toast(`${r.value}: ${e.message}`, true); } }
-        toast(`${started} scan${started === 1 ? "" : "s"} started`); pollStatus();
-      };
-      body.querySelectorAll("[data-seed]").forEach((a) => a.onclick = (e) => { e.preventDefault(); const r = _qreg[a.dataset.seed]; if (r) { location.hash = seedAssetsUrl(r); } });
-    };
-
-    /* ---------------- IPs & Domains — discoveries banner, blue stat row, merged table + slide-over ---------------- */
-    const drawIps = async () => {
-      const rq = state.routeQuery || {};
-      if (rq.type != null) A.dtype = rq.type === "domain" ? "Domain" : rq.type === "ip" ? "IP Address" : "";
-      if (rq.notreviewed != null) A.dtype = A.dtype || "All";
-      const qs = new URLSearchParams({ size: 500 }); if (A.q) qs.set("q", A.q);
-      const [h, sd] = await Promise.all([api("/hosts?" + qs), api("/subdomains").catch(() => ({ rows: [] }))]);
-      const merged = [
-        ...(dm.rows || []).filter((r) => !/^(ip|cidr|range)$/i.test(r.kind || "")).map((r) => ({ name: r.value, type: "Domain", first: r.created_at, last: r.last_scan_at, ips: r.ips || "" })),
-        ...(sd.rows || []).map((r) => ({ name: r.host, type: "Domain", first: r.first_seen, last: r.last_seen, ips: (() => { const a = jparse(r.ips, r.ips || []); return Array.isArray(a) ? a.join(", ") : String(a || ""); })() })),
-        ...(h.rows || []).map((r) => ({ name: r.ip, type: "IP Address", first: r.first_seen, last: r.last_seen, ip: r.ip })),
-      ].sort((a, b) => String(b.last || "").localeCompare(String(a.last || "")));
-      const shown = A.dtype && A.dtype !== "All" ? merged.filter((r) => r.type === A.dtype) : merged;
-      const total = shown.length, pages = Math.max(1, Math.ceil(total / A.size));
-      A.page = Math.min(A.page, pages);
-      const slice = shown.slice((A.page - 1) * A.size, (A.page - 1) * A.size + A.size);
-      const within30 = shown.filter((r) => r.last && Date.now() - new Date(r.last) < 30 * 864e5).length;
-      const banner = A.bannerOff ? "" : `<div class="card p-5 relative">
-        <button id="bn-x" class="absolute top-4 right-4 text-muted hover:text-fg" aria-label="Dismiss">${ph("x", "text-[16px]")}</button>
-        <div class="flex items-center gap-2 text-[14.5px] font-semibold pr-8">${ph("desktop", "text-[18px] text-fg2")}${fmt(total)} external discoveries found</div>
-        <p class="text-[14px] text-[#3c4048] mt-3 max-w-[110ch] leading-relaxed">Select the discoveries you own and include them in your attack surface.</p>
-        <div class="flex items-center justify-end gap-2 mt-4"><span id="bn-selcount" class="text-[13px] text-muted mr-auto"></span><button id="bn-include" class="inline-flex items-center gap-1.5 h-9 px-4 rounded text-[14px] text-white font-medium disabled:opacity-50" style="background:#2b4bf2" disabled>${ph("check", "text-[14px]")}Include selected in attack surface</button></div></div>`;
-      const stats = statRow([[merged.length, "Not Reviewed", `#attacksurface?tab=ips&notreviewed=1`], [ov.vulns.critical || 0, "Critical Severity", "#vulns?severity=critical"], [ov.vulns.high || 0, "High Severity", "#vulns?severity=high"], [nDoms, "Domains", "#attacksurface?tab=ips&type=domain"], [nIps, "IP Addresses", "#qips"], [within30, "Discovered within 30 days", "#qips?new30=1"]]);
-      const dtypeChip = A.dtype && A.dtype !== "All" ? `<div class="flex items-center gap-2"><span class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-[14px] text-[13px] bg-[#e8ebf0] text-[#3c4048]">${ph("funnel", "text-[12px]")}Type: ${esc(A.dtype)} <button id="dtype-x" class="cursor-pointer ml-0.5">×</button></span><button id="dtype-clear" class="r7pill-nr !rounded-[14px] cursor-pointer">Clear all</button></div>` : "";
-      const trs = slice.map((r) => `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">
-        <td class="pl-5 pr-2 py-3.5"><input type="checkbox" class="disc-check size-4 accent-[#2b4bf2]" ${r.ip ? `data-disc-ip="${esc(r.ip)}"` : `data-disc-host="${esc(r.name)}"`}/></td>
-        <td class="px-2 py-3.5">${r.ip ? nameLink(r.name, `data-asip="${esc(r.ip)}"`) : nameLink(r.name, `data-adom="${esc(r.name)}"`)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${r.type}</td>
-        <td class="px-2 py-3.5">${unspec}</td>
-        <td class="px-2 py-3.5">${notRev}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum whitespace-nowrap">${dform(r.first)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum whitespace-nowrap">${dform(r.last)}</td></tr>`).join("");
-      const from = total ? (A.page - 1) * A.size + 1 : 0, to = Math.min(total, A.page * A.size);
-      body.innerHTML = `<div class="space-y-4">${banner}${stats}${tableShell(`${fmt(total)} External Discoveries`, (dtypeChip ? dtypeChip + `<span class="w-2"></span>` : "") + tools("ip-q", A.q, true, "/api/easm/export/hosts?fmt=csv"),
-        [["", 0, 0, 1], ["Name", 1], ["Type", 1], ["Severity", 1, 1], ["Status", 1, 1], ["First Discovered", 1], ["Last Discovered", 1]],
-        trs || emptyRow(7, A.q ? "No discoveries match the search." : "No live IPs yet — run a scan to populate the surface."), pager(total, from, to))}</div>`;
-      wireTools("ip-q", "q", drawIps, true);
-      const clearDtype = () => { A.dtype = ""; delete state.routeQuery.type; delete state.routeQuery.notreviewed; A.page = 1; drawIps(); };
-      $("#dtype-x", body) && ($("#dtype-x", body).onclick = clearDtype);
-      $("#dtype-clear", body) && ($("#dtype-clear", body).onclick = clearDtype);
-      $("#bn-x", body) && ($("#bn-x", body).onclick = () => { A.bannerOff = true; drawIps(); });
-      // select discoveries and include the owned ones in the attack surface (sets attribution=owned)
-      const checks = () => [...body.querySelectorAll(".disc-check")];
-      const syncInclude = () => { const n = checks().filter((c) => c.checked).length; const btn = $("#bn-include", body), cnt = $("#bn-selcount", body); if (btn) btn.disabled = !n; if (cnt) cnt.textContent = n ? `${n} selected` : ""; };
-      checks().forEach((c) => c.onchange = syncInclude);
-      $("#bn-include", body) && ($("#bn-include", body).onclick = async (e) => {
-        const sel = checks().filter((c) => c.checked); if (!sel.length) return;
-        const btn = e.currentTarget; btn.disabled = true; const prev = btn.innerHTML; btn.innerHTML = `${ph("circle-notch", "spin text-[14px]")}Including…`;
-        let ok = 0;
-        for (const c of sel) { try { await api("/attribution", { method: "POST", body: c.dataset.discIp ? { ip: c.dataset.discIp, attribution: "owned" } : { host: c.dataset.discHost, attribution: "owned" } }); ok++; } catch (err) { /* keep going */ } }
-        toast(`Included ${ok} discover${ok === 1 ? "y" : "ies"} in your attack surface`);
-        drawIps();
-      });
-      syncInclude();
-      body.querySelectorAll("[data-asip]").forEach((a) => a.onclick = (e) => { e.preventDefault(); asIpPanel(a.dataset.asip); });
-      body.querySelectorAll("[data-adom]").forEach((a) => a.onclick = (e) => { e.preventDefault(); const rec = merged.find((x) => x.name === a.dataset.adom); if (rec) openDomainPanel(rec); });
-    };
-
-    /* ---------------- Network Services & Certificates ---------------- */
-    const drawSvc = async () => {
-      const qs = new URLSearchParams({ size: 500 }); if (A.svcQ) qs.set("q", A.svcQ);
-      const [pr, wb] = await Promise.all([api("/ports?" + qs), api("/web?size=200").catch(() => ({ rows: [] }))]);
-      const certRows = (wb.rows || []).filter((r) => r.tls && r.tls !== "{}");
-      const within30 = (pr.rows || []).filter((r) => r.last_seen && Date.now() - new Date(r.last_seen) < 30 * 864e5).length;
-      const stats = statRow([[ov.vulns.critical || 0, "Critical Severity"], [ov.vulns.high || 0, "High Severity"], [nCerts, "Certificates"], [(ov.tls_stats || {}).expired || 0, "Expired Certificates"], [pr.total, "Services"], [within30, "Discovered within 30 days"]]);
-      const chips = A.svcType ? `<div class="flex items-center gap-2"><span class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-[14px] text-[13px] bg-[#e8ebf0] text-[#3c4048]">${ph("funnel", "text-[12px]")}Type: ${esc(A.svcType)} <x class="ml-1 cursor-pointer">×</x></span><button id="chip-clear" class="r7pill-nr !rounded-[14px] cursor-pointer">Clear all</button></div>` : "";
-      const trs = (pr.rows || []).map((r) => `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">
-        <td class="pl-5 pr-2 py-3.5">${nameLink(`${r.ip}-${r.proto}-${r.port}`, `data-service="${esc(r.ip)}" data-proto="${esc(r.proto || "tcp")}" data-port="${r.port}"`)}</td>
-        <td class="px-2 py-3.5 font-mono">${nameLink(r.ip, `data-asip="${esc(r.ip)}"`)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum">${r.port}/${esc(r.proto || "tcp")}</td>
-        <td class="px-2 py-3.5 text-[#3c4048]"><span class="block truncate max-w-[160px]">${esc(r.service || SVCNAME[r.port] || "Unknown")}</span></td>
-        <td class="px-2 py-3.5 text-[#3c4048]"><span class="block truncate max-w-[190px]" title="${esc([r.product, r.version].filter(Boolean).join(" "))}">${esc([r.product, r.version].filter(Boolean).join(" ") || "—")}</span></td>
-        <td class="px-2 py-3.5 text-[#3c4048]"><span class="block truncate max-w-[260px]" title="${esc(r.http || r.banner || '')}">${esc(r.http || r.banner || "—")}</span></td>
-        <td class="px-2 py-3.5">${riskPill(r.risk || 0)}</td>
-        <td class="px-2 py-3.5"><span class="flex flex-wrap items-center gap-1.5 max-w-[220px]">${evPill(r)}${srcTiles(r.source, true)}</span></td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum whitespace-nowrap">${dform(r.first_seen)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum whitespace-nowrap">${dform(r.last_seen)}</td></tr>`).join("");
-      const ctrs = certRows.map((r) => `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">
-        <td class="pl-5 pr-2 py-3.5">${nameLink(`${r.ip}-tcp-${r.port}`, `data-host="${esc(r.ip)}"`)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048]">Certificate</td>
-        <td class="px-2 py-3.5">${r.tls_grade ? gradePill(r.tls_grade) : unspec}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum whitespace-nowrap">${dform(r.first_seen)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum whitespace-nowrap">${dform(r.last_seen)}</td></tr>`).join("");
-      const stot = pr.total, sto = Math.min(stot, (pr.rows || []).length);
-      body.innerHTML = `<div class="space-y-4">${stats}${chips ? `<div>${chips}</div>` : ""}
-        ${tableShell(`${fmt(pr.total)} Associated Discoveries`, tools("sv-q", A.svcQ, false, "/api/easm/export/ports?fmt=csv"),
-          ["Service", "IP Address", "Port / Protocol", "Service Name", "Product / Version", "Response", "Risk", "Evidence / source", "First Discovered", "Last Discovered"].map((x, i) => [x, i > 0, i >= 6]),
-          trs || emptyRow(10, "No open ports yet — run a scan to populate services."), pager(stot, 1, sto))}
-        ${certRows.length ? tableShell(`${fmt(certRows.length)} Certificates`, `<div></div>`, ["Name", "Type", "TLS Grade", "First Discovered", "Last Discovered"].map((x, i) => [x, i !== 0, i >= 2]), ctrs, pager(certRows.length, 1, certRows.length)) : ""}</div>`;
-      wireTools("sv-q", "svcQ", drawSvc, false);
-      body.querySelectorAll("[data-service]").forEach((a) => a.onclick = (e) => { e.preventDefault(); openServicePanel(a.dataset.service, a.dataset.proto, a.dataset.port); });
-      body.querySelectorAll("[data-asip]").forEach((a) => a.onclick = (e) => { e.preventDefault(); asIpPanel(a.dataset.asip); });
-      $("#chip-x, .fchip x", body) && ($(".fchip x", body).onclick = () => { A.svcType = ""; drawSvc(); });
-      $("#chip-clear", body) && ($("#chip-clear", body).onclick = () => { A.svcType = ""; A.svcQ = ""; drawSvc(); });
-    };
-
-    /* ---------------- Vector Command — the autonomous testing module ---------------- */
-    const drawVector = async () => {
-      const pt = await api("/pentest").catch(() => ({ rows: [] }));
-      const pill = (s) => ({ running: ["Running", "#2f6bed", "#e8f1ff", "#c9dcff"], completed: ["Completed", "#0f9d63", "#e6f6ee", "#bfe6cf"], stopped: ["Stopped", "#c77700", "#fdf3e3", "#f0dcb4"] }[s] || ["Ready", "#3f4b5a", "#f1f4f8", "#dfe4ec"]);
-      const cpill = (s) => { const m = pill(s); return `<span class="state-pill" style="color:${m[1]};background:${m[2]};border-color:${m[3]};cursor:default">${m[0]}</span>`; };
-      const rows = (pt.rows || []).slice(0, 4).map((c) => `<div class="flex items-center gap-3 py-3 border-b border-border/60 last:border-0">
-        <span class="size-8 rounded-lg grid place-items-center shrink-0" style="background:${ORANGE}1a;color:${ORANGE}">${ph("brain", "text-[16px]")}</span>
-        <div class="min-w-0 flex-1"><div class="text-[13.5px] font-medium truncate">${esc(c.name)}</div><div class="text-[11.5px] text-muted truncate">${esc(c.target || "entire surface")} · ${esc(c.technique || "")}</div></div>
-        ${cpill(c.status)}</div>`).join("");
-      body.innerHTML = `<div class="card p-8 text-center max-w-[720px] mx-auto">
-        <span class="mx-auto mb-4 grid place-items-center size-12 rounded-2xl text-white" style="background:${ORANGE}">${ph("brain", "text-[24px]")}</span>
-        <div class="text-[17px] font-semibold">Vector Command</div>
-        <p class="text-[13px] text-muted mt-2 leading-relaxed max-w-[60ch] mx-auto">Autonomous, ML-driven assessment campaigns against your external surface. Techniques chain only the evidence your scans already proved — reachable ports, disclosed banners, observed findings — and grade exploitability. No exploits, no credentials guessed, no service disrupted.</p>
-        <div class="flex items-center justify-center gap-2 mt-5"><a href="#pentest" class="btn btn-accent h-9 px-4 text-[13px] inline-flex items-center gap-2">${ph("arrow-square-out", "text-[13px]")}Open Vector Command</a><a href="#pentest" class="btn btn-ghost h-9 px-4 text-[13px]">Configure &amp; Launch</a></div></div>
-        ${(pt.rows || []).length ? `<div class="card p-5 mt-4"><div class="text-[15px] font-semibold mb-1">Recent campaigns</div>${rows}</div>` : ""}`;
-    };
-
-    await ({ seeds: drawSeeds, ips: drawIps, svc: drawSvc, vector: drawVector }[tab])();
+    const q = state.routeQuery || {};
+    if (q.tab === "seeds" || !q.tab) { state.r7asTab = "seeds"; state.r7seedScope = "external"; location.replace("#assets"); }
+    else if (q.tab === "ips") location.replace("#qips");
+    else if (q.tab === "svc") location.replace("#qservices");
+    else if (q.tab === "vector") location.replace("#vector");
+    else location.replace("#assets");
   },
+
   async hosts(v) {
     const fq = state.routeQuery || {};
     const extra = {};
@@ -2403,7 +2539,7 @@ const VIEWS = {
       ["owner", "Owner / network", (r) => r.org || r.asn ? `<div class="min-w-0"><div class="text-[12.5px] truncate max-w-[220px]">${esc(r.org || r.asn_holder || "—")}</div><div class="text-[11px] text-muted font-mono">${esc(r.asn || "")}${r.country ? " · " + esc(r.country) : ""}${r.netname ? " · " + esc(r.netname) : ""}</div></div>` : '<span class="text-muted text-[12px]">—</span>'],
       ["ports", "Open ports", (r) => (r.ports || []).map((p) => chip(`${p.port}${p.service ? " " + p.service : ""}`, p.risk >= 80 ? "text-crit" : "text-fg2")).slice(0, 6).join("") || "—"],
       ["vulns", "Findings", (r) => r.vulns ? `<span class="text-crit font-semibold">${r.vulns}</span>` : "0"],
-      ["os_guess", "OS", (r) => esc(r.os_guess || "—")],
+      ["os_guess", "OS", (r) => osCell(r)],
       ["risk", "Risk", (r) => riskPill(r.risk)],
     ], [["risky", "High-risk only"]], (holder) => {  // whole row opens the full-screen asset page
       holder.querySelectorAll("tbody tr").forEach((tr) => { const a = tr.querySelector("[data-host]"); if (a) tr.dataset.host = a.dataset.host; });
@@ -2414,12 +2550,13 @@ const VIEWS = {
     ["ip", "IP", (r) => ipLink(r.ip)],
     ["asn", "ASN", (r) => `<span class="font-mono">${esc(r.asn || "—")}</span>`],
     ["port", "Port", (r) => `<span class="font-semibold">${r.port}/${esc(r.proto)}</span> ${r.baselined ? "" : '<span class="text-[10px] text-warn">NEW</span>'}`],
+    ["state", "State", (r) => portStatePill(r.state)],
     ["service", "Service", (r) => `${esc(r.service || "")} <span class="text-muted">${esc(r.product || "")} ${esc(r.version || "")}</span>`],
-    ["source", "Evidence / source", (r) => `<div class="flex flex-wrap items-center gap-1.5 max-w-[240px]">${evPill(r)}${srcTiles(r.source, true)}</div>`],
+    ["source", "Source", (r) => `<div class="flex flex-wrap items-start gap-1.5 max-w-[240px]">${srcCell(r)}</div>`],
     ["tls", "TLS", (r) => { const t = jparse(r.tls, null); return t ? `${gradePill(t.grade)} <span class="text-muted text-[11px]">${t.days_left != null ? (t.days_left < 0 ? '<span class="text-crit">expired</span>' : t.days_left + "d") : ""}</span>` : "—"; }],
     ["risk", "Risk", (r) => `${riskDot(r.risk)} ${r.risk}`],
     ["last_seen", "Seen", (r) => rel(r.last_seen)],
-  ], [["new", "New only"], ["risky", "High-risk only"]], null, "No open ports yet — run a scan to populate the surface.", null, {}, EV_SEG); },
+  ], [["new", "New only"], ["risky", "High-risk only"]], null, "No ports in this state yet — run a scan to populate the surface.", null, {}, [EV_SEG, PORT_STATE_SEG]); },
 
   async web(v) { await tableView(v, "web", "/web", [
     ["shot", "", (r) => r.screenshot ? shotThumb(r.ip, r, false) : `<span class="grid place-items-center w-28 h-20 rounded-lg border border-border bg-surface2 text-muted">${ph("image", "text-[18px]")}</span>`],
@@ -2428,7 +2565,7 @@ const VIEWS = {
     ["status", "Status", (r) => `<span class="${r.status < 400 ? "text-good" : "text-warn"}">${r.status || "—"}</span> <span class="text-fg2">${esc(r.title || "")}</span>`],
     ["server", "Server", (r) => esc(r.server || "—")],
     ["tech", "Tech stack", (r) => (jparse(r.tech, []) || []).slice(0, 5).map((t) => chip(t)).join("") || "—"],
-    ["source", "Evidence / source", (r) => `<div class="flex flex-wrap items-center gap-1.5 max-w-[220px]">${evPill(r)}${srcTiles(r.source, true)}</div>`],
+    ["source", "Source", (r) => `<div class="flex flex-wrap items-start gap-1.5 max-w-[220px]">${srcCell(r)}</div>`],
     ["tls_grade", "TLS", (r) => r.tls_grade ? gradePill(r.tls_grade) : "—"],
     ["missing", "Headers", (r) => { const m = jparse(r.missing_headers, []) || []; return m.length ? `<span class="text-warn text-[11px]">${m.length} missing</span>` : '<span class="text-good text-[11px]">ok</span>'; }],
     ["waf", "WAF/CDN", (r) => r.waf ? chip(r.waf, "text-info") : "—"],
@@ -2460,7 +2597,11 @@ const VIEWS = {
       <div id="v-dist"></div>
       <div id="v-counts" class="flex flex-wrap gap-x-10 gap-y-3 min-h-[58px]"></div>
       <div class="flex flex-wrap items-center gap-2">
-        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" value="${esc(F.q)}" placeholder="Search by risks & assets" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div></div>
+        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" value="${esc(F.q)}" placeholder="Search by risks & assets" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
+        <select id="v-evidence" class="${selCls}" aria-label="Filter findings by source" title="Active = our own scanners measured it · Passive = third-party intelligence we have not confirmed"></select>
+        <select id="v-category" class="${selCls}" aria-label="Filter findings by category"></select>
+        <button id="v-kev" class="${selCls}" aria-pressed="false" title="Only findings on CISA's Known Exploited Vulnerabilities catalogue">Known exploited</button>
+        <label class="inline-flex items-center gap-1.5 h-9 px-1 text-[12.5px] text-fg2 cursor-pointer select-none" title="Also show findings already marked in-progress or fixed"><input id="v-closed" type="checkbox" class="size-4 accent-[#2b4bf2]"/>Include resolved</label></div>
       <div id="v-chips" class="flex flex-wrap items-center gap-2"></div>
       <div id="v-bulk" class="hidden items-center gap-2 rounded-xl border border-accent/30 bg-accent/5 px-4 py-2.5">
         <span id="v-bulk-n" class="text-[13px] font-medium text-fg"></span>
@@ -2469,14 +2610,15 @@ const VIEWS = {
         <button data-bulk="fixed" class="h-8 px-3 rounded-lg border border-good/30 bg-good/10 text-[12.5px] text-good hover:bg-good/20">Fixed</button>
         <button data-bulk="open" class="h-8 px-3 rounded-lg border border-border bg-surface text-[12.5px] text-fg2 hover:border-borderStrong">Reopen</button>
         <button id="v-bulk-clear" class="ml-auto h-8 px-2.5 text-[12.5px] text-muted hover:text-fg">Clear selection</button></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[1120px]"><thead><tr class="border-b border-border"><th class="pl-4 pr-1 py-3 w-9"><input id="v-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th><th class="pl-2 pr-2 py-3">Severity</th><th class="px-2 py-3">Finding</th><th class="px-2 py-3">Asset</th><th class="px-2 py-3">Exploit?</th><th class="px-2 py-3">Tags</th><th class="px-2 py-3">First seen</th><th class="px-2 py-3">Last seen</th><th class="px-2 py-3">Evidence / source</th><th class="pl-2 pr-5 py-3">Status</th></tr></thead><tbody id="v-body"></tbody></table></div>
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[1120px]"><thead><tr class="border-b border-border"><th class="pl-4 pr-1 py-3 w-9"><input id="v-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th><th class="pl-2 pr-2 py-3">Severity</th><th class="px-2 py-3">Finding</th><th class="px-2 py-3">Asset</th><th class="px-2 py-3">Exploit?</th><th class="px-2 py-3">Tags</th><th class="px-2 py-3">First seen</th><th class="px-2 py-3">Last seen</th><th class="px-2 py-3">Source</th><th class="pl-2 pr-5 py-3">Status</th></tr></thead><tbody id="v-body"></tbody></table></div>
         <div id="v-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
     let timer;
     const refresh = async () => {
       const qs = new URLSearchParams({ page: F.page, size: 25, q: F.q, status: F.status });
       if (F.severity.length) qs.set("severity", F.severity.map((s) => (s === "info" ? "info|unknown" : s)).join("|"));
       if (F.source) qs.set("source", F.source); if (F.category) qs.set("category", F.category); if (F.kev) qs.set("kev", "1"); if (F.evidence) qs.set("evidence", F.evidence);
-      let d; try { d = await api("/vulns?" + qs); } catch (e) { $("#v-body").innerHTML = emptyRow(8, e.message); return; }
+      let d; try { d = await api("/vulns?" + qs); } catch (e) { if (!viewStale(v) && $("#v-body")) $("#v-body").innerHTML = emptyRow(10, `Could not load findings: ${e.message}`); return; }
+      if (viewStale(v) || !$("#v-body")) return;   // the reader left the page while the request was in flight
       draw(d);
     };
     const draw = (d) => {
@@ -2486,20 +2628,41 @@ const VIEWS = {
         return `<button data-sevf="${k}" class="text-left group" aria-pressed="${on}"><div class="text-[13px] ${on ? "text-fg" : "text-fg2"}">${l}</div><div class="text-[30px] leading-none font-semibold tnum mt-1 ${tone}">${fmt(c[k] || 0)}</div><div class="h-0.5 mt-2 rounded-full transition-colors ${on ? "bg-accent" : "bg-transparent group-hover:bg-border"}"></div></button>`; }).join("")
         + `<div class="pl-10 border-l border-border"><div class="text-[13px] text-fg2">Known exploited</div><div class="text-[30px] leading-none font-semibold tnum mt-1 text-crit">${fmt(c.kev || 0)}</div><div class="h-0.5 mt-2"></div></div>`;
       $("#v-counts").querySelectorAll("[data-sevf]").forEach((b) => b.onclick = () => { const k = b.dataset.sevf; F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k]; F.page = 1; refresh(); });
-      const any = F.severity.length || F.q || F.status !== "open" || F.evidence;
+      const any = F.severity.length || F.q || F.evidence || F.category || F.kev || F.status !== "open";
       // clickable Risk Distribution numbers → toggle that severity filter
       $("#v-dist").querySelectorAll("[data-distsev]").forEach((b) => b.onclick = () => { const k = b.dataset.distsev; F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k]; F.page = 1; refresh(); });
       $("#v-total").textContent = fmt(d.total);
+      // Source is the evidence class — Active (we measured it) vs Passive (third-party intel) — with the actual
+      // engines revealed per-row in the Source column. The engine counts come from the page's evidence summary.
+      const es = d.evidence || {};
+      $("#v-evidence").innerHTML = opts([["", "All sources"],
+        ["active", `Active${es.active != null ? " · " + es.active : ""}`],
+        ["passive", `Passive${es.passive != null ? " · " + es.passive : ""}`]], F.evidence);
+      $("#v-category").innerHTML = opts([["", "All categories"], ...(d.categories || []).map((x) => [x, x])], F.category);
+      const cb = $("#v-closed"); if (cb) cb.checked = F.status === "all";
+      const kevBtn = $("#v-kev");
+      kevBtn.setAttribute("aria-pressed", F.kev ? "true" : "false");
+      kevBtn.className = `${selCls} ${F.kev ? "!border-accent/40 !bg-accent/10 !text-accent" : ""}`;
       const fchip = (label, kind, val, on) => `<button data-fchip="${kind}:${val}" class="inline-flex items-center gap-1.5 h-7 px-3 rounded-full border text-[12.5px] transition-colors ${on ? "border-accent/40 bg-accent/10 text-accent" : "border-border bg-surface text-fg2 hover:border-borderStrong"}">${label}${on && kind === "sv" ? ph("x", "text-[11px]") : ""}</button>`;
-      const evc = d.evidence || {};
-      $("#v-chips").innerHTML = `<span class="text-[12px] text-muted mr-0.5">State:</span>${[["open", "Open"], ["in-progress", "In Progress"], ["fixed", "Fixed"]].map(([k, l]) => fchip(l, "st", k, F.status === k)).join("")}`
-        + `<span class="text-[12px] text-muted ml-4 mr-0.5">Evidence:</span>${[["", "All"], ["active", `Measured · ${fmt(evc.active || 0)}`], ["passive", `Passive intel · ${fmt(evc.passive || 0)}`]].map(([k, l]) => fchip(l, "ev", k, F.evidence === k)).join("")}`
-        + (F.severity.length ? `<span class="text-[12px] text-muted ml-4 mr-0.5">Severity:</span>${F.severity.map((k) => fchip(k[0].toUpperCase() + k.slice(1), "sv", k, true)).join("")}` : "");
+      // only the filters that are actually set appear here, each one removable — no permanent chip wall
+      const active = [
+        ...F.severity.map((k) => fchip(k[0].toUpperCase() + k.slice(1), "sv", k, true)),
+        ...(F.evidence ? [fchip(F.evidence === "active" ? "Active" : "Passive", "ev", F.evidence, true)] : []),
+        ...(F.category ? [fchip(F.category, "cat", F.category, true)] : []),
+        ...(F.kev ? [fchip("Known exploited", "kev", "1", true)] : []),
+        ...(F.status === "all" ? [fchip("Including resolved", "st", F.status, true)] : []),
+      ];
+      $("#v-chips").innerHTML = active.length
+        ? `<span class="text-[12px] text-muted mr-0.5">Filtered by:</span>${active.join("")}<button id="v-clear" class="h-7 px-2.5 text-[12.5px] text-muted hover:text-fg">Clear all</button>`
+        : "";
       $("#v-chips").querySelectorAll("[data-fchip]").forEach((b) => b.onclick = () => { const [kind, val] = b.dataset.fchip.split(":");
-        if (kind === "st") F.status = val;
-        else if (kind === "ev") F.evidence = val;
+        if (kind === "st") F.status = "open";
+        else if (kind === "ev") F.evidence = "";
+        else if (kind === "cat") F.category = "";
+        else if (kind === "kev") F.kev = false;
         else F.severity = F.severity.filter((x) => x !== val);
         F.page = 1; refresh(); });
+      const clr = $("#v-clear"); if (clr) clr.onclick = () => { F.severity = []; F.evidence = ""; F.category = ""; F.kev = false; F.status = "open"; F.q = ""; $("#v-q").value = ""; F.page = 1; refresh(); };
       const rowTr = (r) => {
         const cve = /^CVE-/i.test(r.vuln_id);
         const exploited = r.kev || (r.epss && r.epss >= 0.5);
@@ -2518,7 +2681,7 @@ const VIEWS = {
           <td class="px-2 py-3.5 whitespace-nowrap">${exploitCell}</td>
           <td class="px-2 py-3.5"><div class="flex flex-nowrap overflow-hidden max-w-[220px]">${tags}</div></td>
           <td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.first_seen)}</td><td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}</td>
-          <td class="px-2 py-3.5"><div class="flex flex-wrap items-center gap-1.5 max-w-[210px]">${evPill(r)}${srcTiles(r.source, true)}</div></td>
+          <td class="px-2 py-3.5"><div class="flex flex-wrap items-start gap-1.5 max-w-[210px]">${srcCell(r)}</div></td>
           <td class="pl-2 pr-5 py-3.5"><select data-vuln="${r.id}" class="h-8 rounded-lg border px-2 text-[12px] outline-none cursor-pointer ${stCls}">${[["open", "Open"], ["in-progress", "In Progress"], ["fixed", "Fixed"]].map(([s, l]) => `<option ${s === stNorm ? "selected" : ""} value="${s}">${l}</option>`).join("")}</select></td></tr>`; };
       $("#v-body").innerHTML = d.rows.map(rowTr).join("") || emptyRow(10, any ? "No findings match these filters." : "No findings yet.", any ? null : ["Run a scan", "#dashboard"]);
       // multi-select + bulk status
@@ -2527,8 +2690,13 @@ const VIEWS = {
       $("#v-body").querySelectorAll("[data-vck]").forEach((cb) => cb.onchange = () => { cb.checked ? selected.add(cb.dataset.vck) : selected.delete(cb.dataset.vck); syncBulk(); });
       $("#v-all").onchange = (e) => { $("#v-body").querySelectorAll("[data-vck]").forEach((cb) => { cb.checked = e.target.checked; cb.checked ? selected.add(cb.dataset.vck) : selected.delete(cb.dataset.vck); }); syncBulk(); };
       $("#v-bulk-clear").onclick = () => { selected.clear(); $("#v-body").querySelectorAll("[data-vck]").forEach((cb) => cb.checked = false); syncBulk(); };
-      $("#v-bulk").querySelectorAll("[data-bulk]").forEach((b) => b.onclick = async () => { if (!selected.size) return; try { const r = await api("/vulns/bulk", { method: "POST", body: { ids: [...selected], status: b.dataset.bulk } }); toast(`${r.updated} finding${r.updated === 1 ? "" : "s"} → ${b.dataset.bulk}`); selected.clear(); refresh(); } catch (e) { toast(e.message, true); } });
-      $("#v-body").querySelectorAll("[data-vuln]").forEach((s) => s.onchange = async () => { await api("/vulns/" + s.dataset.vuln, { method: "PUT", body: { status: s.value } }); toast("Status updated"); refresh(); });
+      syncBulk();   // a repaint starts with nothing selected — hide the bar and untick "select all" left over from the last page
+      $("#v-bulk").querySelectorAll("[data-bulk]").forEach((b) => b.onclick = async () => { if (!selected.size) return; try { const r = await api("/vulns/bulk", { method: "POST", body: { ids: [...selected], status: b.dataset.bulk } }); toast(`${plural(r.updated || 0, "finding")} moved to ${b.textContent.trim().toLowerCase()}`); selected.clear(); refresh(); } catch (e) { toast(`Could not update the selected findings: ${e.message}`, true); } });
+      $("#v-body").querySelectorAll("[data-vuln]").forEach((s) => s.onchange = async () => {
+        s.disabled = true;
+        try { await api("/vulns/" + s.dataset.vuln, { method: "PUT", body: { status: s.value } }); toast(`Finding moved to ${s.options[s.selectedIndex].text.toLowerCase()}`); }
+        catch (e) { toast(`Could not update the finding: ${e.message}`, true); }
+        refresh(); });
       const byId = Object.fromEntries(d.rows.map((r) => [String(r.id), r]));
       $("#v-body").querySelectorAll("[data-open]").forEach((td) => td.onclick = () => { const row = byId[td.dataset.open]; if (row) openVuln(row); });
       const from = d.total ? (F.page - 1) * 25 + 1 : 0, to = Math.min(d.total, F.page * 25);
@@ -2536,6 +2704,10 @@ const VIEWS = {
       $("#pg-prev").onclick = () => { F.page--; refresh(); }; $("#pg-next").onclick = () => { F.page++; refresh(); };
     };
     $("#v-q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { F.q = e.target.value; F.page = 1; refresh(); }, 280); };
+    $("#v-evidence").onchange = (e) => { F.evidence = e.target.value; F.page = 1; refresh(); };
+    $("#v-category").onchange = (e) => { F.category = e.target.value; F.page = 1; refresh(); };
+    $("#v-closed").onchange = (e) => { F.status = e.target.checked ? "all" : "open"; F.page = 1; refresh(); };
+    $("#v-kev").onclick = () => { F.kev = !F.kev; F.page = 1; refresh(); };
     await refresh();
     // Shareable evidence deep-link: #vulns?open=<id|vuln_id> auto-opens the drawer.
     const rq = state.routeQuery || {};
@@ -2552,7 +2724,7 @@ const VIEWS = {
     ["ip", "Host", (r) => ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")],
     ["asn", "ASN", (r) => `<span class="font-mono text-fg2">${esc(r.asn || "—")}</span>`],
     ["detail", "Detail", (r) => `<span class="text-fg2">${esc(r.detail)}</span>`],
-    ["evidence", "Evidence", (r) => `<span class="flex flex-wrap items-center gap-1.5 max-w-[200px]">${evPill(r)}${(r.engines || []).length ? srcTiles(r.engines.join("+"), false) : ""}</span>`],
+    ["evidence", "Source", (r) => `<span class="flex flex-wrap items-center gap-1.5 max-w-[200px]">${srcCell(r)}</span>`],
     ["severity", "Severity", (r) => badge(r.severity)],
   ], [], null, "Nothing has changed since the baseline.", ["Run a scan", "#dashboard"]); },
 
@@ -2574,10 +2746,28 @@ const VIEWS = {
           <div class="flex items-center gap-1.5 shrink-0">${tab === "open" ? `<button data-ack="${a.id}" class="btn btn-ghost h-8 px-3 text-[12px]">Acknowledge</button><button data-close="${a.id}" class="h-8 px-2.5 rounded-lg text-[12px] text-muted hover:text-fg transition-colors">Close</button>` : `<button data-reopen="${a.id}" class="btn btn-ghost h-8 px-3 text-[12px]">Reopen</button>`}</div></li>`).join("")}</ul>`
         : `<div class="px-5 py-16 text-center"><span class="inline-grid place-items-center size-11 rounded-2xl bg-good/10 text-good mb-3">${ph("check-circle", "text-[24px]")}</span><div class="text-[14px] font-medium">${tab === "open" ? "No open alerts" : "Nothing here"}</div><div class="text-[12.5px] text-muted mt-1">${tab === "open" ? "A new open port, a new finding or an expiring certificate will appear here." : "Items you triage move to this tab."}</div></div>`}</div></div>`;
     v.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { state.alertTab = b.dataset.tab; render(); });
-    $("#ack-all")?.addEventListener("click", async () => { await api("/alerts/ack-all", { method: "POST" }); toast("All alerts acknowledged"); render(); });
-    v.querySelectorAll("[data-ack]").forEach((b) => b.onclick = async () => { await api("/alerts/" + b.dataset.ack, { method: "PUT", body: { status: "ack" } }); render(); });
-    v.querySelectorAll("[data-close]").forEach((b) => b.onclick = async () => { const remark = (prompt("Why are you closing this alert? The remark will be saved in the triage history.") || "").trim(); if (!remark) { toast("A closure remark is required.", true); return; } await api("/alerts/" + b.dataset.close, { method: "PUT", body: { status: "closed", remark } }); render(); });
-    v.querySelectorAll("[data-reopen]").forEach((b) => b.onclick = async () => { await api("/alerts/" + b.dataset.reopen, { method: "PUT", body: { status: "open" } }); render(); });
+    // every triage action reports what happened; a failed request leaves the row as it was and says why
+    const triage = async (btn, id, body, done) => {
+      btn.disabled = true;
+      try { await api("/alerts/" + id, { method: "PUT", body }); toast(done); render(); }
+      catch (e) { toast(`Could not update the alert: ${e.message}`, true); btn.disabled = false; }
+    };
+    $("#ack-all")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      if (!(await askConfirm({ title: "Acknowledge every open alert?", icon: "checks", verb: `Acknowledge ${plural(c.open || data.rows.length, "alert")}`,
+        body: "They move to the Acknowledged tab. Nothing is closed and no remark is recorded." }))) return;
+      btn.disabled = true;
+      try { await api("/alerts/ack-all", { method: "POST" }); toast("All open alerts acknowledged"); render(); }
+      catch (err) { toast(`Could not acknowledge the alerts: ${err.message}`, true); btn.disabled = false; }
+    });
+    v.querySelectorAll("[data-ack]").forEach((b) => b.onclick = () => triage(b, b.dataset.ack, { status: "ack" }, "Alert acknowledged"));
+    v.querySelectorAll("[data-close]").forEach((b) => b.onclick = async () => {
+      const remark = await askText({ title: "Close this alert", label: "Closure remark", multiline: true, verb: "Close alert", icon: "seal-check",
+        hint: "Say why it is closed — accepted, a false positive, or handled elsewhere. The remark is kept in the triage history.",
+        placeholder: "e.g. Expected — port opened for the new VPN gateway, change CHG-1042." });
+      if (remark) triage(b, b.dataset.close, { status: "closed", remark }, "Alert closed with your remark");
+    });
+    v.querySelectorAll("[data-reopen]").forEach((b) => b.onclick = () => triage(b, b.dataset.reopen, { status: "open" }, "Alert reopened"));
   },
 
   async map(v) {
@@ -2607,13 +2797,13 @@ const VIEWS = {
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
       ["IP Address", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "Public?", "Cloud Provider", "Attribution", "Tags"], "IP Address",
       ipsFetch,
-      (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = isPublicIp(r.ip); const attr = r.attribution || "unverified"; const os = r.os_guess || (r.asset && r.asset.os) || "—"; const own = r.org || r.asn_holder || "—"; return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+      (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = isPublicIp(r.ip); const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
         <td class="px-2 py-3.5 text-fg2">${r.ip.includes(":") ? "V6" : "V4"}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || '')}">${esc(r.netname || "—")}</span></td>
         <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[220px]" title="${esc(own)}">${esc(own)}${r.country && r.country !== "—" ? ` <span class="text-muted">· ${esc(r.country)}</span>` : ""}</span></td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]" title="${esc(os)}">${esc(os)}</span></td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: r.asset && r.asset.os })}</span></td>
         <td class="px-2 py-3.5">${pub ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>` : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`}</td>
         <td class="px-2 py-3.5 text-fg2">${cp || "—"}</td>
         <td class="px-2 py-3.5">${attrSelect(r.ip, attr, cp)}</td>
@@ -2633,21 +2823,26 @@ const VIEWS = {
     const hd = await api("/hosts?size=500").catch(() => ({ rows: [] }));
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const hmap = {}; (hd.rows || []).forEach((h) => { hmap[h.ip] = { hostname: h.hostname || "", asn: h.asn || "—" }; });
-    const svcFetch = (st) => api(`/ports?state=open&sort=port&dir=asc&size=10000${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`).then((d) => ({ all: (d.rows || []).map((r) => ({ ...r, _s: [r.ip, r.asn, r.port, r.proto, hmap[r.ip]?.hostname, r.service, r.product, r.version].filter(Boolean).join(" ") })) }));
+    const pstate = ["open", "claimed", "unverified", "live"].includes(rq.state) ? rq.state : "open";
+    const svcFetch = (st) => api(`/ports?state=${pstate}&sort=port&dir=asc&size=10000${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`).then((d) => ({ all: (d.rows || []).map((r) => ({ ...r, _s: [r.ip, r.asn, r.port, r.proto, hmap[r.ip]?.hostname, r.service, r.product, r.version].filter(Boolean).join(" ") })) }));
     svcFetch.client = true;
-    let host_ = v;
+    let host_ = el(`<div></div>`);
+    const stHref = (k) => `#qservices?state=${k}${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`;
+    // state filter: open (counted) / claimed (a third-party database only) / unverified (discovery only) / all
+    const stateBar = el(`<div class="mb-3 flex flex-wrap items-center gap-2 text-[12.5px] anim"><span class="text-muted">State</span><div class="inline-flex h-8 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="Port state">${PORT_STATE_SEG.options.map(([k, l]) => `<a href="${stHref(k)}" aria-pressed="${pstate === k}" title="${esc(PORT_STATE_TIP[k] || "Open, claimed and unverified")}" class="h-7 inline-flex items-center px-3 rounded-[10px] font-medium transition-colors ${pstate === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${esc(l)}</a>`).join("")}</div>${pstate !== "open" ? `<span class="text-muted">${pstate === "claimed" ? esc(PORT_STATE_TIP.claimed) + " — not counted as open." : pstate === "unverified" ? esc(PORT_STATE_TIP.unverified) : "Claimed and unverified ports are labelled and never counted as open."}</span>` : ""}</div>`);
+    v.innerHTML = ""; v.append(stateBar);
     if (rq.port) {
-      const banner = el(`<div class="card px-4 py-2.5 mb-3 flex items-center gap-2 text-[12.5px] anim"><span class="text-muted">Filtered by</span><span class="font-mono rounded-md bg-accent/12 text-accent px-2 py-0.5">port ${esc(String(rq.port))}</span><a href="#qservices" class="ml-auto text-accent font-medium hover:underline">Clear filter</a></div>`);
-      host_ = el(`<div></div>`);
-      v.innerHTML = ""; v.append(banner, host_);
+      const banner = el(`<div class="card px-4 py-2.5 mb-3 flex items-center gap-2 text-[12.5px] anim"><span class="text-muted">Filtered by</span><span class="font-mono rounded-md bg-accent/12 text-accent px-2 py-0.5">port ${esc(String(rq.port))}</span><a href="#qservices${pstate !== "open" ? "?state=" + pstate : ""}" class="ml-auto text-accent font-medium hover:underline">Clear filter</a></div>`);
+      v.append(banner);
     }
+    v.append(host_);
     await qpage(host_, "qsvc", "All Network Services", "NETWORKSERVICE",
       ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Response", "Risk", "First Seen", "Last Seen"], "Port Number",
       svcFetch,
       (r) => { const sk = qreg("service", `${r.ip}:${r.port}/${r.proto || "tcp"}`, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
         <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || hmap[r.ip]?.asn || "—")}</td>
-        <td class="px-2 py-3.5 tnum">${r.port}</td>
+        <td class="px-2 py-3.5 tnum">${r.port}${r.state && r.state !== "open" ? ` <span class="ml-1 align-middle">${portStatePill(r.state)}</span>` : ""}</td>
         <td class="px-2 py-3.5 text-fg2">${esc(r.proto || "tcp")}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[240px]" title="${esc(hmap[r.ip]?.hostname || '')}">${esc(hmap[r.ip]?.hostname || "—")}</span></td>
         <td class="px-2 py-3.5 text-fg2"><a href="#" data-qkind="service" data-qrow="${esc(sk)}" class="inline-block max-w-[150px] truncate align-bottom hover:text-accent hover:underline">${esc(r.service || SVCNAME[r.port] || "Unknown")}</a></td>
@@ -2662,7 +2857,8 @@ const VIEWS = {
   /* ---------- Dashboards — Rapid7 Surface Command "External Attack Surface Insights" replica ---------- */
   async dashboards(v) {
     const d = await api("/dashboards");
-    const S = d.summary, V = d.vuln, R = d.risky, A = d.applications;
+    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
+    const S = d.summary || {}, V = d.vuln || {}, R = Object.assign({ by_port: [] }, d.risky), A = Object.assign({ providers: [], server_types: [], version_series: {} }, d.applications);
     $("#page-sub").textContent = "";   // §8: the view owns the 26px title + the two intro lines
     const PERI = "#5a67d8";
     const PIE = [PERI, "#f28e4e", "#4fb3a9", "#e05252", "#57a6e8", "#7bc96f", "#b8bcc4", "#8a94a6"];
@@ -2679,7 +2875,7 @@ const VIEWS = {
       <div class="flex items-start justify-between gap-3 mb-3"><div class="text-[16px] font-semibold leading-tight text-[#17181c]">${title}</div>${tools || ""}</div>
       <div class="relative flex-1" style="min-height:${h}px"><canvas id="${id}"></canvas></div>${foot || ""}</div>`;
     const ghost = (icon, key, title) => `<button data-dtool="${key}" class="size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7]" style="color:#6b7280" title="${title}" aria-label="${title}">${ph(icon, "text-[15px]")}</button>`;
-    const pieTools = `<div class="flex items-center gap-0.5 shrink-0">${ghost("arrows-out", "expand", "Expand")}${ghost("camera", "snapshot", "Snapshot")}${ghost("arrows-clockwise", "refresh", "Refresh")}${ghost("fullscreen", "full", "Fullscreen")}</div>`;
+    const pieTools = `<div class="flex items-center gap-0.5 shrink-0">${ghost("camera", "snapshot", "Snapshot")}${ghost("arrows-clockwise", "refresh", "Refresh")}${ghost("fullscreen", "full", "Fullscreen")}</div>`;
     const lum = (col) => { const m = /^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(String(col || "")); if (!m) return 0.5; const f = (x) => { const c = parseInt(x, 16) / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }; return 0.2126 * f(m[1]) + 0.7152 * f(m[2]) + 0.0722 * f(m[3]); };
     /* §8: pies carry "xx.x %" on-percentage labels via a tiny opt-in plugin (datalabels is not loaded) */
     const piePct = { id: "piePct", afterDatasetsDraw(c) {
@@ -2707,7 +2903,7 @@ const VIEWS = {
       scales: {
         x: { grid: { display: false }, border: { display: false }, ticks: { autoSkip: false, maxRotation: 0, color: "#6b7280", font: { size: 11, family: "Inter" }, callback: function (v, i) { return i % (step || 2) === 0 ? tickDay(this.getLabelForValue(v)) : ""; } } },
         y: { beginAtZero: true, border: { display: false }, grid: { color: "#edeef2" }, ticks: { color: "#6b7280", font: { size: 11, family: "Inter" }, callback: (x) => kfmt(x) } } } });
-    const dotLine = (id, t, step) => chart(id, "line", { labels: t.labels, datasets: [{ data: t.values, borderColor: PERI, backgroundColor: PERI, pointRadius: 3, pointBackgroundColor: PERI, borderWidth: 1.6, tension: 0 }] }, lineCfg(step));
+    const dotLine = (id, t, step) => (t = t || { labels: [], values: [] }, chart(id, "line", { labels: t.labels, datasets: [{ data: t.values, borderColor: PERI, backgroundColor: PERI, pointRadius: 3, pointBackgroundColor: PERI, borderWidth: 1.6, tension: 0 }] }, lineCfg(step)));
     const upd = new Date(d.generated_at);
     v.innerHTML = `<div class="anim">
       <div class="flex items-center gap-1.5">
@@ -2784,7 +2980,6 @@ const VIEWS = {
       const k = b.dataset.dtool, card = e.currentTarget.closest(".card");
       if (k === "refresh") { render(); return; }
       if (k === "full") { if (document.fullscreenElement) document.exitFullscreen(); else card?.requestFullscreen?.(); return; }
-      if (k === "expand") { card?.scrollIntoView({ behavior: "smooth", block: "center" }); toast("Port mix shown in the legend under the pie."); return; }
       if (k === "snapshot") { const cv = card ? card.querySelector("canvas") : null; if (cv) { const a = document.createElement("a"); a.href = cv.toDataURL("image/png"); a.download = "aether_chart_snapshot.png"; a.click(); toast("Snapshot downloaded as PNG"); } else toast("No chart on this card to snapshot."); return; }
       toast("This widget action is not available on this card.");
     });
@@ -2829,7 +3024,7 @@ const VIEWS = {
           <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="ev-q" value="${esc(F.q)}" placeholder="Search events" class="h-9 w-[280px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong transition-colors"/></div>
           <div class="inline-flex rounded-lg border border-border bg-surface2 p-0.5">${[["", "All"], ["open", "Open"], ["closed", "Closed"]].map(([k, l]) => `<button data-state="${k}" class="h-8 px-3 rounded-md text-[12.5px] transition-colors ${F.status === k ? "bg-white text-fg font-medium shadow-sm border border-border" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
           ${[["Network Vulnerability", "Network vulnerability"], ["Configuration Change", "Configuration change"]].map(([t, l]) => `<button data-type="${t}" class="fchip ${F.type === t ? "!border-accent/50 !bg-e8f1ff text-accent" : ""} cursor-pointer">${l}${F.type === t ? " ×" : ""}</button>`).join("")}
-          <span class="text-[12px] text-muted ml-1">Evidence:</span>${[["", "All"], ["active", `Measured · ${fmt((d.evidence || {}).active || 0)}`], ["passive", `Passive intel · ${fmt((d.evidence || {}).passive || 0)}`]].map(([k, l]) => `<button data-evf="${k}" class="fchip ${F.ev === k ? "!border-accent/50 !bg-e8f1ff text-accent" : ""} cursor-pointer">${l}</button>`).join("")}
+          <span class="text-[12px] text-muted ml-1">Source:</span>${[["", "All"], ["active", `Active · ${fmt((d.evidence || {}).active || 0)}`], ["passive", `Passive · ${fmt((d.evidence || {}).passive || 0)}`]].map(([k, l]) => `<button data-evf="${k}" class="fchip ${F.ev === k ? "!border-accent/50 !bg-e8f1ff text-accent" : ""} cursor-pointer">${l}</button>`).join("")}
           ${F.sev.length || F.type || F.status || F.q || F.ev ? `<button id="ev-clear" class="h-9 px-3 rounded-xl text-[13px] text-muted hover:text-fg transition-colors">Clear</button>` : ""}
           <span class="ml-auto text-[12.5px] text-muted tnum"><b class="text-fg2">${fmt(openN)}</b> open · ${fmt(d.total)} total</span></div>
         <div class="r7card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[980px] w-full"><thead><tr class="border-b border-border text-left bg-surface2/60">
@@ -2839,7 +3034,7 @@ const VIEWS = {
             <td class="pl-5 pr-2 py-3"><div class="flex items-start gap-2 max-w-[420px]">
               <span class="mt-1 size-2 rounded-full shrink-0" style="background:${SEVC[r.severity] || SEVC.info}" title="${esc(r.severity)}"></span>
               <span class="min-w-0"><span class="block font-medium text-fg truncate" title="${esc(eventTitle(r))}">${esc(eventTitle(r))}</span>
-                <span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-0.5">${esc(r.src === "alert" ? "deviation alert" : "baseline change")}${r.ip ? " · " + esc(r.ip) : ""}${r.port ? ":" + r.port : ""}${evPill(r)}${(r.engines || []).length ? srcTiles(r.engines.join("+"), false) : ""}</span>
+                <span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-0.5">${esc(r.src === "alert" ? "deviation alert" : "baseline change")}${r.ip ? " · " + esc(r.ip) : ""}${r.port ? ":" + r.port : ""}${srcCell(r)}</span>
                 ${r.remark ? `<span class="block text-[11.5px] text-muted italic mt-0.5 truncate max-w-[400px]" title="${esc(r.remark)}">“${esc(r.remark)}”</span>` : ""}</span></div></td>
             <td class="px-2 py-3"><span class="flow-pill">${esc(r.event_type)}</span></td>
             <td class="px-2 py-3 whitespace-nowrap">${r.ip ? ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "") : `<span class="text-muted">—</span>`}
@@ -2922,8 +3117,8 @@ const VIEWS = {
     const techniqueLabel = (k) => (d.techniques.find((t) => t.key === k) || {}).label || k;
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="flex flex-wrap items-center gap-2">
-        <span class="ai-badge">${ph("brain", "text-[12px]")}Autonomous assessment · chained from proven scan evidence · never exploits</span>
-        <button id="pt-new" class="btn btn-accent h-9 px-4 ml-auto flex items-center gap-1.5">${ph("plus", "text-[14px]")}Configure &amp; Launch</button></div>
+        <span class="ai-badge">${ph("brain", "text-[12px]")}Evidence review · reads proven scan results · sends no traffic to targets</span>
+        <button id="pt-new" class="btn btn-accent h-9 px-4 ml-auto flex items-center gap-1.5">${ph("plus", "text-[14px]")}New evidence review</button></div>
       <div class="grid lg:grid-cols-[340px_minmax(0,1fr)] gap-4 items-start">
         <div class="space-y-2.5">${d.rows.length ? d.rows.map((c) => `<button data-c="${c.id}" class="card card-hover p-4 w-full text-left block ${sel && c.id === sel.id ? "ring-2 ring-accent/40" : ""}">
           <div class="flex items-center justify-between gap-2"><span class="text-[13.5px] font-medium truncate">${esc(c.name)}</span>${pill(c.status)}</div>
@@ -2956,8 +3151,12 @@ const VIEWS = {
         catch (e) { toast(e.message, true); }
         state._ptBusy = false; render();
       });
-      v.querySelectorAll("[data-stop]").forEach((b) => b.onclick = async () => { await api(`/pentest/${b.dataset.stop}/stop`, { method: "POST" }); toast("Campaign stopped"); render(); });
-      v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => { if (!confirm("Delete this campaign?")) return; await api(`/pentest/${b.dataset.del}`, { method: "DELETE" }); state.ptSel = null; toast("Campaign deleted"); render(); });
+      v.querySelectorAll("[data-stop]").forEach((b) => b.onclick = async () => { b.disabled = true; try { await api(`/pentest/${b.dataset.stop}/stop`, { method: "POST" }); toast("Campaign stopped"); render(); } catch (e) { toast(`Could not stop the campaign: ${e.message}`, true); b.disabled = false; } });
+      v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+        if (!(await askConfirm({ title: `Delete “${sel ? sel.name : "this campaign"}”?`, danger: true, verb: "Delete campaign", body: "The campaign, its attack flow and its graded findings are removed. Your scan results are not touched." }))) return;
+        try { await api(`/pentest/${b.dataset.del}`, { method: "DELETE" }); state.ptSel = null; toast("Campaign deleted"); render(); }
+        catch (e) { toast(`Could not delete the campaign: ${e.message}`, true); }
+      });
       $("#pt-new").onclick = () => ptModal(d, tg);
   },
 
@@ -2965,7 +3164,7 @@ const VIEWS = {
   async assetgraph(v) {
     const d = await api("/hosts?size=100");
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    const TYPES = { ip: ["IP", "#17181c"], asn: ["ASN", "#f04e23"], net: ["Netblock", "#f04e23"], host: ["Hostname", "#f04e23"], service: ["Service", "#f04e23"] };
+    const TYPES = { ip: ["IP", "#17181c"], asn: ["ASN", "#2f6bed"], net: ["Netblock", "#2f6bed"], host: ["Hostname", "#2f6bed"], service: ["Service", "#2f6bed"] };
     v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex flex-wrap items-center gap-3" style="font-size:12px;color:#6b7280">
         <span class="font-medium" style="font-size:13px;color:#17181c">Asset relationships</span>
@@ -2991,7 +3190,7 @@ const VIEWS = {
       let ports = [];
       try { ports = (await api("/ports?state=open&ip=" + encodeURIComponent(ip) + "&size=8")).rows || []; } catch {}
       /* Rapid7 relationship canvas: typed circular nodes on a light field, hairline edges, pill overlays, zoom toolbar */
-      const ORANGE = "#f04e23";                                        // §12 --r7-orange node fill
+      const ORANGE = "#2f6bed";                                        // single accent (brand blue)
       const HAIR = "#c9cdd4";                                          // §12 edge stroke
       const cx = 50, cy = 46;
       const asterisk = `<i class="absolute not-italic font-bold" style="top:-8px;right:-4px;font-size:13px;color:#17181c;text-shadow:0 0 3px #fff,0 0 3px #fff">*</i>`;
@@ -3021,7 +3220,7 @@ const VIEWS = {
         <div class="absolute right-4 bottom-4 text-[11.5px] text-muted bg-white/85 rounded-md px-2 py-1">${esc(h.org || h.asn_holder || "unassigned")} · first seen ${dshort(h.first_seen)} · last seen ${rel(h.last_seen)}</div>`;
       cv.querySelectorAll("[data-qrow]").forEach((a) => a.onclick = () => asIpPanel(ip));
       $("#ag-types", cv).onclick = (e) => { e.stopPropagation(); $("#ag-types-pop", cv).classList.toggle("hidden"); };
-      $("#ag-hidden", cv).onclick = () => toast("Nodes marked * hide further neighbours — click a node to open its detail.");
+      $("#ag-hidden", cv).onclick = () => toast("A node marked * has more neighbours than the canvas shows — select it to open its detail.");
       cv.querySelectorAll("[data-agz]").forEach((b) => b.onclick = () => {
         const k = b.dataset.agz;
         if (k === "zoomin") state.agZoom = Math.min(1.8, (state.agZoom || 1) + 0.15);
@@ -3063,9 +3262,10 @@ const VIEWS = {
 
   async settings(v) {
     const [s, ig] = await Promise.all([api('/settings'), api('/integrations')]);
+    if (viewStale(v)) return;
     const tools = ig.tools || {};
     const f = (k) => !!(tools[k] || {}).found;
-    const src = ig.sources || {};
+    const src = new Proxy(ig.sources || {}, { get: (o, k) => o[k] || {} });   // a source missing from /integrations reads as off, never a crash
     const inp = 'w-full bg-white border border-border rounded-lg px-3 py-2 text-[13px] focus:border-[#2f6bed] focus:outline-none transition-colors';
     const sw = (k, on) => `<label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-set="${k}" ${on ? 'checked' : ''} class="sr-only peer" aria-label="${k}"/><span class="block w-9 h-5 rounded-full bg-[#d7dde6] peer-checked:bg-[#2f6bed] transition-colors relative"><span class="absolute top-0.5 left-0.5 block size-4 rounded-full bg-white transition-transform peer-checked:translate-x-4"></span></span></label>`;
     const head = (icon, title, sub) => `<div class="flex items-start gap-3 mb-4"><span class="size-9 rounded-xl grid place-items-center shrink-0 bg-[#eef3fb] text-[#2f6bed]">${ph(icon, 'text-[18px]')}</span><div><div class="text-[15px] font-semibold text-[#17181c]">${title}</div><div class="text-[12px] text-muted mt-0.5 leading-snug">${sub}</div></div></div>`;
@@ -3193,7 +3393,7 @@ const VIEWS = {
         ${sect('gauge', 'Speed &amp; scale', 'How hard the scanner host pushes, and how large a scope it will accept.', scale)}
         ${sect('bell-ringing', 'Deviation alerts', 'What counts as a change worth raising an alert on.', alerts)}
         ${sect('plug', 'Surface &amp; data', 'Engines, credentials, alert channels and downloads.', surface)}</div></div>
-      <div id="st-bar" class="fixed bottom-6 left-1/2 z-40 -translate-x-1/2 flex items-center gap-2.5 rounded-full border border-[#d8dce3] bg-white shadow-lg pl-4 pr-2 py-2 opacity-0 translate-y-3 pointer-events-none transition-all duration-200">
+      <div id="st-bar" class="fixed bottom-14 left-1/2 z-40 -translate-x-1/2 flex items-center gap-2.5 rounded-full border border-[#d8dce3] bg-white shadow-lg pl-4 pr-2 py-2 opacity-0 translate-y-3 pointer-events-none transition-all duration-200">
         <span class="text-[12.5px] text-fg2 whitespace-nowrap"><b id="st-n" class="tnum text-[#17181c]">0</b> unsaved</span>
         <button id="st-discard" class="btn btn-ghost h-8 px-3 text-[12.5px]">Discard</button>
         <button id="st-save" class="btn btn-accent h-8 px-4 text-[12.5px] inline-flex items-center gap-1.5">${ph('floppy-disk', 'text-[14px]')}Save settings</button></div>`;
@@ -3205,8 +3405,9 @@ const VIEWS = {
     const paint = () => { const d = dirty(); $('#st-n', v).textContent = d.length; bar.classList.toggle('opacity-0', !d.length); bar.classList.toggle('translate-y-3', !d.length); bar.classList.toggle('pointer-events-none', !d.length); };
     // passive sources are a single comma list, not per-source flags: recompute the hidden field from the toggles
     const syncPsrc = () => { const h = document.getElementById('ps-hidden'); if (h) h.value = [...v.querySelectorAll('[data-psrc]:checked')].map((c) => c.dataset.psrc).join(','); };
-    v.addEventListener('input', () => { syncPsrc(); paint(); });
-    v.addEventListener('change', () => { syncPsrc(); paint(); });
+    // property handlers, not addEventListener: #view outlives this page, and stacked listeners kept firing (and
+    // throwing on the missing #st-n) on every keystroke anywhere in the app after one visit to Settings
+    v.oninput = v.onchange = () => { if (!document.getElementById('st-bar')) return; syncPsrc(); paint(); };
     // per-source live check: test every source in the panel and badge each row working / needs key / failing
     const srcCheck = document.getElementById('src-check');
     if (srcCheck) srcCheck.onclick = async () => {
@@ -3237,21 +3438,32 @@ const VIEWS = {
     };
     const save = async () => { const btn = document.getElementById('st-save'); btn.disabled = true; try { const r = await api('/settings', { method: 'PUT', body: collect() }); baseObj = collect(); paint(); toast('Settings saved'); return r; } catch (e) { toast(e.message, true); } finally { btn.disabled = false; } };
     document.getElementById('st-save').onclick = save;
-    document.getElementById('st-discard').onclick = () => render();
+    document.getElementById('st-discard').onclick = () => { render(); toast('Unsaved changes discarded'); };
   },
 };
 
 async function tableView(v, key, endpoint, cols, toggles = [], after, empty = "Nothing here yet.", cta, extra = {}, seg = null) {
-  const st = state["tbl_" + key] = Object.assign({ page: 1, q: "", flags: {}, seg: "" }, state["tbl_" + key] || {});
+  const st = state["tbl_" + key] = Object.assign({ page: 1, q: "", flags: {}, seg: "", segs: {} }, state["tbl_" + key] || {});
+  // `seg` may be one segmented control or an array of them; the first keeps its value in st.seg (as before), the
+  // rest in st.segs[param], defaulting to their first option
+  const segAll = Array.isArray(seg) ? seg : seg ? [seg] : [];
+  const extraSegs = segAll.slice(1);
+  seg = segAll[0] || null;
+  extraSegs.forEach((sg) => { if (st.segs[sg.param] == null) st.segs[sg.param] = sg.options[0][0]; });
   // honour deep-link filters, e.g. #ports?risky=1 or #ports?q=3389, so a redirect lands pre-filtered
   const _rq = state.routeQuery || {};
   toggles.forEach(([k]) => { if (_rq[k] === "1" || _rq[k] === "true") { st.flags[k] = true; st.page = 1; } });
   if (seg && _rq[seg.param] != null && _rq[seg.param] !== "") { st.seg = _rq[seg.param]; st.page = 1; }
+  extraSegs.forEach((sg) => { if (_rq[sg.param] != null && _rq[sg.param] !== "") { st.segs[sg.param] = _rq[sg.param]; st.page = 1; } });
   if (_rq.q != null && _rq.q !== "") { st.q = _rq.q; st.page = 1; }
   const load = async () => {
     const qs = new URLSearchParams({ page: st.page, size: 50, q: st.q, ...extra, ...Object.fromEntries(Object.entries(st.flags).filter(([, x]) => x).map(([k]) => [k, "1"])) });
     if (seg && st.seg) qs.set(seg.param, st.seg);
-    const data = await api(`${endpoint}?${qs}`);
+    extraSegs.forEach((sg) => { if (st.segs[sg.param]) qs.set(sg.param, st.segs[sg.param]); });
+    let data;
+    try { data = await api(`${endpoint}?${qs}`); }
+    catch (e) { if (body.isConnected) { body.innerHTML = emptyRow(cols.length, `Could not load this table: ${e.message}`); pager.innerHTML = ""; } return; }
+    if (!body.isConnected) return;   // the reader moved to another page while this loaded
     body.innerHTML = data.rows.map((r) => `<tr class="border-b border-border/50 last:border-0">${cols.map((c, ci) => `<td class="${ci === 0 ? "pl-5 pr-2" : "px-2"} py-3 align-top">${c[2](r)}</td>`).join("")}</tr>`).join("") || emptyRow(cols.length, st.q ? "Nothing matches that search." : empty, st.q ? null : cta);
     const from = data.total ? (st.page - 1) * 50 + 1 : 0, to = Math.min(data.total, st.page * 50);
     pager.innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(data.total)}</span><div class="flex items-center gap-2">
@@ -3264,12 +3476,18 @@ async function tableView(v, key, endpoint, cols, toggles = [], after, empty = "N
   v.innerHTML = `<div class="space-y-4 anim"><div class="flex items-center gap-2.5 flex-wrap">
     <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="q" value="${esc(st.q)}" placeholder="Search" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
     ${toggles.map(([k, l]) => `<label class="h-9 inline-flex items-center gap-2 px-3 rounded-xl border border-border bg-surface text-[13px] text-fg2 cursor-pointer hover:border-borderStrong transition-colors"><input type="checkbox" data-flag="${k}" ${st.flags[k] ? "checked" : ""} class="size-3.5 accent-[#2f6bed]"/>${l}</label>`).join("")}
-    ${seg ? `<div class="inline-flex h-9 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="${esc(seg.label)}">${seg.options.map(([val, l]) => `<button data-seg="${esc(val)}" aria-pressed="${st.seg === val}" class="${segCls(st.seg === val)}">${esc(l)}</button>`).join("")}</div>` : ""}</div>
+    ${seg ? `<div class="inline-flex h-9 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="${esc(seg.label)}">${seg.options.map(([val, l]) => `<button data-seg="${esc(val)}" aria-pressed="${st.seg === val}" class="${segCls(st.seg === val)}">${esc(l)}</button>`).join("")}</div>` : ""}
+    ${extraSegs.map((sg) => `<div class="inline-flex h-9 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="${esc(sg.label)}">${sg.options.map(([val, l]) => `<button data-xseg="${esc(sg.param)}" data-val="${esc(val)}" aria-pressed="${st.segs[sg.param] === val}" class="${segCls(st.segs[sg.param] === val)}">${esc(l)}</button>`).join("")}</div>`).join("")}</div>
     <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px]"><thead><tr class="border-b border-border">${cols.map((c, ci) => `<th class="${ci === 0 ? "pl-5 pr-2" : "px-2"} py-3">${c[1]}</th>`).join("")}</tr></thead><tbody id="tbody"></tbody></table></div>
       <div id="pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
   const body = $("#tbody"), pager = $("#pager");
   let timer; $("#q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { st.q = e.target.value; st.page = 1; load(); }, 280); };
   v.querySelectorAll("[data-flag]").forEach((c) => c.onchange = () => { st.flags[c.dataset.flag] = c.checked; st.page = 1; load(); });
+  v.querySelectorAll("[data-xseg]").forEach((b) => b.onclick = () => {
+    const prm = b.dataset.xseg; st.segs[prm] = b.dataset.val; st.page = 1;
+    v.querySelectorAll(`[data-xseg="${prm}"]`).forEach((x) => { x.className = segCls(x.dataset.val === st.segs[prm]); x.setAttribute("aria-pressed", x.dataset.val === st.segs[prm]); });
+    load();
+  });
   v.querySelectorAll("[data-seg]").forEach((b) => b.onclick = () => {
     st.seg = b.dataset.seg; st.page = 1;
     // load() repaints only the table, so the segmented control has to show the new selection itself
@@ -3301,7 +3519,7 @@ function gauge(id, color, pct) {
 }
 
 // old route ids that no longer have a page of their own — redirected, never "Page not found"
-const ROUTE_ALIASES = { scans: "dashboard", remediation: "vulns", modules: "settings" };
+const ROUTE_ALIASES = { scans: "dashboard", console: "dashboard", remediation: "vulns", modules: "settings" };
 
 function parseHash() {
   const raw = location.hash.slice(1);
@@ -3314,4 +3532,5 @@ function parseHash() {
   if (pseudo && pseudo[5] === "cmd") setTimeout(openCmd, 0);
 }
 window.addEventListener("hashchange", () => { document.querySelectorAll(".easm-drawer,.evdrawer,#qs-bulk,.qs-menu-pop").forEach((e) => e.remove()); if (state.mobileOpen) { state.mobileOpen = false; applySidebar(); } parseHash(); render(); window.scrollTo({ top: 0 }); });
-shell(); parseHash(); render();
+// auth.js: sign-in first (or the forced password change), then the console for the signed-in role
+if (typeof authBoot === "function") authBoot(() => { shell(); parseHash(); render(); }); else { shell(); parseHash(); render(); }

@@ -265,6 +265,20 @@ seen), service identity (product/version/banner/cert/TLS), findings (nuclei/web/
 with severity), and a **run id + timestamp**. Keep each finding's `first_seen`,
 `last_seen`, and `status`.
 
+Two columns carry provenance, because a record's meaning depends on who produced it:
+
+- `source` on ports/web/vulns — the `+`-joined set of engines that observed that exact
+  row, merged (not appended) on every write so a port swept ten times still names ten
+  engines once. It classifies as **Active** (an engine that sent packets to the target:
+  nmap, naabu, masscan, httpx, nuclei, Nessus …), **Passive** (third-party intelligence
+  about the asset, gathered without touching it: InternetDB, crt.sh, OTX …) or **no
+  engine**. Active is truth; passive is an unverified delta and is never presented as a
+  measurement.
+- `os_guess` + `os_source` — `nmap` when `-O` matched (it needs at least one responsive
+  closed port; a default-deny host can yield no match at any cost), `banner` when a
+  service banner named its own OS (`OpenSSH … Ubuntu …`, `Apache httpd 2.4.7 (Ubuntu)`).
+  A banner is the vendor's claim, so the UI marks it *inferred*; `''` renders as `—`.
+
 ### How a re-scan computes delta vs. baseline
 
 On each run, produce a fresh snapshot, then diff against the stored baseline keyed

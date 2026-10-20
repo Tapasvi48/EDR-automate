@@ -21,9 +21,13 @@ A single Attack Surface page with sub-tabs, each a filterable/exportable invento
 
 ## Risk Center
 Findings table (we already have `vulns`): risk name, asset, location (ip:port/url), severity, insights, state
-(open / in-progress / fixed), created/updated, with filters by state and severity. Plus per-finding **Evidence**:
-request/response, screenshots, terminal/tool output, remediation, linked CVEs + POC/NVD. (Evidence capture is a
-later phase; today we store httpx/tlsx/nmap/nuclei/nikto output as structured `info`.)
+(open / in-progress / fixed), created/updated. Filters: severity, free-text, **engine** (one choice per scanner,
+served by `GET /api/easm/vulns` → `sources`), category, triage state including **All states** (so closed findings
+stay reachable), and KEV-only — applied as selects, with the active filter set shown as removable chips and a
+**Clear all**. Per row, one **Active / Passive / No engine** verdict plus the engines behind it on click; the raw
+`source` string is never printed. The per-row state dropdown is triage, not a filter. Plus per-finding
+**Evidence**: request/response, screenshots, terminal/tool output, remediation, linked CVEs + POC/NVD. (Evidence
+capture is a later phase; today we store httpx/tlsx/nmap/nuclei/nikto output as structured `info`.)
 
 ## Engine coverage (from the open-source references we fold in)
 Sn1per (GPL) documents a phased recon→scan→exploit workflow we already mirror with our own engines:

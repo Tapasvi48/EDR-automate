@@ -75,7 +75,7 @@ without the offered packet rate rising.
 
 | Engine | Command actually run | Time | Returned | Note |
 |---|---|---|---|---|
-| nmap service + OS | `nmap -sV -Pn -T4 --open -oX - --host-timeout 420s --min-rate 1000 --max-retries 1 --min-parallelism 10 --max-rtt-timeout 3s [-O --osscan-guess --osscan-limit] -p <known ∪ TCP_MAJOR> -sC --script ssl-cert <value>` | 13–26 s | OpenSSH 6.6.1p1 Ubuntu 2ubuntu2.13 on 22, Apache httpd 2.4.7 on 80, Nping echo on 9929 | this is the pass that had been dead for the whole life of the image (invalid `--max-rt-timeout`). `os_guess` stayed empty: with `--osscan-limit` nmap refuses to guess unless an open+closed port pair gives it a signal |
+| nmap service + OS | `nmap -sV -Pn -T4 --open -oX - --host-timeout 420s --min-rate 1000 --max-retries 1 --min-parallelism 10 --max-rtt-timeout 3s [-O --osscan-guess] -p <known ∪ TCP_MAJOR> -sC --script ssl-cert <value>` | 13–26 s | OpenSSH 6.6.1p1 Ubuntu 2ubuntu2.13 on 22, Apache httpd 2.4.7 on 80, Nping echo on 9929 | this is the pass that had been dead for the whole life of the image (invalid `--max-rt-timeout`). `os_guess` stayed empty: with `--osscan-limit` nmap refuses to guess unless an open+closed port pair gives it a signal — that flag is now removed, and nmap's `extrainfo` column is stored so a banner that names its own OS is usable evidence |
 | nmap UDP | `nmap -sU -sV --version-intensity 0 -Pn -T4 --open -oX - --host-timeout 420s --max-retries 1 --min-rate 1000 --defeat-icmp-ratelimit -p 53,67,68,69,123,…` | 2.7–3.0 s | 123/udp NTP v4 | naabu is TCP-only, so nmap is the UDP engine |
 | nuclei | `nuclei -silent -jsonl -severity low,medium,high,critical -duc -ni -exclude-tags dos,fuzz,intrusive -rate-limit 100 -timeout 5 -list <urls>` | 115–270 s (bounded at 300 s) | **7 findings** | two fixes: the image now carries template content, and targets include the non-web open ports as `ip:port` — with URLs only, nuclei returned 1 finding; with the ports it returned the SSH crypto set too. `dos,fuzz,intrusive` tags stay excluded by policy |
 | httpx fingerprint | `/usr/local/bin/httpx -silent -json -irh -title -sc -server -td -cdn -fr -timeout 8 -retries 1 -rl 40` | 6.0–9.6 s | server, title "Go ahead and ScanMe!", tech, CDN, headers → 2 security-header findings | also the base for the screenshot pass |
@@ -94,8 +94,14 @@ without the offered packet rate rising.
    medium,high,critical` in fast profiles, or the low-severity templates as a scheduled deep pass.
 2. **Wayback CDX** costs up to 25 s per domain and often answers empty; it is the slowest passive item now that gau
    is fixed. It stays because it is the only source for decommissioned hostnames.
-3. **OS detection needs a closed port.** nmap ran `-O` but stored nothing with `--osscan-limit`; a `--osscan-guess`
-   without the limit costs more time for a guess rather than a match.
+3. **OS detection cannot be forced on a default-deny host.** `-O --osscan-guess` without `--osscan-limit` was
+   re-measured on `45.33.32.156` (ports 22, 80, 9929): **25.4 s**, service/version + `extrainfo` written for all
+   three, and **no `osmatch` line at all** — every probe nmap uses to compare against a closed-port baseline gets
+   no reply, so there is nothing to match. Removing `--osscan-limit` fixed the flag blocking fingerprinting on
+   hosts that *do* answer (filtered cloud/NAT hosts), but it cannot invent a fingerprint on a host that says
+   nothing. That is why the banner path (`osmap`, `os_source='banner'`) exists: the same run yields
+   `OpenSSH 6.6.1p1 Ubuntu 2ubuntu2.13` + `extrainfo="Ubuntu Linux; protocol 2.0"` + `"Apache httpd 2.4.7 (Ubuntu)"`,
+   which names Ubuntu — labelled as an inference, never as a fingerprint.
 4. **masscan on one host is unreliable here** (0 ports where naabu found 3, and it can't take names). Keep it as the
    large-range engine and naabu as the default for small scopes.
 5. **Version banners** (`sources._version_banner`) try `-version`, `--version`, `-V`, `-v` until one prints a version,
@@ -109,7 +115,7 @@ without the offered packet rate rising.
 
 ## Bugs this audit's re-runs exposed (all fixed)
 
-Re-running the pipeline against the live DB surfaced five defects that no single scan can show on its own:
+Re-running the pipeline against the live DB surfaced eleven defects that no single scan can show on its own:
 
 1. **`scanner.py` never imported `evidence`.** The first scan that called the new source-merge code died with
    `NameError: name 'evidence' is not defined` in `_apply_host`, and the scan still reported `done` — the exception
@@ -129,6 +135,31 @@ Re-running the pipeline against the live DB surfaced five defects that no single
 5. **The Connectors page threw on first paint** (`Cannot read properties of undefined (reading '2')`): an untested
    tile has no result kind, and the style table was indexed with `""`. Verified again in-browser: 48 tiles render,
    Test all → 29 working / 13 need setup / 1 failed (crt.sh 502 upstream).
+6. **A `''` os from a later scan erased a stored OS.** The host upsert wrote `os_guess=excluded.os_guess`
+   unconditionally, so any pass whose nmap run returned no fingerprint overwrote a real earlier match with a
+   blank. `COALESCE`-style guards now keep the first non-empty value, for both `os_guess` and `os_source`.
+7. **Imported Nessus findings were invisible.** They were in `vulns` with `source='nessus'` (6 of them on
+   `45.33.32.156`), but the asset's Nessus status came only from a `scans` row with `kind='nessus'` — which an
+   import never creates — so the UI said "no Nessus scan". `/api/easm/host/{ip}` now counts stored Nessus
+   findings and reports `imported · N finding(s)`.
+8. **Read paths still showed engine duplication that the write guard cannot reach.** Rows written before
+   `evidence.merge` existed, and transport-suffixed tokens (`nmap-udp`), rendered as several "sources" for one
+   scanner. Every read now folds through `evidence.tokens()` + `engineList()` (transport stripped, de-duplicated),
+   and the startup pass collapses existing rows once.
+9. **The evidence SQL and the evidence label disagreed.** `classify()` treats `nmap-udp` as active, while the
+   filter's `instr` matched literal tokens, so a UDP port we had measured ourselves appeared in neither the Active
+   nor the Passive filter. Both now share one expression that drops the transport suffix first.
+10. **A full scan declared imported Nessus findings "fixed".** The final apply closed every open finding whose
+    `last_scan_id` was not this scan's — including the six Nessus ones, on a run that never reached Nessus. A
+    first end-to-end re-run reproduced it (6 findings flipped to `fixed`, 0 changes reported), so the rule is now
+    engine-attributed: a finding is only fixed when every engine named in its `source` ran in this scan. Re-run
+    after the fix: the Nessus findings stayed open, `internetdb` ones remained the only ones a silent InternetDB
+    could retire.
+11. **nmap's `extrainfo` never reached the database.** `_merge_rec()` copied
+    `service/product/version/tls/http` when a passive or discovered port was enriched by the detail pass — and
+    left `extrainfo` behind, so the string that names the distribution (`Ubuntu Linux; protocol 2.0`,
+    `(Ubuntu)`) was parsed, used once in memory, and lost. Ports that arrived fresh (the UDP NTP row) kept it,
+    which is why the gap only showed on TCP. Added to the merged field list; the next scan stored both.
 
 Timings for the record, same two seeds, `45.33.32.156`: `fast` 81–89 s, `full` 432–534 s (nuclei is ~55 % of it).
 

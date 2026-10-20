@@ -252,15 +252,18 @@ def passive_profile(ip_or_host, settings=None):
     if not ip:
         out["errors"]["resolve"] = "could not resolve host name"
         return out
-    whois, werr = rdap_ip(ip)
+    # the three lookups are independent remote calls — run them together so a cold profile costs the slowest one,
+    # not the sum (sequentially this took ~25s and the host drawer looked frozen)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        fw, fr, fi = ex.submit(rdap_ip, ip), ex.submit(routing, ip), ex.submit(sources.internetdb, ip)
+        (whois, werr), (route, rerr), (data, derr) = fw.result(), fr.result(), fi.result()
     out["whois"] = whois
     if werr:
         out["errors"]["whois"] = werr
-    route, rerr = routing(ip)
     out["routing"] = route
     if rerr:
         out["errors"]["routing"] = rerr
-    data, derr = sources.internetdb(ip)
     if derr:
         out["errors"]["internetdb"] = derr
     elif data:

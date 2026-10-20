@@ -8,9 +8,15 @@ import re
 # Engines that send packets to the target and observe the answer themselves.
 ACTIVE = {
     "nmap", "masscan", "naabu", "discovery", "active", "httpx", "tlsx", "sslscan", "testssl",
-    "nuclei", "nikto", "nessus", "openvas", "greenbone", "osp", "sn1per", "katana",
+    "nuclei", "nikto", "nessus", "openvas", "greenbone", "osp", "sn1per", "katana", "snapshot",
     "whatweb", "wafw00f", "cdncheck", "telecom",
+    "bbot_active", "bbot_portscan",   # BBOT's own active probes (see bbot_token below)
 }
+
+# Port-discovery engines: they see a SYN-ACK and nothing more. On its own that is a lead, not a confirmed service —
+# the scanner stores such ports as state 'unverified' until a service-level engine (nmap et al.) confirms them, so the
+# evidence class must agree instead of badging a masscan-only port as measured "active" truth.
+DISCOVERY = {"masscan", "naabu", "bbot_portscan"}
 
 # Third-party intelligence about the target, gathered without touching it.
 PASSIVE = {
@@ -18,7 +24,37 @@ PASSIVE = {
     "urlscan", "securitytrails", "chaos", "subfinder", "amass", "passive", "anubis",
     "certspotter", "hackertarget", "wayback", "riddler", "threatcrowd", "dnsdumpster",
     "rapiddns", "gau",
+    "bbot",   # BBOT event emitted by a passive (API / database / internal) module
 }
+
+# BBOT is one engine with ~140 modules, some passive (they query APIs and databases) and some active (they send
+# packets to the target). A BBOT event is classified by the module that EMITTED it, never by the engine as a whole:
+# an OPEN_TCP_PORT from `shodan_idb` is a third-party claim, the same event from `portscan` is our own SYN-ACK.
+# These are the modules flagged `active` in BBOT 3.0.2 (`bbot -l`, the `flags` column); everything else — the
+# `passive` modules plus BBOT's internal ones (dnsresolve, speculate, cloudcheck, excavate on passive data) — is
+# passive. An unknown or future module is treated as passive: we never claim a measurement we cannot attribute.
+BBOT_ACTIVE_MODULES = frozenset({
+    "ajaxpro", "aspnet_bin_exposure", "baddns", "baddns_direct", "baddns_zone", "badsecrets", "bucket_amazon",
+    "bucket_digitalocean", "bucket_firebase", "bucket_google", "bucket_hetzner", "bucket_microsoft", "bypass403",
+    "dnsbrute", "dnsbrute_mutations", "dnscommonsrv", "dotnetnuke", "filedownload", "fingerprintx", "generic_ssrf",
+    "git", "gitlab_com", "gitlab_onprem", "gowitness", "graphql_introspection", "host_header", "http", "hunt",
+    "iis_shortnames", "legba", "lightfuzz", "medusa", "newsletters", "ntlm", "nuclei", "oauth", "paramminer_cookies",
+    "paramminer_getparams", "paramminer_headers", "portscan", "reflected_parameters", "retirejs", "robots",
+    "securitytxt", "sslcert", "telerik", "url_manipulation", "virtualhost", "waf_bypass", "wafw00f", "webbrute",
+    "webbrute_shortnames",
+})
+
+
+def bbot_token(module):
+    """Evidence token for a BBOT event, from the module that produced it:
+    portscan -> `bbot_portscan` (discovery: a bare SYN-ACK, unverified until a service engine confirms it),
+    any other active module -> `bbot_active` (we measured it), everything else -> `bbot` (passive claim)."""
+    m = str(module or "").strip().lower()
+    if m == "portscan":
+        return "bbot_portscan"
+    if m in BBOT_ACTIVE_MODULES:
+        return "bbot_active"
+    return "bbot"
 
 # Not evidence about this asset: fabricated demo rows, or a bare record with no engine recorded.
 UNVERIFIED = {"simulated", "demo", "scanner", "unknown", ""}
@@ -66,11 +102,31 @@ def classify(source):
     port we scanned ourselves is not filed as unverified evidence."""
     known = ACTIVE | PASSIVE
     ts = [(t.split("-", 1)[0] if t.split("-", 1)[0] in known else t) for t in tokens(source)]
-    if any(t in ACTIVE for t in ts):
+    confirmers = ACTIVE - DISCOVERY
+    if any(t in confirmers for t in ts):
         return "active"
-    if any(t in PASSIVE for t in ts):
+    disc = any(t in DISCOVERY for t in ts)
+    passive = any(t in PASSIVE for t in ts)
+    if disc and passive:
+        # our own sweep saw the port AND an independent database reports it: corroborated, counted (the scanner's
+        # _port_state agrees and stores it 'open')
+        return "active"
+    if passive:
         return "passive"
-    return "unverified"
+    return "unverified"   # discovery-only (a bare SYN-ACK) or no known engine at all
+
+
+def _expr(col):
+    # the transport suffix ("nmap-udp") is not part of the engine name — dropping it keeps the SQL filter agreeing
+    # with classify(), otherwise a UDP port we scanned ourselves shows in neither active nor passive.
+    return ("replace(replace(replace(replace(COALESCE(%s,''),',','+'),'/tcp','+tcp'),'-udp',''),'-tcp','')" % col)
+
+
+def source_clause(col, names):
+    """SQL predicate matching rows observed by any of the named engines (transport suffix ignored, so choosing
+    `nmap` in a filter also finds the ports stored as `nmap-udp`)."""
+    e = _expr(col)
+    return "(" + " OR ".join(f"instr('+'||{e}||'+','+'||?||'+')>0" for _ in names) + ")", list(names)
 
 
 def clause(col, kind):
@@ -78,18 +134,21 @@ def clause(col, kind):
     active  -> at least one engine we ran ourselves
     passive -> only third-party intel (never confirmed by an active engine)
     unverified -> no known engine recorded at all."""
-    a = sorted(ACTIVE)
+    a = sorted(ACTIVE - DISCOVERY)
+    d = sorted(DISCOVERY)
     p = sorted(PASSIVE)
-    # the transport suffix ("nmap-udp") is not part of the engine name — dropping it keeps the SQL filter agreeing
-    # with classify(), otherwise a UDP port we scanned ourselves shows in neither active nor passive.
-    expr = ("replace(replace(replace(replace(COALESCE(%s,''),',','+'),'/tcp','+tcp'),'-udp',''),'-tcp','')" % col)
-    hits_active = " OR ".join(f"instr('+'||{expr}||'+','+'||?||'+')>0" for _ in a)
-    hits_passive = " OR ".join(f"instr('+'||{expr}||'+','+'||?||'+')>0" for _ in p)
+    expr = _expr(col)
+
+    def hits(names):
+        return " OR ".join(f"instr('+'||{expr}||'+','+'||?||'+')>0" for _ in names)
+    # active = a confirming engine, or discovery corroborated by a passive source (mirrors classify())
+    active_sql = f"(({hits(a)}) OR (({hits(d)}) AND ({hits(p)})))"
+    active_prm = a + d + p
     if kind == "active":
-        return f"({hits_active})", a
+        return active_sql, active_prm
     if kind == "passive":
-        return f"NOT ({hits_active}) AND ({hits_passive})", a + p
-    return f"NOT ({hits_active}) AND NOT ({hits_passive})", a + p
+        return f"NOT {active_sql} AND NOT ({hits(d)}) AND ({hits(p)})", active_prm + d + p
+    return f"NOT {active_sql} AND NOT ({hits(p)})", active_prm + p
 
 
 def summary(rows):
@@ -98,3 +157,14 @@ def summary(rows):
     for r in rows:
         c[classify(r.get("source"))] += 1
     return c
+
+
+def counted_sql(col="source"):
+    """SQL predicate for findings we count as CONFIRMED: at least one active engine measured them. Passive-only
+    claims (InternetDB, OSINT) are shown but kept out of risk scores and severity counts. Engine names are the
+    module's own constants, never user input, so they are inlined as SQL literals."""
+    e = _expr(col)
+
+    def any_of(names):
+        return "(" + " OR ".join("instr('+'||" + e + "||'+'," + "'+" + n + "+'" + ")>0" for n in sorted(names)) + ")"
+    return f"({any_of(ACTIVE - DISCOVERY)} OR ({any_of(DISCOVERY)} AND {any_of(PASSIVE)}))"

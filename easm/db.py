@@ -19,10 +19,36 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 
+from . import evidence, osmap
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("EASM_DB_PATH") or os.path.join(ROOT, "data", "easm.db")
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 _local = threading.local()
+
+
+def backup_database(keep=14):
+    """Write a consistent copy of the database to <data>/backups/ and prune all but the newest `keep` copies.
+
+    Uses SQLite's online backup API, so it is safe while scans are writing (a plain file copy of a WAL database can
+    be torn). Returns the backup path."""
+    backup_dir = os.path.join(os.path.dirname(DB_PATH), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = os.path.join(backup_dir, f"easm-{stamp}.db")
+    src = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        dst = sqlite3.connect(dest)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    copies = sorted(f for f in os.listdir(backup_dir) if f.startswith("easm-") and f.endswith(".db"))
+    for old in copies[:-keep] if keep > 0 else []:
+        os.remove(os.path.join(backup_dir, old))
+    return dest
 
 
 def now():
@@ -71,9 +97,12 @@ CREATE TABLE IF NOT EXISTS hosts (
   asn TEXT, asn_holder TEXT, netname TEXT, country TEXT, org TEXT, identity_at TEXT);
 CREATE INDEX IF NOT EXISTS ix_hosts_num ON hosts(ip_num);
 CREATE INDEX IF NOT EXISTS ix_hosts_tgt ON hosts(target_id);
+CREATE INDEX IF NOT EXISTS ix_hosts_scan ON hosts(last_scan_id);
+CREATE INDEX IF NOT EXISTS ix_hosts_up ON hosts(up, target_id);
 
 CREATE TABLE IF NOT EXISTS ports (
-  ip TEXT, port INTEGER, proto TEXT, service TEXT, product TEXT, version TEXT, state TEXT DEFAULT 'open',
+  ip TEXT, port INTEGER, proto TEXT, service TEXT, product TEXT, version TEXT, extrainfo TEXT,
+  state TEXT DEFAULT 'open',
   tls TEXT, http TEXT, risk INTEGER DEFAULT 0, baselined INTEGER DEFAULT 0, first_seen TEXT, last_seen TEXT,
   last_scan_id INTEGER, PRIMARY KEY (ip, port, proto));
 CREATE INDEX IF NOT EXISTS ix_ports_ip ON ports(ip);
@@ -87,6 +116,10 @@ CREATE TABLE IF NOT EXISTS vulns (
 CREATE INDEX IF NOT EXISTS ix_vulns_ip ON vulns(ip);
 CREATE INDEX IF NOT EXISTS ix_vulns_sev ON vulns(severity);
 CREATE INDEX IF NOT EXISTS ix_vulns_status ON vulns(status);
+-- hot per-scan lookups (live scan view, scan summary, per-target breakdown, change feed, scheduler back-off)
+CREATE INDEX IF NOT EXISTS ix_ports_scan ON ports(last_scan_id, state);
+CREATE INDEX IF NOT EXISTS ix_vulns_scan ON vulns(last_scan_id);
+CREATE INDEX IF NOT EXISTS ix_vulns_ip_status ON vulns(ip, status);
 
 -- fingerprinted web services (one row per http/https endpoint): tech stack, security headers, TLS grade, screenshot
 CREATE TABLE IF NOT EXISTS web (
@@ -101,12 +134,15 @@ CREATE TABLE IF NOT EXISTS changes (
   scan_id INTEGER, acknowledged INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_changes_at ON changes(at);
 CREATE INDEX IF NOT EXISTS ix_changes_ip ON changes(ip);
+CREATE INDEX IF NOT EXISTS ix_changes_scan ON changes(scan_id);
+CREATE INDEX IF NOT EXISTS ix_scans_target ON scans(target_id, id);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, severity TEXT, ip TEXT, port INTEGER, title TEXT, detail TEXT,
   status TEXT DEFAULT 'open', change_id INTEGER, acked_at TEXT, remark TEXT);
 CREATE INDEX IF NOT EXISTS ix_alerts_at ON alerts(at);
 CREATE INDEX IF NOT EXISTS ix_alerts_status ON alerts(status);
+CREATE INDEX IF NOT EXISTS ix_alerts_kind_ip ON alerts(kind, ip, port, status);
 CREATE TABLE IF NOT EXISTS alert_delivery (
   alert_id INTEGER NOT NULL, channel TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, updated_at TEXT,
   PRIMARY KEY(alert_id, channel));
@@ -169,14 +205,16 @@ DEFAULT_SETTINGS = {
     "passive_enabled": "1",                # phase 1: passive lookup from internet databases (no packets to the target)
     "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
     "fast_enabled": "1",                   # phase 2: fast SYN/top-port discovery (naabu, masscan or nmap without -sV)
-    "fast_rate": "2000",                   # discovery rate (packets/sec) for naabu/masscan/nmap
-    "tcp_discovery_engine": "both",        # which engine does TCP port discovery: masscan | naabu | both (nmap is the fallback)
+    "full_sweep_days": "30",               # every seed/host gets a full 1-65535 TCP sweep this often; other scans sweep the top ports
+    "warm_top_ports": "1000",              # ports in the top-port sweep (nmap's frequency ranking) plus the major/telecom set
+    "fast_rate": "3000",                   # discovery rate (packets/sec): 10k lost ports on a 1-host test; 2-3k found every port on repeat runs
+    "tcp_discovery_engine": "masscan",     # one engine by default (masscan: fastest raw SYN sweep); naabu or both are optional
     "discovery_shard_ips": "65536",        # split a single range seed larger than this into shards swept in parallel (0 = never shard)
     "udp_enabled": "1",                    # phase 3b: UDP service discovery + version via nmap -sU on the UDP port set
     "udp_ports": "",                       # extra UDP ports to probe (comma list); always probes the built-in major + telecom UDP set
     "verify_major_ports": "1",             # always version-verify the major TCP ports (22,21,25,…) on a live host even if discovery missed them
     "active_enabled": "1",                 # phase 3: active service/version scan + nuclei templates
-    "auto_scan_minutes": "0",              # background scheduler: scan due targets every N minutes (0 = off)
+    "auto_scan_minutes": "1",              # background scheduler on (1) / off (0): each seed runs when its own repeat is due
     # ---- alerts ----
     "alert_new_port": "1",                 # raise an alert when a new open port appears
     "alert_new_vuln": "1",                 # raise an alert on a new vulnerability
@@ -194,6 +232,34 @@ DEFAULT_SETTINGS = {
     "splunk_index": "main",                # Splunk index to write to
     "splunk_sourcetype": "easm:alert",     # Splunk sourcetype
     "splunk_verify": "0",                  # verify the Splunk server's TLS certificate
+    # ---- outside integrations (easm/integrations.py) ----
+    "jira_enabled": "0",                   # ticketing: Jira (Cloud: e-mail + API token; Server/DC: personal access token)
+    "jira_url": "",                        # e.g. https://yourcompany.atlassian.net
+    "jira_email": "",                      # Jira Cloud account e-mail (leave empty for a Server/DC personal access token)
+    "jira_token": "",                      # Jira API token / personal access token
+    "jira_project": "",                    # project key tickets are created in, e.g. SEC
+    "jira_issue_type": "Task",             # issue type name
+    "jira_verify": "1",                    # verify the Jira server's TLS certificate
+    "servicenow_enabled": "0",             # ticketing: ServiceNow Table API
+    "servicenow_url": "",                  # e.g. https://yourinstance.service-now.com
+    "servicenow_user": "",
+    "servicenow_pass": "",
+    "servicenow_table": "incident",        # table records are created in
+    "servicenow_verify": "1",
+    "ticket_auto_enabled": "0",            # auto-rule: ticket new confirmed findings at or above the severity below
+    "ticket_auto_system": "jira",          # jira | servicenow
+    "ticket_auto_min_severity": "critical",
+    "siem_splunk_enabled": "0",            # SIEM export: push new changes + findings over the Splunk HEC settings above
+    "siem_webhook_enabled": "0",           # SIEM export: push the same events to a generic JSON webhook
+    "siem_webhook_url": "",
+    "siem_webhook_secret": "",             # optional HMAC-SHA256 key; signature sent as X-EASM-Signature
+    "siem_push_minutes": "15",             # how often new events are pushed
+    "export_enabled": "0",                 # scheduled inventory export to <data>/exports
+    "export_hours": "24",
+    "export_format": "csv",                # csv | json | both
+    "export_keep": "30",                   # files kept per export kind
+    "report_enabled": "0",                 # scheduled summary report through the alert channels (webhook / Teams / Splunk)
+    "report_hours": "168",
     # ---- engines & tools ----
     "enrich_enabled": "1",                 # web & TLS enrichment after the active scan (httpx, tlsx, sslscan)
     "httpx_enabled": "1",                  # web probe: status, title, server, technologies, CDN, security headers
@@ -253,6 +319,10 @@ DEFAULT_SETTINGS = {
     "os_detect_enabled": "1",              # nmap -O OS / device fingerprint on the live-host set (needs raw sockets)
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
+    "port_close_misses": "2",              # consecutive authoritative scans a port/finding must be missing before it is closed/fixed
+    "max_tool_procs": "12",
+    "scan_exclusions": "",                 # never send packets here: comma/space list of IPs, CIDRs or a-b ranges (overrides any seed)
+    "cdn_skip_full_sweep": "1",            # cdncheck IPs before the sweep; CDN / shared-edge IPs get the top-port sweep only                # process-wide cap on concurrent heavy scan tools (nmap/masscan/naabu/nuclei) across all scans
     # ---- scale (large ranges) ----
     "passive_max_ips": "8192",             # above this scope size the passive per-IP phase is skipped (it cannot do lakhs)
     "max_scope": "16777216",               # largest scope (addresses) a single target may hold (default /8 = 16.7M)
@@ -291,6 +361,8 @@ SECRET_SETTINGS = frozenset({
     "nessus_access_key", "nessus_secret_key", "nessus_pass", "splunk_hec_token", "openvas_pass",
     # a Slack / Teams / generic webhook URL carries the delivery token in its path, so the URL itself is a credential
     "webhook_url", "teams_webhook_url",
+    # outside integrations (easm/integrations.py)
+    "jira_token", "servicenow_pass", "siem_webhook_url", "siem_webhook_secret",
 })
 SECRET_MASK = "********"
 
@@ -317,16 +389,25 @@ def init_db():
     for col, decl in [("category", "TEXT"), ("kev", "INTEGER DEFAULT 0"), ("epss", "REAL DEFAULT 0"), ("remediation", "TEXT"), ("remark", "TEXT")]:
         if col not in cols:
             c.execute(f"ALTER TABLE vulns ADD COLUMN {col} {decl}")
-    c.execute("UPDATE vulns SET status='in-progress' WHERE status='accepted'")  # unify the in-progress state label
+    # NOTE: 'accepted' (risk accepted) and 'in-progress' are distinct triage states the API and UI both offer. An older
+    # build rewrote every 'accepted' row to 'in-progress' on each start-up, silently undoing risk acceptances.
+    if "miss_count" not in cols:  # consecutive authoritative scans that did not re-observe an open finding
+        c.execute("ALTER TABLE vulns ADD COLUMN miss_count INTEGER DEFAULT 0")
     pcols = {r[1] for r in c.execute("PRAGMA table_info(ports)")}
-    if "source" not in pcols:  # which engine found the port: passive | discovery | active | simulated
+    if "source" not in pcols:  # which engine found the port: passive | discovery | active
         c.execute("ALTER TABLE ports ADD COLUMN source TEXT")
+    if "miss_count" not in pcols:  # consecutive authoritative scans that did not re-observe an open port
+        c.execute("ALTER TABLE ports ADD COLUMN miss_count INTEGER DEFAULT 0")
+    if "extrainfo" not in pcols:  # nmap's version extra-info — where a banner names its own OS ("... Ubuntu 2ubuntu2.13")
+        c.execute("ALTER TABLE ports ADD COLUMN extrainfo TEXT")
     wcols = {r[1] for r in c.execute("PRAGMA table_info(web)")}
     if "source" not in wcols:  # same provenance for the fingerprinted web service (httpx | tlsx | nmap | passive)
         c.execute("ALTER TABLE web ADD COLUMN source TEXT")
     tcols = {r[1] for r in c.execute("PRAGMA table_info(targets)")}
     if "surface" not in tcols:
         c.execute("ALTER TABLE targets ADD COLUMN surface TEXT DEFAULT 'external'")
+    if "last_full_sweep_at" not in tcols:  # when the seed's full 1-65535 sweep last ran; drives the full/top cadence
+        c.execute("ALTER TABLE targets ADD COLUMN last_full_sweep_at TEXT")
     if "last_deep_scan_at" not in tcols:  # biweekly deep-scan cadence tracking
         c.execute("ALTER TABLE targets ADD COLUMN last_deep_scan_at TEXT")
     if "lob" not in tcols:  # line of business for the seed (alongside owner/tags)
@@ -340,10 +421,30 @@ def init_db():
     for col in ("asn", "asn_holder", "netname", "country", "org", "identity_at"):  # whois / ASN identity per host
         if col not in hcols:
             c.execute(f"ALTER TABLE hosts ADD COLUMN {col} TEXT")
+    wcols = {r[1] for r in c.execute("PRAGMA table_info(web)")}
+    for col, decl in (("body_hash", "TEXT"), ("favicon_hash", "INTEGER"), ("snapshot_path", "TEXT"), ("login_form", "INTEGER DEFAULT 0")):
+        if col not in wcols:   # page snapshot: text hash for change detection, favicon hash, HTML copy, login form
+            c.execute(f"ALTER TABLE web ADD COLUMN {col} {decl}")
+    pcols = {r[1] for r in c.execute("PRAGMA table_info(page_shots)")}
+    for col, decl in (("html_path", "TEXT"), ("body_hash", "TEXT"), ("size", "INTEGER"), ("content_type", "TEXT")):
+        if col not in pcols:   # site mirror: each crawled page's HTML (gzipped), its text hash and size
+            c.execute(f"ALTER TABLE page_shots ADD COLUMN {col} {decl}")
+    if "owner" not in hcols:  # per-asset owner and line of business; they override the seed's when set
+        c.execute("ALTER TABLE hosts ADD COLUMN owner TEXT")
+    if "lob" not in hcols:
+        c.execute("ALTER TABLE hosts ADD COLUMN lob TEXT")
+    if "full_sweep_at" not in hcols:  # last all-port (1-65535) sweep that covered this host; drives the monthly full sweep
+        c.execute("ALTER TABLE hosts ADD COLUMN full_sweep_at TEXT")
     if "attribution" not in hcols:  # discovery attribution review: unverified | owned | third-party | out-of-scope
         c.execute("ALTER TABLE hosts ADD COLUMN attribution TEXT DEFAULT 'unverified'")
     if "whois" not in hcols:  # full RDAP/whois + BGP record per host, stored as JSON at identity time
         c.execute("ALTER TABLE hosts ADD COLUMN whois TEXT")
+    if "os_source" not in hcols:  # how the OS was learned: nmap (fingerprint) | banner (inferred from a service)
+        c.execute("ALTER TABLE hosts ADD COLUMN os_source TEXT")
+    if "miss_count" not in hcols:  # consecutive authoritative scans in which this live host did not answer
+        c.execute("ALTER TABLE hosts ADD COLUMN miss_count INTEGER DEFAULT 0")
+    if "cdn" not in hcols:  # CDN / shared-edge provider (cdncheck) — such IPs are not given full-port sweeps
+        c.execute("ALTER TABLE hosts ADD COLUMN cdn TEXT")
     if "tags" not in hcols:  # user-assigned custom tags (comma separated), shown as an optional table column
         c.execute("ALTER TABLE hosts ADD COLUMN tags TEXT DEFAULT ''")
     sdcols = {r[1] for r in c.execute("PRAGMA table_info(subdomains)")}
@@ -355,25 +456,124 @@ def init_db():
     chcols = {r[1] for r in c.execute("PRAGMA table_info(changes)")}
     if "remark" not in chcols:  # closure remark for change-type events
         c.execute("ALTER TABLE changes ADD COLUMN remark TEXT")
+    # Ports that only a third-party database claims (InternetDB, OSINT) are 'claimed', not 'open': open-port totals
+    # count what our own engines measured. Idempotent — a port an active engine confirms is re-stated 'open' by the scan.
+    passive_sql, passive_prm = evidence.clause("source", "passive")
+    c.execute(f"UPDATE ports SET state='claimed' WHERE state='open' AND {passive_sql}", passive_prm)
     for k, v in DEFAULT_SETTINGS.items():
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?,?)", (k, v))
     # Jobs are process-local; a running row after restart has no worker left to finish it.
     c.execute("UPDATE scans SET status='error', message=COALESCE(NULLIF(message,''), 'Interrupted when the scan service restarted') WHERE lower(status)='running'")
+    # Older builds appended the engine to a row's `source` on every scan without de-duplicating, so a port can read
+    # "internetdb+internetdb+masscan+naabu+internetdb+masscan+naabu+nessus". The token list is a set, so rewrite any
+    # stored string that still repeats (or malforms) a token — the writers are fixed, the rows are not.
+    for table in ("ports", "web", "vulns", "subdomains"):
+        for rid, val in c.execute(f"SELECT rowid AS rid, source FROM {table} WHERE COALESCE(source,'')<>''").fetchall():
+            parts = [p for p in re.split(r"[+,]", str(val or "")) if p.strip()]
+            fixed = evidence.merge(val)
+            # only collapse a repeat: a string that lost tokens to a malformed fragment is left as it is, so a broken
+            # row stays visible instead of being silently emptied.
+            if fixed and fixed != val and len(fixed.split("+")) < len(parts):
+                c.execute(f"UPDATE {table} SET source=? WHERE rowid=?", (fixed, rid))
+    backfill_os()
+    c.commit()
+    from . import auth   # users / sessions / audit_log live with the auth module (imported late: auth imports db)
+    auth.init_schema(c)
+
+
+_OS_RANK = {"nessus": 3, "nmap": 2, "banner": 1}
+
+
+def better_os(prev_os, prev_src, new_os, new_src):
+    """Keep the stronger OS claim: Nessus's native fingerprint > nmap -O > an inference from a service banner.
+    A weaker source never replaces a stronger one, but a stronger one always replaces a weaker one."""
+    if not new_os:
+        return (prev_os or "", prev_src or "") if prev_os else ("", "")
+    if prev_os and _OS_RANK.get(prev_src or "", 0) > _OS_RANK.get(new_src or "", 0):
+        return prev_os, prev_src
+    return new_os, new_src
+
+
+def backfill_os():
+    """Name the OS for a host whose services announce one, when no fingerprint was ever obtained.
+
+    Most firewalled hosts give nmap nothing to fingerprint, yet their own banners carry the distribution
+    (`Apache/2.4.7 (Ubuntu)`). The result is stored as os_source='banner' so the UI presents it as an inference.
+    Run at startup and after every scan — a later web/TLS phase often learns the banner the port phase missed."""
+    c = get_conn()
+    hosts = [r["ip"] for r in c.execute("SELECT ip FROM hosts WHERE COALESCE(os_guess,'')=''").fetchall()]
+    for ip in hosts:
+        texts = ["".join(str(x or "") for x in row) for row in c.execute(
+            "SELECT service, product, version, extrainfo FROM ports WHERE ip=?", (ip,))]
+        texts += ["".join(str(x or "") for x in row) for row in c.execute("SELECT server, tech FROM web WHERE ip=?", (ip,))]
+        name = osmap.from_texts(texts)
+        if name:
+            c.execute("UPDATE hosts SET os_guess=?, os_source='banner' WHERE ip=? AND COALESCE(os_guess,'')=''", (name, ip))
+    return len(hosts)
+
+
+# ------------------------------------------------------------------ credentials at rest (Fernet / AES-128-CBC + HMAC)
+_FERNET = {"f": None, "checked": False}
+
+
+def _fernet():
+    """The cipher for stored credentials. Key: EASM_SECRET_KEY (a Fernet key) when set, else a random key file beside
+    the database, created owner-only (0600) on first use. Losing the key means re-entering the credentials."""
+    if _FERNET["f"] is None:
+        from cryptography.fernet import Fernet
+        key = os.environ.get("EASM_SECRET_KEY", "").strip().encode()
+        if not key:
+            path = os.path.join(os.path.dirname(DB_PATH), "secret.key")
+            if not os.path.exists(path):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(Fernet.generate_key())
+            with open(path, "rb") as fh:
+                key = fh.read().strip()
+        _FERNET["f"] = Fernet(key)
+    return _FERNET["f"]
+
+
+def _seal(value):
+    return "enc:" + _fernet().encrypt(str(value).encode()).decode()
+
+
+def _open(value):
+    if not str(value).startswith("enc:"):
+        return value          # stored before encryption existed; re-sealed by _seal_existing()
+    try:
+        return _fernet().decrypt(str(value)[4:].encode()).decode()
+    except Exception:  # noqa: BLE001 — a key change must not crash the app; the credential is simply unusable
+        return ""
+
+
+def _seal_existing(c):
+    """One-time: seal any credential that is still stored in plain text."""
+    if _FERNET["checked"]:
+        return
+    _FERNET["checked"] = True
+    for r in c.execute("SELECT key, value FROM settings WHERE key IN (%s)" % ",".join("?" * len(SECRET_SETTINGS)), tuple(SECRET_SETTINGS)).fetchall():
+        if r["value"] and not str(r["value"]).startswith("enc:"):
+            c.execute("UPDATE settings SET value=? WHERE key=?", (_seal(r["value"]), r["key"]))
     c.commit()
 
 
 def get_settings():
     c = get_conn()
+    _seal_existing(c)
     s = dict(DEFAULT_SETTINGS)
     for r in c.execute("SELECT key, value FROM settings"):
-        s[r["key"]] = r["value"]
+        s[r["key"]] = _open(r["value"]) if r["key"] in SECRET_SETTINGS else r["value"]
     return s
 
 
 def set_settings(vals):
     c = get_conn()
     for k, v in vals.items():
-        c.execute("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, str(v)))
+        stored = str(v)
+        if k in SECRET_SETTINGS and stored and stored != SECRET_MASK:
+            stored = _seal(stored)
+        c.execute("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, stored))
     c.commit()
 
 
@@ -411,6 +611,9 @@ def parse_scope(value):
             a, b = v.split("-", 1)
             a = ipaddress.ip_address(a.strip())
             b = ipaddress.ip_address(b.strip()) if "." in b else ipaddress.ip_address(".".join(str(a).split(".")[:3] + [b.strip()]))
+            # a reversed range (or one mixing v4/v6) used to size as zero/negative and slip past the max_scope check
+            if a.version != b.version or int(b) < int(a):
+                return None, [], 0
             return "range", (a, b), int(b) - int(a) + 1
         except ValueError:
             return None, [], 0
@@ -419,7 +622,9 @@ def parse_scope(value):
         return "ip", [v], 1
     except ValueError:
         pass
-    if re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", v, re.I):
+    # every label must start and end with an alphanumeric: the old `[a-z0-9.-]+` pattern accepted "-iL.com", which a
+    # scan tool's argv parser reads as an option rather than a target name
+    if re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", v, re.I):
         return "host", [v], 1
     return None, [], 0
 

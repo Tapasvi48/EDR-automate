@@ -15,7 +15,6 @@ Each finding is graded:  vulnerable -> high   edge (manual-verify) -> medium.
 from __future__ import annotations
 
 import ipaddress
-import re
 import socket
 import ssl
 import urllib.request

@@ -1,0 +1,736 @@
+"""Scan-pipeline correctness tests: job registry races, closure-after-N-misses, honest evidence, scope guard,
+scheduler back-off, API input validation. Standard library + FastAPI's TestClient only; every test runs against a
+throw-away SQLite file, never the live database. Run:
+    python -m unittest discover -s easm/tests -t .
+"""
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from datetime import timedelta
+from unittest import mock
+
+from easm import db, evidence, scanner
+
+_TMP = None
+_ORIG_DB = None
+
+
+def setUpModule():
+    global _TMP, _ORIG_DB
+    _TMP = tempfile.mkdtemp(prefix="easm-test-")
+    _ORIG_DB = db.DB_PATH
+    _use_fresh_db()
+
+
+def tearDownModule():
+    _close_conn()
+    db.DB_PATH = _ORIG_DB
+    shutil.rmtree(_TMP, ignore_errors=True)
+
+
+def _close_conn():
+    c = getattr(db._local, "conn", None)
+    if c is not None:
+        c.close()
+        db._local.conn = None
+
+
+def _use_fresh_db():
+    _close_conn()
+    db.DB_PATH = os.path.join(_TMP, f"easm-{time.time_ns()}.db")
+    db._FERNET["checked"] = False
+    db.init_db()
+
+
+class DBTestCase(unittest.TestCase):
+    def setUp(self):
+        _use_fresh_db()
+        self.c = db.get_conn()
+        self.s = db.get_settings()
+        self.s.update({"alert_new_port": "1", "alert_new_vuln": "1", "alert_new_host": "1",
+                       "alert_min_vuln_severity": "low", "port_close_misses": "2"})
+        # alerts must never leave the test process
+        self._notify = mock.patch.object(scanner.notify, "dispatch", return_value={})
+        self._notify.start()
+
+    def tearDown(self):
+        self._notify.stop()
+
+    def add_target(self, value="45.33.32.156", **kw):
+        cur = self.c.execute("INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, created_at)"
+                             " VALUES (?,?,?,?,?,?,?,?)",
+                             (value, db.parse_scope(value)[0], value, kw.get("authorized", 1), kw.get("enabled", 1),
+                              kw.get("schedule_minutes", 60), 1024, db.iso()))
+        self.c.commit()
+        return cur.lastrowid
+
+    def port(self, ip, port, source="nmap", **kw):
+        return {"port": port, "proto": kw.get("proto", "tcp"), "service": kw.get("service", "http"),
+                "product": "", "version": kw.get("version", ""), "source": source, "tls": kw.get("tls")}
+
+    def apply(self, scan_id, ip, ports=(), vulns=(), partial=False, first=False, **kw):
+        rec = {"ports": [dict(p) for p in ports], "vulns": [dict(v) for v in vulns], "web": [], "hostname": kw.pop("hostname", "")}
+        return scanner._apply_host(scan_id, ip, rec, self.s, first, partial=partial, target_id=kw.pop("target_id", 1), **kw)
+
+    def state(self, ip, port, proto="tcp"):
+        r = db.one("SELECT state, miss_count FROM ports WHERE ip=? AND port=? AND proto=?", (ip, port, proto))
+        return r and r["state"]
+
+    def changes(self, kind):
+        return db.one("SELECT COUNT(*) n FROM changes WHERE kind=?", (kind,))["n"]
+
+
+# ------------------------------------------------------------------ evidence
+class EvidenceClassTests(DBTestCase):
+    def test_discovery_only_is_unverified_and_corroborated_is_active(self):
+        self.assertEqual(evidence.classify("masscan"), "unverified")
+        self.assertEqual(evidence.classify("masscan+naabu"), "unverified")
+        self.assertEqual(evidence.classify("masscan+internetdb"), "active")
+        self.assertEqual(evidence.classify("nmap-udp"), "active")
+        self.assertEqual(evidence.classify("internetdb+crtsh"), "passive")
+
+    def test_sql_clause_agrees_with_classify(self):
+        samples = ["masscan", "masscan+internetdb", "nmap", "nmap-udp", "internetdb", "", "simulated", "naabu+nmap",
+                   "crtsh+masscan", "nuclei+internetdb"]
+        for i, src in enumerate(samples):
+            self.c.execute("INSERT INTO ports(ip, port, proto, source, state) VALUES (?,?,?,?, 'open')", ("10.0.0.1", i + 1, "tcp", src))
+        for kind in ("active", "passive", "unverified"):
+            sql, prm = evidence.clause("source", kind)
+            got = {r["source"] for r in db.rows(f"SELECT source FROM ports WHERE {sql}", prm)}
+            want = {s for s in samples if evidence.classify(s) == kind}
+            self.assertEqual(got, want, kind)
+        counted = {r["source"] for r in db.rows(f"SELECT source FROM ports WHERE {evidence.counted_sql('source')}")}
+        self.assertEqual(counted, {s for s in samples if evidence.classify(s) == "active"})
+
+
+# ------------------------------------------------------------------ scope parsing
+class ScopeParsingTests(unittest.TestCase):
+    def test_reversed_range_rejected(self):
+        self.assertIsNone(db.parse_scope("10.0.0.9-10.0.0.1")[0])
+        self.assertEqual(db.parse_scope("10.0.0.1-9")[2], 9)
+
+    def test_hostname_cannot_start_with_dash(self):
+        for bad in ("-iL.com", "-oX.example.com", "a..b.com", "x-.com"):
+            self.assertIsNone(db.parse_scope(bad)[0], bad)
+        self.assertEqual(db.parse_scope("scanme.nmap.org")[0], "host")
+
+
+# ------------------------------------------------------------------ job registry / concurrency
+class JobRegistryTests(DBTestCase):
+    def setUp(self):
+        super().setUp()
+        self.release = threading.Event()
+        self._w = mock.patch.object(scanner, "_worker", side_effect=self._blocking_worker)
+        self._w.start()
+        with scanner._JOBS_LOCK:
+            scanner.JOBS.clear()
+
+    def tearDown(self):
+        self.release.set()
+        for _ in range(100):
+            if not scanner.any_running():
+                break
+            time.sleep(0.02)
+        self._w.stop()
+        super().tearDown()
+
+    def _blocking_worker(self, job, *a):
+        job["target_id"] = 999   # the real worker overwrites target_id with the seed it is on
+        self.release.wait(5)
+        job.update(running=False)
+
+    def test_same_target_never_runs_twice_even_when_racing(self):
+        tid = self.add_target()
+        results = []
+        barrier = threading.Barrier(8)
+
+        def go():
+            barrier.wait()
+            results.append(scanner.run_scan(tid))
+        ths = [threading.Thread(target=go) for _ in range(8)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        self.assertEqual(sum(1 for r in results if r is not None), 1)
+
+    def test_all_seeds_job_conflicts_with_per_seed_job(self):
+        tid = self.add_target()
+        self.assertIsNotNone(scanner.run_scan(None))
+        self.assertIsNone(scanner.run_scan(tid))   # scope_target_id (None) is used, not the mutated target_id
+        self.assertIn("already being scanned", scanner.refusal_reason(tid))
+
+    def test_capacity_cap(self):
+        db.set_settings({"max_concurrent_scans": "2"})
+        ids = [self.add_target(f"45.33.32.{i}") for i in (1, 2, 3)]
+        self.assertIsNotNone(scanner.run_scan(ids[0]))
+        self.assertIsNotNone(scanner.run_scan(ids[1]))
+        self.assertIsNone(scanner.run_scan(ids[2]))
+        self.assertIn("queue is full", scanner.refusal_reason(ids[2]))
+
+    def test_job_released_when_worker_crashes_before_its_try(self):
+        self._w.stop()
+        with mock.patch.object(scanner, "_worker", side_effect=RuntimeError("db locked")):
+            jid = scanner.run_scan(self.add_target())
+            for _ in range(100):
+                if not scanner.JOBS[jid]["running"]:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(scanner.JOBS[jid]["running"])
+        self._w.start()
+
+    def test_snapshot_is_safe_while_registry_changes(self):
+        stop = threading.Event()
+
+        def churn():
+            while not stop.is_set():
+                with scanner._JOBS_LOCK:
+                    scanner._new_job("x", "full")
+                    for k in list(scanner.JOBS)[:-5]:
+                        scanner.JOBS[k]["running"] = False
+        th = threading.Thread(target=churn)
+        th.start()
+        try:
+            for _ in range(2000):
+                scanner.any_running()
+                scanner.jobs_snapshot()
+        finally:
+            stop.set()
+            th.join()
+            with scanner._JOBS_LOCK:
+                for j in scanner.JOBS.values():
+                    j["running"] = False
+
+
+# ------------------------------------------------------------------ diff / closure logic
+class ApplyHostTests(DBTestCase):
+    IP = "45.33.32.156"
+
+    def test_port_closes_only_after_n_consecutive_misses(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80), self.port(self.IP, 22, service="ssh")], first=True)
+        self.apply(2, self.IP, [self.port(self.IP, 80)])
+        self.assertEqual(self.state(self.IP, 22), "open")          # one miss: still open
+        self.apply(3, self.IP, [self.port(self.IP, 80), self.port(self.IP, 22, service="ssh")])
+        self.apply(4, self.IP, [self.port(self.IP, 80)])
+        self.assertEqual(self.state(self.IP, 22), "open")          # the re-sighting reset the counter
+        self.apply(5, self.IP, [self.port(self.IP, 80)])
+        self.assertEqual(self.state(self.IP, 22), "closed")        # two consecutive misses: closed
+        self.assertEqual(self.changes("closed_port"), 1)
+
+    def test_failed_verification_never_closes(self):
+        self.apply(1, self.IP, [self.port(self.IP, 22)], first=True)
+        for sid in (2, 3, 4):
+            self.apply(sid, self.IP, [self.port(self.IP, 80)], close_ports=False)
+        self.assertEqual(self.state(self.IP, 22), "open")
+
+    def test_partial_apply_never_closes(self):
+        self.apply(1, self.IP, [self.port(self.IP, 22)], first=True)
+        for sid in (2, 3, 4):
+            self.apply(sid, self.IP, [self.port(self.IP, 80)], partial=True)
+        self.assertEqual(self.state(self.IP, 22), "open")
+
+    def test_unverified_port_raises_nothing_and_confirmation_raises_once(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], first=True)
+        self.apply(2, self.IP, [self.port(self.IP, 8080, source="masscan")], partial=True)
+        self.assertEqual(self.state(self.IP, 8080), "unverified")
+        self.assertEqual(self.changes("new_port"), 0)
+        self.apply(2, self.IP, [self.port(self.IP, 8080, source="nmap")], partial=True)
+        self.apply(2, self.IP, [self.port(self.IP, 80), self.port(self.IP, 8080, source="nmap")])
+        self.assertEqual(self.state(self.IP, 8080), "open")
+        self.assertEqual(self.changes("new_port"), 1)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='new_port'")["n"], 1)
+
+    def test_udp_port_not_closed_without_udp_probe(self):
+        self.apply(1, self.IP, [self.port(self.IP, 161, proto="udp", source="nmap-udp")], first=True)
+        for sid in (2, 3):
+            self.apply(sid, self.IP, [self.port(self.IP, 80)], udp_probed=False)
+        self.assertEqual(self.state(self.IP, 161, "udp"), "open")
+        for sid in (4, 5):
+            self.apply(sid, self.IP, [self.port(self.IP, 80)], udp_probed=True)
+        self.assertEqual(self.state(self.IP, 161, "udp"), "closed")
+
+    def _vuln(self, vid="CVE-2021-41773", port=80, source="nuclei", sev="high"):
+        return {"port": port, "vuln_id": vid, "name": "x", "severity": sev, "cvss": 7, "source": source}
+
+    def test_vuln_fixed_after_n_misses_only_when_engine_ran(self):
+        ran = {"nmap", "nuclei"}
+        self.apply(1, self.IP, [self.port(self.IP, 80)], [self._vuln()], first=True, ran_engines=ran)
+        self.apply(2, self.IP, [self.port(self.IP, 80)], ran_engines={"nmap"})       # nuclei did not run
+        self.apply(3, self.IP, [self.port(self.IP, 80)], ran_engines={"nmap"})
+        st = lambda: db.one("SELECT status FROM vulns WHERE vuln_id='CVE-2021-41773'")["status"]
+        self.assertEqual(st(), "open")
+        self.apply(4, self.IP, [self.port(self.IP, 80)], ran_engines=ran, failed_engines={"nuclei"})  # nuclei timed out
+        self.apply(5, self.IP, [self.port(self.IP, 80)], ran_engines=ran, failed_engines={"nuclei"})
+        self.assertEqual(st(), "open")
+        self.apply(6, self.IP, [self.port(self.IP, 80)], ran_engines=ran)
+        self.assertEqual(st(), "open")
+        self.apply(7, self.IP, [self.port(self.IP, 80)], ran_engines=ran)
+        self.assertEqual(st(), "fixed")
+
+    def test_accepted_finding_is_not_reopened_or_auto_fixed(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], [self._vuln()], first=True)
+        self.c.execute("UPDATE vulns SET status='accepted'")
+        self.apply(2, self.IP, [self.port(self.IP, 80)], [self._vuln()])
+        self.assertEqual(db.one("SELECT status FROM vulns")["status"], "accepted")
+        for sid in (3, 4, 5):
+            self.apply(sid, self.IP, [self.port(self.IP, 80)], ran_engines={"nuclei", "nmap"})
+        self.assertEqual(db.one("SELECT status FROM vulns")["status"], "accepted")
+
+    def test_accepted_status_survives_restart(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], [self._vuln()], first=True)
+        self.c.execute("UPDATE vulns SET status='accepted'")
+        self.c.commit()
+        db.init_db()
+        self.assertEqual(db.one("SELECT status FROM vulns")["status"], "accepted")
+
+    def test_fixed_finding_coming_back_is_a_change(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], [self._vuln()], first=True)
+        self.c.execute("UPDATE vulns SET status='fixed'")
+        self.apply(2, self.IP, [self.port(self.IP, 80)], [self._vuln()])
+        self.assertEqual(db.one("SELECT status FROM vulns")["status"], "open")
+        self.assertEqual(self.changes("vuln_reopened"), 1)
+
+    def test_cve_ids_dedupe_across_engines_and_ports(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80, source="internetdb")],
+                   [self._vuln(port=0, source="internetdb")], first=True)
+        self.apply(2, self.IP, [self.port(self.IP, 80)], [self._vuln(vid="cve-2021-41773", source="nuclei")], partial=True)
+        rows = db.rows("SELECT vuln_id, port, source FROM vulns")
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["vuln_id"], "CVE-2021-41773")
+        self.assertEqual(rows[0]["port"], 80)
+        self.assertEqual(set(evidence.tokens(rows[0]["source"])), {"internetdb", "nuclei"})
+
+    def test_telecom_finding_not_duplicated_across_progressive_applies(self):
+        rec = {"ports": [self.port(self.IP, 3868, service="diameter")], "vulns": [], "web": []}
+        for _ in range(3):
+            scanner._apply_host(1, self.IP, rec, self.s, True, partial=True, target_id=1)
+        self.assertEqual(sum(1 for v in rec["vulns"] if v["vuln_id"].startswith("telco-exposure")), 1)
+
+    def test_cert_alert_once_and_not_on_partial(self):
+        p = self.port(self.IP, 443, service="https", tls={"days_left": 5})
+        self.apply(1, self.IP, [self.port(self.IP, 80)], first=True)
+        self.apply(2, self.IP, [p], partial=True)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='cert_expiring'")["n"], 0)
+        self.apply(2, self.IP, [p])
+        self.apply(3, self.IP, [p])
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='cert_expiring'")["n"], 1)
+
+    def test_hostname_not_blanked_and_passive_does_not_revive_host(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], first=True, hostname="scanme.nmap.org")
+        self.apply(2, self.IP, [self.port(self.IP, 80)])
+        self.assertEqual(db.one("SELECT hostname FROM hosts")["hostname"], "scanme.nmap.org")
+        self.c.execute("UPDATE hosts SET up=0, miss_count=2")
+        self.apply(3, self.IP, [self.port(self.IP, 80, source="internetdb")], partial=True)
+        h = db.one("SELECT up, miss_count FROM hosts")
+        self.assertEqual((h["up"], h["miss_count"]), (0, 2))
+        self.apply(4, self.IP, [self.port(self.IP, 80, source="nmap")], partial=True)
+        self.assertEqual(db.one("SELECT up FROM hosts")["up"], 1)
+
+    def test_open_ports_counts_confirmed_only(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80), self.port(self.IP, 9999, source="masscan")], first=True)
+        self.assertEqual(db.one("SELECT open_ports FROM hosts")["open_ports"], 1)
+
+
+# ------------------------------------------------------------------ parsers / scope guard helpers
+class ParserTests(unittest.TestCase):
+    def test_nmap_timedout_host_is_flagged(self):
+        xml = ('<nmaprun><host timedout="true"><status state="up"/><address addr="45.33.32.156" addrtype="ipv4"/>'
+               '<ports><port protocol="tcp" portid="22"><state state="open"/><service name="ssh"/></port></ports></host></nmaprun>')
+        out = scanner._parse_nmap(xml)
+        self.assertTrue(out["45.33.32.156"]["timedout"])
+        self.assertTrue(scanner._nmap_xml_complete(xml))
+        self.assertFalse(scanner._nmap_xml_complete(xml[:-12]))
+        self.assertFalse(scanner._nmap_xml_complete(""))
+
+    def test_nmap_detail_reports_failed_run(self):
+        errs = []
+        fake = mock.Mock(stdout="<nmaprun><host>", stderr="boom", returncode=1)
+        with mock.patch.object(scanner, "_run_cancellable", return_value=fake):
+            scanner._nmap_detail("45.33.32.156", {22}, "standard", {"os_detect_enabled": "0"}, lambda m: None, errors=errs)
+        self.assertEqual(errs, ["45.33.32.156"])
+
+    def test_nuclei_safety_tags_and_cve_normalisation(self):
+        for tag in ("dos", "fuzz", "intrusive", "default-login", "brute"):
+            self.assertIn(tag, scanner.NUCLEI_EXCLUDE_TAGS.split(","))
+        line = json.dumps({"template-id": "cve-2021-41773", "matched-at": "http://1.2.3.4:80/x",
+                           "info": {"name": "Apache traversal", "severity": "high", "classification": {"cvss-score": 7.5}}})
+        line2 = json.dumps({"template-id": "apache-rce", "matched-at": "1.2.3.4:443",
+                            "info": {"severity": "critical", "classification": {"cve-id": ["CVE-2021-42013"]}}})
+        out = scanner._parse_nuclei_jsonl(line + "\nnot json\n" + line2)
+        self.assertEqual([v["vuln_id"] for v in out], ["CVE-2021-41773", "CVE-2021-42013"])
+        self.assertEqual([v["port"] for v in out], [80, 443])
+
+    def test_nuclei_reports_timeout_not_zero_findings(self):
+        st = {}
+        with mock.patch.object(scanner, "have", return_value=True), \
+             mock.patch.object(scanner.sources, "nuclei_templates", return_value=True), \
+             mock.patch.object(scanner, "_run_cancellable", side_effect=scanner.subprocess.TimeoutExpired("nuclei", 300)):
+            out = scanner._run_nuclei("45.33.32.156", [{"port": 80, "service": "http"}], lambda m: None, status=st)
+        self.assertEqual(out, [])
+        self.assertEqual(st["status"], "timeout")
+
+    def test_crawled_urls_limited_to_scanned_host(self):
+        urls = ["http://45.33.32.156:80/a", "https://evil.example.com/x", "http://169.254.169.254/latest",
+                "http://45.33.32.156/b", "45.33.32.156:22"]
+        self.assertEqual(scanner._same_host_urls("45.33.32.156", urls),
+                         ["http://45.33.32.156:80/a", "http://45.33.32.156/b", "45.33.32.156:22"])
+
+    def test_cdncheck_parse(self):
+        txt = "104.16.1.1 [cdn] [cloudflare]\n52.1.1.1 [cloud] [aws]\n1.1.1.1 [waf] [akamai]\n"
+        self.assertEqual(scanner.parse_cdncheck(txt), {"104.16.1.1": "cloudflare", "1.1.1.1": "akamai"})
+        coloured = "104.16.0.1 \x1b[33m[waf]\x1b[0m \x1b[93m[cloudflare]\x1b[0m\n"
+        self.assertEqual(scanner.parse_cdncheck(coloured), {"104.16.0.1": "cloudflare"})
+
+
+class ExclusionTests(unittest.TestCase):
+    def test_settings_and_attribution(self):
+        ex = scanner.Exclusions({"scan_exclusions": "10.0.0.0/24, 192.168.1.5 172.16.0.1-172.16.0.9"},
+                                attributed=["45.33.32.157"])
+        for ip in ("10.0.0.7", "192.168.1.5", "172.16.0.4", "45.33.32.157"):
+            self.assertTrue(ex.excluded(ip), ip)
+        for ip in ("10.0.1.1", "45.33.32.156", "172.16.0.10"):
+            self.assertFalse(ex.excluded(ip), ip)
+        self.assertEqual(ex.filter(["10.0.0.1", "45.33.32.156"]), ["45.33.32.156"])
+        self.assertNotIn("-", ex.tool_list(ranges=False))
+        self.assertIn("172.16.0.1-172.16.0.9", ex.tool_list())
+
+    def test_discovery_passes_exclude_to_masscan_and_drops_results(self):
+        ex = scanner.Exclusions({"scan_exclusions": "45.33.32.157"}, attributed=[])
+        seen = {}
+
+        def fake_run(cmd, timeout, cancel_event=None, **kw):
+            seen["cmd"] = cmd
+            return mock.Mock(stdout="open tcp 22 45.33.32.156 0\nopen tcp 80 45.33.32.157 0\n", stderr="", returncode=0)
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t == "masscan"), \
+             mock.patch.object(scanner, "_run_cancellable", side_effect=fake_run):
+            found, _ = scanner._fast_discover("45.33.32.156/31", "standard",
+                                              {"tcp_discovery_engine": "masscan", "discovery_shard_ips": "0"},
+                                              lambda m: None, ports=[22, 80], exclude=ex)
+        self.assertIn("--exclude", seen["cmd"])
+        self.assertEqual(set(found), {"45.33.32.156"})
+
+    def test_discovery_failure_is_reported_not_silent(self):
+        errs = []
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t == "masscan"), \
+             mock.patch.object(scanner, "_run_cancellable",
+                               return_value=mock.Mock(stdout="", stderr="FAIL: permission denied", returncode=1)), \
+             mock.patch.object(scanner.time, "sleep"):
+            found, _ = scanner._fast_discover("45.33.32.156", "standard", {"tcp_discovery_engine": "masscan"},
+                                              lambda m: None, ports=[22], errors=errs)
+        self.assertEqual(found, {})
+        self.assertTrue(errs and "masscan" in errs[0])
+
+    def test_discovery_cancel_is_not_swallowed(self):
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t == "masscan"), \
+             mock.patch.object(scanner, "_run_cancellable", side_effect=scanner.ScanCancelled("x")):
+            with self.assertRaises(scanner.ScanCancelled):
+                scanner._fast_discover("45.33.32.156", "standard", {"tcp_discovery_engine": "masscan"},
+                                       lambda m: None, ports=[22])
+
+
+# ------------------------------------------------------------------ scheduler
+class SchedulerTests(DBTestCase):
+    def test_failed_attempt_backs_off_for_the_interval(self):
+        tid = self.add_target(schedule_minutes=60)
+        self.assertEqual([t["id"] for t in scanner.due_targets()], [tid])     # never scanned → due
+        # a scan that errored before stamping last_scan_at still counts as an attempt
+        self.c.execute("INSERT INTO scans(target_id, status, started_at, trigger) VALUES (?, 'error', ?, 'scheduled')",
+                       (tid, db.iso(db.now() - timedelta(minutes=5))))
+        self.c.commit()
+        self.assertEqual(scanner.due_targets(), [])
+        self.assertEqual([t["id"] for t in scanner.due_targets(db.now() + timedelta(minutes=61))], [tid])
+
+    def test_disabled_and_unscheduled_targets_never_due(self):
+        self.add_target("45.33.32.1", enabled=0)
+        self.add_target("45.33.32.2", schedule_minutes=0)
+        self.assertEqual(scanner.due_targets(), [])
+
+    def test_busy_target_does_not_stop_the_pass(self):
+        a = self.add_target("45.33.32.1")
+        b = self.add_target("45.33.32.2")
+        calls = []
+
+        def fake_run(tid, **kw):
+            calls.append(tid)
+            return None if tid == a else 42
+        with mock.patch.object(scanner, "run_scan", side_effect=fake_run), \
+             mock.patch.object(scanner, "jobs_snapshot", return_value=[]):
+            started = scanner.scheduler_tick()
+        self.assertEqual(calls, [a, b])
+        self.assertEqual(started, [42])
+
+    def test_scheduler_starts_once(self):
+        with mock.patch.object(scanner.threading, "Thread") as th:
+            scanner._SCHED["started"] = False
+            scanner.start_scheduler()
+            scanner.start_scheduler()
+            self.assertEqual(th.call_count, 1)
+        scanner._SCHED["started"] = False
+
+
+# ------------------------------------------------------------------ API validation
+class ApiValidationTests(DBTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from easm import server
+        cls.server = server
+        # every /api/ call now needs a session or the automation bearer token (which acts as admin)
+        cls._token = mock.patch.dict(os.environ, {"EASM_API_TOKEN": "pipeline-test-token"})
+        cls._token.start()
+        cls.client = TestClient(server.app, headers={"Authorization": "Bearer pipeline-test-token"})   # no `with`: startup (scheduler) is not run
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._token.stop()
+
+    def test_settings_rejects_bad_numbers_and_keeps_good_ones(self):
+        r = self.client.put("/api/easm/settings", json={"rate_limit": "abc"})
+        self.assertEqual(r.status_code, 400)
+        r = self.client.put("/api/easm/settings", json={"max_concurrent_scans": "999"})
+        self.assertEqual(r.status_code, 400)
+        r = self.client.put("/api/easm/settings", json={"scan_exclusions": "10.0.0.0/8, -oX"})
+        self.assertEqual(r.status_code, 400)
+        r = self.client.put("/api/easm/settings", json={"rate_limit": "2000", "nmap_enabled": "true",
+                                                       "scan_exclusions": "10.0.0.0/8 192.168.0.1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        s = db.get_settings()
+        self.assertEqual((s["rate_limit"], s["nmap_enabled"], s["scan_exclusions"]), ("2000", "1", "10.0.0.0/8,192.168.0.1"))
+
+    def test_settings_bad_field_is_atomic(self):
+        before = db.get_settings()["rate_limit"]
+        r = self.client.put("/api/easm/settings", json={"rate_limit": "3000", "fast_rate": "-5"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(db.get_settings()["rate_limit"], before)
+
+    def test_target_validation(self):
+        r = self.client.post("/api/easm/targets", json={"value": "45.33.32.156", "schedule_minutes": "abc", "autoscan": False})
+        self.assertEqual(r.status_code, 400)
+        r = self.client.post("/api/easm/targets", json={"value": "10.0.0.9-10.0.0.1", "autoscan": False})
+        self.assertEqual(r.status_code, 400)
+        r = self.client.post("/api/easm/targets", json={"value": "45.33.32.156", "autoscan": False, "owner": "x" * 500})
+        self.assertEqual(r.status_code, 200, r.text)
+        tid = r.json()["id"]
+        self.assertEqual(len(db.one("SELECT owner FROM targets WHERE id=?", (tid,))["owner"]), 120)
+        self.assertEqual(self.client.put(f"/api/easm/targets/{tid}", json={"max_ips": -5}).status_code, 400)
+        self.assertEqual(self.client.put(f"/api/easm/targets/{tid}", json={"enabled": "maybe"}).status_code, 400)
+        self.assertEqual(self.client.put(f"/api/easm/targets/{tid}", json={"enabled": False}).status_code, 200)
+        self.assertEqual(db.one("SELECT enabled FROM targets WHERE id=?", (tid,))["enabled"], 0)
+        self.assertEqual(self.client.put("/api/easm/targets/99999", json={"label": "x"}).status_code, 404)
+        # a disabled seed cannot be scanned; a junk target id is a 400, not a 500
+        self.assertEqual(self.client.post("/api/easm/scan", json={"target_id": tid}).status_code, 400)
+        self.assertEqual(self.client.post("/api/easm/scan", json={"target_id": "abc"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/easm/scan", json={"ips": "1.2.3.4"}).status_code, 400)
+
+    def test_vuln_and_alert_status_validation(self):
+        self.c.execute("INSERT INTO vulns(ip, port, vuln_id, name, severity, source, status) VALUES ('1.2.3.4', 80, 'x', 'x', 'high', 'nmap', 'open')")
+        self.c.execute("INSERT INTO alerts(at, kind, severity, ip, title, status) VALUES (?, 'new_port', 'high', '1.2.3.4', 't', 'open')", (db.iso(),))
+        self.c.commit()
+        vid = db.one("SELECT id FROM vulns")["id"]
+        aid = db.one("SELECT id FROM alerts")["id"]
+        for st in ("accepted", "in-progress", "fixed", "open"):
+            r = self.client.put(f"/api/easm/vulns/{vid}", json={"status": st})
+            self.assertEqual(r.status_code, 200, st)
+            self.assertEqual(db.one("SELECT status FROM vulns")["status"], st)
+        self.assertEqual(self.client.put(f"/api/easm/vulns/{vid}", json={"status": "bogus"}).status_code, 400)
+        self.assertEqual(self.client.put("/api/easm/vulns/99999", json={"status": "open"}).status_code, 404)
+        self.assertEqual(self.client.put(f"/api/easm/alerts/{aid}", json={"status": "ack"}).status_code, 200)
+        self.assertEqual(self.client.put(f"/api/easm/alerts/{aid}", json={"status": "closed"}).status_code, 400)  # remark required
+        self.assertEqual(self.client.put(f"/api/easm/alerts/{aid}", json={"status": "closed", "remark": "fp"}).status_code, 200)
+        self.assertEqual(self.client.put(f"/api/easm/alerts/{aid}", json={"status": "nope"}).status_code, 400)
+
+    def test_artifact_paths_confined_to_data_dir(self):
+        secret = os.path.join(os.path.dirname(db.DB_PATH), "secret.key")
+        self.c.execute("INSERT INTO page_shots(url, html_path) VALUES ('http://x/', ?)", (secret,))
+        self.c.execute("INSERT INTO page_shots(url, html_path) VALUES ('http://y/', ?)",
+                       (os.path.join(os.path.dirname(db.DB_PATH), "mirror", "..", "secret.key"),))
+        self.c.execute("INSERT INTO web(ip, port, snapshot_path) VALUES ('1.2.3.4', 80, '/etc/passwd')")
+        self.c.commit()
+        self.assertEqual(self.client.get("/api/easm/page-html", params={"url": "http://x/"}).status_code, 404)
+        self.assertEqual(self.client.get("/api/easm/page-html", params={"url": "http://y/"}).status_code, 404)
+        self.assertEqual(self.client.get("/api/easm/web/snapshot", params={"ip": "1.2.3.4", "port": 80}).status_code, 404)
+
+    def test_paging_junk_and_cap(self):
+        r = self.client.get("/api/easm/hosts", params={"size": "abc", "page": "-3"})
+        self.assertEqual(r.status_code, 200)
+        r = self.client.get("/api/easm/hosts", params={"size": "5000"})
+        self.assertEqual(r.json()["size"], 5000)
+        self.assertIn("total", r.json())
+
+
+# ------------------------------------------------------------------ whole worker, tools mocked (no packets sent)
+class WorkerIntegrationTests(DBTestCase):
+    IP = "45.33.32.156"
+
+    def setUp(self):
+        super().setUp()
+        db.set_settings({"passive_enabled": "0", "udp_enabled": "0", "katana_enabled": "0", "enrich_enabled": "0",
+                         "snapshot_enabled": "0", "mirror_enabled": "0", "nuclei_enabled": "0", "cdncheck_enabled": "0",
+                         "nmap_enabled": "1", "port_close_misses": "2", "alert_new_host": "1"})
+        self.open_ports = {22, 80}
+        self.disc_fail = False
+        self.verify_fail = False
+        self.patches = [
+            mock.patch.object(scanner, "have", side_effect=lambda t: t == "nmap"),
+            mock.patch.object(scanner, "_fast_discover", side_effect=self._disc),
+            mock.patch.object(scanner, "_nmap_detail", side_effect=self._detail),
+            mock.patch.object(scanner, "cached_call", return_value={}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        super().tearDown()
+
+    def _disc(self, value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None):
+        if self.disc_fail:
+            errors.append("masscan: boom")
+            return {}, "masscan"
+        if exclude and exclude.excluded(self.IP):
+            return {}, "masscan"
+        return ({self.IP: {p: {"masscan"} for p in self.open_ports}} if self.open_ports else {}), "masscan"
+
+    def _detail(self, value, ports, profile, s, phase, cancel_event=None, retries=1, errors=None):
+        if self.verify_fail:
+            errors.append(value)
+            return {}
+        live = [p for p in ports if p in self.open_ports]
+        if not live:
+            return {}
+        return {self.IP: {"hostname": "", "os_guess": "", "vulns": [],
+                          "ports": [{"port": p, "proto": "tcp", "service": "x", "product": "", "version": "", "source": "nmap"} for p in live]}}
+
+    def scan(self, tid, mode="full"):
+        with scanner._JOBS_LOCK:
+            job = scanner._new_job("t", mode, tid)
+        scanner._worker(job, tid, None, "manual", mode, [], False)
+        return db.one("SELECT * FROM scans ORDER BY id DESC LIMIT 1")
+
+    def test_closure_host_down_and_failure_honesty(self):
+        tid = self.add_target(self.IP)
+        r = self.scan(tid)
+        self.assertEqual(r["status"], "ok", r["message"])
+        self.assertEqual(self.state(self.IP, 22), "open")
+        self.assertEqual(self.changes("new_port"), 0)            # first scan of the seed = silent baseline
+        self.open_ports = {80}
+        self.scan(tid)
+        self.assertEqual(self.state(self.IP, 22), "open")        # one miss
+        self.verify_fail = True
+        r = self.scan(tid)
+        self.assertIn("DEGRADED", r["message"])
+        self.assertEqual(self.state(self.IP, 22), "open")        # a failed verify is not a miss
+        self.verify_fail = False
+        self.scan(tid)
+        self.assertEqual(self.state(self.IP, 22), "closed")      # second real miss
+        # host down: discovery failure proves nothing; two silent scans mark it offline and close its ports
+        self.open_ports = set()
+        self.disc_fail = True
+        self.scan(tid)
+        self.assertEqual(db.one("SELECT up FROM hosts")["up"], 1)
+        self.disc_fail = False
+        self.scan(tid)
+        self.assertEqual(db.one("SELECT up FROM hosts")["up"], 1)
+        self.scan(tid)
+        self.assertEqual(db.one("SELECT up FROM hosts")["up"], 0)
+        self.assertEqual(self.changes("host_down"), 1)
+        self.assertEqual(self.state(self.IP, 80), "closed")
+
+    def test_new_seed_on_populated_db_is_silent_baseline(self):
+        other = self.add_target("45.33.32.1")
+        self.c.execute("INSERT INTO hosts(ip, target_id, up) VALUES ('45.33.32.1', ?, 1)", (other,))
+        self.c.execute("INSERT INTO ports(ip, port, proto, state, source) VALUES ('45.33.32.1', 443, 'tcp', 'open', 'nmap')")
+        self.c.commit()
+        tid = self.add_target(self.IP)
+        self.scan(tid)
+        self.assertEqual(self.changes("new_port"), 0)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts")["n"], 0)
+
+    def test_unauthorised_and_excluded_seeds_get_no_packets(self):
+        tid = self.add_target(self.IP, authorized=0)
+        self.scan(tid)
+        self.assertEqual(scanner._fast_discover.call_count, 0)
+        self.assertEqual(scanner._nmap_detail.call_count, 0)
+        self.c.execute("UPDATE targets SET authorized=1")
+        self.c.commit()
+        db.set_settings({"scan_exclusions": self.IP})
+        self.scan(tid)
+        self.assertEqual(scanner._nmap_detail.call_count, 0)
+        self.assertIsNone(self.state(self.IP, 22))
+
+    def test_cancel_marks_scan_cancelled(self):
+        tid = self.add_target(self.IP)
+        with scanner._JOBS_LOCK:
+            job = scanner._new_job("t", "full", tid)
+        job["cancel_event"].set()
+        job["cancel_requested"] = True
+        scanner._worker(job, tid, None, "manual", "full", [], False)
+        self.assertEqual(db.one("SELECT status FROM scans ORDER BY id DESC LIMIT 1")["status"], "cancelled")
+        self.assertFalse(job["running"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ClaimedPortStateTests(unittest.TestCase):
+    """A port only a third-party database claims is 'claimed' — never counted as an open (measured) port."""
+
+    def test_port_state_separates_claims_from_measurements(self):
+        self.assertEqual(scanner._port_state("internetdb"), "claimed")
+        self.assertEqual(scanner._port_state("alienvault+internetdb"), "claimed")
+        self.assertEqual(scanner._port_state("nmap"), "open")
+        self.assertEqual(scanner._port_state("internetdb+nmap"), "open")
+        # our sweep plus an independent database is corroborated, so it is measured
+        self.assertEqual(scanner._port_state("masscan+internetdb"), "open")
+        self.assertEqual(scanner._port_state("masscan"), "unverified")
+
+    def test_startup_migration_moves_existing_passive_ports_to_claimed(self):
+        import sqlite3
+        tmp = tempfile.mkdtemp(prefix="easm-claim-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "easm.db")
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE ports(ip, port, proto, state, source, miss_count)")
+        for port, state, src in ((1, "open", "internetdb"), (2, "open", "masscan+internetdb"), (3, "open", "nmap")):
+            c.execute("INSERT INTO ports(ip,port,proto,state,source,miss_count) VALUES ('10.0.0.1',?,'tcp',?,?,0)", (port, state, src))
+        c.commit()
+        c.close()
+        # the same statement init_db runs at start-up
+        sql, prm = evidence.clause("source", "passive")
+        c = sqlite3.connect(path)
+        c.execute(f"UPDATE ports SET state='claimed' WHERE state='open' AND {sql}", prm)
+        got = dict(c.execute("SELECT port, state FROM ports").fetchall())
+        c.close()
+        self.assertEqual(got, {1: "claimed", 2: "open", 3: "open"})
+
+
+class DatabaseBackupTests(unittest.TestCase):
+    """backup_database writes a readable copy and keeps only the newest N copies."""
+
+    def test_backup_is_readable_and_prunes_old_copies(self):
+        import sqlite3
+        tmp = tempfile.mkdtemp(prefix="easm-backup-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "easm.db")
+        c = sqlite3.connect(src)
+        c.execute("CREATE TABLE t(x)")
+        c.execute("INSERT INTO t VALUES (42)")
+        c.commit()
+        c.close()
+        with mock.patch.object(db, "DB_PATH", src):
+            made = []
+            for _ in range(3):
+                made.append(db.backup_database(keep=2))
+                time.sleep(1.1)  # file names carry a one-second timestamp
+            kept = sorted(os.listdir(os.path.join(tmp, "backups")))
+        self.assertEqual(len(kept), 2, kept)
+        self.assertNotIn(os.path.basename(made[0]), kept)  # the oldest copy was pruned
+        copy = sqlite3.connect(os.path.join(tmp, "backups", kept[-1]))
+        self.assertEqual(copy.execute("SELECT x FROM t").fetchone()[0], 42)
+        copy.close()

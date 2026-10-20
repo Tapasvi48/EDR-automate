@@ -12,6 +12,16 @@ _sq_lock = threading.Lock()
 _sq_path = None
 
 
+def _enc(value):
+    """JSON-encode a cached result. Sets/tuples become lists: str() of a set would be cached as text, and a later
+    cache hit would hand back a *string* that callers iterate character by character (single-letter subdomains)."""
+    def _default(o):
+        if isinstance(o, (set, frozenset, tuple)):
+            return sorted(o, key=str) if isinstance(o, (set, frozenset)) else list(o)
+        return str(o)
+    return json.dumps(value, separators=(",", ":"), default=_default)
+
+
 def _sqlite():
     """Lazily open the fallback cache DB (one table: key → JSON value + expiry). Returns a connection or None."""
     global _sq_path
@@ -50,7 +60,7 @@ def _sq_set(key, value, ttl):
             return
         try:
             c.execute("INSERT INTO kv(k, v, exp) VALUES (?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, exp=excluded.exp",
-                      (key, json.dumps(value, separators=(",", ":"), default=str), time.time() + int(ttl)))
+                      (key, _enc(value), time.time() + int(ttl)))
             c.commit()
         except sqlite3.Error:
             pass
@@ -119,7 +129,7 @@ def cached_call(namespace, key, ttl, loader):
     if _cacheable(result):
         if client:
             try:
-                client.setex(cache_key, int(ttl), json.dumps(result, separators=(",", ":"), default=str))
+                client.setex(cache_key, int(ttl), _enc(result))
             except Exception:
                 pass
         else:

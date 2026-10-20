@@ -79,7 +79,7 @@
               <div class="grid place-items-center w-14 h-14 rounded-2xl" style="background:#fdf1ea;color:${ORANGE}">${ph("sparkle", "text-[26px]")}</div>
               <div><div class="text-[14px] font-semibold" style="color:${INK}">No scored assets yet</div>
                 <div class="text-[12.5px] mt-1 max-w-[320px]" style="color:${GRAY}">Run a scan and the ML engine will rank what to fix first.</div></div>
-              <button data-aiscan class="btn-ink btn inline-flex items-center gap-1.5">${ph("magnifying-glass", "text-[14px]")}Go to scan console</button></div>`}</div>
+              <button data-aiscan class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5">${ph("magnifying-glass", "text-[14px]")}Go to scan console</button></div>`}</div>
 
         <div class="space-y-4">
           <div class="r7card p-5"><div class="text-[15px] font-semibold mb-3 flex items-center gap-2" style="color:${INK}">${ph("sparkle", "text-[16px]" )}AI insights</div>
@@ -100,7 +100,7 @@
     if (burst.length) chart("ai-anom", "line", { labels: burst.map((b) => b.day), datasets: [{ label: "changes", data: burst.map((b) => b.count), borderColor: ORANGE, backgroundColor: ORANGE + "22", fill: true, tension: .3, pointRadius: 3 }] }, { plugins: { legend: { display: false } } });
     else chart("ai-anom", "bar", { labels: bw.map((s) => s[0].toUpperCase() + s.slice(1)), datasets: [{ data: bw.map((s) => mix[s]), backgroundColor: bw.map((s) => SEVC[s]), borderRadius: 4 }] }, { plugins: { legend: { display: false } } });
     v.querySelectorAll("[data-aihost]").forEach((b) => b.onclick = () => asIpPanel(b.dataset.aihost));
-    v.querySelectorAll("[data-aiscan]").forEach((b) => b.onclick = () => { location.hash = "console"; });
+    v.querySelectorAll("[data-aiscan]").forEach((b) => b.onclick = () => { location.hash = "dashboard"; });
     v.querySelectorAll("[data-aiins]").forEach((b) => b.onclick = () => { const r = aiHref(b.dataset.aiins); if (VIEWS[r] || r) location.hash = r; });
   }
 
@@ -177,12 +177,12 @@
             <span class="text-[12.5px]" style="color:${INK2}">${fmt(a.count)} changes</span>
             <div class="flex flex-wrap gap-1 ml-auto">${(a.sample_kinds || []).map((k) => chip(k)).join("")}</div>
             <span class="text-[12px] tnum font-semibold px-2 py-0.5 rounded-md" style="background:#fbe9e1;color:#b3261e">z ${a.z}</span></div>`).join("")}</div>`
-            : `<div class="text-[13px]" style="color:${GRAY}">No statistically significant change bursts. Reschedule a baseline scan to build history.</div>`}</div>
+            : `<div class="text-[13px]" style="color:${GRAY}">No statistically significant change bursts. Each rescan adds history the model can compare against.</div>`}</div>
         <div class="r7card p-5"><div class="text-[14.5px] font-semibold mb-3" style="color:${INK}">Severity mix of changes</div>
           <div class="relative" style="height:200px"><canvas id="an-sev"></canvas></div></div></div>
       <div class="r7card overflow-hidden"><div class="px-5 py-4 flex items-center gap-2.5" style="border-bottom:1px solid ${HAIR}">
           <span class="text-[14.5px] font-semibold" style="color:${INK}">Recent deviations</span>
-          <a href="#events" class="ml-auto text-[12.5px] font-medium hover:underline" style="color:${INDIGO}">Open Events →</a></div>
+          <a href="#events" class="ml-auto text-[12.5px] font-medium hover:underline" style="color:${INDIGO}">Open events</a></div>
         <div class="overflow-x-auto"><table class="text-[13px] w-full"><thead><tr class="border-b" style="border-color:${HAIR}">
           ${["When", "Change", "Host", "Detail", "Severity"].map((c, i) => `<th class="${i ? "px-2" : "pl-5 pr-2"} py-2.5 text-left font-medium text-[#6b7280]">${c}</th>`).join("")}</tr></thead>
           <tbody>${(ch.rows || []).slice(0, 25).map((c) => `<tr class="border-b last:border-0" style="border-color:${HAIR2}">

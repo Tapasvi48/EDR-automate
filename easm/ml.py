@@ -18,7 +18,7 @@ import math
 import re
 from datetime import timedelta
 
-from . import db
+from . import db, evidence
 
 # ------------------------------------------------------------------ scoring constants (transparent, documented)
 # severity -> points contributed to a host's exploitability score
@@ -35,8 +35,14 @@ _RISKY_PORT_MIN = 75          # a port at/above this risk is "risky"
 _EXPOSED_RISK_MIN = 80        # the threshold used for "high-risk service facing the internet" cards
 
 # a finding is "open" unless explicitly closed/fixed/resolved (accepted stays open — it is still on the surface)
-_OPEN_VULN = "COALESCE(v.status,'open') NOT IN ('closed','fixed','resolved','gone','remediated')"
-_OPEN_VULN_NOALIAS = "COALESCE(status,'open') NOT IN ('closed','fixed','resolved','gone','remediated')"
+_OPEN_VULN_ANY = "COALESCE(v.status,'open') NOT IN ('closed','fixed','resolved','gone','remediated')"
+# Open AND confirmed: only findings an active engine measured feed scores and counts. A passive InternetDB CVE claim
+# (a version-banner guess by a third party) is shown in the UI but must not rank an asset as the most exploitable —
+# the same definition the overview and Vulnerabilities page use (evidence.counted_sql).
+_OPEN_VULN = ("COALESCE(v.status,'open') NOT IN ('closed','fixed','resolved','gone','remediated') AND "
+              + evidence.counted_sql("v.source"))
+_OPEN_VULN_NOALIAS = ("COALESCE(status,'open') NOT IN ('closed','fixed','resolved','gone','remediated') AND "
+                      + evidence.counted_sql("source"))
 
 # RFC1918 / loopback / link-local / CGNAT — anything else is treated as internet-reachable
 _PRIVATE_RE = re.compile(
@@ -533,7 +539,7 @@ def apply_query(filters):
     no_endpoint = bool(f.get("no_endpoint"))
     term_tokens = [w for w in re.split(r"\s+", (f.get("term") or "").strip()) if w]
 
-    where = [_OPEN_VULN]
+    where = [_OPEN_VULN_ANY]   # the query console searches every open finding, passive claims included
     prm = []
     if sevs:
         where.append("v.severity IN (" + ",".join("?" * len(sevs)) + ")")
