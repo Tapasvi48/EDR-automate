@@ -218,6 +218,11 @@ class LoginTests(ApiAuthBase):
         r = c.get("/api/easm/overview")
         self.assertEqual((r.status_code, r.json()["code"]), (403, "password_change_required"))
         self.assertTrue(c.get("/api/easm/auth/me").json()["must_change"])
+        # a refused write is still a write attempt: it belongs in the audit log
+        self.assertEqual(c.post("/api/easm/targets", json={"label": "x", "value": "10.0.0.1"}).status_code, 403)
+        refused = db.one("SELECT status, detail FROM audit_log WHERE actor='newbie' AND method='POST' ORDER BY id DESC LIMIT 1")
+        self.assertEqual(refused["status"], 403)
+        self.assertIn("must change password", refused["detail"])
         self.assertEqual(c.post("/api/easm/auth/password", json={"current": "wrong-one-xx", "new": PW}).status_code, 400)
         self.assertEqual(c.post("/api/easm/auth/password", json={"current": "temporary-pass-1", "new": "short"}).status_code, 400)
         self.assertEqual(c.post("/api/easm/auth/password", json={"current": "temporary-pass-1", "new": PW}).status_code, 200)
