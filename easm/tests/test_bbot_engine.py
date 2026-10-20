@@ -85,12 +85,17 @@ class RecordedRunTests(unittest.TestCase):
         self.assertTrue(all(scanner._port_state(p["source"]) == "claimed" for p in r["ports"]))
         self.assertEqual(r["web"], [])   # no web record is invented from passive data
 
-    def test_shodan_cve_listing_becomes_cve_claims(self):
+    def test_shodan_cve_listing_becves_stay_unrated(self):
         cves = [v for v in self.p["vulns"] if v["vuln_id"].startswith("CVE-")]
         self.assertGreater(len(cves), 10)
         top = next(v for v in cves if v["vuln_id"] == "CVE-2017-3167")
-        self.assertEqual(top["severity"], "critical")
-        self.assertAlmostEqual(top["cvss"], 9.8)
+        # a passive database never touched the host, so it cannot rate THIS host: the claim is stored unrated, with
+        # the database's own numbers kept as information rather than as the finding's severity
+        self.assertEqual(top["severity"], "unknown")
+        self.assertEqual(top["cvss"], 0.0)
+        self.assertEqual(top["category"], "Known CVE (passive intel)")
+        self.assertEqual(top["info"]["database_severity"], "critical")
+        self.assertAlmostEqual(top["info"]["database_cvss"], 9.8)
         self.assertEqual(evidence.classify(top["token"]), "passive")
 
     def test_asn_labels_address_but_is_not_an_asset(self):

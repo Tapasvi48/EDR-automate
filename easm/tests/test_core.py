@@ -1,10 +1,12 @@
 """Core logic tests. Standard library only: run with
     python -m unittest discover -s easm/tests -t .
 from the repository root (or inside the container with `python -m unittest easm.tests.test_core`)."""
+import subprocess
 import unittest
 from datetime import timedelta
+from unittest import mock
 
-from easm import db, enrich, evidence, scanner
+from easm import db, enrich, evidence, scanner, sources
 
 
 class ScopeTests(unittest.TestCase):
@@ -72,6 +74,113 @@ class NiktoParsingTests(unittest.TestCase):
     def test_single_object_and_empty_msg(self):
         self.assertEqual([v["msg"] for v in enrich.nikto_items({"vulnerabilities": [{"id": "1", "msg": "  "}]})], [])
         self.assertEqual(len(enrich.nikto_items([{"vulnerabilities": [{"id": "7", "msg": "Admin console found"}]}])), 1)
+
+
+class EngineFailureAccountingTests(unittest.TestCase):
+    """`_run` returns "" both for "looked and found nothing" and for "never answered". The scanner closes an old
+    finding only on the first, so an engine that died has to be named — including when it dies inside the per-host
+    thread pool, where a plain module global would land the failure on whichever host owns that worker."""
+
+    IP = "45.33.32.156"
+
+    def _rec(self):
+        return {"ports": [{"port": 80, "proto": "tcp", "service": "http", "product": "", "version": ""}]}
+
+    def test_a_timeout_names_the_engine_that_died(self):
+        sink = set()
+        enrich._engine_sink.set(sink)
+        with mock.patch.object(enrich.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
+            self.assertEqual(enrich._run(["/opt/sslscan/sslscan", "--xml=-", f"{self.IP}:443"]), "")
+        enrich._engine_sink.set(None)
+        self.assertEqual(sink, {"sslscan"})
+
+    def test_an_unparsable_binary_names_no_engine(self):
+        sink = set()
+        enrich._engine_sink.set(sink)
+        with mock.patch.object(enrich.subprocess, "run", side_effect=OSError("no such file")):
+            self.assertEqual(enrich._run(["/usr/bin/curl", "http://x"]), "")
+        enrich._engine_sink.set(None)
+        self.assertEqual(sink, set())
+
+    def test_an_installed_binary_maps_to_its_engine_token(self):
+        self.assertEqual(enrich._engine_token("/usr/local/bin/testssl.sh"), "testssl")
+        self.assertEqual(enrich._engine_token("/opt/nikto/program/nikto.pl"), "nikto")
+        self.assertIsNone(enrich._engine_token("/usr/bin/curl"))
+
+    def test_a_pooled_probe_that_times_out_is_recorded_for_its_host(self):
+        def timeout_nikto(ip, port, scheme):
+            enrich._run(["/opt/nikto/program/nikto.pl", "-h", f"{scheme}://{ip}:{port}"])
+            return []
+        with mock.patch.object(enrich, "httpx_probe", return_value=([{"port": 80, "scheme": "http", "status": 200}], [])), \
+             mock.patch.object(enrich, "nikto_probe", side_effect=timeout_nikto), \
+             mock.patch.object(enrich.sources, "tool_exe", return_value=None), \
+             mock.patch.object(enrich.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
+            out = enrich.enrich_host(self.IP, self._rec(), {"nikto_enabled": "1"}, "", allow_shot=False)
+        self.assertEqual(out["failed"], {"nikto"})
+
+    def test_a_pooled_probe_that_crashes_names_every_engine_of_its_job(self):
+        with mock.patch.object(enrich, "httpx_probe", return_value=([{"port": 80, "scheme": "http", "status": 200}], [])), \
+             mock.patch.object(enrich, "nikto_probe", side_effect=RuntimeError("boom")), \
+             mock.patch.object(enrich.sources, "tool_exe", return_value=None):
+            out = enrich.enrich_host(self.IP, self._rec(), {"nikto_enabled": "1"}, "", allow_shot=False)
+        self.assertEqual(out["failed"], {"nikto"})
+        with mock.patch.object(enrich, "tls_probe", side_effect=RuntimeError("boom")):
+            rec = {"ports": [{"port": 443, "proto": "tcp", "service": "https", "product": "", "version": ""}]}
+            out = enrich.enrich_host(self.IP, rec, {"tlsx_enabled": "1"}, "", allow_shot=False)
+        self.assertEqual(out["failed"], {"tlsx", "sslscan", "testssl"})
+
+    def test_a_host_with_answering_engines_reports_no_failure(self):
+        with mock.patch.object(enrich, "httpx_probe", return_value=([{"port": 80, "scheme": "http", "status": 200}], [])), \
+             mock.patch.object(enrich, "nikto_probe", return_value=[]), \
+             mock.patch.object(enrich.sources, "tool_exe", return_value=None):
+            out = enrich.enrich_host(self.IP, self._rec(), {}, "", allow_shot=False)
+        self.assertEqual(out["failed"], set())
+
+
+class TestsslParsingTests(unittest.TestCase):
+    """testssl.sh writes its own failures into the same JSON array as its findings, and grades them with its own
+    words rather than low/medium/high/critical."""
+
+    def test_engine_failure_and_negative_results_are_not_findings(self):
+        data = [{"id": "scanProblem", "severity": "FATAL", "finding": "Can't connect to '45.33.32.156:443' ..."},
+                {"id": "sni", "severity": "OK", "finding": "Service available"},
+                {"id": "header_csp", "severity": "MISSING (NOT Gratuity)", "finding": ""},
+                {"id": "P219", "severity": "HIGH", "finding": "Heartbleed (CVE-2014-0160) vulnerable"},
+                {"id": "P077", "severity": "FPR", "finding": "Possible downgrade to export-strong cipher"},
+                {"id": "P001", "severity": "WARN", "finding": "SSLv3 enabled"},
+                {"id": "P004", "severity": "MEDIUM", "finding": "service is NOT vulnerable to 1.2.3"},
+                "junk", None]
+        rows = enrich.testssl_items(data, "45.33.32.156", 443)
+        self.assertEqual([r["vuln_id"] for r in rows], ["testssl-p219", "testssl-p077", "testssl-p001"])
+        self.assertEqual([r["severity"] for r in rows], ["high", "info", "info"])
+        self.assertEqual(rows[1]["name"], "Possible downgrade to export-strong cipher")
+
+    def test_a_timeout_is_recorded_as_an_engine_that_never_answered(self):
+        sink = set()
+        enrich._engine_sink.set(sink)
+        with mock.patch.object(enrich.sources, "tool_exe", return_value="/opt/testssl/testssl.sh"), \
+             mock.patch.object(enrich.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
+            self.assertEqual(enrich.testssl_probe("45.33.32.156", 443), [])
+        enrich._engine_sink.set(None)
+        self.assertEqual(sink, {"testssl"})
+
+
+class LeakIXParsingTests(unittest.TestCase):
+    def test_a_row_without_a_leak_type_is_not_a_finding(self):
+        leaks = [{"port": 3306, "leak": {}},
+                 {"port": 6379, "leak": {"severity": "high"}},
+                 {"port": 9200, "leak": {"type": "elasticsearch_dump", "severity": "critical", "dataset": "es"}}]
+        rows = sources._leakix_leaks("203.0.113.5", leaks)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["severity"], "critical")
+        self.assertEqual(rows[0]["vuln_id"], "LEAKIX-elasticsearch_dump-9200")
+        self.assertEqual(evidence.classify(rows[0]["source"]), "passive")
+
+    def test_an_unmodelled_severity_is_unknown_not_medium(self):
+        rows = sources._leakix_leaks("203.0.113.5", [{"port": "abc", "leak": {"type": "exposed_config", "severity": "potentially-bad"}}])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["severity"], "unknown")
+        self.assertEqual(rows[0]["port"], 0)
 
 
 class ScanLogicTests(unittest.TestCase):

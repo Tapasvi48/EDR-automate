@@ -24,6 +24,11 @@ PASSIVE = {
     "urlscan", "securitytrails", "chaos", "subfinder", "amass", "passive", "anubis",
     "certspotter", "hackertarget", "wayback", "riddler", "threatcrowd", "dnsdumpster",
     "rapiddns", "gau",
+    # The keyed reputation/breach providers. Each is an API call about the asset, not a packet to it, so a row from
+    # one is a third-party claim. Missing from this set, an AbuseIPDB or LeakIX row classified as `unverified` —
+    # neither active nor passive — which dropped it out of the UI's Passive filter and read as an engine we lost
+    # track of rather than a source we deliberately did not touch the target with.
+    "abuseipdb", "leakix", "urlhaus",
     "bbot",   # BBOT event emitted by a passive (API / database / internal) module
 }
 

@@ -457,12 +457,21 @@ def parse_events(lines):
             info = {"description": desc[:2000], "url": url, "module": mod, "bbot_type": et}
             if cves and ("possible vulnerabilities" in name.lower() or len(cves) > 3):
                 # a database listing CVEs for a banner (shodan_idb): one claim per CVE, like InternetDB's
+                # The bracketed severity is that CVE's own CVSS rating, not a measurement of this host — the database
+                # never sent a packet here, it matched a banner string. InternetDB-sourced CVEs are stored `unknown`
+                # for exactly this reason; a passive BBOT module must not hand the same claim a HIGH/CRITICAL label,
+                # because that severity drives the risk score, the dashboards and the alert threshold. The real
+                # rating stays in `info` for the analyst.
+                passive_claim = token == "bbot"
                 for cve, csev, score in cves[:MAX_CVES_PER_FINDING]:
                     res["vulns"].append({"host": host, "port": int(port or 0), "vuln_id": cve, "name": cve,
-                                         "severity": _sev(csev) if csev else "unknown",
-                                         "cvss": float(score) if score else 0.0, "token": token, "module": mod,
-                                         "category": "Known CVE (passive intel)" if token == "bbot" else "Vulnerability",
-                                         "info": {**info, "description": f"{name}: {cve}"}})
+                                         "severity": "unknown" if passive_claim else (_sev(csev) if csev else "unknown"),
+                                         "cvss": 0.0 if passive_claim else (float(score) if score else 0.0),
+                                         "token": token, "module": mod,
+                                         "category": "Known CVE (passive intel)" if passive_claim else "Vulnerability",
+                                         "info": {**info, "description": f"{name}: {cve}",
+                                                  **({"database_severity": _sev(csev), "database_cvss": float(score)}
+                                                     if passive_claim and csev else {})}})
             else:
                 vid = cves[0][0] if cves else f"bbot-{_slug(name or desc)}"
                 res["vulns"].append({"host": host, "port": int(port or 0), "vuln_id": vid,

@@ -107,6 +107,22 @@ class EvidenceClassTests(DBTestCase):
         counted = {r["source"] for r in db.rows(f"SELECT source FROM ports WHERE {evidence.counted_sql('source')}")}
         self.assertEqual(counted, {s for s in samples if evidence.classify(s) == "active"})
 
+    def test_passive_claim_alert_does_not_read_as_a_measurement(self):
+        """A VirusTotal vendor count is not a vulnerability we found; the alert an operator pages on has to say so."""
+        def latest(ip):
+            return db.one("SELECT title FROM alerts WHERE kind='new_vuln' AND ip=? ORDER BY id DESC LIMIT 1", (ip,))["title"]
+
+        def claim(vid, source, port=0):
+            return {"port": port, "vuln_id": vid, "name": vid, "severity": "high", "cvss": 7, "source": source}
+
+        self.apply(1, "203.0.113.9", [], [claim("CVE-2020-1111", "virustotal")])
+        self.assertIn("passive intel claim", latest("203.0.113.9"))
+        self.apply(2, "203.0.113.10", [], [claim("CVE-2020-2222", "simulated")])
+        self.assertIn("unconfirmed finding", latest("203.0.113.10"))
+        ip = "203.0.113.11"
+        self.apply(3, ip, [self.port(ip, 80)], [claim("CVE-2020-3333", "nuclei", 80)])
+        self.assertIn("high vulnerability on", latest(ip))
+
 
 # ------------------------------------------------------------------ scope parsing
 class ScopeParsingTests(unittest.TestCase):
@@ -440,6 +456,19 @@ class ExclusionTests(unittest.TestCase):
                                               lambda m: None, ports=[22], errors=errs)
         self.assertEqual(found, {})
         self.assertTrue(errs and "masscan" in errs[0])
+
+    def test_half_finished_sweep_is_a_failure_not_a_short_list(self):
+        """A lane cut off mid-sweep prints the ports it reached and is silent about the rest — that silence must not
+        close last scan's findings, so a non-zero exit fails the lane even with output."""
+        errs = []
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t == "masscan"), \
+             mock.patch.object(scanner, "_run_cancellable",
+                               return_value=mock.Mock(stdout="open tcp 22 45.33.32.156 0\n", stderr="Killed", returncode=137)), \
+             mock.patch.object(scanner.time, "sleep"):
+            found, _ = scanner._fast_discover("45.33.32.156", "standard", {"tcp_discovery_engine": "masscan"},
+                                              lambda m: None, ports=[22], errors=errs)
+        self.assertEqual(found, {})
+        self.assertTrue(errs and "rc=137" in errs[0])
 
     def test_discovery_cancel_is_not_swallowed(self):
         with mock.patch.object(scanner, "have", side_effect=lambda t: t == "masscan"), \
