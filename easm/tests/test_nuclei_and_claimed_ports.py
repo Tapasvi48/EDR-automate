@@ -62,6 +62,12 @@ class NucleiRunTests(unittest.TestCase):
         self.assertEqual(st["status"], "partial")
         self.assertEqual(st["skipped"], [f"{IP}:80"])
 
+    def test_skipped_ports_read_from_bare_targets_urls_and_ipv6(self):
+        # a partial run suppresses closure per port, so the port must come out of whichever target form nuclei named
+        self.assertEqual(scanner.skipped_port_set([f"{IP}:22", f"https://{IP}:22/karma.js", f"{IP}:9929"]), {22, 9929})
+        self.assertEqual(scanner.skipped_port_set(["[2001:db8::1]:80"]), {80})
+        self.assertEqual(scanner.skipped_port_set(["[2001:db8::1]", "nonsense", "", f"http://{IP}/path"]), set())
+
     def test_crawled_static_assets_are_not_nuclei_targets(self):
         crawled = [f"http://{IP}:80", f"http://{IP}:80/site.css", f"http://{IP}:80/shared/js/nst.js?v=2",
                    f"http://{IP}:80/login.php?a=1", f"http://{IP}:80/login.php?a=2", "http://evil.example/x.php"]
@@ -123,16 +129,29 @@ class NucleiScanPathTests(tsp.WorkerIntegrationTests):
         self.assertIsNotNone(row, "nuclei finding was not stored by the scan path")
         self.assertEqual((row["source"], row["port"]), ("nuclei", 80))
 
-    def test_skipped_run_is_degraded_and_closes_nothing(self):
+    def test_skipped_run_is_reported_and_closes_nothing(self):
         tid = self.add_target(IP)
         db.set_settings({"deep_recheck_hours": "0"})   # every scan must reach nuclei: this tests a dying engine, not the skip
         with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei()):
             self.scan(tid)
-        for _ in range(3):   # beyond port_close_misses: a skipped run must never mark the finding fixed
+        for _ in range(3):   # beyond port_close_misses: a dropped target must never mark the finding fixed
             with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(SKIP_LOG, lines=())):
                 r = self.scan(tid)
-            self.assertIn("DEGRADED", r["message"])
+            self.assertIn("nuclei gave up on 1 target", r["message"])
         self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='apache-mod-negotiation-listing'")["status"], "open")
+
+    def test_a_partial_run_still_sets_the_deep_baseline(self):
+        """Nuclei finishing but skipping one target is a completed pass for the rest of the host: it must be allowed
+        to set the fingerprint the next scan skips on. Treating it as a failure meant a host that drops the same
+        port every time (scanme :22 under load) re-ran nuclei + crawl + web/TLS on every scan, forever."""
+        tid = self.add_target(IP)
+        db.set_settings({"deep_recheck_hours": "12"})
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(SKIP_LOG, lines=())):
+            self.scan(tid)
+        seen = {}
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(seen=seen)):
+            self.scan(tid)
+        self.assertNotIn("nuclei", " ".join(seen.get("cmd", [])), "a partial pass did not count as a baseline")
 
     def test_incremental_skip_skips_the_engine_and_keeps_the_finding_open(self):
         """An unchanged host inside deep_recheck_hours: nuclei is not invoked at all, its finding stays open, and the
