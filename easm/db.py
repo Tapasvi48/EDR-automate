@@ -206,6 +206,8 @@ DEFAULT_SETTINGS = {
     "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
     "fast_enabled": "1",                   # phase 2: fast SYN/top-port discovery (naabu, masscan or nmap without -sV)
     "full_sweep_days": "30",               # every seed/host gets a full 1-65535 TCP sweep this often; other scans sweep the top ports
+    "deep_recheck_hours": "12",            # a host whose measured service set is unchanged gets its slow engines
+                                           # (nuclei / web+TLS / crawl / screenshots) this often, not every scan; 0 = every scan
     "warm_top_ports": "1000",              # ports in the top-port sweep (nmap's frequency ranking) plus the major/telecom set
     "fast_rate": "3000",                   # discovery rate (packets/sec): 10k lost ports on a 1-host test; 2-3k found every port on repeat runs
     "tcp_discovery_engine": "masscan",     # one engine by default (masscan: fastest raw SYN sweep); naabu or both are optional
@@ -275,7 +277,8 @@ DEFAULT_SETTINGS = {
     "bbot_active": "0",                    # allow BBOT's active modules — and then only on seeds marked authorised
     "bbot_modules": "",                    # extra BBOT modules to enable (-m)
     "bbot_exclude_modules": "",            # BBOT modules to exclude (-em)
-    "bbot_timeout": "900",                 # seconds per seed before BBOT is stopped (partial results are kept)
+    "bbot_timeout": "180",                 # seconds per seed before BBOT is stopped (partial results are kept). The
+                                           # duplicate modules that used to eat a 900 s budget are dropped (bbot_engine)
     "dnsx_enabled": "1",                   # resolve the discovered sub-domains
     "takeover_enabled": "1",               # check resolved CNAMEs for dangling subdomain-takeover candidates
     "takeover_http": "1",                  # also HTTP-probe each candidate to confirm the unclaimed fingerprint
@@ -443,6 +446,11 @@ def init_db():
     for col in ("asn", "asn_holder", "netname", "country", "org", "identity_at"):  # whois / ASN identity per host
         if col not in hcols:
             c.execute(f"ALTER TABLE hosts ADD COLUMN {col} TEXT")
+    # deep-pass freshness: the fingerprint of the service set the last slow engines (nuclei / web+TLS / crawl) were
+    # run against, and when. An unchanged fingerprint within deep_recheck_hours lets the next scan skip them.
+    for col, decl in (("deep_fp", "TEXT"), ("deep_at", "TEXT")):
+        if col not in hcols:
+            c.execute(f"ALTER TABLE hosts ADD COLUMN {col} {decl}")
     wcols = {r[1] for r in c.execute("PRAGMA table_info(web)")}
     for col, decl in (("body_hash", "TEXT"), ("favicon_hash", "INTEGER"), ("snapshot_path", "TEXT"), ("login_form", "INTEGER DEFAULT 0")):
         if col not in wcols:   # page snapshot: text hash for change detection, favicon hash, HTML copy, login form

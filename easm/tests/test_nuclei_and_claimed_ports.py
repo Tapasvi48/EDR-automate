@@ -125,6 +125,7 @@ class NucleiScanPathTests(tsp.WorkerIntegrationTests):
 
     def test_skipped_run_is_degraded_and_closes_nothing(self):
         tid = self.add_target(IP)
+        db.set_settings({"deep_recheck_hours": "0"})   # every scan must reach nuclei: this tests a dying engine, not the skip
         with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei()):
             self.scan(tid)
         for _ in range(3):   # beyond port_close_misses: a skipped run must never mark the finding fixed
@@ -132,6 +133,34 @@ class NucleiScanPathTests(tsp.WorkerIntegrationTests):
                 r = self.scan(tid)
             self.assertIn("DEGRADED", r["message"])
         self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='apache-mod-negotiation-listing'")["status"], "open")
+
+    def test_incremental_skip_skips_the_engine_and_keeps_the_finding_open(self):
+        """An unchanged host inside deep_recheck_hours: nuclei is not invoked at all, its finding stays open, and the
+        scan is not called DEGRADED — the skip is the operator's policy, not an engine failing."""
+        tid = self.add_target(IP)
+        db.set_settings({"deep_recheck_hours": "12"})
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei()):
+            r = self.scan(tid)
+        self.assertEqual(r["status"], "ok", r["message"])
+        seen = {}
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(seen=seen)):
+            r2 = self.scan(tid)
+        self.assertNotIn("nuclei", " ".join(seen.get("cmd", [])), "nuclei ran on an unchanged host")
+        self.assertNotIn("DEGRADED", r2["message"], r2["message"])
+        self.assertIn("slow engines skipped", r2["message"])
+        self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='apache-mod-negotiation-listing'")["status"], "open")
+
+    def test_a_new_service_ends_the_skip(self):
+        tid = self.add_target(IP)
+        db.set_settings({"deep_recheck_hours": "12"})
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei()):
+            self.scan(tid)
+        self.open_ports = {22, 80, 8080}   # a service the last deep pass never saw
+        seen = {}
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(seen=seen)):
+            r = self.scan(tid)
+        self.assertIn("-list", seen.get("cmd", []), "nuclei skipped although the services changed")
+        self.assertNotIn("slow engines skipped", r["message"])
 
 
 class ClaimedPortApiTests(tsp.ApiValidationTests):

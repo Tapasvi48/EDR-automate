@@ -7,6 +7,9 @@ own tables.
 
 Rules this module keeps:
   * Off by default (`bbot_enabled` = "0"). When on, it runs inside the passive / recon phase.
+  * Domain seeds only. On an address it re-checks what the active engines already measured (see `eligible`).
+  * Extra modules only: a curated module is dropped when an enabled Aether engine already does its job
+    (`DUPLICATE_OF` / `extra_modules`), so BBOT never spends its budget repeating a lookup the scan already made.
   * Passive only (`-rf passive -ef active`) unless BOTH the `bbot_active` setting is on AND the seed is marked
     authorised. An unauthorised seed never gets a BBOT active module, whatever the preset says.
   * `scan_exclusions` and hosts / sub-domains attributed `out-of-scope` / `third-party` go to BBOT as its blacklist
@@ -60,8 +63,38 @@ FREE_ACTIVE_MODULES = (
     "oauth", "securitytxt", "robots", "newsletters", "dnscommonsrv",
     "aspnet_bin_exposure", "ajaxpro",                          # .NET exposures BBOT flags safe
 )
-DEFAULT_TIMEOUT = 900              # seconds per seed
-MAX_SEED_ADDRESSES = 256           # an IP/CIDR seed larger than this is left to masscan/naabu, not BBOT recursion
+
+# A BBOT module earns its place only when another enabled engine does not already do its job. Each entry is the
+# module, the engine that covers it, and a predicate on the settings dict — measured on airtel.com, `crt_db` alone
+# ran 170 s+ for certificate names that subfinder and the crt.sh passive source had already stored.
+def _flag(s, key):
+    return str(s.get(key) or "1") == "1"
+
+
+def _eng_on(s, engine):
+    """An engine toggle plus the assumption the settings page makes: enabled means it runs."""
+    return _flag(s, f"{engine}_enabled")
+
+
+def _psrc(s, token):
+    return token in {x.strip().lower() for x in str(s.get("passive_sources") or "").split(",")}
+
+
+DUPLICATE_OF = {
+    "crt_db": ("crt.sh / subfinder", lambda s: _psrc(s, "crtsh") or _eng_on(s, "subfinder") or _eng_on(s, "amass")),
+    "myssl": ("crt.sh", lambda s: _psrc(s, "crtsh") or _eng_on(s, "subfinder")),
+    "sslcert": ("tlsx / sslscan / testssl", lambda s: any(_eng_on(s, e) for e in ("tlsx", "sslscan", "testssl"))),
+    "baddns": ("Aether's takeover check", lambda s: _flag(s, "takeover_enabled")),
+    "baddns_direct": ("Aether's takeover check", lambda s: _flag(s, "takeover_enabled")),
+    "baddns_zone": ("Aether's takeover check", lambda s: _flag(s, "takeover_enabled")),
+}
+
+DEFAULT_TIMEOUT = 180             # seconds per seed. Measured on airtel.com with BBOT 3.0.2, the 17-module profile,
+                                  # passive: the modules that genuinely add something answered in 82-104 s alone,
+                                  # while the certificate mirrors `DUPLICATE_OF` now drops (crt_db, myssl) and two DNS
+                                  # sources (subdomaincenter, dnscaa) were still running at 170 s, and the full profile
+                                  # had not finished at 420 s. The budget therefore cuts the tail, and because BBOT's
+                                  # json module writes each event as it is found the cut keeps everything already found.
 MAX_CVES_PER_FINDING = 200
 
 # preset / module names go to argv as separate items, but BBOT's -p also accepts a YAML *path*: only bare names
@@ -123,16 +156,31 @@ def _names(value, default=""):
 
 
 def eligible(target):
-    """(seed value for BBOT, reason-if-skipped). Domains always; IP/CIDR/range only when small."""
+    """(seed value for BBOT, reason-if-skipped). Domain names only.
+
+    Measured on 45.33.32.156 with every other engine already run: BBOT spent 23 s and returned 1 port, 1 web record
+    and 4 events, all of them already in the inventory — its sources are keyed by domain name, so on an address it
+    can only reverse-DNS it and re-probe its web ports. An address seed costs time and returns nothing new."""
     v = str(target.get("value") or "").strip()
-    kind, _data, size = db.parse_scope(v)
+    kind, _data, _size = db.parse_scope(v)
     if kind == "host":
         return v.lower(), ""
-    if kind in ("ip", "cidr"):
-        if (size or 0) <= MAX_SEED_ADDRESSES:
-            return v, ""
-        return None, f"{v}: {size} addresses is above the BBOT seed cap ({MAX_SEED_ADDRESSES})"
-    return None, f"{v}: BBOT takes domains, IPs and CIDRs only"
+    if kind in ("ip", "cidr", "range"):
+        return None, f"{v}: BBOT's sources are keyed by domain name — on an address it re-checks what nmap already measured"
+    return None, f"{v}: BBOT takes domain names only"
+
+
+def extra_modules(settings, allow_active=False):
+    """The curated modules that still do something no enabled engine does. Returns (module list, {dropped: covered-by})."""
+    mods = list(FREE_PASSIVE_MODULES) + (list(FREE_ACTIVE_MODULES) if allow_active else [])
+    keep, dropped = [], {}
+    for m in mods:
+        entry = DUPLICATE_OF.get(m)
+        if entry and entry[1](settings):
+            dropped[m] = entry[0]
+        else:
+            keep.append(m)
+    return keep, dropped
 
 
 def blacklist(excl=None, extra_hosts=()):
@@ -175,7 +223,7 @@ def build_cmd(seed, settings, allow_active, out_dir, name, black=()):
     if presets:
         cmd += ["-p", *presets]
     cmd += ["-y", "--json", "--silent", "--no-color", "-n", name, "-o", out_dir, "-om", "json"]
-    mods = list(FREE_PASSIVE_MODULES) + (list(FREE_ACTIVE_MODULES) if allow_active else []) if curated else []
+    mods = list(extra_modules(settings, allow_active)[0]) if curated else []
     mods = list(dict.fromkeys(mods + _names(settings.get("bbot_modules"))))
     if mods:
         cmd += ["-m", *mods]
@@ -543,12 +591,13 @@ def store_asn(parsed, in_seed):
 
 # ------------------------------------------------------------------ run one seed
 def run_seed(seed, settings, allow_active, black=(), runner=None, cancel_event=None, timeout=None):
-    """Run BBOT on one seed. Returns (parsed, error_or_empty, argv)."""
+    """Run BBOT on one seed. Returns (parsed, error_or_empty, budget_seconds, argv)."""
     timeout = int(timeout or settings.get("bbot_timeout") or DEFAULT_TIMEOUT)
     out_dir = tempfile.mkdtemp(prefix="aether-bbot-")
     name = "aether_" + re.sub(r"[^a-z0-9]+", "_", seed.lower())[:40] + "_" + str(int(time.time()))
     cmd = build_cmd(seed, settings, allow_active, out_dir, name, black)
     err = ""
+    budget = 0
     stdout = ""
     try:
         if runner is not None:
@@ -560,6 +609,7 @@ def run_seed(seed, settings, allow_active, black=(), runner=None, cancel_event=N
             tail = re.sub(r"\x1b\[[0-9;]*m", "", proc.stderr or "").strip().splitlines()[-3:]
             err = f"bbot exited {proc.returncode}: {' | '.join(tail)[:300]}"
     except subprocess.TimeoutExpired:
+        budget = timeout
         err = f"bbot timed out after {timeout}s (partial results kept)"
     # the json output module writes as it goes, so a timed-out run still yields what it found
     lines = stdout.splitlines()
@@ -570,7 +620,7 @@ def run_seed(seed, settings, allow_active, black=(), runner=None, cancel_event=N
         if len(file_lines) > len(lines):
             lines = file_lines
     shutil.rmtree(out_dir, ignore_errors=True)
-    return parse_events(lines), err, cmd
+    return parse_events(lines), err, budget, cmd
 
 
 def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_ip, store_subdomains,
@@ -585,6 +635,7 @@ def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_
     black = blacklist(excl, attributed_out_hosts())
     want_active = settings.get("bbot_active", "0") == "1"
     totals = {"subdomains": 0, "ports": 0, "vulns": 0, "web": 0, "emails": 0, "events": 0, "skipped": 0}
+    dropped = {}
     for tid, (t, _ips) in by_target.items():
         checkpoint()
         seed, why = eligible(t)
@@ -592,9 +643,21 @@ def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_
             notes.append(f"BBOT skipped {why}")
             continue
         allow_active = want_active and bool(t.get("authorized"))
+        kept, drop = extra_modules(settings, allow_active)
+        dropped.update(drop)
+        if not kept and not _names(settings.get("bbot_modules")):
+            notes.append(f"BBOT skipped {seed}: every curated module is already covered by another engine")
+            continue
         phase(f"bbot · {seed} · {'active+passive' if allow_active else 'passive'}")
-        parsed, err, _cmd = run_seed(seed, settings, allow_active, black, runner=runner, cancel_event=cancel_event)
-        if err:
+        parsed, err, budget, _cmd = run_seed(seed, settings, allow_active, black, runner=runner, cancel_event=cancel_event)
+        if err and budget:
+            # hitting the operator's own budget is not an engine failing: BBOT's json module writes each event as it is
+            # found, so the run is a partial success, and a slow source must not make every scan read as DEGRADED
+            notes.append(f"BBOT {seed}: stopped at the {budget}s budget with what it had already found")
+            ran.add("bbot")
+            if allow_active:
+                ran |= {"bbot_active"}
+        elif err:
             errors.append(f"BBOT {seed}: {err}")
             c = db.get_conn()
             c.execute("""INSERT INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,created_at,updated_at)
@@ -630,4 +693,7 @@ def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_
         totals["skipped"] += len(skipped)
     notes.append("BBOT: " + ", ".join(f"{v} {k}" for k, v in totals.items() if v) if any(totals.values())
                  else "BBOT: no in-scope events")
+    if dropped:
+        notes.append("BBOT modules not run, already covered: " +
+                     ", ".join(f"{m} ({dropped[m]})" for m in sorted(dropped)))
     return notes, ran, errors

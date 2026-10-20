@@ -53,6 +53,27 @@ class HashAndUrlTests(unittest.TestCase):
         self.assertIn("logo.png", found)
 
 
+class NiktoParsingTests(unittest.TestCase):
+    """Nikto writes its own failures into the same array as its findings."""
+
+    def test_engine_failure_is_not_a_finding(self):
+        data = [{"vulnerabilities": [
+            {"id": "FAIL", "msg": "Unable to connect to 45.33.32.156:80."},
+            {"id": "20016", "msg": "Could not retrieve a favicon for the site"},
+            {"id": "-1", "msg": "Connection refused to 45.33.32.156:80."},
+            {"id": "20005", "msg": "X-Frame-Options header is not included"},
+            {"id": "9999", "msg": "Suggested security header missing - Content-Security-Policy"},
+            {"id": "8002", "msg": "OSVDB-8002: /server-status: Apache server-status interface is enabled"},
+        ]}]
+        msgs = [v["msg"] for v in enrich.nikto_items(data)]
+        self.assertEqual(len(msgs), 2, msgs)                     # the two real findings
+        self.assertTrue(any("server-status" in m for m in msgs))
+
+    def test_single_object_and_empty_msg(self):
+        self.assertEqual([v["msg"] for v in enrich.nikto_items({"vulnerabilities": [{"id": "1", "msg": "  "}]})], [])
+        self.assertEqual(len(enrich.nikto_items([{"vulnerabilities": [{"id": "7", "msg": "Admin console found"}]}])), 1)
+
+
 class ScanLogicTests(unittest.TestCase):
     def test_os_keeps_the_stronger_claim(self):
         self.assertEqual(db.better_os("Linux 3.13 on Ubuntu 14.04", "nessus", "Ubuntu", "banner"),

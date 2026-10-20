@@ -382,6 +382,28 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False):
 
 
 # ------------------------------------------------------------------ nikto (bounded safe checks)
+_NIKTO_SELF_ERROR_RE = re.compile(r"^(unable to|could not|failed to|connection (refused|failed|reset)|timed out|"
+                                  r"error:|no response)", re.I)
+
+
+def nikto_items(data):
+    """Nikto's JSON vulnerability entries that are findings.
+
+    Nikto reports its own failures in the SAME array as findings: `{"id": "FAIL", "msg": "Unable to connect to
+    45.33.32.156:80."}` was stored, alerted on and shown as a low-severity "web server misconfiguration" — the
+    engine not reaching the port is not a finding on the asset. The missing-security-header notes are dropped as
+    well: httpx already reports them, on every host."""
+    out = []
+    for h in (data if isinstance(data, list) else [data]) or []:
+        for v in (h or {}).get("vulnerabilities", []):
+            msg = (v.get("msg") or "").strip()
+            if not msg or "Suggested security header missing" in msg \
+                    or _NIKTO_SELF_ERROR_RE.match(msg) or str(v.get("id") or "").upper() == "FAIL":
+                continue
+            out.append(v)
+    return out
+
+
 def nikto_probe(ip, port, scheme, maxtime=40):
     exe = sources.tool_exe("nikto")
     if not exe:
@@ -402,26 +424,22 @@ def nikto_probe(ip, port, scheme, maxtime=40):
             os.unlink(path)
         except OSError:
             pass
-    data = data if isinstance(data, list) else [data]
     out, seen = [], set()
-    for h in data:
-        for v in (h or {}).get("vulnerabilities", []):
-            msg = (v.get("msg") or "").strip()
-            if not msg or "Suggested security header missing" in msg:  # covered by httpx
-                continue
-            vid = f"nikto-{v.get('id')}-{hashlib.md5(msg.encode()).hexdigest()[:6]}"
-            if vid in seen:
-                continue
-            seen.add(vid)
-            low = msg.lower()
-            sev = "high" if re.search(r"\.git|\.env|backup|\.bak|\.sql|passwd|credentials|private key", low) else \
-                  "medium" if re.search(r"directory (indexing|listing)|default|admin|login|phpinfo|debug|exposed", low) else \
-                  "info" if re.search(r"header|allowed http methods|uncommon|x-frame|deprecated", low) else "low"  # hygiene notes, not findings
-            out.append({"port": port, "vuln_id": vid, "name": msg[:140], "severity": sev, "cvss": 0, "source": "nikto",
-                        "category": "Web server misconfiguration", "kev": 0, "epss": 0, "remediation": "Review the nikto finding and harden the web server.",
-                        "info": {"url": f"{scheme}://{ip}:{port}{v.get('url') or ''}", "refs": v.get("references") or ""}})
-            if len(out) >= 15:
-                return out
+    for v in nikto_items(data):
+        msg = (v.get("msg") or "").strip()
+        vid = f"nikto-{v.get('id') or v.get('OSVDB') or v.get('CheckID')}-{hashlib.md5(msg.encode()).hexdigest()[:6]}"
+        if vid in seen:
+            continue
+        seen.add(vid)
+        low = msg.lower()
+        sev = "high" if re.search(r"\.git|\.env|backup|\.bak|\.sql|passwd|credentials|private key", low) else \
+              "medium" if re.search(r"directory (indexing|listing)|default|admin|login|phpinfo|debug|exposed", low) else \
+              "info" if re.search(r"header|allowed http methods|uncommon|x-frame|deprecated", low) else "low"  # hygiene notes, not findings
+        out.append({"port": port, "vuln_id": vid, "name": msg[:140], "severity": sev, "cvss": 0, "source": "nikto",
+                    "category": "Web server misconfiguration", "kev": 0, "epss": 0, "remediation": "Review the nikto finding and harden the web server.",
+                    "info": {"url": f"{scheme}://{ip}:{port}{v.get('url') or ''}", "refs": v.get("references") or ""}})
+        if len(out) >= 15:
+            return out
     return out
 
 
@@ -549,6 +567,15 @@ def amass_passive(domain, timeout=90):
     return names
 
 
+def _theharvester(osint, domain, emails):
+    """theHarvester's (hosts, e-mails) shaped like every other name source here: {host: source}. The e-mails are
+    handed to the caller's list on the way, which is why this is a function and not a lambda."""
+    hosts, mails = osint.theharvester(domain)
+    if emails is not None:
+        emails.extend(mails)
+    return {n: "theHarvester" for n in hosts}
+
+
 def subdomains(domain, s, phase=lambda m: None, emails=None):
     """Passive sub-domain discovery (subfinder + OWASP Amass) and resolution (dnsx). Returns [{host, ips, source}].
     Intelligence only — a discovered name is recorded, never auto-scanned, because it is not in the seed list.
@@ -577,8 +604,9 @@ def subdomains(domain, s, phase=lambda m: None, emails=None):
     def _ct():
         return {n: "crt.sh" for n in cached_call("crtsh-subdomains", domain, 86400, lambda: sources.crtsh_names(domain, limit=500))}
 
-    # Run both enumerators concurrently — their source lists overlap heavily, so serialising them just
-    # doubles the wall-clock. max(subfinder, amass) instead of subfinder + amass keeps recon under ~2 min.
+    # Every name-harvesting source runs at once: they are independent HTTP/DNS lookups whose results are only unioned
+    # afterwards, and serialising them stacked 84 s (subfinder + crt.sh) on top of 57 s (the free OSINT chain) for the
+    # same answer. The nested OSINT gather keeps its own pool, so the wall clock is the slowest group, not the sum.
     jobs = []
     if sf_on:
         jobs.append(("subfinder", _sf))
@@ -586,29 +614,29 @@ def subdomains(domain, s, phase=lambda m: None, emails=None):
         jobs.append(("amass", _am))
     if ct_on:
         jobs.append(("crt.sh", _ct))
+    try:
+        from . import osint
+    except Exception:  # noqa: BLE001 - OSINT breadth is best-effort, never break the scan
+        osint = None
+    if osint is not None:
+        jobs.append(("osint", lambda: osint.gather_subdomains(domain, s, lambda m: None)))
+        if s.get("theharvester_enabled", "1") == "1":
+            jobs.append(("theHarvester", lambda: _theharvester(osint, domain, emails)))
     if jobs:
         phase("passive sub-domain discovery · " + " + ".join(name for name, _fn in jobs))
         with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
-            parts = [f.result() for f in [ex.submit(fn) for _name, fn in jobs]]
+            futs = [ex.submit(fn) for _name, fn in jobs]
+            parts = []
+            for fut in futs:
+                try:
+                    parts.append(fut.result() or {})
+                except Exception:  # noqa: BLE001 - one source failing must not lose the others' names
+                    continue
     else:
         parts = []
     for part in parts:
         for n, src in part.items():
             found.setdefault(n, src)
-    # free passive OSINT sources (hackertarget, wayback, certspotter, anubis, OTX, + free-key ones) widen breadth
-    try:
-        from . import osint
-        for n, src in osint.gather_subdomains(domain, s, phase).items():
-            found.setdefault(n, src)
-        if s.get("theharvester_enabled", "1") == "1":
-            phase("theHarvester OSINT")
-            th_hosts, th_emails = osint.theharvester(domain)
-            for n in th_hosts:
-                found.setdefault(n, "theHarvester")
-            if emails is not None:
-                emails.extend(th_emails)
-    except Exception:  # noqa: BLE001 - OSINT breadth is best-effort, never break the scan
-        pass
     names = sorted(found)[:2000]
     if not names:
         return []

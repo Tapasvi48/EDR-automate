@@ -855,3 +855,48 @@ class PageShotsMergeTests(DBTestCase):
         self.assertTrue(by_path["/old"]["stale"])                     # scan 3 found it, the latest scan (5) did not
         self.assertEqual(self.server._prune_page_assets(), 1)
         self.assertIsNone(db.one("SELECT 1 FROM page_shots WHERE url LIKE '%site.css'"))
+
+
+class DeepPassSkipTests(DBTestCase):
+    """The repeat-scan speed-up: a host whose services are unchanged skips the slow engines — and that skip must
+    never read as "those engines looked and found nothing"."""
+    IP = "203.0.113.9"
+
+    def host(self, fp="", hours_ago=0):
+        when = db.iso(db.now() - timedelta(hours=hours_ago))
+        db.get_conn().execute(
+            """INSERT OR REPLACE INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen, deep_fp, deep_at)
+               VALUES (?,?,1,1,?,?,?,?)""",
+            (self.IP, db.ip_to_num(self.IP), when, when, fp, when))
+        db.get_conn().commit()
+
+    def test_fingerprint_is_order_free_and_banner_sensitive(self):
+        a = scanner.deep_fingerprint([{"port": 80, "service": "http"}, {"port": 22, "service": "ssh"}])
+        b = scanner.deep_fingerprint([{"port": 22, "service": "ssh"}, {"port": 80, "service": "http"}])
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, scanner.deep_fingerprint([{"port": 80, "service": "http", "version": "2.4.59"}]))
+        self.assertEqual("", scanner.deep_fingerprint([{"port": 53, "proto": "udp"}]))   # no TCP services: nothing to key on
+
+    def test_skip_only_an_identical_recent_service_set(self):
+        self.s.update({"deep_recheck_hours": "12"})
+        fp = scanner.deep_fingerprint([{"port": 80, "service": "http"}])
+        self.host(fp, hours_ago=2)
+        self.assertEqual(scanner._slow_pass_due(self.IP, fp, self.s), (False, "2h old, services unchanged"))
+        self.assertTrue(scanner._slow_pass_due(self.IP, "other", self.s)[0])       # services changed
+        self.host(fp, hours_ago=13)
+        self.assertTrue(scanner._slow_pass_due(self.IP, fp, self.s)[0])            # out of the window
+        self.s["deep_recheck_hours"] = "0"
+        self.host(fp, hours_ago=0)
+        self.assertTrue(scanner._slow_pass_due(self.IP, fp, self.s)[0])            # 0 = deep-scan every time
+
+    def test_a_skipped_deep_pass_does_not_fix_the_findings_it_ran(self):
+        ran = {"nmap", "nuclei", "httpx"}
+        vuln = {"port": 80, "vuln_id": "CVE-2021-41773", "name": "x", "severity": "high", "cvss": 7, "source": "nuclei"}
+        self.apply(1, self.IP, [self.port(self.IP, 80)], [vuln], first=True, ran_engines=ran)
+        skipped = scanner._DEEP_ENGINES
+        for sid in (2, 3, 4):
+            self.apply(sid, self.IP, [self.port(self.IP, 80)], ran_engines=ran, failed_engines=skipped)
+        self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='CVE-2021-41773'")["status"], "open")
+        self.apply(5, self.IP, [self.port(self.IP, 80)], ran_engines=ran)
+        self.apply(6, self.IP, [self.port(self.IP, 80)], ran_engines=ran)
+        self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='CVE-2021-41773'")["status"], "fixed")
