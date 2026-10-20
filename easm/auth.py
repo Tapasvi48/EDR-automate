@@ -471,6 +471,7 @@ async def middleware(request, call_next):
                                     detail=detail if detail is not None else getattr(request.state, "audit_detail", None))
 
     if who.get("must_change") and path not in _MUST_CHANGE_OK:
+        await record(403, {"denied": "must change password first"})
         return _deny(403, "Change your password before continuing", "password_change_required")
     if RANK.get(who["role"], -1) < RANK[need]:
         await record(403, {"denied": f"needs {need}"})
