@@ -345,6 +345,20 @@ DEFAULT_SETTINGS = {
     "nessus_pass": "",
     "nessus_policy": "",                   # scan policy / template UUID (Community: "Basic Network Scan")
     "nessus_verify": "0",                  # verify the TLS certificate of the Nessus server
+    # ---- single sign-on: OpenID Connect (Entra ID / Azure AD, Okta, Keycloak — any OIDC issuer) ----
+    "sso_enabled": "0",                      # off until an issuer and client are configured; local password login always stays on
+    "sso_label": "Entra ID",                 # the name shown on the sign-in button
+    "sso_issuer": "",                        # e.g. https://login.microsoftonline.com/<tenant-id>/v2.0 — metadata is discovered from here
+    "sso_client_id": "",                     # the app registration's (client) application ID
+    "sso_client_secret": "",                 # the app registration's client secret; sealed at rest, never returned by the API
+    "sso_scopes": "openid profile email",    # scopes requested; groups need the Group.Read.All app consent in Entra for the claim to appear
+    "sso_auto_provision": "1",               # first sign-in creates the account with the default role below
+    "sso_default_role": "viewer",            # role given to a provisioned account an admin has not promoted yet
+    "sso_allowed_groups": "",                # comma-separated IdP group object IDs or names that may sign in at all (empty = no group gate)
+    "sso_analyst_groups": "",                # members of any of these get the analyst role on every sign-in
+    "sso_admin_groups": "",                  # members of any of these get the admin role on every sign-in
+    "sso_allowed_domains": "",               # comma-separated e-mail domains allowed to sign in (empty = any domain the IdP vouches for)
+    "sso_verify_tls": "1",                   # verify the IdP's TLS certificate on the token and JWKS endpoints
     # ---- asset context from the main console (read-only) ----
     "console_db": "",                      # optional read-only path to the main console DB for asset context
     "ctx_inventory": "1",                  # LOB / MSP / node type / OS from the inventory
@@ -363,6 +377,8 @@ SECRET_SETTINGS = frozenset({
     "webhook_url", "teams_webhook_url",
     # outside integrations (easm/integrations.py)
     "jira_token", "servicenow_pass", "siem_webhook_url", "siem_webhook_secret",
+    # single sign-on (easm/sso.py)
+    "sso_client_secret",
 })
 SECRET_MASK = "********"
 

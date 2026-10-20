@@ -4,8 +4,9 @@ Aether EASM discovers and verifies an organisation's external (and internal) att
 services, the web applications, the certificates, the identities and the findings on them. It is built to be
 non-intrusive: it reads what is exposed, it does not exploit anything, and it never tries a credential.
 
-Companion guides: [scanning.md](scanning.md) (what each scan stage runs), [ownership.md](ownership.md) (owner and LOB
-rules), [scan-methodology.md](scan-methodology.md), [feature-spec.md](feature-spec.md).
+Companion guides: [scanning.md](scanning.md) (what each scan stage runs), [sso-entra.md](sso-entra.md) (corporate
+directory sign-in), [ownership.md](ownership.md) (owner and LOB rules), [scan-methodology.md](scan-methodology.md),
+[feature-spec.md](feature-spec.md).
 
 ## 1. Running it
 
@@ -26,6 +27,15 @@ open http://127.0.0.1:8770
 | `EASM_PORT` | HTTP port (default 8770). |
 | `EASM_DB_PATH` | Database file (default `easm/data/easm.db`; `/data/easm.db` in the container). |
 | `EASM_API_TOKEN` | Optional. When set, every `/api/` call must send `Authorization: Bearer <token>`. Off by default. |
+| `EASM_API_TOKEN_ROLE` | Role the bearer token gets when `EASM_API_TOKEN` is set (default `admin`). |
+| `EASM_SECRET_KEY` | Fernet key that encrypts the connector credentials in the settings table. When unset, an owner-only `secret.key` file is created beside the database. |
+| `EASM_ADMIN_USER` / `EASM_ADMIN_PASSWORD` | First-run admin. With no password set, a random one is printed once to the container log. |
+| `EASM_SESSION_HOURS` / `EASM_SESSION_IDLE_MINUTES` | Session lifetime (8 h) and idle timeout (60 min). |
+| `EASM_LOGIN_MAX_FAILS` / `EASM_LOGIN_MAX_FAILS_PER_IP` / `EASM_LOGIN_WINDOW_SECONDS` | Password sign-in rate limits: 5 per user name, 20 per address, in a 15-minute window. |
+| `EASM_COOKIE_SECURE` | `auto` (default) sets `Secure` on the session cookie when the request arrived over HTTPS; `1`/`0` force it. |
+| `EASM_TRUST_PROXY` | `1` reads `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` — set only when a reverse proxy that overwrites them is in front, or a client can spoof its own address into the audit log. |
+| `EASM_PUBLIC_URL` | The address users actually open (e.g. `https://easm.example.com`). It decides the single sign-on redirect URI the identity provider must accept. |
+| `EASM_AUDIT_KEEP_DAYS` | How long audit rows are kept (see [sso-entra.md](sso-entra.md) for what gets recorded). |
 | `TZ` | Timezone for timestamps. |
 
 ## 2. The pages
@@ -111,6 +121,12 @@ Attribution (Unverified, Owned, Third-party, Out of scope) is separate from owne
   random password printed once to the container log and a forced change at first sign-in; nothing is hard-coded.
   Sign-in attempts are rate-limited per user name and per address. Bind the app to localhost (the default) unless
   you terminate TLS in front of it.
+- **A second door: the corporate directory.** Single sign-on (OpenID Connect authorization code + PKCE, Entra ID or
+  any OIDC issuer) is an additional door beside those local passwords, configured on the Connectors page. Tokens are
+  verified against the issuer's own signing keys (asymmetric algorithms only — `none` and HMAC are refused), every
+  attempt is one-time and time-boxed, and the domain / group gates are applied server-side before any session exists.
+  A directory-provisioned account carries no usable password until an admin hands it one. Setup, gates and the
+  troubleshooting table: [sso-entra.md](sso-entra.md).
 - **Secrets.** API keys and credentials are stored in the SQLite settings table **encrypted at rest** with a Fernet
   key (`EASM_SECRET_KEY`, or a `secret.key` file created owner-only beside the database). The settings endpoint
   returns them masked. Losing that key means re-entering the credentials — the backups in the data volume must be
@@ -131,12 +147,14 @@ Attribution (Unverified, Owned, Third-party, Out of scope) is separate from owne
 
 ## 9. Main API endpoints
 
-All under `/api/easm/`. Public: `GET health` (the container health check) and `POST auth/login`. Everything else
-requires a signed-in caller.
+All under `/api/easm/`. Public: `GET health` (the container health check), `POST auth/login`, and the three single
+sign-on steps `GET auth/sso/status` (should the sign-in page show the directory button), `GET auth/sso/start` and
+`GET auth/sso/callback`. Everything else requires a signed-in caller.
 
 | Area | Endpoints |
 |---|---|
 | Auth | `POST auth/login`, `POST auth/logout`, `GET auth/me`, `POST auth/password`, `GET/POST auth/users`, `PUT/DELETE auth/users/{id}`, `GET audit` |
+| Single sign-on | `GET auth/sso/status`, `GET auth/sso/start`, `GET auth/sso/callback`, `POST auth/sso/test` (admin), `POST auth/sso/link` (admin), `POST connectors/test/sso` (admin) |
 | Overview | `GET overview`, `GET dashboards`, `GET scan/status` |
 | Seeds | `GET/POST targets`, `PUT/DELETE targets/{id}` |
 | Scans | `POST scan` (`target_id` or `ips`, `mode`, `deep`), `POST scan/{job}/cancel` |

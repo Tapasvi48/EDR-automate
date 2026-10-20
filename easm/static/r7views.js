@@ -1403,6 +1403,36 @@
       on: s.notify_splunk === "1" && !!(s.splunk_hec_url && s.splunk_hec_token), sw: "notify_splunk", test: "splunk",
       fields: [r7f("splunk_hec_url", "HEC URL", "text", "https://splunk.example.com:8088"), r7f("splunk_hec_token", "HEC token", "password"),
         r7f("splunk_index", "Index"), r7f("splunk_sourcetype", "Sourcetype"), r7bool("splunk_verify", "Verify the Splunk server TLS certificate")] });
+    /* single sign-on beside the local login: the door is the identity provider, the gate is the group / domain list */
+    const ssoOn = s.sso_enabled === "1";
+    const ssoSet = !!(s.sso_issuer && s.sso_client_id);
+    const ssoSecret = s.sso_client_secret === "********";   // the API masks a stored secret, so the mask is the evidence
+    out.push({ id: "sso", n: s.sso_label || "Single sign-on", p: "Microsoft Entra ID / any OIDC", i: "identification-card",
+      cat: "Access & Identity", ver: "OpenID Connect",
+      desc: "Sign in with the corporate directory — Microsoft Entra ID, Okta or Keycloak — using authorization code + PKCE. Local passwords keep working beside it.",
+      detected: true, on: ssoOn, sw: "sso_enabled", test: "sso", needsKey: ssoOn && !(ssoSet && ssoSecret), keyLabel: "Needs setup",
+      status: !ssoOn ? "switched off — the sign-in page shows only the password form"
+        : !ssoSet ? "needs the issuer URL and the application (client) ID"
+        : !ssoSecret ? "needs the client secret — the door stays closed until it is stored"
+        : `${(s.sso_allowed_groups || "").trim() ? "group-gated" : "no group gate"} · ${(s.sso_allowed_domains || "").trim() ? `${s.sso_allowed_domains.split(",").length} domain(s)` : "any domain"}`
+          + ` · new accounts start as ${s.sso_default_role || "viewer"}`,
+      note: "The app registration must list the redirect URI this app actually sends: the callback path /api/easm/auth/sso/callback under the address users open. "
+        + "Test connection prints it in full. Entra ID calls that “Authenticate with a third-party application or add a mobile app for the native client” → Redirect URI (Web). "
+        + "Group claims need Group.Read.All app consent plus the groups optional claim, otherwise a group gate cannot be checked and sign-ins are refused. "
+        + "Behind a reverse proxy, set EASM_PUBLIC_URL to the address users open so the redirect URI stays the one the directory will accept.",
+      fields: [r7f("sso_label", "Button label", "text", "Entra ID"),
+        r7f("sso_issuer", "Issuer (tenant) URL", "text", "https://login.microsoftonline.com/<tenant-id>/v2.0"),
+        r7f("sso_client_id", "Application (client) ID", "text"), r7f("sso_client_secret", "Client secret", "password"),
+        r7f("sso_scopes", "Scopes", "text", "openid profile email"),
+        r7f("sso_allowed_domains", "Allowed e-mail domains", "text", "contoso.com, partner.example"),
+        r7f("sso_allowed_groups", "Groups allowed to sign in", "text", "group object IDs, comma-separated"),
+        r7f("sso_analyst_groups", "Groups that get the analyst role", "text"),
+        r7f("sso_admin_groups", "Groups that get the admin role", "text"),
+        r7f("sso_default_role", "Role for an account created on its first sign-in", "select",
+          "", [["viewer", "Viewer"], ["analyst", "Analyst"], ["admin", "Admin"]]),
+        r7bool("sso_auto_provision", "Create an account the first time an allowed person signs in"),
+        r7bool("sso_verify_tls", "Verify the identity provider's TLS certificate")],
+      deps: [], ing: 0 });
     return out;
   }
 
@@ -1680,7 +1710,7 @@
     const failingOn = () => CONN.filter((c) => c.test && st.results[c.test] && !st.results[c.test].ok && canOff(c));
     const badge = (c) => {
       const s = c.on ? ["On", "#dcefe4", "#1e7f4f"] : c.detected === false ? ["Not installed", "#f1f2f4", "#6b7280"]
-        : c.needsKey ? ["Needs key", "#fdf1e7", "#9a5b00"] : ["Off", "#f1f2f4", "#3c4048"];
+        : c.needsKey ? [c.keyLabel || "Needs key", "#fdf1e7", "#9a5b00"] : ["Off", "#f1f2f4", "#3c4048"];
       return `<span class="shrink-0 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium whitespace-nowrap" style="background:${s[1]};color:${s[2]}"><span class="size-1.5 rounded-full" style="background:${s[2]}"></span>${s[0]}</span>`;
     };
     /* The card is a div with role=button, not a <button>: a nested <button> is invalid HTML, and the parser
@@ -1689,7 +1719,8 @@
     /* What the check actually proved, in the card's own words. A scan tool being present on the box is not the
        same claim as a data source answering with data, so the label says which one happened. */
     const PROVES = { answered: "Answered with data", connected: "Connected & authenticated", delivered: "Test alert delivered",
-                     binary: "Installed on this host", "binary-off": "Installed — switched off", unreachable: "No answer", unconfigured: "Not configured" };
+                     binary: "Installed on this host", "binary-off": "Installed — switched off", unreachable: "No answer", unconfigured: "Not configured",
+                     reachable: "Directory reachable", incomplete: "Answered — finish setup" };
     const tile = (c, i) => {
       const res = c.test ? st.results[c.test] : null;
       const busy = !!(st.pending && st.pending.has(c.test));
@@ -1764,7 +1795,7 @@
       let r;
       try {
         const d = await api("/connectors/test/" + encodeURIComponent(key), { method: "POST" });
-        r = { ok: !!d.ok, detail: (d.detail || (d.ok ? "working" : "failed")) + (d.quota ? ` · ${d.quota}` : "") };
+        r = { ok: !!d.ok, proves: d.proves, detail: (d.detail || (d.ok ? "working" : "failed")) + (d.quota ? ` · ${d.quota}` : "") };
       } catch (e) { r = { ok: false, detail: String((e && e.message) || e).slice(0, 240) }; }
       st.pending.delete(key);
       st.results[key] = r; st.ran = Date.now();

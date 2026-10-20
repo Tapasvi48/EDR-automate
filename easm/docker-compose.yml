@@ -27,6 +27,8 @@ services:
       EASM_ADMIN_PASSWORD: ${EASM_ADMIN_PASSWORD:-}
       EASM_API_TOKEN: ${EASM_API_TOKEN:-}          # optional bearer token for automation (acts as admin)
       EASM_COOKIE_SECURE: ${EASM_COOKIE_SECURE:-auto}   # set 1 behind an HTTPS reverse proxy
+      # the address users open; it fixes the redirect URI a single sign-on provider must accept (easm/docs/sso-entra.md)
+      EASM_PUBLIC_URL: ${EASM_PUBLIC_URL:-}
 
 volumes:
   easm-data:

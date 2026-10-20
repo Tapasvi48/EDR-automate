@@ -19,7 +19,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import attribution, auth, db, evidence, integrations, intel, ml, notify, scanner, sources
+from . import attribution, auth, db, evidence, integrations, intel, ml, notify, scanner, sources, sso
 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source")
@@ -62,6 +62,8 @@ async def _api_token(request, call_next):
 
 
 app.include_router(auth.router)
+# single sign-on (OpenID Connect: Entra ID / Azure AD, Okta, Keycloak) — the login page asks it whether to offer the door
+app.include_router(sso.router)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -2001,7 +2003,7 @@ def page_shots(request: Request):
 
 
 @app.post("/api/easm/connectors/test/{name}")
-def connector_test(name: str):
+def connector_test(name: str, request: Request):
     """Live check for a single connector: returns {ok, detail, quota, proves}.
 
     `proves` says what the check actually demonstrated, so the UI can never claim more than it earned:
@@ -2010,6 +2012,8 @@ def connector_test(name: str):
     binary-off = installed but its pipeline switch is off, so a real scan skips it."""
     if name in integrations.CONNECTORS:          # ticketing / SIEM export / scheduled export + report
         return integrations.self_test(name)
+    if name == "sso":                            # the identity provider: discovery document + signing keys, no sign-in
+        return sso.self_test(redirect_uri=sso._redirect_uri(request))
     r = _connector_probe(name)
     r.setdefault("quota", None)
     if "proves" not in r:

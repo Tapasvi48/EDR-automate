@@ -55,9 +55,11 @@ const authField = (name, label, type = "text", ac = "", extra = "") => `<label c
   <input name="${name}" type="${type}" autocomplete="${ac}" required class="${authInput}" ${extra}/></label>`;
 
 function renderLogin() {
+  const ssoErr = takeSsoError();
   const page = authPage(`<form id="login-form" class="card p-7 space-y-4" novalidate>
       <div><h1 class="text-[20px] font-semibold tracking-[-0.02em]">Sign in</h1>
-        <p class="text-[13px] text-muted mt-1">Use the account your Aether administrator gave you.</p></div>
+        <p data-sub class="text-[13px] text-muted mt-1">Use the account your Aether administrator gave you.</p></div>
+      <div id="sso-door" class="hidden"></div>
       ${authField("username", "User name", "text", "username", 'autocapitalize="none" spellcheck="false" maxlength="64"')}
       ${authField("password", "Password", "password", "current-password", 'maxlength="256"')}
       <p data-err role="alert" class="hidden text-[12.5px] text-crit leading-snug"></p>
@@ -66,7 +68,9 @@ function renderLogin() {
     <p class="text-[12px] text-muted text-center mt-4 leading-relaxed">First run? The admin's one-time password is printed in the container log
       (<span class="font-mono text-[11.5px]">docker logs aether-easm</span>).</p>`);
   const f = $("#login-form", page), err = $("[data-err]", f), btn = $("button[type=submit]", f);
+  if (ssoErr) { err.textContent = ssoErr; err.classList.remove("hidden"); }   // the reason the directory sent us back
   setTimeout(() => f.username.focus(), 0);
+  showSsoDoor(page);
   f.onsubmit = async (e) => {
     e.preventDefault();
     const username = f.username.value.trim(), password = f.password.value;
@@ -80,6 +84,38 @@ function renderLogin() {
     } catch (x) { err.textContent = "The EASM service did not answer. Check that it is running."; err.classList.remove("hidden"); }
     btn.disabled = false;
   };
+}
+
+/* the reason a single sign-on attempt came back here — read once, then dropped from the address bar so a refresh
+   (or a bookmark) does not keep showing a stale refusal */
+function takeSsoError() {
+  const q = new URLSearchParams(location.search);
+  const m = q.get("sso_error");
+  if (!m) return "";
+  q.delete("sso_error");
+  history.replaceState(null, "", location.pathname + (q.toString() ? "?" + q.toString() : ""));
+  return m;
+}
+
+/* Local passwords stay available beside the directory: the button is an extra door, never the only one.
+   A half-configured connector shows nothing at all — a button that only bounces the user back is worse than none. */
+async function showSsoDoor(page) {
+  let r;
+  try { r = await authCall("/sso/status"); } catch (e) { return; }
+  const st = r.data || {};
+  if (!r.ok || !st.enabled || !st.ready) return;
+  const door = $("#sso-door", page);
+  door.className = "flex flex-col gap-3";
+  door.innerHTML = `<button type="button" data-sso-go class="btn btn-ghost w-full h-10 inline-flex items-center justify-center gap-2 !text-[#1e50c9] !border-[#c9dcff] hover:!bg-[#e8f1ff]">
+      ${ph("identification-card", "text-[15px]")}<span>Sign in with ${esc(st.label)}</span></button>
+    <div class="flex items-center gap-3 text-[11px] uppercase tracking-wide text-muted">
+      <span class="h-px flex-1 bg-[#e5e8ee]"></span>or use a password<span class="h-px flex-1 bg-[#e5e8ee]"></span></div>`;
+  const gate = [st.allowed_groups ? `a ${st.allowed_groups}-group gate` : "", st.allowed_domains ? `a ${st.allowed_domains}-domain gate` : ""]
+    .filter(Boolean).join(" and ");
+  $("[data-sub]", page).textContent = `${st.label} for company accounts`
+    + (gate ? ` (${gate})` : "") + `, passwords for the accounts created here.`;
+  /* next = where to land after the directory answers; only a path on this app is accepted server-side */
+  $("[data-sso-go]", door).onclick = () => { location.href = "/api/easm/auth/sso/start?next=" + encodeURIComponent(location.pathname || "/"); };
 }
 
 function renderAuthDown(r) {
@@ -152,8 +188,9 @@ function paintUserMenu() {
       ${ph("caret-down", "text-[12px] text-muted")}</button>
     <div id="um-pop" role="menu" class="hidden absolute right-0 top-[calc(100%+8px)] w-[240px] card shadow-lg p-1.5 z-[70]">
       <div class="px-3 py-2.5 border-b border-border mb-1"><div class="text-[13px] font-semibold truncate">${esc(name)}</div>
-        <div class="mt-1.5">${rolePill(u.role)}</div>${u.via === "token" ? `<div class="text-[11.5px] text-muted mt-1.5">Signed in with the API token</div>` : ""}</div>
-      ${u.via === "session" ? `<button role="menuitem" data-um="pw" class="w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-[13px] text-fg2 hover:bg-surface2">${ph("key", "text-[15px]")}Change password</button>` : ""}
+        <div class="mt-1.5">${rolePill(u.role)}</div>${u.via === "token" ? `<div class="text-[11.5px] text-muted mt-1.5">Signed in with the API token</div>` : ""}
+        ${u.source === "sso" ? `<div class="text-[11.5px] text-muted mt-1.5 truncate" title="${esc(u.email || u.display_name || "")}">Directory account${u.email ? ` · ${esc(u.email)}` : ""}</div>` : ""}</div>
+      ${u.via === "session" && u.has_password !== false ? `<button role="menuitem" data-um="pw" class="w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-[13px] text-fg2 hover:bg-surface2">${ph("key", "text-[15px]")}Change password</button>` : ""}
       ${u.role === "admin" ? `<a role="menuitem" href="#audit" data-um="nav" class="w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-[13px] text-fg2 hover:bg-surface2">${ph("scroll", "text-[15px]")}Audit log</a>` : ""}
       <button role="menuitem" data-um="out" class="w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-[13px] text-crit hover:bg-crit/5">${ph("sign-out", "text-[15px]")}Sign out</button>
     </div></div>`;
@@ -221,20 +258,33 @@ function showOneTimePassword(username, pw) {
 async function usersView(v) {
   const data = await api("/auth/users");
   if (typeof viewStale === "function" && viewStale(v)) return;
+  const sso = (await authCall("/sso/status").catch(() => ({}))).data || {};
+  const ssoOn = !!sso.enabled;
   const meName = AUTH.user.username;
   const sel = "h-9 rounded-lg border border-border bg-white px-2.5 text-[13px] outline-none focus:border-[#2f6bed]";
   const status = (u) => u.disabled ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>Disabled</span>`
     : u.must_change ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-warn"><span class="size-2 rounded-full bg-warn"></span>Must change password</span>`
     : `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-good"><span class="size-2 rounded-full bg-good"></span>Active</span>`;
+  /* how the account proves who you are. A directory account has no password here — only an admin handing it one
+     (Reset password) makes local sign-in possible, and that is what the line says. */
+  const pill = (txt, bg, fg, bd) => `<span class="inline-flex items-center gap-1.5 text-[12px] font-medium rounded-full px-2 py-0.5 whitespace-nowrap" style="background:${bg};color:${fg};border:1px solid ${bd}">${txt}</span>`;
+  const door = (u) => u.sso_subject
+    ? pill(`${ph("identification-card", "text-[12.5px]")}Directory`, "#e8f1ff", "#1e50c9", "#c9dcff")
+      + (u.has_password ? ` <span class="text-[11.5px] text-muted whitespace-nowrap">+ password</span>` : "")
+    : pill(`${ph("key", "text-[12.5px]")}Password`, "#f1f4f9", "#3f4b5a", "#dfe4ec");
   const row = (u) => { const me = u.username.toLowerCase() === String(meName).toLowerCase(); return `<tr class="border-b border-border/50 last:border-0">
       <td class="pl-5 pr-2 py-3"><div class="flex items-center gap-2.5"><span class="size-8 rounded-full grid place-items-center text-[12.5px] font-semibold uppercase shrink-0" style="background:#eef3fb;color:#2f6bed">${esc(u.username.slice(0, 1))}</span>
-        <div class="min-w-0"><div class="font-medium text-fg">${esc(u.username)}${me ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</div><div class="text-[11.5px] text-muted">added ${dform(u.created_at)} by ${esc(u.created_by || "—")}</div></div></div></td>
+        <div class="min-w-0"><div class="font-medium text-fg">${esc(u.username)}${me ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</div>
+          <div class="text-[11.5px] text-muted truncate">${u.display_name || u.email ? `${esc(u.display_name || "")}${u.email ? ` · ${esc(u.email)}` : ""}`
+            : u.created_by === "sso" ? `provisioned by the directory on first sign-in` : `added ${dform(u.created_at)} by ${esc(u.created_by || "—")}`}</div></div></div></td>
       <td class="px-2 py-3">${me ? rolePill(u.role) : `<select data-role="${u.id}" class="${sel}" aria-label="Role of ${esc(u.username)}">${data.roles.map((r) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select>`}</td>
+      <td class="px-2 py-3">${door(u)}</td>
       <td class="px-2 py-3">${status(u)}</td>
       <td class="px-2 py-3 tnum">${u.sessions || 0}</td>
       <td class="px-2 py-3 text-fg2">${u.last_login_at ? `<span title="${esc(u.last_login_at)}">${rel(u.last_login_at)}</span>` : "never"}</td>
       <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">${me ? `<span class="text-[12px] text-muted">Use the menu in the top bar</span>` : `
-        <button data-reset="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5">${ph("key", "text-[13px]")}Reset password</button>
+        ${ssoOn ? `<button data-link="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5" title="${u.sso_subject ? "The directory identity this account is bound to" : "Bind a directory identity so this account can sign in through " + esc(sso.label || "the directory")}">${ph("identification-card", "text-[13px]")}${u.sso_subject ? "Identity" : "Link identity"}</button>` : ""}
+        <button data-reset="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5">${ph("key", "text-[13px]")}${u.sso_subject && !u.has_password ? "Set local password" : "Reset password"}</button>
         <button data-toggle="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5">${ph(u.disabled ? "check-circle" : "prohibit", "text-[13px]")}${u.disabled ? "Enable" : "Disable"}</button>
         <button data-del="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5 text-crit">${ph("trash", "text-[13px]")}Delete</button>`}</td></tr>`; };
   v.innerHTML = `<div class="space-y-4 anim">
@@ -248,8 +298,8 @@ async function usersView(v) {
       <button type="submit" class="btn btn-accent h-10 px-4 inline-flex items-center gap-2">${ph("user-plus", "text-[15px]")}Add user</button>
       <p class="basis-full text-[12px] text-muted">New users must choose their own password at first sign-in.</p>
     </form>
-    <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[900px]"><thead><tr class="border-b border-border">
-      <th class="pl-5 pr-2 py-3">User</th><th class="px-2 py-3">Role</th><th class="px-2 py-3">Status</th><th class="px-2 py-3">Sessions</th><th class="px-2 py-3">Last sign-in</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead>
+    <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[980px]"><thead><tr class="border-b border-border">
+      <th class="pl-5 pr-2 py-3">User</th><th class="px-2 py-3">Role</th><th class="px-2 py-3">Signs in with</th><th class="px-2 py-3">Status</th><th class="px-2 py-3">Sessions</th><th class="px-2 py-3">Last sign-in</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead>
       <tbody>${data.rows.map(row).join("")}</tbody></table></div></div></div>`;
   const find = (id) => data.rows.find((u) => String(u.id) === String(id));
   const f = $("#u-add", v);
@@ -266,10 +316,27 @@ async function usersView(v) {
     try { await api(`/auth/users/${u.id}`, { method: "PUT", body: { role: s.value } }); toast(`${u.username} is now ${ROLE_INFO[s.value][0].toLowerCase()}`); usersView(v); }
     catch (x) { toast(x.message, true); s.value = u.role; }
   });
+  v.querySelectorAll("[data-link]").forEach((b) => b.onclick = async () => {
+    const u = find(b.dataset.link);
+    const subject = await askText({ title: `${u.username} — directory identity`, icon: "identification-card",
+      verb: u.sso_subject ? "Save" : "Link", required: false, value: u.sso_subject || "",
+      label: "Directory object id (the sub claim)", placeholder: "e.g. 8f2c4b1e-0000-4000-8000-0123456789ab",
+      hint: `Identity of the directory account this console account should be. Issuer ${u.sso_issuer || sso.issuer || "the configured one"}. A refused sign-in prints the subject in the audit log. Empty unlinks it.` });
+    if (subject === null) return;
+    if (!subject && u.sso_subject && !(await askConfirm({ title: `Unlink ${u.username}'s directory identity?`, danger: true, verb: "Unlink",
+      body: "After that the account can only sign in with a password. If it has no password of its own it is disabled, because nothing could sign in as it any more." }))) return;
+    try {
+      const r = await api("/auth/sso/link", { method: "POST", body: { username: u.username, subject } });
+      toast(r.detail || (subject ? `${u.username} is linked to that directory identity` : "Directory identity unlinked"));
+      usersView(v);
+    } catch (x) { toast(x.message, true); }
+  });
   v.querySelectorAll("[data-reset]").forEach((b) => b.onclick = async () => {
     const u = find(b.dataset.reset);
-    if (!(await askConfirm({ title: `Reset ${u.username}'s password?`, icon: "key", verb: "Reset password",
-      body: "A new temporary password is generated and shown once. Their current sessions are signed out and they must choose a new password at next sign-in." }))) return;
+    const local = u.sso_subject && !u.has_password;
+    if (!(await askConfirm({ title: `${local ? "Set" : "Reset"} ${u.username}'s password?`, icon: "key", verb: local ? "Set password" : "Reset password",
+      body: local ? `This account signs in through ${u.sso_issuer || "the directory"} and has no password of its own. A temporary one lets it sign in with a password as well — and they must replace it at the next sign-in, whichever door they use, so their directory sign-in will ask for a new password too.`
+        : "A new temporary password is generated and shown once. Their current sessions are signed out and they must choose a new password at next sign-in." }))) return;
     try { const r = await api(`/auth/users/${u.id}`, { method: "PUT", body: { reset_password: true } }); showOneTimePassword(u.username, r.password); usersView(v); }
     catch (x) { toast(x.message, true); }
   });
@@ -290,6 +357,8 @@ async function usersView(v) {
 }
 
 async function auditView(v) {
+  /* which door the action came through — a password, the directory, or the machine API token */
+  const DOOR = { token: "API token", sso: "single sign-on", password: "password" };
   const when = (iso) => { const d = new Date(iso); return isNaN(d) ? "—" : `<span title="${esc(iso)}" class="tnum">${d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })} ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`; };
   const methodPill = (m) => { const c = { POST: "#2f6bed", PUT: "#c77700", PATCH: "#c77700", DELETE: "#dc2626" }[m] || "#77828f";
     return m ? `<span class="inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-semibold font-mono mr-1.5" style="background:${c}1a;color:${c}">${esc(m)}</span>` : ""; };
@@ -298,7 +367,7 @@ async function auditView(v) {
     return `<span class="text-[12px] text-muted inline-block max-w-[260px] truncate align-bottom" title="${esc(t)}">${esc(t)}</span>`; };
   await tableView(v, "audit", "/audit", [
     ["at", "When", (r) => when(r.at)],
-    ["actor", "Who", (r) => `<span class="font-medium text-fg">${esc(r.actor || "—")}</span>${r.role ? ` <span class="text-[11.5px] text-muted capitalize">${esc(r.role)}</span>` : ""}${r.via === "token" ? ` <span class="text-[11px] text-muted">· API token</span>` : ""}`],
+    ["actor", "Who", (r) => `<span class="font-medium text-fg">${esc(r.actor || "—")}</span>${r.role ? ` <span class="text-[11.5px] text-muted capitalize">${esc(r.role)}</span>` : ""}${DOOR[r.via] ? `<span class="text-[11px] text-muted"> · ${DOOR[r.via]}</span>` : ""}`],
     ["action", "Action", (r) => `${methodPill(r.method)}<span class="font-mono text-[12px] text-fg2">${esc(String(r.action || "").replace(/^(GET|POST|PUT|PATCH|DELETE) /, ""))}</span>`],
     ["target", "Target", (r) => r.target ? `<span class="font-mono text-[12px] inline-block max-w-[220px] truncate align-bottom" title="${esc(r.target)}">${esc(r.target)}</span>` : `<span class="text-muted">—</span>`],
     ["status", "Result", (r) => result(r.status)],

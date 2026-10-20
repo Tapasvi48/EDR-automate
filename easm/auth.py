@@ -18,6 +18,10 @@ First run: when the users table is empty, `bootstrap()` creates an admin named E
 EASM_ADMIN_PASSWORD. Without that variable a random password is generated, printed once to the container log and must
 be changed at first sign-in. No credential is hard-coded and the plaintext is never stored.
 
+Alongside this password path, `easm/sso.py` offers OpenID Connect sign-in (Entra ID / Azure AD, Okta, Keycloak) for the
+accounts the corporate directory owns. It uses the sessions, roles, cookies and audit log defined here; nothing about
+the password path changes, and an account the directory provisioned simply has no usable password.
+
 Every write (POST/PUT/PATCH/DELETE) by an authenticated caller is recorded in audit_log with who, what, the target,
 when, the outcome and the source IP — including the ones the role check refused."""
 import base64
@@ -63,12 +67,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
   method TEXT, action TEXT, target TEXT, status INTEGER, detail TEXT);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
 CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor);
+CREATE TABLE IF NOT EXISTS sso_state (
+  state TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, created_at REAL NOT NULL, ip TEXT, next TEXT);
+CREATE INDEX IF NOT EXISTS idx_sso_state_at ON sso_state(created_at);
 """
 
 
 def init_schema(conn):
     """Create the auth tables. Called from db.init_db() so every database (tests included) has them."""
     conn.executescript(SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    # single sign-on identity: (sso_issuer, sso_subject) is the durable claim, username is only a handle we derived
+    # from it, so a renamed account in the directory never silently inherits an old console account.
+    for col, decl in (("sso_issuer", "TEXT"), ("sso_subject", "TEXT"), ("email", "TEXT"),
+                      ("display_name", "TEXT"), ("source", "TEXT NOT NULL DEFAULT 'local'")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_sso ON users(sso_issuer, sso_subject) WHERE sso_subject IS NOT NULL")
 
 
 def _env_float(name, default):
@@ -99,6 +114,16 @@ def hash_password(password):
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(str(password).encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=_DKLEN)
     return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${_b64(salt)}${_b64(dk)}"
+
+
+# An account provisioned by the directory has no local password: `easm/sso.py` stores this in place of a hash, and
+# verify_password() only accepts scrypt$, so the string can never be matched by a sign-in attempt.
+NO_PASSWORD_PREFIX = "sso-no-password$"
+
+
+def has_password(row):
+    """Whether this account can sign in with a local password at all."""
+    return not str((row or {}).get("password_hash") or "").startswith(NO_PASSWORD_PREFIX)
 
 
 def verify_password(password, stored):
@@ -272,7 +297,8 @@ def prune_audit(days=None):
 # ------------------------------------------------------------------ users + sessions
 def _user_view(r):
     return {k: r[k] for k in ("id", "username", "role", "must_change", "disabled", "created_at", "created_by",
-                              "last_login_at", "password_changed_at")}
+                              "last_login_at", "password_changed_at", "sso_issuer", "sso_subject", "email",
+                              "display_name", "source")}
 
 
 def get_user(username):
@@ -408,9 +434,14 @@ def authenticate(request):
 _ADMIN_READ = [re.compile(p) for p in (r"^/api/easm/auth/users(/|$)", r"^/api/easm/audit(/|$)")]
 _ADMIN_WRITE = [(None, re.compile(p)) for p in (
     r"^/api/easm/settings/?$", r"^/api/easm/connectors(/|$)", r"^/api/easm/notify(/|$)", r"^/api/easm/nessus/test/?$",
-    r"^/api/easm/auth/users(/|$)")] + [("DELETE", re.compile(r"^/api/easm/targets/[^/]+/?$"))]
+    r"^/api/easm/auth/users(/|$)", r"^/api/easm/auth/sso/(test|link)")] + [("DELETE", re.compile(r"^/api/easm/targets/[^/]+/?$"))]
 _SELF_SERVICE = {"/api/easm/auth/logout", "/api/easm/auth/password"}
-_PUBLIC = {("POST", "/api/easm/auth/login"), ("GET", "/api/easm/health"), ("HEAD", "/api/easm/health")}
+# the single sign-on round trip runs in the browser before anyone is signed in: /start sends the user to the IdP and
+# /callback comes back with it. /status only says whether the door exists. The state/nonce check in easm/sso.py is what
+# makes the callback safe, not a session.
+_PUBLIC = {("POST", "/api/easm/auth/login"), ("GET", "/api/easm/health"), ("HEAD", "/api/easm/health"),
+           ("GET", "/api/easm/auth/sso/status"), ("GET", "/api/easm/auth/sso/start"),
+           ("GET", "/api/easm/auth/sso/callback")}
 _MUST_CHANGE_OK = {"/api/easm/auth/me", "/api/easm/auth/password", "/api/easm/auth/logout"}
 _PROTECTED_NON_API = ("/shots/", "/docs", "/redoc", "/openapi.json")
 
@@ -491,7 +522,7 @@ async def middleware(request, call_next):
 router = APIRouter()
 
 
-def _set_cookies(resp, request, token, csrf):
+def set_session_cookies(resp, request, token, csrf):
     age = int(session_seconds())
     secure = _cookie_secure(request)
     resp.set_cookie(SESSION_COOKIE, token, max_age=age, httponly=True, samesite="strict", secure=secure, path="/")
@@ -538,7 +569,7 @@ def login(request: Request, data: dict = Body(...)):
     audit(u["username"], "login", role=u["role"], via="password", ip=ip, method="POST", target=u["username"], status=200)
     resp = JSONResponse({"ok": True, "user": {"username": u["username"], "role": u["role"], "must_change": bool(u["must_change"])},
                          "csrf": csrf})
-    _set_cookies(resp, request, token, csrf)
+    set_session_cookies(resp, request, token, csrf)
     return resp
 
 
@@ -557,8 +588,13 @@ def me(request: Request):
            "roles": list(ROLES)}
     if p.get("via") == "session":
         out["csrf"] = p.get("csrf")
-        u = db.one("SELECT last_login_at FROM users WHERE id=?", (p.get("user_id"),))
-        out["last_login_at"] = u["last_login_at"] if u else None
+        u = db.one("SELECT last_login_at, source, email, display_name, password_hash FROM users WHERE id=?", (p.get("user_id"),))
+        if u:
+            out["last_login_at"] = u["last_login_at"]
+            out["source"] = u["source"] or "local"
+            out["email"] = u["email"]
+            out["display_name"] = u["display_name"]
+            out["has_password"] = has_password(u)
     return out
 
 
@@ -569,7 +605,11 @@ def change_password(request: Request, data: dict = Body(...)):
         raise HTTPException(400, "Only a signed-in user can change a password")
     u = db.one("SELECT * FROM users WHERE id=?", (p["user_id"],))
     set_audit(request, target=p["username"])
-    if not u or not verify_password(str(data.get("current") or ""), u["password_hash"]):
+    if not u:
+        raise HTTPException(404, "No such user")
+    if not has_password(u):
+        raise HTTPException(400, "This account signs in through the directory and has no password of its own — ask an administrator to give it one")
+    if not verify_password(str(data.get("current") or ""), u["password_hash"]):
         raise HTTPException(400, "Current password is wrong")
     new = str(data.get("new") or "")
     problem = password_problem(new, u["username"])
@@ -593,7 +633,8 @@ def _active_admins(exclude_id=None):
 def list_users():
     rows = db.rows("SELECT * FROM users ORDER BY username COLLATE NOCASE")
     live = {r["user_id"]: r["n"] for r in db.rows("SELECT user_id, COUNT(*) n FROM sessions WHERE expires_at > ? GROUP BY user_id", (time.time(),))}
-    return {"rows": [{**_user_view(r), "sessions": live.get(r["id"], 0)} for r in rows], "roles": list(ROLES)}
+    return {"rows": [{**_user_view(r), "sessions": live.get(r["id"], 0), "has_password": has_password(r)} for r in rows],
+            "roles": list(ROLES)}
 
 
 @router.post("/api/easm/auth/users")
