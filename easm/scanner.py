@@ -16,6 +16,7 @@ Each scan diffs against the stored baseline and writes changes + alerts (new ope
 certificate nearing expiry). Runs in a background thread with live progress.
 """
 import ipaddress as _ipa
+import hashlib
 import json
 import logging
 from urllib.parse import urlparse
@@ -1326,6 +1327,42 @@ def _host_full_swept(ip, s):
     return _fresh(row.get("full_sweep_at"), s)
 
 
+# The slow, per-service engines. They are what a repeat scan skips when nothing about the host changed
+# (deep_recheck_hours), and their silence must never close a finding — so a skipped host gets this whole set
+# recorded as "did not answer this scan".
+_DEEP_ENGINES = _ENRICH_ENGINES | {"nuclei", "katana", "bbot_active"}
+
+
+def deep_fingerprint(ports):
+    """Hash of the TCP services the slow engines would probe — port, proto and the banner fields. A service or
+    version string that changes produces a different fingerprint, so the host is deep-scanned again."""
+    parts = sorted(f"{p.get('port')}/{p.get('proto') or 'tcp'}/{p.get('service') or ''}/"
+                   f"{p.get('product') or ''}/{p.get('version') or ''}"
+                   for p in ports or [] if (p.get("proto") or "tcp") == "tcp")
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16] if parts else ""
+
+
+def _slow_pass_due(ip, fp, s):
+    """(run the slow engines?, why-not). A host is skipped only when its service fingerprint is identical to the
+    one the last deep pass was run against AND that pass is younger than deep_recheck_hours.
+
+    Named apart from the `_deep_due()` closure inside `_worker`, which answers a different question (was a
+    Nessus/OpenVAS deep scan requested for this job) — sharing the name made the module function unreachable."""
+    hours = int(s.get("deep_recheck_hours") or 0)
+    if hours <= 0 or not fp:
+        return True, ""
+    row = db.one("SELECT deep_fp, deep_at FROM hosts WHERE ip=?", (ip,)) or {}
+    if (row.get("deep_fp") or "") != fp:
+        return True, ""
+    try:
+        when = datetime.strptime(row["deep_at"], db.ISO).replace(tzinfo=timezone.utc)
+    except (KeyError, ValueError, TypeError):
+        return True, ""
+    if db.now() - when < timedelta(hours=hours):
+        return False, f"{int((db.now() - when).total_seconds() // 3600)}h old, services unchanged"
+    return True, ""
+
+
 class _PhaseJob(dict):
     """A scan's status dict that also keeps a timeline of its phases (start/end per phase), so the UI and the
     status API show where the time went. Every STATUS.update(phase=...) goes through here."""
@@ -1739,43 +1776,79 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
         passive_sources = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",")}
         recon_on = (s.get("subfinder_enabled", "1") == "1" and sources.tool_exe("subfinder")) or \
                    (s.get("amass_enabled", "1") == "1" and sources.tool_exe("amass")) or "crtsh" in passive_sources
-        if "passive" in phases and recon_on:
+
+        def _recon_pass(report):
+            """Name/DNS/takeover recon of the domain seeds. `report(msg)` names the current phase for the timeline."""
             for tid, (t, _ips) in by_target.items():
                 _checkpoint(job)
-                if t.get("kind") == "host":
-                    th_emails = []
-                    found = enrich.subdomains(t["value"], s, lambda m: STATUS.update(phase=m), th_emails)
-                    _store_subdomains(tid, found, sid)
-                    n_id = _store_identities(tid, sid, th_emails)
-                    if found:
-                        notes.append(f"{len(found)} sub-domains of {t['value']}")
-                    if n_id:
-                        notes.append(f"{n_id} e-mail identities from OSINT")
-                    if s.get("dnsx_enabled", "1") == "1" and sources.tool_exe("dnsx"):
-                        names = [t["value"]] + [f["host"] for f in found[:200]]
-                        recs = enrich.dns_records(names, s, lambda m: STATUS.update(phase=m))
-                        _store_dns(tid, recs)
-                        if recs:
-                            notes.append(f"{len(recs)} DNS records")
-                        # subdomain-takeover check on the CNAMEs we just resolved (dangling → claimable service)
-                        if s.get("takeover_enabled", "1") == "1":
-                            STATUS.update(phase="subdomain-takeover check")
-                            tk = takeover.detect(recs, do_http=(s.get("takeover_http", "1") == "1"),
-                                                 phase=lambda m: STATUS.update(phase=m))
-                            n_new = _store_takeovers(tid, sid, tk)
-                            if tk:
-                                notes.append(f"{len(tk)} takeover candidate(s)" + (f", {n_new} new" if n_new else ""))
+                if t.get("kind") != "host":
+                    continue
+                th_emails = []
+                found = enrich.subdomains(t["value"], s, report, th_emails)
+                _store_subdomains(tid, found, sid)
+                n_id = _store_identities(tid, sid, th_emails)
+                if found:
+                    notes.append(f"{len(found)} sub-domains of {t['value']}")
+                if n_id:
+                    notes.append(f"{n_id} e-mail identities from OSINT")
+                if s.get("dnsx_enabled", "1") == "1" and sources.tool_exe("dnsx"):
+                    names = [t["value"]] + [f["host"] for f in found[:200]]
+                    recs = enrich.dns_records(names, s, report)
+                    _store_dns(tid, recs)
+                    if recs:
+                        notes.append(f"{len(recs)} DNS records")
+                    # subdomain-takeover check on the CNAMEs we just resolved (dangling → claimable service)
+                    if s.get("takeover_enabled", "1") == "1":
+                        report("subdomain-takeover check")
+                        tk = takeover.detect(recs, do_http=(s.get("takeover_http", "1") == "1"), phase=report)
+                        n_new = _store_takeovers(tid, sid, tk)
+                        if tk:
+                            notes.append(f"{len(tk)} takeover candidate(s)" + (f", {n_new} new" if n_new else ""))
 
-        # ---------------- recon: BBOT (optional engine, off by default; passive unless bbot_active + authorised seed) ----------------
+        # ---------------- recon: BBOT (optional engine, off by default; passive unless bbot_active + authorised seed) ------
         bbot_ran = set()
-        if "passive" in phases and s.get("bbot_enabled", "0") == "1" and not asset_ips:
+        bbot_wanted = "passive" in phases and s.get("bbot_enabled", "0") == "1" and not asset_ips
+
+        def _bbot_pass(report):
+            nonlocal bbot_ran
+            if not bbot_wanted:
+                return
             from . import bbot_engine
             b_notes, bbot_ran, b_errors = bbot_engine.pipeline_step(
                 by_target, s, excl, sid, tgt_of, merge_into, apply_ip, _store_subdomains, store_dns=_store_dns,
-                phase=lambda m: STATUS.update(phase=m), runner=_run_cancellable,
+                phase=report, runner=_run_cancellable,
                 cancel_event=STATUS.get("cancel_event"), checkpoint=lambda: _checkpoint(job))
             notes[:0] = b_notes   # lead the notes: the scan message keeps only the first few
             degraded.extend(b_errors)
+
+        def _quiet(_m):
+            return None
+
+        if "passive" in phases and (recon_on or bbot_wanted):
+            if recon_on and bbot_wanted:
+                # The two name-harvesting passes are independent and both are dominated by external-API latency: run
+                # one after the other and a passive scan of a domain pays subfinder + crt.sh (84 s measured) plus
+                # BBOT's own minutes in series. Together the phase costs the slower of the two.
+                STATUS.update(phase="passive recon · sub-domains + BBOT (in parallel)")
+                ex = ThreadPoolExecutor(max_workers=2)
+                futs = [ex.submit(_recon_pass, _quiet), ex.submit(_bbot_pass, _quiet)]
+                try:
+                    for f in futs:
+                        try:
+                            f.result()
+                        except ScanCancelled:
+                            raise
+                        except Exception as e:  # noqa: BLE001 - one pass failing must not lose the other's results
+                            degraded.append(f"passive recon: {str(e)[:120]}")
+                finally:
+                    # never wait for the other pass on a cancel — it may be mid-subprocess
+                    ex.shutdown(wait=False, cancel_futures=True)
+            else:
+                rep = lambda m: STATUS.update(phase=m)
+                if recon_on:
+                    _recon_pass(rep)
+                if bbot_wanted:
+                    _bbot_pass(rep)
 
         discovered = {}  # ip -> set of ports found by the fast phase
         scoped = bool(asset_ips)  # a per-asset scan (from Assets / IP Addresses) scans ONLY the chosen IPs
@@ -2000,6 +2073,26 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                         merge_into(ip, rec)
                         if ip not in tips:
                             tips.append(ip)
+                # Incremental deep pass: nuclei (108-224 s/host measured), web & TLS (54-168 s) and the crawl are the
+                # scan's whole cost, and on a repeat scan of an unchanged host they re-measure the same services.
+                # Skip only on an identical TCP service fingerprint within deep_recheck_hours — and record the skipped
+                # engines as "did not answer" so their old findings stay open instead of being closed on silence.
+                slow_on = any(s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
+                skip_deep = set()
+                deep_hard = set()     # hosts whose slow engines did not answer at all — not a baseline to skip on
+                deep_fp = {ip: deep_fingerprint((merged.get(ip) or {}).get("ports") or []) for ip in tips}
+                if not deep and slow_on and int(s.get("deep_recheck_hours") or 0) > 0:
+                    for ip in tips:
+                        due, _why = _slow_pass_due(ip, deep_fp.get(ip) or "", s)
+                        if not due:
+                            skip_deep.add(ip)
+                            with _apply_lock:
+                                failed_by_ip.setdefault(ip, set()).update(_DEEP_ENGINES)
+                    if skip_deep:
+                        # Lead the notes: the scan summary keeps only the first few, and "the slow engines did not run"
+                        # is the one thing an operator must not miss — without this the run reads as a clean, complete
+                        # measurement (45.33.32.156's 21:35 scan showed only the BBOT notes).
+                        notes[:0] = [f"{len(skip_deep)} host(s) unchanged since the last deep pass · slow engines skipped"]
                 # UDP service discovery runs CONCURRENTLY with the deep TCP steps below (katana / nuclei / web+TLS).
                 # UDP is the slowest, wholly-independent step, so overlapping it instead of running it afterwards
                 # takes it off the critical path — the host's wall-clock becomes max(deep, udp), not deep + udp.
@@ -2020,7 +2113,8 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 # katana: crawl live web hosts for extra endpoints (concurrent), then feed them to nuclei
                 crawl_urls = {}
                 if s.get("katana_enabled", "1") == "1" and sources.tool_exe("katana"):
-                    web_hosts = [ip for ip in tips if merged.get(ip) and enrich.web_targets(merged[ip]["ports"])]
+                    web_hosts = [ip for ip in tips if ip not in skip_deep and merged.get(ip)
+                                 and enrich.web_targets(merged[ip]["ports"])]
                     if web_hosts:
                         STATUS.update(total=max(1, len(web_hosts)), done=0, phase=f"crawl · katana · {len(web_hosts)} hosts · {deep_workers} workers")
                         def _crawl(ip):
@@ -2043,7 +2137,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                                 nc += 1
                                 STATUS["done"] = nc
                 if s.get("nuclei_enabled", "1") == "1":  # non-intrusive templates against every web host, run CONCURRENTLY
-                    nuc_hosts = [ip for ip in tips if merged.get(ip)]
+                    nuc_hosts = [ip for ip in tips if ip not in skip_deep and merged.get(ip)]
                     STATUS.update(total=max(1, len(nuc_hosts)), done=0, phase=f"nuclei · {len(nuc_hosts)} hosts · {deep_workers} workers")
                     n_nuc = 0
                     with ThreadPoolExecutor(max_workers=deep_workers) as ex:
@@ -2065,13 +2159,17 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                                 with _apply_lock:
                                     failed_by_ip.setdefault(ip, set()).add("nuclei")
                                     nuclei_failed.append(f"{ip} {nuc_status[ip]['status']}")
+                                if nuc_status[ip].get("status") in ("timeout", "error"):
+                                    deep_hard.add(ip)
                             if vulns:
                                 merge_into(ip, {"ports": [], "vulns": vulns})
                             apply_ip(ip, partial=True)   # DB write stays in the main thread
                             n_nuc += 1
                             STATUS["done"] = n_nuc
                 if s.get("enrich_enabled", "1") == "1":  # httpx / tlsx / sslscan (+ nikto when thorough) on the hosts that expose web or TLS
-                    todo = [ip for ip in tips if merged.get(ip) and enrich.web_targets(merged[ip]["ports"]) or merged.get(ip) and enrich.tls_ports(merged[ip]["ports"], [])]
+                    todo = [ip for ip in tips if ip not in skip_deep and (
+                        (merged.get(ip) and enrich.web_targets(merged[ip]["ports"]))
+                        or (merged.get(ip) and enrich.tls_ports(merged[ip]["ports"], [])))]
                     if todo:
                         workers = max(1, min(16, int(s.get("enrich_workers") or 6) // inner_div))
                         STATUS.update(total=len(todo), done=0, phase=f"web & TLS · {len(todo)} hosts")
@@ -2090,6 +2188,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                                     raise
                                 except Exception as e:  # noqa: BLE001
                                     notes.append(f"web/TLS {ip}: {str(e)[:60]}")
+                                    deep_hard.add(ip)
                                     with _apply_lock:
                                         failed_by_ip.setdefault(ip, set()).update(_ENRICH_ENGINES)
                                     continue
@@ -2098,6 +2197,18 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                                     apply_ip(ip, partial=True)
                                 n_enr += 1
                                 STATUS["done"] = n_enr
+                # Remember what the slow engines just measured, so the next scan of an unchanged host can skip them.
+                # The fingerprint is the one taken BEFORE enrich ran, so the comparison is like-for-like. A pass with
+                # the slow engines switched off is not one, and a host whose nuclei or web/TLS pass never answered is
+                # not a baseline either — but one that skipped a target under load still is, or the speed-up would
+                # never apply to a busy host.
+                hc = db.get_conn()
+                for ip in tips:
+                    fp = deep_fp.get(ip) or ""
+                    if not fp or not slow_on or ip in skip_deep or ip in deep_hard:
+                        continue
+                    hc.execute("UPDATE hosts SET deep_fp=?, deep_at=? WHERE ip=?", (fp, db.iso(), ip))
+                hc.commit()
                 # page snapshots: fetch each live web service's landing page once — text hash (change detection), HTML copy,
                 # favicon hash, login-form presence and the e-mail addresses printed on the page (for the seed's domains)
                 if s.get("snapshot_enabled", "1") == "1":
@@ -2276,12 +2387,12 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             # deep vulnerability scan (Nessus or OpenVAS): only when the user requested it for this scan
             deep_engines = {e.strip() for e in (s.get("deep_scan_engine") or "openvas").split(",") if e.strip()}
 
-            def _deep_due():
+            def _deep_scan_requested():
                 # the deep scan never runs on its own: only when the user asked for it (Include deep scan),
                 # or when the scan itself is an explicit Nessus/OpenVAS run
                 return deep or mode in ("nessus", "openvas")
 
-            if _deep_due():
+            if _deep_scan_requested():
                 # an explicit "deep scan · <engine>" request runs that engine, whatever the default engine setting says
                 engines = {mode} if mode in ("nessus", "openvas") else deep_engines
                 engines_to_run = []
@@ -2467,7 +2578,10 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             # engine failures lead the message so a partial measurement never reads as a clean run
             msg += " · DEGRADED: " + "; ".join(degraded[:3])
         if notes:
-            msg += " · " + " · ".join(notes[:3])
+            # The list carries everything the phases reported; the summary shows the first few, which the phases put
+            # in front when a note says engines did not run. One more than three, so a material note never arrives
+            # alone and pushes every other caveat off the message.
+            msg += " · " + " · ".join(notes[:4])
         # A deep-scan engine being unreachable/blocked (Nessus, OpenVAS) is only a hard failure when the user
         # explicitly asked for a deep-only scan. In a full/fast/passive scan the deep stage is optional, so the
         # scan still succeeds (the skip is recorded as a note) instead of the whole run turning red.
@@ -2490,8 +2604,20 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
 _HOSTNAME_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z]{2,63}$")
 
 
+_store_lock = threading.Lock()
+
+
 def _store_subdomains(target_id, found, scan_id=None):
-    """Upsert sub-domains; when the target already had some, raise a change/alert for each NEW one (change-driven feed)."""
+    """Upsert sub-domains; when the target already had some, raise a change/alert for each NEW one (change-driven feed).
+
+    Locked: the "did this name exist before?" read and its write must not interleave, because the recon pass and BBOT
+    now store names for the same seed concurrently — unguarded, both saw a brand-new name as absent and each raised
+    its own change row and alert for it."""
+    with _store_lock:
+        return _store_subdomains_locked(target_id, found, scan_id)
+
+
+def _store_subdomains_locked(target_id, found, scan_id=None):
     c = db.get_conn()
     t = db.iso()
     had = db.one("SELECT COUNT(*) n FROM subdomains WHERE target_id=?", (target_id,))["n"]

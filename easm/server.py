@@ -2481,6 +2481,8 @@ _NUM_SETTINGS = {
     "page_shots_per_host": (0, 100), "max_concurrent_scans": (1, 16), "nvd_max_lookups": (0, 1000),
     "port_close_misses": (1, 10), "max_tool_procs": (1, 64), "mirror_pages_per_host": (0, 2000),
     "siem_push_minutes": (0, 1440), "export_hours": (1, 720), "export_keep": (1, 365), "report_hours": (1, 720),
+    "bbot_timeout": (10, 1800),             # read with int() per seed: an unvalidated value crashed every BBOT scan
+    "deep_recheck_hours": (0, 720),        # 0 = run the slow engines on every scan
 }
 _ENUM_SETTINGS = {
     "tcp_discovery_engine": ("masscan", "naabu", "both"),

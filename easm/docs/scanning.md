@@ -128,6 +128,11 @@ Settings → **Speed & scale**:
 - **NVD CVE enrichment budget** (`nvd_max_lookups`) — NIST NVD allows 5 requests / 30 s without a key (about a
   minute for the default 10) and 50 / 30 s with a free key. CVEs are served KEV-first, then by EPSS, answers are
   cached for a day, and the next scan picks up whatever the budget did not reach. Set 0 to skip NVD entirely.
+- **Deep re-check interval** (`deep_recheck_hours`, default 12) — how long a host's last deep measurement stays
+  valid. See the incremental deep pass below. Set 0 to run the slow engines on every scan.
+- **BBOT time budget** (`bbot_timeout`, default 180 s per seed) — BBOT is recursive, so it has no natural end;
+  this is the wall clock. BBOT writes each event as it finds it, so a run stopped at the budget keeps everything
+  it had already answered, and the scan says so as a note rather than a failure.
 
 Built-in speed behaviour:
 
@@ -137,9 +142,32 @@ Built-in speed behaviour:
 - **Passive lookups are bounded** — capped retries/back-off so a slow or rate-limited source can't stall the phase.
 - **External answers are cached** (Redis when `EASM_REDIS_URL` is set, otherwise a SQLite cache) for a day per
   source, so repeated scans of the same scope cost requests only for what is new. Failures are never cached.
+- **Recon and BBOT run side by side.** The passive phase used to wait for subfinder, then amass, then BBOT. BBOT
+  now starts in its own worker while the keyless recon sources are still answering, because they share no state
+  and BBOT's own events are stored the same way the recon sources are.
+- **BBOT only runs sources nobody else in the pipeline covers** — see §6.3 of `gap-analysis.md`. The certificate
+  mirrors (`crt_db`, `myssl`) are dropped when crt.sh or subfinder is on, the certificate and takeover modules when
+  tlsx / sslscan / testssl and the takeover check are. Address seeds are skipped outright: BBOT's modules are keyed
+  by domain name, so on an IP it can only reverse-DNS the address and re-probe the ports nmap already measured.
+- **The deep pass is incremental.** Before the slow engines run, the host's TCP service set (port, protocol,
+  service, product, version) is hashed into a fingerprint. An identical fingerprint recorded within
+  `deep_recheck_hours` means nuclei, katana and the web/TLS chain are skipped for that host, and the scan message
+  says `N host(s) unchanged since the last deep pass · slow engines skipped`. Because the skipped engines did not
+  answer, their previous findings stay open rather than being closed on silence (the same
+  ran-engines-only closure rule as every other source). A fingerprint is only recorded when the slow engines
+  actually ran and answered: a host whose nuclei timed out or errored is never baselined, so it is re-measured next
+  time, and a pass with all three engines switched off records nothing.
 
-To trim a scan: turn off UDP for pure-web targets, lower `page_shots_per_host`, or raise `scan_target_workers`
-on a strong host.
+Measured, 2026-10-20, on the `easm-verify` container:
+
+| run | before | after | what moved |
+|---|---|---|---|
+| `airtel.com`, passive | 1053 s | **195 s** | BBOT 900 s → 180 s budget, extra-only modules, recon ∥ BBOT |
+| `45.33.32.156`, full scan of an unchanged host, cold cache | 400 s | **220 s** | deep pass skipped on an identical fingerprint (`nuclei · 0 hosts`), BBOT not run on an address seed |
+| the same host again, same day | — | **105 s** | the skipped deep pass plus the day's cached external answers; the host's 154 open findings stayed open and were re-seen |
+
+To trim a scan: turn off UDP for pure-web targets, lower `page_shots_per_host`, lower `bbot_timeout`, raise
+`deep_recheck_hours`, or raise `scan_target_workers` on a strong host.
 
 ---
 
@@ -239,6 +267,14 @@ for them (Include deep scan).
   `accepted` to `in-progress`.)
 - First-scan baseline is per seed: a new seed's first scan stores its baseline silently even on a populated DB.
 - Scan messages lead with `DEGRADED: …` when an engine failed, so a partial measurement never reads as clean.
+  Notes about engines that did not run (the deep-pass skip, a BBOT budget cut) are put at the front of the note
+  list for the same reason — the summary keeps only the first few, and "this host was not re-measured" must not be
+  pushed off the message by an informational note.
+- An engine's own failure is not a finding on the asset. Nikto reports its connection errors in the *same* JSON
+  array as its vulnerabilities: `{"id": "FAIL", "msg": "Unable to connect to 45.33.32.156:80."}` was once stored,
+  alerted on and shown as a low-severity "web server misconfiguration". `enrich.nikto_items` drops those entries
+  (and the `Suggested security header missing` noise, which is an advice string about a header the site chose not
+  to send, not a misconfiguration the engine measured) before anything is stored.
 
 **Scope guard (what active engines may touch)**
 - Seeds with `authorized=0` get passive lookups only.
