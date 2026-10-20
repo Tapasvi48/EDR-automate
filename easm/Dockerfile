@@ -91,6 +91,15 @@ RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
     && ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
     && chmod +x /opt/nikto/program/nikto.pl \
     && echo "nikto installed" || echo "WARN: nikto install failed (optional tool)"
+# BBOT (blacklanternsecurity/bbot), pinned. Its own virtualenv so its pinned dependencies never collide with the app's
+# (FastAPI / pydantic / httpx); the `bbot` entry point is symlinked onto PATH. Optional engine: the app reports it
+# missing and skips it if this layer fails. Off by default in Settings (bbot_enabled=0).
+ARG BBOT_VERSION=3.0.2
+RUN python -m venv /opt/bbot \
+    && /opt/bbot/bin/pip install --no-cache-dir --timeout 120 --retries 10 "bbot==${BBOT_VERSION}" \
+    && ln -sf /opt/bbot/bin/bbot /usr/local/bin/bbot \
+    && bbot --version \
+    || echo "WARN: bbot install failed (optional engine)"
 # Copy the ProjectDiscovery binaries AFTER pip so PD `httpx` wins the /usr/local/bin/httpx path over the
 # python-httpx console script that pip may install there (they share the name; the app shells out to PD httpx).
 COPY --from=tools /tools/ /usr/local/bin/

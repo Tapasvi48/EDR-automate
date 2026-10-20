@@ -201,7 +201,9 @@ def page_screenshots(ip, urls, timeout=None):
             d = json.loads(line)
         except ValueError:
             continue
-        sp, url = d.get("screenshot_path"), d.get("url") or d.get("input")
+        # key the shot by the URL we asked for: httpx rewrites it (drops the default port / trailing slash), and the
+        # rewritten form no longer matches the mirrored page's row — the same page then showed up twice
+        sp, url = d.get("screenshot_path"), d.get("input") or d.get("url")
         if not sp or not url or not os.path.exists(sp):
             continue
         try:
@@ -439,26 +441,45 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         for w in out["web"]:
             if w["port"] in shots:
                 w["screenshot"] = shots[w["port"]]
+    # After httpx, the TLS audit, nikto and the WAF / tech fingerprint are independent of one another. Run one after
+    # another they summed to ~110s per host (testssl 45s + nikto 40s per port + wafw00f 40s + whatweb 40s caps); run
+    # together the host costs the slowest of them. Results are collected first and merged here, on one thread.
+    from concurrent.futures import ThreadPoolExecutor
     tl = tls_ports(ports, web_t)
-    if tl and (s.get("tlsx_enabled", "1") == "1" or s.get("sslscan_enabled", "1") == "1" or s.get("testssl_enabled", "1") == "1"):
-        for idx, port in enumerate(tl[:6]):
-            phase(f"tls {ip}:{port}")
-            tls, tv = tls_probe(ip, port, use_tlsx=s.get("tlsx_enabled", "1") == "1",
-                                use_sslscan=s.get("sslscan_enabled", "1") == "1",
-                                include_testssl=(idx == 0 and s.get("testssl_enabled", "1") == "1"))
-            if tls:
-                out["ports"].append({"port": port, "proto": "tcp", "service": "", "product": "", "version": "", "tls": tls, "source": "tlsx"})
-                out["vulns"] += tv
-                for w in out["web"]:
-                    if w["port"] == port:
-                        w["tls_grade"] = tls["grade"]
-                        w["tls"] = tls
-    if s.get("nikto_enabled", "1") == "1" and web_t:
-        for port, scheme in web_t[:2]:
-            phase(f"nikto {ip}:{port}")
-            out["vulns"] += nikto_probe(ip, port, scheme)
-    if out["web"]:
-        _augment_web_fingerprint(ip, out["web"], s, phase)
+    tls_on = tl and (s.get("tlsx_enabled", "1") == "1" or s.get("sslscan_enabled", "1") == "1" or s.get("testssl_enabled", "1") == "1")
+
+    def _one_tls(idx, port):
+        return port, tls_probe(ip, port, use_tlsx=s.get("tlsx_enabled", "1") == "1",
+                               use_sslscan=s.get("sslscan_enabled", "1") == "1",
+                               include_testssl=(idx == 0 and s.get("testssl_enabled", "1") == "1"))
+
+    jobs = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        if tls_on:
+            phase(f"tls {ip} · {len(tl[:6])} port(s)")
+            jobs += [("tls", ex.submit(_one_tls, i, p)) for i, p in enumerate(tl[:6])]
+        if s.get("nikto_enabled", "1") == "1" and web_t:
+            phase(f"nikto {ip}")
+            jobs += [("nikto", ex.submit(nikto_probe, ip, port, scheme)) for port, scheme in web_t[:2]]
+        if out["web"]:
+            # works on the httpx rows in place (waf / tech fields only); the TLS merge below touches other fields
+            jobs.append(("fp", ex.submit(_augment_web_fingerprint, ip, out["web"], s, phase)))
+        for kind, fut in jobs:
+            try:
+                res = fut.result()
+            except Exception:  # noqa: BLE001 — one probe failing must not drop the others' results
+                continue
+            if kind == "tls":
+                port, (tls, tv) = res
+                if tls:
+                    out["ports"].append({"port": port, "proto": "tcp", "service": "", "product": "", "version": "", "tls": tls, "source": "tlsx"})
+                    out["vulns"] += tv
+                    for w in out["web"]:
+                        if w["port"] == port:
+                            w["tls_grade"] = tls["grade"]
+                            w["tls"] = tls
+            elif kind == "nikto":
+                out["vulns"] += res or []
     return out
 
 

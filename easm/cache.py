@@ -110,8 +110,11 @@ def peek(namespace, key):
     return value if hit else None
 
 
-def cached_call(namespace, key, ttl, loader):
-    """Return a cached JSON-compatible result or load it; cache outages never block the request."""
+def cached_call(namespace, key, ttl, loader, neg_ttl=0):
+    """Return a cached JSON-compatible result or load it; cache outages never block the request.
+
+    `neg_ttl` > 0 also caches a (None, error) failure for that many seconds — for answers that will not change on a
+    retry (a registry that does not know the name), so a page does not pay the same failed round trip on every load."""
     client = _redis()
     cache_key = f"easm:{namespace}:{key}"
     if client:
@@ -126,14 +129,15 @@ def cached_call(namespace, key, ttl, loader):
         if hit:
             return value
     result = loader()
-    if _cacheable(result):
+    keep = ttl if _cacheable(result) else (neg_ttl if neg_ttl and result is not None else 0)
+    if keep:
         if client:
             try:
-                client.setex(cache_key, int(ttl), _enc(result))
+                client.setex(cache_key, int(keep), _enc(result))
             except Exception:
                 pass
         else:
-            _sq_set(cache_key, result, ttl)
+            _sq_set(cache_key, result, keep)
     return result
 
 

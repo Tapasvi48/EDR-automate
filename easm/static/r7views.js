@@ -1263,13 +1263,14 @@
     cdncheck: { sw: "cdncheck_enabled", i: "cloud", cat: "Web & TLS Fingerprinting" },
     subfinder: { sw: "subfinder_enabled", i: "binoculars", cat: "Domain Reconnaissance" },
     amass: { sw: "amass_enabled", i: "binoculars", cat: "Domain Reconnaissance" },
+    bbot: { sw: "bbot_enabled", i: "robot", cat: "Domain Reconnaissance", note: "One pass per seed, in the recon phase. On an IP seed it can only reverse-DNS the address and re-check its web ports — measured on 45.33.32.156: 3 events, nothing Aether had not already found. On a domain seed it is the extra eye: certificate logs beyond crt.sh, sister domains in the same Microsoft tenant or on shared records, names published in CAA / BIMI / TLS-RPT, public code, images and CI/CD pipelines, open buckets, mobile apps, e-mail addresses and social profiles. Whatever has no inventory table of its own lands on Inventory → Recon intelligence. Passive modules only, unless “active modules” is on and the seed is authorised.", fields: [r7f("bbot_preset", "Preset(s), comma-separated"), r7f("bbot_timeout", "Timeout per seed (seconds)"), r7f("bbot_modules", "Extra modules (-m)"), r7f("bbot_exclude_modules", "Excluded modules (-em)")] },
     dnsx: { sw: "dnsx_enabled", i: "globe", cat: "Domain Reconnaissance" },
     theharvester: { sw: "theharvester_enabled", i: "magnifying-glass", cat: "Domain Reconnaissance" },
     asnmap: { sw: "asnmap_enabled", i: "map-trifold", cat: "Domain Reconnaissance", fields: [r7f("pdcp_key", "ProjectDiscovery Cloud key (org lookups)", "password")] },
     gau: { sw: "gau_enabled", i: "link", cat: "Domain Reconnaissance", note: "Harvests archived URLs from Wayback, CommonCrawl, OTX and urlscan, then keeps the hostnames inside them. Slow (~100 s per domain) but finds names no certificate log published." },
     mapcidr: { sw: "mapcidr_enabled", i: "map", cat: "Port & Service Discovery", note: "Slices a large range seed into shards so masscan/naabu sweep them in parallel. Used only for range seeds bigger than “Discovery shard size” in Settings → Speed & scale." },
   };
-  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "tlsx", "sslscan", "testssl", "katana", "whatweb", "wafw00f", "cdncheck", "subfinder", "amass", "dnsx", "gau", "theharvester", "asnmap"];
+  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "tlsx", "sslscan", "testssl", "katana", "whatweb", "wafw00f", "cdncheck", "subfinder", "amass", "bbot", "dnsx", "gau", "theharvester", "asnmap"];
 
   // passive internet databases — switched by membership of the passive_sources list, never by packets to the target
   const R7_PSRC = [
@@ -1403,36 +1404,45 @@
       on: s.notify_splunk === "1" && !!(s.splunk_hec_url && s.splunk_hec_token), sw: "notify_splunk", test: "splunk",
       fields: [r7f("splunk_hec_url", "HEC URL", "text", "https://splunk.example.com:8088"), r7f("splunk_hec_token", "HEC token", "password"),
         r7f("splunk_index", "Index"), r7f("splunk_sourcetype", "Sourcetype"), r7bool("splunk_verify", "Verify the Splunk server TLS certificate")] });
-    /* single sign-on beside the local login: the door is the identity provider, the gate is the group / domain list */
-    const ssoOn = s.sso_enabled === "1";
-    const ssoSet = !!(s.sso_issuer && s.sso_client_id);
-    const ssoSecret = s.sso_client_secret === "********";   // the API masks a stored secret, so the mask is the evidence
-    out.push({ id: "sso", n: s.sso_label || "Single sign-on", p: "Microsoft Entra ID / any OIDC", i: "identification-card",
-      cat: "Access & Identity", ver: "OpenID Connect",
-      desc: "Sign in with the corporate directory — Microsoft Entra ID, Okta or Keycloak — using authorization code + PKCE. Local passwords keep working beside it.",
-      detected: true, on: ssoOn, sw: "sso_enabled", test: "sso", needsKey: ssoOn && !(ssoSet && ssoSecret), keyLabel: "Needs setup",
-      status: !ssoOn ? "switched off — the sign-in page shows only the password form"
-        : !ssoSet ? "needs the issuer URL and the application (client) ID"
-        : !ssoSecret ? "needs the client secret — the door stays closed until it is stored"
-        : `${(s.sso_allowed_groups || "").trim() ? "group-gated" : "no group gate"} · ${(s.sso_allowed_domains || "").trim() ? `${s.sso_allowed_domains.split(",").length} domain(s)` : "any domain"}`
-          + ` · new accounts start as ${s.sso_default_role || "viewer"}`,
-      note: "The app registration must list the redirect URI this app actually sends: the callback path /api/easm/auth/sso/callback under the address users open. "
-        + "Test connection prints it in full. Entra ID calls that “Authenticate with a third-party application or add a mobile app for the native client” → Redirect URI (Web). "
-        + "Group claims need Group.Read.All app consent plus the groups optional claim, otherwise a group gate cannot be checked and sign-ins are refused. "
-        + "Behind a reverse proxy, set EASM_PUBLIC_URL to the address users open so the redirect URI stays the one the directory will accept.",
-      fields: [r7f("sso_label", "Button label", "text", "Entra ID"),
-        r7f("sso_issuer", "Issuer (tenant) URL", "text", "https://login.microsoftonline.com/<tenant-id>/v2.0"),
-        r7f("sso_client_id", "Application (client) ID", "text"), r7f("sso_client_secret", "Client secret", "password"),
-        r7f("sso_scopes", "Scopes", "text", "openid profile email"),
-        r7f("sso_allowed_domains", "Allowed e-mail domains", "text", "contoso.com, partner.example"),
-        r7f("sso_allowed_groups", "Groups allowed to sign in", "text", "group object IDs, comma-separated"),
-        r7f("sso_analyst_groups", "Groups that get the analyst role", "text"),
-        r7f("sso_admin_groups", "Groups that get the admin role", "text"),
-        r7f("sso_default_role", "Role for an account created on its first sign-in", "select",
-          "", [["viewer", "Viewer"], ["analyst", "Analyst"], ["admin", "Admin"]]),
-        r7bool("sso_auto_provision", "Create an account the first time an allowed person signs in"),
-        r7bool("sso_verify_tls", "Verify the identity provider's TLS certificate")],
-      deps: [], ing: 0 });
+    /* outside integrations (easm/integrations.py): ticketing, SIEM export, scheduled inventory export + summary report */
+    const SEVS = [["critical", "Critical only"], ["high", "High and above"], ["medium", "Medium and above"], ["low", "Low and above"]];
+    out.push({ id: "jira", n: "Jira", p: "Atlassian", i: "ticket", cat: "Ticketing", ver: "REST API v2",
+      desc: "Creates a Jira issue from a finding or an alert, stores its key and link on the item and pulls its status back on demand.", detected: true,
+      on: s.jira_enabled === "1" && !!(s.jira_url && s.jira_token && s.jira_project), sw: "jira_enabled", test: "jira",
+      note: "Jira Cloud: fill in the account e-mail and an API token. Jira Server / Data Center: leave the e-mail empty and use a personal access token.",
+      fields: [r7f("jira_url", "Site URL", "text", "https://yourcompany.atlassian.net"), r7f("jira_email", "Account e-mail (Cloud)", "text", "secops@yourcompany.com"),
+        r7f("jira_token", "API token / PAT", "password"), r7f("jira_project", "Project key", "text", "SEC"), r7f("jira_issue_type", "Issue type", "text", "Task"),
+        r7bool("jira_verify", "Verify the Jira server TLS certificate")] });
+    out.push({ id: "servicenow", n: "ServiceNow", p: "ServiceNow", i: "ticket", cat: "Ticketing", ver: "Table API",
+      desc: "Opens a ServiceNow record (an incident by default) from a finding or an alert, with urgency and impact from its severity, and syncs its state back.", detected: true,
+      on: s.servicenow_enabled === "1" && !!(s.servicenow_url && s.servicenow_user && s.servicenow_pass), sw: "servicenow_enabled", test: "servicenow",
+      fields: [r7f("servicenow_url", "Instance URL", "text", "https://yourinstance.service-now.com"), r7f("servicenow_user", "User"),
+        r7f("servicenow_pass", "Password", "password"), r7f("servicenow_table", "Table", "text", "incident"), r7bool("servicenow_verify", "Verify the ServiceNow TLS certificate")] });
+    out.push({ id: "ticket_auto", n: "Automatic ticketing", p: "Aether", i: "robot", cat: "Ticketing", ver: "built-in",
+      desc: "Opens a ticket for each new confirmed finding at or above the chosen severity. It starts from the moment it is turned on, so existing findings are not ticketed.", detected: true,
+      on: s.ticket_auto_enabled === "1", sw: "ticket_auto_enabled",
+      fields: [r7f("ticket_auto_system", "Ticketing system", "select", "", [["jira", "Jira"], ["servicenow", "ServiceNow"]]),
+        r7f("ticket_auto_min_severity", "Minimum severity", "select", "", SEVS)] });
+    out.push({ id: "siem_splunk", n: "Splunk SIEM export", p: "Splunk", i: "funnel-simple", cat: "SIEM Export", ver: "HTTP Event Collector",
+      desc: "Pushes every new change and new finding to Splunk as easm:change / easm:finding events. Uses the HEC URL, token and index set on the Splunk alert connector.", detected: true,
+      on: s.siem_splunk_enabled === "1" && !!(s.splunk_hec_url && s.splunk_hec_token), sw: "siem_splunk_enabled", test: "siem_splunk",
+      fields: [r7f("splunk_hec_url", "HEC URL", "text", "https://splunk.example.com:8088"), r7f("splunk_hec_token", "HEC token", "password"),
+        r7f("splunk_index", "Index"), r7f("siem_push_minutes", "Push every (minutes, 0 = only on demand)"), r7bool("splunk_verify", "Verify the Splunk server TLS certificate")] });
+    out.push({ id: "siem_webhook", n: "SIEM webhook (JSON)", p: "HTTP", i: "webhooks-logo", cat: "SIEM Export", ver: "",
+      desc: "Pushes new changes and findings as batched JSON to any collector. When a secret is set, each body is signed with HMAC-SHA256 in X-EASM-Signature.", detected: true,
+      on: s.siem_webhook_enabled === "1" && !!s.siem_webhook_url, sw: "siem_webhook_enabled", test: "siem_webhook",
+      fields: [r7f("siem_webhook_url", "Endpoint URL", "text", "https://collector.example.com/easm"), r7f("siem_webhook_secret", "Signing secret (optional)", "password"),
+        r7f("siem_push_minutes", "Push every (minutes, 0 = only on demand)")] });
+    out.push({ id: "inventory_export", n: "Scheduled inventory export", p: "Aether", i: "file-csv", cat: "Reporting", ver: "built-in",
+      desc: "Writes the host and domain inventory as CSV and/or JSON into the exports folder on a schedule. Download the files from GET /api/easm/exports.", detected: true,
+      on: s.export_enabled === "1", sw: "export_enabled", test: "inventory_export",
+      fields: [r7f("export_hours", "Every (hours)"), r7f("export_format", "Format", "select", "", [["csv", "CSV"], ["json", "JSON"], ["both", "CSV and JSON"]]),
+        r7f("export_keep", "Files kept per kind")] });
+    out.push({ id: "summary_report", n: "Scheduled summary report", p: "Aether", i: "newspaper", cat: "Reporting", ver: "built-in",
+      desc: "Sends a short surface summary (findings, changes, alerts, riskiest hosts) through the configured webhook, Teams and Splunk alert channels. Test sends one now.", detected: true,
+      on: s.report_enabled === "1", sw: "report_enabled", test: "summary_report",
+      fields: [r7f("report_hours", "Every (hours, also the reporting period)")] });
+    /* single sign-on has its own page under Administration → Single sign-on (auth.js ssoView) */
     return out;
   }
 
@@ -1457,7 +1467,7 @@
   };
   const R7_CONN_CATNODE = { Certificates: "Certificate", Vulnerabilities: "Vulnerability", Enrichment: "Vulnerability",
     "Passive Data Sources": "IpAddress", "Port & Service Discovery": "NetworkService", "Web & TLS Fingerprinting": "NetworkService",
-    "Domain Reconnaissance": "Domain", "Assets & Identities": "Machine", "Alert Delivery": "Machine", Discovery: "NetworkService" };
+    "Domain Reconnaissance": "Domain", "Assets & Identities": "Machine", "Alert Delivery": "Machine", Ticketing: "Ticket", "SIEM Export": "Machine", Reporting: "Machine", Discovery: "NetworkService" };
   const r7connNode = (c) => R7_CONN_NODE[c.n] || R7_CONN_CATNODE[c.cat] || "Machine";
   /* real object counts from /overview, so the Types tab never invents an ingestion number */
   const r7nodeCount = (ov, node) => {
@@ -1720,7 +1730,7 @@
        same claim as a data source answering with data, so the label says which one happened. */
     const PROVES = { answered: "Answered with data", connected: "Connected & authenticated", delivered: "Test alert delivered",
                      binary: "Installed on this host", "binary-off": "Installed — switched off", unreachable: "No answer", unconfigured: "Not configured",
-                     reachable: "Directory reachable", incomplete: "Answered — finish setup" };
+                     reachable: "Directory reachable", incomplete: "Answered — finish setup", written: "Export folder writable" };
     const tile = (c, i) => {
       const res = c.test ? st.results[c.test] : null;
       const busy = !!(st.pending && st.pending.has(c.test));

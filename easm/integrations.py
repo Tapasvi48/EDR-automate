@@ -522,11 +522,8 @@ def inventory():
                for t in db.rows("SELECT value, created_at, last_scan_at FROM targets WHERE kind='host'")]
     for r in db.rows("""SELECT s.host, t.value seed, s.ips, s.attribution, s.source, s.first_seen, s.last_seen FROM subdomains s
                         LEFT JOIN targets t ON t.id=s.target_id ORDER BY s.host"""):
-        try:
-            ips = json.loads(r["ips"]) if r["ips"] else []
-        except ValueError:
-            ips = [r["ips"]]
-        domains.append({"name": r["host"], "type": "subdomain", "seed": r["seed"], "ips": ", ".join(map(str, ips if isinstance(ips, list) else [ips])),
+        from .attribution import split_ips
+        domains.append({"name": r["host"], "type": "subdomain", "seed": r["seed"], "ips": ", ".join(split_ips(r["ips"])),
                         "attribution": r["attribution"], "source": r["source"], "first_seen": r["first_seen"], "last_seen": r["last_seen"]})
     return hosts, domains
 

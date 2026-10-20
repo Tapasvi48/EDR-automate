@@ -284,3 +284,104 @@ Scanning practice:
 - Opt-out effectiveness study (IEEE Access 2025): https://ieeeaccess.ieee.org/featured-article/please-stop-knocking-on-my-door-an-empirical-study-on-opt-out-of-internet-wide-scanning/
 - nuclei usage (`-scan-all-ips`, list input): https://www.mintlify.com/projectdiscovery/nuclei/usage/running-scans
 - Virtual-host discovery and catch-all false positives: https://trickest.com/tools/hosthunter ; https://cirosec.de/en/?p=26550
+
+---
+
+## 6. Open-source EASM comparison
+
+Written 2026-10-20. Sources: each project's README and docs (URLs below), BBOT 3.0.2 installed and run on the dev
+container (`bbot -l`, `bbot -lp`, and one passive run against scanme.nmap.org), and the Osmedeus v5.1.2 instance
+running locally at `http://localhost:8002`. That instance's dashboard exposes workflows with an editor, schedules,
+workspaces and orgs, artifacts, a binary registry, event logs and an LLM playground. Capabilities were read from
+documentation and not benchmarked, except for BBOT and the Osmedeus UI.
+
+### 6.1 Feature matrix
+
+`Y` means built in, `P` means partial or via a plug-in or import, `N` means absent, and `—` means not applicable.
+"Aether" is this branch, including the new optional BBOT engine (`easm/bbot_engine.py`, off by default).
+
+| Capability | Aether | BBOT | reNgine | Osmedeus | SpiderFoot | Amass | PD stack | Faraday | IVRE | Sn1per CE | Axiom/ax |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Passive sub-domain enum (CT, APIs) | Y | Y | Y | Y | Y | Y | Y (subfinder, chaos) | — (imports) | P (passive DNS) | Y | — (runs tools) |
+| DNS brute force / permutations with wildcard handling | N (BBOT `dnsbrute` only if active is allowed) | Y | P | Y | P | Y | Y (shuffledns, alterx) | — | N | Y | Y (distributed) |
+| Recursive, event-driven discovery (each new fact feeds other modules) | N (fixed linear phases) | Y | N | P (conditional flows) | Y | Y | N (pipes) | N | N | N | N |
+| Asset graph / typed relationships | P (seed→sub-domain→IP, ASN, attribution) | Y (parent chain, Neo4j output) | N | N | Y (GEXF graph) | Y (Open Asset Model) | N | N | N | N | N |
+| Port discovery | Y (naabu/masscan + nmap) | Y (`portscan`) | Y (naabu) | Y | P | N | Y (naabu) | — | Y (nmap/masscan import) | Y | Y |
+| Service verification, OS, UDP | Y (nmap `-sV -O`, `-sU`) | P (`fingerprintx`) | P | Y | N | N | P | — | Y | Y | Y (modules) |
+| Web probe, crawl, screenshots | Y | Y (`http`, `gowitness`, excavate) | Y | Y | P | N | Y (httpx, katana) | — | P | Y | Y |
+| Template / vuln scanning | Y (nuclei, nikto, OpenVAS, Nessus) | Y (nuclei, badsecrets, lightfuzz) | Y (nuclei, dalfox, crlfuzz) | Y | N | N | Y (nuclei) | — (80+ importers) | P (nuclei import) | Y | Y |
+| User-supplied checks (custom nuclei templates, GF patterns, rules) | N | Y (YARA, module config) | Y (upload templates, GF) | Y | Y (YAML correlation rules) | P | Y | — | N | P | Y |
+| Per-row evidence class (measured vs third-party claim) | **Y** (strict, engine-attributed closure) | P (module flags, scope distance) | N | N | P | P (`-active`) | N | N | N | N | N |
+| Change detection and alerting | Y (new/closed port, vuln, sub-domain, cert, takeover) | P (event outputs, no diff) | Y (new/removed sub-domains, endpoints) | P (event triggers) | N | Y (`track`) | P (notify) | N | N | P | N |
+| Scheduling | Y | N | Y | Y (cron, file-watch, event) | N | N | N (cloud: Y) | N | N | Y | N |
+| User-editable workflows / scan profiles | N (toggles only) | Y (YAML presets) | Y (YAML engines, subscans) | Y (YAML flows, UI editor) | P (module sets) | P (config) | P (nuclei workflows) | N | N | P (modes) | Y (module JSON) |
+| Distributed / horizontal workers | N (one process, threads) | N | P (Celery on one host) | Y (Redis master-worker, cloud runners) | N | N | N | Y (agent dispatcher) | P | N | **Y** (cloud fleets) |
+| Workspaces / projects / orgs | N | N | Y (projects) | Y (workspaces, orgs) | N | N | N | Y | N | Y | N |
+| Auth and roles | P (auth/SSO modules landing on this branch) | — | Y (3 roles) | Y | N | — | — | Y | N | N (Pro: Y) | — |
+| Ticketing / SIEM out | P (webhook, Teams, Splunk HEC; Jira/ServiceNow landing) | Y (Splunk, Elastic, Kafka, webhook outputs) | P (Slack, Discord, Telegram, HackerOne) | P (webhooks) | N | P (Maltego) | P (notify) | Y | P (DB backends) | P (Pro) | N |
+| PDF / executive reports | N (CSV only) | N | Y (branded PDF) | P | P (CSV/JSON/GEXF) | N | N | Y | N | P (Pro) | N |
+| Cloud asset / bucket enumeration | N (BBOT `cloud-enum` now possible) | Y | P (S3) | P | Y | N | Y (cloudlist) | — | N | P | — |
+| Code / secret leak discovery (GitHub, Docker, Postman) | N (BBOT `code-enum` now possible) | Y (trufflehog, github_*, postman) | N | P | Y | N | N | — | N | P | — |
+| E-mail / identity enumeration | P (theHarvester, page e-mails, BBOT `EMAIL_ADDRESS`) | Y (`email-enum`) | P | P | Y | N | N | — | N | P | — |
+| Typosquat / lookalike domains | N | N | N | P | Y (dnstwist) | N | N | — | N | N | — |
+| Out-of-band (blind) detection | N | P (interactsh in some modules) | P | P | N | N | Y (interactsh) | — | N | N | — |
+| Tool-output import (parsers) | P (Nessus `.nessus`, now BBOT JSON) | — | P | P | N | N | — | **Y** (80+) | **Y** (nmap, masscan, zgrab2, nuclei, httpx, dnsx, tlsx) | N | — |
+| Binary / tool registry and pinning | P (pinned Dockerfile, `tool_status`) | Y (auto deps) | P | Y (binary registry) | — | — | Y (pdtm) | — | — | P | Y (Packer images) |
+| LLM assistance | N | N | Y (GPT descriptions, local LLMs) | Y (agentic steps, LLM playground) | N | N | P (aix) | N | Y (MCP server) | N | N |
+| Self-hosted internet-scan data store / passive DNS | N | N | N | N | N | P (asset DB) | N | N | Y | N | N |
+
+What Aether already does better than every project here is the honesty of its data. Each port and finding records the engines that saw it. A third-party claim is never counted as measured, and a finding is closed only by the engine that reported it. KEV/EPSS prioritisation, telecom-port classification and attribution review are also beyond what these tools do out of the box. The BBOT integration keeps all of this: every BBOT event is classified by the module that emitted it (`evidence.bbot_token`).
+
+### 6.2 What Aether lacks, and what to adopt
+
+Effort and priority use the scale from §2 (S under 1 week, M 1–4 weeks, L over 1 month; P0, P1, P2).
+
+| # | Gap | Who does it well | What to adopt in Aether | Effort | Prio |
+|---|---|---|---|---|---|
+| O1 | **Recursive discovery loop.** Aether runs fixed phases, so a name or IP found late never feeds earlier stages | BBOT (event graph + scope distance), SpiderFoot, Amass engine | Turn the recon stage into a queue. Each new DNS_NAME, IP or CERT is resolved and scope-checked against seeds and attribution. In-scope items go back into recon, and owned items go into a scoped active scan. BBOT's `scope_distance` model works as the scope rule. Closes G1/G2 | M–L | P0 |
+| O2 | **DNS brute force and permutations** with wildcard detection | shuffledns/puredns + alterx (PD), Amass, BBOT `dnsbrute`/`dnsbrute_mutations` | Add an authorised-seed-only stage: alterx permutations of known names, then shuffledns or puredns with trusted resolvers and wildcard filtering. Today the quickest route is BBOT with `bbot_active=1` on an authorised seed | S | P1 |
+| O3 | **Typed asset graph** (domain → FQDN → IP → netblock → ASN → org; cert, URL) | Amass Open Asset Model, BBOT parent chain, SpiderFoot graph | Persist BBOT's `parent`/`discovery_path` and Aether's own edges in an `asset_edges` table. Render it in the existing graph view and use it for attribution confidence. `bbot_events` already keeps the raw events | M | P1 |
+| O4 | **User-editable scan profiles and workflows** | reNgine YAML engines and subscans, Osmedeus YAML flows with a UI editor, BBOT presets, ax modules | Version scan profiles as YAML: per-stage engines, rate limits, templates and timeouts, chosen per seed. Expose "subscan this asset with profile X". The first cut can be named presets over the existing Settings keys | M | P1 |
+| O5 | **Distributed workers** | Osmedeus (Redis master-worker, cloud runners), Axiom/ax (disposable fleets and split input), Faraday agent dispatcher | Split scheduling from execution: a job queue plus a worker that runs the existing Docker image's tool chain, pulls shards (mapcidr already shards) and posts results to the API. Workers should have published egress IPs (G20). This is needed past a few thousand assets | L | P1 |
+| O6 | **Custom checks.** Upload nuclei templates, GF patterns and correlation rules | reNgine (template and GF upload), SpiderFoot (37 YAML correlation rules), BBOT (YARA) | Add a per-install templates directory mounted into nuclei with `-t`, plus an upload UI with signature/lint (`nuclei -validate`). Add a small rule engine for "if X and Y then finding", e.g. a login form + no MFA header + KEV product | S–M | P1 |
+| O7 | **Generic tool-output import** | Faraday (80+ parsers), IVRE (nmap, masscan, zgrab2, nuclei, httpx, dnsx, tlsx) | Reuse the scanner parsers (`_parse_nmap`, `_parse_nuclei_jsonl`, `bbot_engine.parse_events`) behind one `POST /import/{tool}` endpoint. Imported rows keep their engine token, so the evidence model still holds | S | P1 |
+| O8 | **Cloud, bucket and code-leak exposure** | BBOT `cloud-enum` / `code-enum` (buckets, Azure tenant, GitHub, Docker Hub, Postman, trufflehog), SpiderFoot, PD cloudlist | Turn on BBOT presets per seed and give STORAGE_BUCKET, CODE_REPOSITORY and secret FINDINGs a proper table and view. Today they land in `bbot_events` only. Pair with cloud-provider connectors (G8) for authoritative inventory | S (BBOT) / M (connectors) | P1 |
+| O9 | **Executive and PDF reports** | reNgine (branded PDF with executive summary), Faraday | Add a scheduled HTML-to-PDF report: surface size trend, new exposures, SLA breaches, top KEV. Uses the Chromium already in the image. Same as G15 | S–M | P1 |
+| O10 | **Event triggers and subscans** | Osmedeus (cron, file-watch and event triggers with dedupe), reNgine subscans | Add rules such as "new sub-domain attributed owned → scoped scan" and "new KEV on asset → nuclei re-check". The change feed already has the events | M | P1 |
+| O11 | **Workspaces, orgs and projects** | reNgine projects, Osmedeus workspaces and orgs, Faraday, Sn1per | Add a `workspace_id` on seeds and every derived table, scoped by the new auth roles. Same as G17 | L | P2 |
+| O12 | **LLM assistance and an MCP server** | reNgine (GPT remediation text, local LLMs), Osmedeus (agentic steps), IVRE (`ivre mcp-server`) | Start with a read-only MCP server over the Aether API, since the repo already ships Falcon/Splunk MCP work. Then add optional LLM-written remediation summaries, always labelled and never used as evidence | S–M | P2 |
+| O13 | **Typosquat / lookalike monitoring** | SpiderFoot (dnstwist) | Run dnstwist permutations of each domain seed, resolve and track them, and alert on newly registered lookalikes with MX or web. Same as G11 | S | P1 |
+| O14 | **Tool registry and self-update** | Osmedeus binary registry, PD `pdtm`, ax Packer images | Show each pinned tool version against upstream, and offer a one-click template/tool update in the scanner image. `tool_status` already reports versions | S | P2 |
+| O15 | **Out-of-band detection** for blind SSRF/RCE templates | PD interactsh, nuclei | Allow interactsh (self-hosted server) for authorised seeds only, so OOB nuclei templates can confirm instead of guess | S | P2 |
+| O16 | **Inventory output connectors** (not only alerts) | BBOT output modules (Neo4j, Elastic, Splunk, Kafka, webhook), IVRE DB backends | Stream asset and finding deltas to Splunk/Elastic/Kafka with the evidence class attached. Same as G7 | M | P1 |
+| O17 | **Own passive-DNS / scan history store** | IVRE | Keep historic resolutions and banners per name, using `dns_records` with first/last seen extended to history, to answer "when did this point there" | M | P2 |
+
+**Recommended order:** O2 and O7 (small, immediate coverage), then O1 and O3 (the real EASM gap), O6, O4, O10, then O5 when scale demands it. BBOT already covers O2 and O8 partly, and it is the cheapest way to try O1: run its `subdomain-enum` preset with active modules on an authorised seed, and the recursion comes from BBOT itself.
+
+### 6.3 BBOT integration (added in this branch)
+
+- Engine: `easm/bbot_engine.py`. It runs in the passive/recon phase, one BBOT subprocess per eligible seed (domains, plus IP/CIDR seeds of 256 addresses or fewer). Output is `--json`, `-om json` is the fallback file, and there is a per-seed timeout (`bbot_timeout`, default 900 s). A timed-out run keeps its partial output, is recorded in `scan_engine_failures`, and marks the scan DEGRADED.
+- Settings: `bbot_enabled` (default `0`), `bbot_preset` (default `aether-free`, the curated keyless profile; bare names only, never a YAML path), `bbot_active` (default `0`), `bbot_modules`, `bbot_exclude_modules`, `bbot_timeout` (default 900 s).
+- Scope: by default BBOT runs with `-rf passive -ef active`, and `dnsbrute`, `dnsbrute_mutations` and `portscan` are excluded. Active modules run only when `bbot_active=1` and the seed is authorised. `scan_exclusions` and out-of-scope / third-party attributed hosts and sub-domains go to BBOT as `-b` and are filtered again on ingest. Only `scope_distance == 0` events become assets. Ports, findings and web records attach only to addresses inside the seed, the same rule as the rest of the pipeline. Per-asset (scoped) scans skip BBOT.
+- Mapping: DNS_NAME → `subdomains` + `dns_records`; OPEN_TCP_PORT / PROTOCOL → `ports`; URL / HTTP_RESPONSE / TECHNOLOGY → `web`; FINDING / VULNERABILITY → `vulns` (Shodan CVE listings are split into one CVE claim each); EMAIL_ADDRESS → `identities` (source `BBOT`); ASN → `hosts.asn` where empty; IP_ADDRESS → resolved addresses for the above. Every in-scope event, including STORAGE_BUCKET, CODE_REPOSITORY, ORG_STUB and cloud tags, is kept in `bbot_events`.
+- Evidence: `evidence.bbot_token(module)` gives `bbot` for passive and internal modules (passive class: claimed ports, not counted), `bbot_portscan` for portscan (discovery: unverified until nmap confirms it), and `bbot_active` for any other module BBOT flags `active` (measured). An unknown module is treated as passive.
+- Image: BBOT 3.0.2 in its own venv (`/opt/bbot`, `ARG BBOT_VERSION`) so its pinned dependencies do not collide with the app's. The layer is a build-time install; images built before it was added have no `/usr/local/bin/bbot` at all, and the app then reports the engine missing and skips it (`docker history | grep bbot` is the check).
+- What the curated profile actually runs: `bbot -t <seed> -m <41 free modules> -ef invasive loud` resolves to **exactly those 41 modules** — measured with `--current-preset-full`, no extras leak in from BBOT's default preset, so the overlap sources named at the top of `bbot_engine.py` are genuinely never queried twice.
+- Verified 2026-10-20 (passive run against scanme.nmap.org): 318 s, 4 ports and 138 CVE claims corroborating InternetDB (source `internetdb+bbot`, ports stay `claimed` not `open`), the AS63949 label and `bbot_events`.
+- Verified 2026-10-20 on an **IP seed** (`45.33.32.156`, active+passive, scan 30 on `easm-verify`): BBOT took 23 s and added 1 port, 1 web record and 3 events — all of which the other engines had already found. The reason is structural: BBOT's raw output for an address is the seed itself plus a PTR name that sits one hop *out* of scope, and its curated modules (certificate logs, tenants, code hosts, e-mail, social, buckets, apps) are keyed by domain name. **BBOT is worth enabling on domain seeds; on an IP seed it costs a web check and nothing else.**
+- Bugs found by that measurement and fixed: a `URL` event whose URL BBOT carries only in `data_json` used to be stored with the literal string `None` and made a phantom web service (guard in `parse_events`), and the `web` upsert wrote that record's empty `title` / `server` / `tech` over what httpx and whatweb had measured minutes earlier — the same "never blank a measured field with a leaner record" rule `ports` and `vulns` already followed.
+- Tests: `easm/tests/test_bbot_engine.py` (21 tests over a recorded BBOT JSON sample plus synthetic active events) and `ApplyHostTests.test_lean_web_record_does_not_blank_measured_detail` in `easm/tests/test_scan_pipeline.py`.
+
+### 6.4 References (open-source projects)
+
+- BBOT: https://github.com/blacklanternsecurity/bbot ; docs https://www.blacklanternsecurity.com/bbot/ (presets, modules, event types, output modules)
+- reNgine: https://github.com/yogeshojha/rengine (YAML scan engines, subscans, projects, roles, GPT reports, PDF reports)
+- Osmedeus: https://github.com/j3ssie/osmedeus ; docs https://docs.osmedeus.org (YAML workflows, Redis master-worker, cron/file-watch/event triggers, agentic LLM steps, cloud runners)
+- SpiderFoot: https://github.com/smicallef/spiderfoot (200+ modules, YAML correlation engine with 37 rules, GEXF/CSV/JSON export)
+- OWASP Amass: https://github.com/owasp-amass/amass ; docs https://owasp-amass.github.io/docs/ (Open Asset Model, asset database); OAM https://github.com/owasp-amass/open-asset-model
+- ProjectDiscovery tools: https://docs.projectdiscovery.io/tools/index (subfinder, naabu, httpx, dnsx, tlsx, katana, uncover, alterx, shuffledns, cloudlist, interactsh, cvemap, notify, pdtm, mapcidr, cdncheck, asnmap)
+- Nuclei: https://github.com/projectdiscovery/nuclei ; templates https://github.com/projectdiscovery/nuclei-templates
+- Faraday: https://github.com/infobyte/faraday ; faraday-cli https://github.com/infobyte/faraday-cli ; agents dispatcher https://github.com/infobyte/faraday_agent_dispatcher
+- IVRE: https://github.com/ivre/ivre ; docs https://doc.ivre.rocks/
+- Sn1per: https://github.com/1N3/Sn1per
+- Axiom (maintenance mode): https://github.com/pry0cc/axiom ; successor Ax Framework: https://github.com/attacksurge/ax

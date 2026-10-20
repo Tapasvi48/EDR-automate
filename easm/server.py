@@ -7,6 +7,7 @@ It serves its API under /api/easm/* and the single-page UI from easm/static/.
 Asset context (optional, read-only): set `console_db` in Settings to the main console's SQLite file and each discovered IP
 is matched to what that console knows (LOB, MSP, EDR status) without ever writing to it. Off by default; this site never
 reaches internal assets — it only scans the external scope you add."""
+import ipaddress
 import json
 import math
 import os
@@ -85,6 +86,7 @@ def _startup():
     auth.prune_audit()
     if os.environ.get("EASM_CONSOLE_DB"):
         db.set_settings({"console_db": os.environ["EASM_CONSOLE_DB"]})
+    _prune_page_assets()
     scanner.start_scheduler()
     integrations.ensure()
     attribution.ensure()
@@ -580,6 +582,47 @@ def targets():
     return {"rows": rows}
 
 
+def _scope_span(value):
+    """(ip version, first, last) as integers for an IP / CIDR / range seed; None for a host name."""
+    kind, d, _ = db.parse_scope(value)
+    try:
+        if kind == "cidr":
+            return d.version, int(d.network_address), int(d.broadcast_address)
+        if kind == "range":
+            return d[0].version, int(d[0]), int(d[1])
+        if kind == "ip":
+            a = ipaddress.ip_address(d[0])
+            return a.version, int(a), int(a)
+    except (ValueError, TypeError, IndexError):
+        return None
+    return None
+
+
+def _scope_overlap(value):
+    """(covering, inside): existing seeds that already cover all of `value`, and existing seeds that lie inside it.
+    Host names only match an identical seed."""
+    sp = _scope_span(value)
+    v = str(value or "").strip().lower()
+    covering, inside = [], []
+    for t in db.rows("SELECT id, label, value, enabled FROM targets"):
+        if sp is None:
+            if str(t["value"] or "").strip().lower() == v:
+                covering.append(t)
+            continue
+        ts = _scope_span(t["value"])
+        if not ts or ts[0] != sp[0]:
+            continue
+        if ts[1] <= sp[1] and sp[2] <= ts[2]:
+            covering.append(t)
+        elif sp[1] <= ts[1] and ts[2] <= sp[2]:
+            inside.append(t)
+    return covering, inside
+
+
+def _seed_name(t):
+    return f"“{t['label']}” ({t['value']})" + ("" if t["enabled"] else " — disabled")
+
+
 @app.post("/api/easm/targets")
 def add_target(request: Request, data: dict = Body(...)):
     value = str(data.get("value") or "").strip()
@@ -592,15 +635,35 @@ def add_target(request: Request, data: dict = Body(...)):
     # who added the seed is the signed-in caller, never a value the request body claims
     data = {**data, **v, "created_by": auth.actor_name(request)[:120]}
     kind, _, size = db.parse_scope(value)
-    # ASN (AS9498) or org-name seed → expand to announced CIDRs with asnmap; each becomes a CIDR target
-    is_asn = bool(re.fullmatch(r"(?i)as\d+", value))
+    # ASN (AS9498 / asn:9498) or org-name seed → its announced CIDRs. Nothing is added or scanned until the user has
+    # picked subnets: the first call returns the list to choose from; the second (with `cidrs`) adds exactly those,
+    # and scans only the ones listed in `scan`. Expanding a whole ASN straight into scans hit hundreds of ranges at once.
+    m_asn = re.fullmatch(r"(?i)as(?:n:?)?\s*(\d{1,10})", value)
+    is_asn = bool(m_asn)
+    if is_asn:
+        value = f"AS{m_asn.group(1)}"
     if value and (is_asn or kind is None) and s.get("asnmap_enabled", "1") == "1":
         from . import enrich
         max_scope_asn = int(s.get("max_scope") or 1048576)
         cidrs = [c for c in enrich.asn_cidrs(value, s) if db.parse_scope(c)[0] == "cidr" and db.parse_scope(c)[2] <= max_scope_asn]
+        if cidrs and not data.get("cidrs"):
+            prefixes = []
+            for c in cidrs[:1024]:
+                cov, _ins = _scope_overlap(c)
+                prefixes.append({"cidr": c, "addresses": db.parse_scope(c)[2],
+                                 "covered_by": _seed_name(cov[0]) if cov else ""})
+            return {"ok": True, "choose": True, "asn": value, "prefixes": prefixes, "total": len(cidrs)}
         if cidrs:
-            created = []
-            for cidr in cidrs[:256]:
+            announced = set(cidrs)
+            chosen = [c for c in dict.fromkeys(str(x).strip() for x in (data.get("cidrs") or [])) if c in announced]
+            to_scan = {str(x).strip() for x in (data.get("scan") or [])}
+            if not chosen:
+                raise HTTPException(400, f"Choose at least one subnet announced by {value}")
+            created, skipped, scan_ids = [], [], []
+            for cidr in chosen:
+                if _scope_overlap(cidr)[0]:
+                    skipped.append(cidr)   # already covered by a seed: never add a duplicate
+                    continue
                 try:
                     cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
                                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -610,15 +673,14 @@ def add_target(request: Request, data: dict = Body(...)):
                                    "internal" if data.get("surface") == "internal" else "external",
                                    str(data.get("created_by") or "aether.admin")))
                     created.append(cur.lastrowid)
+                    if cidr in to_scan:
+                        scan_ids.append(cur.lastrowid)
                 except sqlite3.IntegrityError:
-                    pass
+                    skipped.append(cidr)
             db.get_conn().commit()
-            started = 0
-            if data.get("autoscan", True):
-                for tid in created:
-                    if scanner.run_scan(tid, None, trigger="seed-added", mode="full"):
-                        started += 1
-            return {"ok": True, "expanded_from": value, "cidrs": len(created), "scan_started": started > 0}
+            started = sum(1 for tid in scan_ids if scanner.run_scan(tid, None, trigger="seed-added", mode="full"))
+            return {"ok": True, "expanded_from": value, "cidrs": len(created), "skipped": skipped,
+                    "scans_started": started, "scan_started": started > 0}
         if is_asn:
             raise HTTPException(400, f"asnmap found no announced ranges for {value} (is asnmap installed and the ASN valid?)")
     if not kind:
@@ -626,6 +688,14 @@ def add_target(request: Request, data: dict = Body(...)):
     max_scope = int(db.get_settings().get("max_scope") or 1048576)
     if size > max_scope:
         raise HTTPException(400, f"Scope too large ({size:,} addresses, limit {max_scope:,}). Split it or raise max_scope in Settings.")
+    # already added? An IP inside an existing subnet, a subnet inside a bigger one, or the same host name is refused
+    # with the seed that covers it. A new range that would swallow existing seeds needs an explicit confirmation.
+    covering, inside = _scope_overlap(value)
+    if covering:
+        raise HTTPException(409, f"{value} is already added — it is covered by seed {_seed_name(covering[0])}.")
+    if inside and not data.get("confirm_overlap"):
+        names = ", ".join(t["value"] for t in inside[:5]) + (f" and {len(inside) - 5} more" if len(inside) > 5 else "")
+        raise HTTPException(409, f"Overlaps existing seeds: {value} contains {len(inside)} seed(s) already added ({names}).")
     try:
         cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
                                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -1426,16 +1496,52 @@ def domains():
         r["tags"] = sorted(tags)[:4]
     # registrar + expiry straight from the registry (RDAP via rdap.org, cached ~24h in intel) — the Domains view
     # would otherwise have nothing honest to put in its Registrar column.
+    # The registry only knows registered domains: a seed like airtel-talk.airtel.com is looked up as airtel.com.
+    # A lookup that still fails is cached for 6h, so the page does not pay a failed round trip on every load.
+    from . import attribution as _attr
     for r in rows[:40]:
         val = str(r["value"] or "").strip().lower().split("/")[0]
         if r["kind"] != "host" or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", val):
             r["registrar"], r["expiry"] = "", ""
             continue
-        res = cached_call("rdap-domain", val, 86400, lambda val=val: intel.rdap_domain(val))
+        val = _attr.registrable(val) or val
+        res = cached_call("rdap-domain", val, 86400, lambda val=val: intel.rdap_domain(val), neg_ttl=21600)
         d = res[0] if isinstance(res, (list, tuple)) and res and isinstance(res[0], dict) else {}
         r["registrar"] = d.get("registrar") or ""
         r["expiry"] = d.get("expiry") or ""
     return {"rows": rows, "total": len(rows)}
+
+
+@app.get("/api/easm/recon/events")
+def recon_events(request: Request):
+    """Everything BBOT found that has no inventory table of its own — code repositories, cloud buckets, sister
+    domains in the same Microsoft tenant, social profiles, mobile apps, e-mail addresses, findings — with a count per
+    type so the Recon intelligence page can show one tab per kind."""
+    from . import bbot_engine
+    bbot_engine.ensure_schema()
+    p = dict(request.query_params)
+    # only what Aether has no table for: ports, host names, web, findings and e-mails BBOT reports are already shown
+    # (and de-duplicated) on their own inventory pages, so repeating them here would be noise. ?all=1 lists everything.
+    mapped = [] if p.get("all") == "1" else list(bbot_engine.MAPPED_TYPES)
+    skip = f"e.type NOT IN ({','.join('?' * len(mapped))})" if mapped else "1=1"
+    w, prm = [skip], list(mapped)
+    if p.get("type"):
+        w.append("e.type=?")
+        prm.append(str(p["type"]).upper()[:40])
+    if p.get("target"):
+        w.append("e.target_id=?")
+        prm.append(_int_param(p.get("target"), 0, 0, 10**9))
+    if p.get("q"):
+        w.append("(e.data LIKE ? OR e.host LIKE ? OR e.module LIKE ? OR e.tags LIKE ?)")
+        prm += [f"%{p['q'][:120]}%"] * 4
+    where = " AND ".join(w)
+    out = _paged(f"""SELECT e.target_id, t.label seed, e.type, e.data, e.host, e.module, e.evidence, e.tags, e.detail,
+                            e.first_seen, e.last_seen FROM bbot_events e LEFT JOIN targets t ON t.id=e.target_id WHERE {where}""",
+                 prm, p, "e.last_seen DESC, e.type, e.data")
+    out["types"] = db.rows(f"SELECT type, COUNT(*) n FROM bbot_events e WHERE {skip} GROUP BY type ORDER BY n DESC", mapped)
+    out["covered_elsewhere"] = 0 if not mapped else db.one(
+        f"SELECT COUNT(*) n FROM bbot_events WHERE type IN ({','.join('?' * len(mapped))})", mapped)["n"]
+    return out
 
 
 @app.get("/api/easm/whois")
@@ -1947,7 +2053,10 @@ def integrations_status():
             "alienvault": {"label": "AlienVault OTX", "on": "alienvault" in want, "keyless": False, "needs_key": True,
                            "what": "OTX passive DNS for the IP (hostnames that pointed at it) — anonymous calls are answered with HTTP 429, so a free OTX key is required"},
         },
-        "nessus": sources.nessus_status(s),
+        # a live Nessus login costs ~1.5s; the settings card can show a status up to a minute old (keyed on the settings,
+        # so changing them is seen at once). The Connectors "Test" button still checks live.
+        "nessus": cached_call("nessus-status", "|".join(str(s.get(k) or "") for k in ("nessus_enabled", "nessus_url", "nessus_user")),
+                              60, lambda: sources.nessus_status(s)),
         "openvas": {"enabled": s.get("openvas_enabled") == "1", "configured": bool(s.get("openvas_host")),
                     "host": s.get("openvas_host") or "", "port": s.get("openvas_port") or "9390",
                     "what": "Greenbone OpenVAS deep vulnerability scan over GMP"},
@@ -1990,16 +2099,109 @@ SUBDOMAIN_PROBES = {
 }
 
 
+def _prune_page_assets():
+    """Older builds screenshotted stylesheets, scripts and images as if they were pages. Drop those rows and their
+    image files; real pages are untouched. Runs at start-up and is idempotent."""
+    from urllib.parse import urlsplit
+    from . import enrich
+    shots = enrich._shots_dir()
+    gone = 0
+    for r in db.rows("SELECT url, file FROM page_shots"):
+        try:
+            path = urlsplit(r["url"]).path or "/"
+        except ValueError:
+            continue
+        if not enrich._SKIP_EXT.search(path):
+            continue
+        f = os.path.basename(str(r["file"] or ""))
+        if f and not db.one("SELECT 1 FROM page_shots WHERE file=? AND url<>?", (f, r["url"])):
+            try:
+                os.remove(os.path.join(shots, f))
+            except OSError:
+                pass
+        db.get_conn().execute("DELETE FROM page_shots WHERE url=?", (r["url"],))
+        gone += 1
+    if gone:
+        db.get_conn().commit()
+    return gone
+
+
 @app.get("/api/easm/page-shots")
 def page_shots(request: Request):
     """Screenshots of individual crawled pages, newest first; ?ip= narrows to one host."""
+    """One record per page — a page is (ip, port, path), however it was reached (by IP or by host name, with or
+    without the default port or a trailing slash). Its screenshot and its saved HTML are merged from whichever rows
+    carry them. Styles, scripts and images are never pages. `stale` = the latest scan of that web service did not
+    see the page again. `services` summarises each web service (title, server, TLS grade, page counts)."""
+    from urllib.parse import urlsplit
+    from . import enrich
     p = request.query_params
     w, prm = ["1=1"], []
     if p.get("ip"):
         w.append("ip=?"); prm.append(p["ip"])
-    rows = db.rows(f"SELECT url, ip, port, file, title, status, first_seen, last_seen, html_path, size, content_type FROM page_shots WHERE {' AND '.join(w)} "
-                   "ORDER BY ip, port, url LIMIT 2000", prm)
-    return {"rows": rows, "total": len(rows)}
+    rows = db.rows(f"SELECT url, ip, port, file, title, status, first_seen, last_seen, last_scan_id, html_path, size, content_type "
+                   f"FROM page_shots WHERE {' AND '.join(w)} ORDER BY last_seen DESC LIMIT 5000", prm)
+    pages = {}
+    for r in rows:
+        try:
+            u = urlsplit(r["url"])
+        except ValueError:
+            continue
+        path = (u.path or "/").rstrip("/") or "/"
+        if enrich._SKIP_EXT.search(path):
+            continue
+        k = (r["ip"], r["port"], path)
+        cur = pages.get(k)
+        if cur is None:   # rows come newest first: the first one sets status / title / dates
+            pages[k] = cur = {"ip": r["ip"], "port": r["port"], "path": path, "url": r["url"], "scheme": u.scheme or "http",
+                              "host": u.hostname or r["ip"], "title": r["title"] or "", "status": r["status"],
+                              "file": r["file"], "html_url": r["url"] if r["html_path"] else None, "size": r["size"],
+                              "content_type": r["content_type"], "first_seen": r["first_seen"], "last_seen": r["last_seen"],
+                              "last_scan_id": r["last_scan_id"] or 0}
+            continue
+        cur["file"] = cur["file"] or r["file"]
+        if not cur["html_url"] and r["html_path"]:
+            cur["html_url"], cur["size"], cur["content_type"] = r["url"], r["size"], r["content_type"]
+        cur["title"] = cur["title"] or r["title"] or ""
+        cur["first_seen"] = min(filter(None, [cur["first_seen"], r["first_seen"]]), default=None)
+        cur["last_scan_id"] = max(cur["last_scan_id"], r["last_scan_id"] or 0)
+        if r["html_path"] and u.hostname and u.hostname != r["ip"]:
+            cur["host"], cur["url"] = u.hostname, r["url"]   # show the name the site answers to, not the bare IP
+    web = {(r["ip"], r["port"]): r for r in db.rows(
+        "SELECT ip, port, scheme, title, status, server, tech, tls_grade, cdn, waf, screenshot, first_seen, last_seen, last_scan_id FROM web"
+        + (" WHERE ip=?" if p.get("ip") else ""), [p["ip"]] if p.get("ip") else [])}
+    # the landing-page screenshot taken by the web step lives on the web row: fold it into that service's home page
+    for (ip_, port_), wr in web.items():
+        if not wr.get("screenshot"):
+            continue
+        home = pages.get((ip_, port_, "/"))
+        if home is None:
+            scheme = wr.get("scheme") or "http"
+            pages[(ip_, port_, "/")] = {"ip": ip_, "port": port_, "path": "/", "url": f"{scheme}://{ip_}:{port_}/", "scheme": scheme,
+                                        "host": ip_, "title": wr.get("title") or "", "status": wr.get("status"),
+                                        "file": wr["screenshot"], "html_url": None, "size": None, "content_type": None,
+                                        "first_seen": wr.get("first_seen"), "last_seen": wr.get("last_seen"),
+                                        "last_scan_id": wr.get("last_scan_id") or 0}
+        elif not home["file"]:
+            home["file"] = wr["screenshot"]
+    latest = {}
+    for pg in pages.values():
+        latest[(pg["ip"], pg["port"])] = max(latest.get((pg["ip"], pg["port"]), 0), pg["last_scan_id"])
+    for pg in pages.values():
+        pg["stale"] = pg["last_scan_id"] < latest[(pg["ip"], pg["port"])]
+        pg["error"] = bool(pg["status"]) and pg["status"] >= 400
+    out = sorted(pages.values(), key=lambda x: (x["ip"], x["port"], x["path"] != "/", x["path"]))
+    services = []
+    for key in sorted({(x["ip"], x["port"]) for x in out} | set(web)):
+        mine = [x for x in out if (x["ip"], x["port"]) == key]
+        wr = web.get(key) or {}
+        services.append({"ip": key[0], "port": key[1], "scheme": wr.get("scheme") or (mine[0]["scheme"] if mine else "http"),
+                         "host": next((x["host"] for x in mine if x["host"] != key[0]), key[0]),
+                         "title": wr.get("title") or "", "status": wr.get("status"), "server": wr.get("server") or "",
+                         "tech": wr.get("tech") or "", "tls_grade": wr.get("tls_grade") or "", "cdn": wr.get("cdn") or "",
+                         "waf": wr.get("waf") or "", "pages": len(mine), "shots": sum(1 for x in mine if x["file"]),
+                         "html": sum(1 for x in mine if x["html_url"]), "stale": sum(1 for x in mine if x["stale"])})
+    return {"rows": out, "total": len(out), "services": services}
 
 
 @app.post("/api/easm/connectors/test/{name}")
@@ -2037,7 +2239,7 @@ ENGINE_SWITCH = {
     "testssl": "testssl_enabled", "katana": "katana_enabled", "whatweb": "whatweb_enabled",
     "wafw00f": "wafw00f_enabled", "cdncheck": "cdncheck_enabled", "subfinder": "subfinder_enabled",
     "amass": "amass_enabled", "dnsx": "dnsx_enabled", "theharvester": "theharvester_enabled",
-    "asnmap": "asnmap_enabled", "gau": "gau_enabled",
+    "asnmap": "asnmap_enabled", "gau": "gau_enabled", "bbot": "bbot_enabled",
     "mapcidr": "mapcidr_enabled", "screenshot": "screenshot_enabled",
 }
 

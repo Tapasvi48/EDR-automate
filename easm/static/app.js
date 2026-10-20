@@ -219,6 +219,49 @@ function askConfirm({ title, body = "", verb = "Confirm", danger = false, icon }
     setTimeout(() => d.form.querySelector("[type=submit]").focus(), 0);
   });
 }
+/* ASN → choose subnets. Nothing is pre-ticked: the user picks which announced ranges become seeds ("Add") and which
+   of those are scanned now ("Scan now"); the rest stay out. Ranges an existing seed already covers cannot be picked.
+   Resolves {cidrs, scan} or null when cancelled / nothing picked. */
+function openAsnChooser(res) {
+  return new Promise((resolve) => {
+    const rows = res.prefixes || [];
+    const d = dialogShell({ title: `Choose subnets from ${res.asn}`, verb: "Add selected", icon: "share-network", onCancel: () => resolve(null),
+      body: `<p class="text-[12.5px] text-fg2 leading-relaxed">${esc(res.asn)} announces ${plural(res.total || rows.length, "subnet")}. Tick the ones that are yours to add as seeds, and tick <b>Scan now</b> only for those you want scanned straight away. Nothing else is added or scanned.</p>
+        <div class="flex flex-wrap items-center gap-2 text-[12px]">
+          <input data-f placeholder="Filter subnets…" class="h-8 w-[200px] rounded-lg border border-border bg-surface px-2.5 outline-none focus:border-borderStrong"/>
+          <button type="button" data-all class="btn btn-ghost h-8 px-2.5">Select all shown</button>
+          <button type="button" data-none class="btn btn-ghost h-8 px-2.5">Clear</button>
+          <span data-n class="ml-auto text-muted tnum"></span></div>
+        <div class="max-h-[46vh] overflow-auto rounded-lg border border-border">
+          <table class="w-full text-[12.5px]"><thead class="sticky top-0 bg-surface2 text-left text-fg2"><tr>
+            <th class="px-3 py-2 w-14">Add</th><th class="px-2 py-2">Subnet</th><th class="px-2 py-2 text-right">Addresses</th><th class="px-3 py-2 w-24">Scan now</th></tr></thead>
+          <tbody>${rows.map((p, i) => `<tr data-row="${i}" class="border-t border-border/60">
+            <td class="px-3 py-1.5"><input type="checkbox" data-add="${i}" class="size-4 accent-[#2f6bed]" ${p.covered_by ? "disabled" : ""} aria-label="Add ${esc(p.cidr)}"/></td>
+            <td class="px-2 py-1.5"><span class="font-mono">${esc(p.cidr)}</span>${p.covered_by ? `<div class="text-[11px] text-muted">Already added: ${esc(p.covered_by)}</div>` : ""}</td>
+            <td class="px-2 py-1.5 text-right tnum text-fg2">${fmt(p.addresses)}</td>
+            <td class="px-3 py-1.5"><input type="checkbox" data-scan="${i}" class="size-4 accent-[#2f6bed]" disabled aria-label="Scan ${esc(p.cidr)} now"/></td></tr>`).join("")}</tbody></table></div>` });
+    d.panel.style.width = "min(720px, 94vw)";
+    const $$ = (s) => [...d.panel.querySelectorAll(s)];
+    const count = () => {
+      const a = $$("[data-add]:checked").length, s = $$("[data-scan]:checked").length;
+      d.panel.querySelector("[data-n]").textContent = `${a} to add · ${s} to scan now`;
+    };
+    const sync = (i) => { const add = d.panel.querySelector(`[data-add="${i}"]`), sc = d.panel.querySelector(`[data-scan="${i}"]`);
+      sc.disabled = !add.checked; if (!add.checked) sc.checked = false; };
+    $$("[data-add]").forEach((c) => c.onchange = () => { sync(c.dataset.add); count(); });
+    $$("[data-scan]").forEach((c) => c.onchange = count);
+    const shown = () => $$("[data-row]").filter((r) => r.style.display !== "none");
+    d.panel.querySelector("[data-f]").oninput = (e) => { const q = e.target.value.trim(); $$("[data-row]").forEach((r) => { r.style.display = !q || rows[r.dataset.row].cidr.includes(q) ? "" : "none"; }); };
+    d.panel.querySelector("[data-all]").onclick = () => { shown().forEach((r) => { const c = r.querySelector("[data-add]"); if (!c.disabled) { c.checked = true; sync(r.dataset.row); } }); count(); };
+    d.panel.querySelector("[data-none]").onclick = () => { $$("[data-add]").forEach((c) => { c.checked = false; sync(c.dataset.add); }); count(); };
+    count();
+    d.form.onsubmit = (e) => { e.preventDefault();
+      const cidrs = $$("[data-add]:checked").map((c) => rows[c.dataset.add].cidr);
+      const scan = $$("[data-scan]:checked").map((c) => rows[c.dataset.scan].cidr);
+      if (!cidrs.length) { const er = d.form.querySelector("[data-err]"); er.textContent = "Tick at least one subnet to add, or cancel."; er.classList.remove("hidden"); return; }
+      d.close(); resolve({ cidrs, scan }); };
+  });
+}
 function askText({ title, label, value = "", placeholder = "", verb = "Save", hint = "", multiline = false, required = true, icon = "pencil-simple" }) {
   return new Promise((resolve) => {
     const cls = "w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors mt-1.5";
@@ -257,6 +300,8 @@ const NAV = [
   ["qips", "IP Addresses", "Inventory", "wifi-high", "Every external IP address — the unified query view."],
   ["qservices", "Network Services", "Inventory", "plugs-connected", "Every service endpoint exposed on the surface."],
   ["domains", "Domains", "Inventory", "globe-hemisphere-west", "Domains and subdomains across seeds and discoveries."],
+  ["attribution", "Attribution Review", "Inventory", "git-fork", "Related assets proposed from certificates, registrant data, DNS and favicons — review before anything is added."],
+  ["recon", "Recon intelligence", "Inventory", "robot", "What BBOT found beyond hosts and ports: code, cloud storage, sister domains, people and apps."],
   ["certificates", "Certificates", "Inventory", "certificate", "SSL certificates observed on external hosts."],
   ["screenshots", "Screenshots", "Inventory", "camera", "Site mirror of every web service — each page with its screenshot and the HTML it served."],
   ["identities", "Identities", "Inventory", "users-three", "E-mail identities from OSINT recon and accounts from imported breach data — no directory source."],
@@ -439,7 +484,10 @@ function setActive() {
   const cur = NAV.find((n) => n[0] === state.route);
   document.querySelectorAll(".nav-sec").forEach((s) => s.classList.toggle("on", !!cur && s.dataset.sec === cur[2]));
   const f = cur, fb = FOLDED[state.route];
-  $("#page-title").textContent = f ? f[1] : fb ? fb[0] : ""; $("#page-sub").textContent = f ? f[4] : fb ? fb[1] : "";
+  // the sign-in page replaces the shell, so the title slots can be absent while a render is still in flight
+  const pt = $("#page-title"), ps = $("#page-sub");
+  if (pt) pt.textContent = f ? f[1] : fb ? fb[0] : "";
+  if (ps) ps.textContent = f ? f[4] : fb ? fb[1] : "";
   expandToRoute();
 }
 let _pollTimer = null;
@@ -1093,6 +1141,7 @@ async function openEvent(eid, tab) {
               ? `<button data-ev-save class="r7btn h-9 inline-flex items-center gap-1.5">${ph("floppy-disk", "text-[14px]")}Update remark</button><button data-ev-reopen class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrow-counter-clockwise", "text-[14px]")}Reopen event</button>`
               : `<button data-ev-close class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("seal-check", "text-[14px]")}Close event</button>`}
           </div></div>
+        ${ev.src === "alert" ? `<div data-ev-ticket class="mt-4"></div>` : ""}
         ${deliveryHtml}
         <div class="mt-4 text-[14px] font-semibold text-[#17181c]">Remarks on this asset</div>
         <div class="mt-2 text-[12.5px] text-[#6b7280]">${(D.remarks || []).length ? "" : "No closed events with remarks on " + esc(ev.ip || "this asset") + " yet."}</div>
@@ -1115,6 +1164,8 @@ async function openEvent(eid, tab) {
     const cb = $("[data-ev-close]", panel); if (cb) cb.onclick = () => { const t = $("[data-ev-remark]", panel).value.trim(); if (!t) return err("A closure remark is required."); setState("closed", cb, t); };
     const sb = $("[data-ev-save]", panel); if (sb) sb.onclick = () => { const t = $("[data-ev-remark]", panel).value.trim(); if (!t) return err("Enter a remark to save."); setState("closed", sb, t); };
     const rb = $("[data-ev-reopen]", panel); if (rb) rb.onclick = () => setState("open", rb);
+    const tk = $("[data-ev-ticket]", panel);   // integrations.js: Jira / ServiceNow ticket for an alert
+    if (tk && window.aetherTicketPanel) window.aetherTicketPanel(tk, "alert", { id: Number(String(ev.id).slice(1)) });
     const gc = $("[data-ev-go]", panel); if (gc) gc.onclick = () => { cur = "triage"; render(); const t = $("[data-ev-remark]", panel); if (t) t.focus(); };
   };
   render();
@@ -1171,9 +1222,11 @@ function openVuln(r) {
       ${ev.length ? `<div><div class="text-[13px] font-semibold mb-2">Finding details</div><div class="card p-3.5 text-[12.5px] divide-y divide-border/40">${ev.map(([k, val]) => `<div class="flex gap-3 py-1.5"><span class="w-32 shrink-0 text-muted">${k}</span><span class="min-w-0 flex-1 break-words">${val}</span></div>`).join("")}</div></div>` : ""}
       ${nvd ? `<a href="${nvd}" target="_blank" rel="noopener" class="inline-flex items-center gap-2 text-accent text-[13px] font-medium hover:underline">${ph("arrow-square-out", "text-[15px]")}NVD detail for ${esc(r.vuln_id)}</a>` : ""}
       <div class="flex items-center gap-2 pt-1"><span class="text-[12px] text-muted mr-1">Triage:</span>${["open", "accepted", "fixed"].map((s) => `<button data-st="${s}" class="btn ${s === r.status ? "btn-accent" : "btn-ghost"} h-9 px-4 text-[12.5px] capitalize">${s === "accepted" ? "Accept risk" : s === "fixed" ? "Mark fixed" : "Reopen"}</button>`).join("")}</div>
+      <div id="v-ticket"></div>
     </div>`;
   $("#dc", panel).onclick = closeV;
   $("#v-host", panel).onclick = () => { closeV(); openHost(r.ip); };
+  if (window.aetherTicketPanel) window.aetherTicketPanel($("#v-ticket", panel), "vuln", r);   // integrations.js
   const ST_DONE = { open: "Finding reopened", accepted: "Risk accepted", fixed: "Finding marked fixed" };
   panel.querySelectorAll("[data-st]").forEach((b) => b.onclick = async () => {
     if (b.dataset.st === r.status) return;
@@ -1560,7 +1613,9 @@ function viewError(e) {
 render._t = 0;
 
 /* A view that awaited data before painting must not overwrite a newer route that already rendered. */
-function viewStale(v) { const cur = document.getElementById("view"); return !cur || cur !== v || v.dataset.rt !== String(render._t); }
+// a view may render into a child of #view (e.g. a table under a filter bar): that child is current while it still sits
+// inside the #view of the latest render
+function viewStale(v) { const cur = document.getElementById("view"); return !cur || !v || (cur !== v && !cur.contains(v)) || cur.dataset.rt !== String(render._t); }
 function notFound(route) {
   return `<div class="card p-10 text-center anim max-w-lg mx-auto mt-6">
     <span class="grid place-items-center size-12 rounded-2xl bg-surface2 border border-border text-muted mx-auto mb-4">${ph("map-trifold", "text-[24px]")}</span>
@@ -1895,7 +1950,8 @@ function openAddSeedsModal(onDone, surface = "external") {
           <li><b>Public IP range:</b> <span class="font-mono">203.0.113.10-203.0.113.250</span> (start-end, both addresses included).</li>
           <li><b>Single IP:</b> <span class="font-mono">203.0.113.7</span>.</li>
           <li><b>Domain / sub-domain:</b> <span class="font-mono">example.com</span> or <span class="font-mono">shop.example.com</span> — sub-domains are enumerated passively (Amass / crt.sh / OSINT) and resolved.</li>
-          <li><b>ASN:</b> enter as <span class="font-mono">AS9583</span> or <span class="font-mono">asn:9583</span> — with asnmap installed its announced CIDRs are expanded and scanned; otherwise add the org's public ranges as CIDR seeds.</li>
+          <li><b>ASN:</b> enter as <span class="font-mono">AS9583</span> or <span class="font-mono">asn:9583</span> — you then choose which of its announced subnets to add, and which of those to scan now. Nothing is added or scanned until you pick.</li>
+          <li><b>Already added?</b> An IP or subnet that an existing seed already covers is refused, with the seed that covers it.</li>
         </ul></details>
       <textarea data-txt rows="8" placeholder="Example:&#10;mydomain.com&#10;203.0.113.0/24&#10;198.51.100.10-198.51.100.50&#10;192.0.2.7" class="w-full rounded-xl border border-border bg-surface px-3 py-2.5 text-[13px] font-mono outline-none focus:border-borderStrong resize-y"></textarea>
       <div class="grid grid-cols-2 gap-3">
@@ -1924,7 +1980,31 @@ function openAddSeedsModal(onDone, surface = "external") {
     let added = 0; const errs = [];
     for (const v of list) {
       const kind = kindSel === "auto" ? detect(v) : kindSel;
-      try { const res = await api("/targets", { method: "POST", body: { value: v, label: v, owner, lob, tags, kind, surface } }); if (tags) regTags(tags); state.tagCatalog = null; added++; stat.textContent = `${added} seed${added === 1 ? "" : "s"} added${res.scan_started ? " · scan started" : ""}`; }
+      const body = { value: v, label: v, owner, lob, tags, kind, surface };
+      try {
+        let res;
+        try { res = await api("/targets", { method: "POST", body }); }
+        catch (e) {
+          // a new range that contains seeds already added: say which, and add it only if the user confirms
+          if (!/^Overlaps existing seeds/.test(e.message || "")) throw e;
+          const ok = await askConfirm({ title: `${v} overlaps seeds you already added`, body: e.message.replace(/^Overlaps existing seeds: /, "") + "\n\nAdd it anyway? The smaller seeds stay as they are.", verb: "Add anyway" });
+          if (!ok) { errs.push(`${v}: not added — overlaps existing seeds`); continue; }
+          res = await api("/targets", { method: "POST", body: { ...body, confirm_overlap: true } });
+        }
+        if (res.choose) {
+          // an ASN: nothing is added until the user picks subnets, and only the ticked ones are scanned
+          const pick = await openAsnChooser(res);
+          if (!pick) { errs.push(`${v}: no subnets chosen`); continue; }
+          res = await api("/targets", { method: "POST", body: { ...body, cidrs: pick.cidrs, scan: pick.scan } });
+          added += res.cidrs || 0;
+          stat.textContent = `${added} seed${added === 1 ? "" : "s"} added${res.scans_started ? ` · ${plural(res.scans_started, "scan")} started` : " · not scanned"}`;
+          if ((res.skipped || []).length) errs.push(`${v}: ${plural(res.skipped.length, "subnet")} already covered by existing seeds — skipped`);
+        } else {
+          added++;
+          stat.textContent = `${added} seed${added === 1 ? "" : "s"} added${res.scan_started ? " · scan started" : ""}`;
+        }
+        if (tags) regTags(tags); state.tagCatalog = null;
+      }
       catch (e) { errs.push(`${v}: ${e.message}`); }
     }
     btn.disabled = false;
@@ -2407,77 +2487,84 @@ const VIEWS = {
 
   // Screenshots inventory — a gallery of captured page screenshots for every web service on the surface.
   async screenshots(v) {
-    const [d, pg] = await Promise.all([api("/web?size=1000").catch(() => ({ rows: [] })), api("/page-shots").catch(() => ({ rows: [] }))]);
+    const d = await api("/page-shots").catch(() => ({ rows: [], services: [] }));
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    // every captured page, once, grouped under the web service it belongs to (ip:port)
-    const pages = [];
-    const seen = new Set();
-    // the same page can be reported as http://ip/ and http://ip:80/ — compare with the default port and slash removed
-    // one page = one service and one path, however it was reached (by IP or by host name)
-    const pathOf = (u) => { try { const p = new URL(u).pathname.replace(/\/+$/, ""); return p || "/"; } catch (e) { return String(u || ""); } };
-    // a duplicate is merged, not dropped: it may carry the screenshot or the saved HTML the first copy lacks
-    const byKey = {};
-    const add = (x) => {
-      if (!x.url) return;
-      const k = `${x.ip}:${x.port}${pathOf(x.url)}`;
-      const ex = byKey[k];
-      if (!ex) { byKey[k] = x; pages.push(x); return; }
-      ex.file = ex.file || x.file; ex.size = ex.size || x.size; ex.title = ex.title || x.title;
-      ex.htmlUrl = ex.htmlUrl || x.htmlUrl; ex.html = !!ex.htmlUrl;
-    };
-    (d.rows || []).forEach((w) => add({ ip: w.ip, port: w.port, url: `${w.scheme || "http"}://${w.ip}:${w.port}/`, file: w.screenshot || null,
-      title: w.title || "", status: w.status, server: w.server || "", tls: w.tls_grade || "", size: null, kind: "Landing page", order: 0, html: false, htmlUrl: null }));
-    (pg.rows || []).forEach((x) => add({ ip: x.ip, port: x.port, url: x.url, file: x.file || null, title: x.title || "", status: x.status,
-      server: "", tls: "", size: x.size || null, kind: "Crawled page", order: 1, html: !!x.html_path, htmlUrl: x.html_path ? x.url : null }));
-    const st = state.f_shots = Object.assign({ q: "" }, state.f_shots || {});
-    v.innerHTML = `<div class="space-y-3 anim">
-      <div class="flex flex-wrap items-center gap-3">
-        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sh-q" value="${esc(st.q)}" placeholder="Search — IP, path, title" class="h-8 w-[300px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
-        <span id="sh-count" class="ml-auto text-[12px] text-muted tnum"></span></div>
-      <div id="sh-list" class="space-y-3"></div></div>`;
-    const path = (u) => { try { return new URL(u).pathname + new URL(u).search; } catch (e) { return u; } };
+    // the API already merged each page (ip, port, path) with its screenshot and saved HTML; the viewer wants this shape
+    const pages = (d.rows || []).map((x) => ({ ...x, htmlUrl: x.html_url, html: !!x.html_url, kind: x.path === "/" ? "Home page" : "Page",
+      server: "", url: x.url }));
+    const services = d.services || [];
+    const svcOf = {}; services.forEach((s) => { svcOf[`${s.ip}:${s.port}`] = s; pages.filter((p) => p.ip === s.ip && p.port === s.port).forEach((p) => { p.server = s.server; }); });
+    const st = state.f_shots = Object.assign({ q: "", f: "all" }, state.f_shots || {});
+    const FILTERS = [["all", "All"], ["shot", "Has screenshot"], ["html", "HTML only"], ["err", "Errors"], ["stale", "Not in latest scan"]];
     const kb = (n) => n == null ? "" : n < 1024 ? `${n} B` : `${Math.round(n / 1024)} KB`;
-    const row = (it) => {
-      const idx = pages.indexOf(it);
-      const tone = it.status && it.status < 400 ? "text-good bg-good/10" : "text-warn bg-warn/10";
-      const thumb = it.file
-        ? `<button data-shot="${idx}" data-tab="shot" class="shrink-0 w-24 h-14 rounded overflow-hidden border border-border bg-black/5" aria-label="View screenshot of ${esc(it.url)}"><img src="/shots/${encodeURIComponent(it.file)}" alt="" loading="lazy" class="w-full h-full object-cover object-top"/></button>`
-        : `<div class="shrink-0 w-24 h-14 rounded border border-dashed border-border grid place-items-center text-muted">${ph("image", "text-[16px]")}</div>`;
-      return `<div class="flex items-center gap-3 px-3 py-1.5 border-t border-border/60 first:border-t-0 hover:bg-surface2/50">
-        ${thumb}
-        <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-2 min-w-0"><span class="font-mono text-[12px] truncate" title="${esc(it.url)}">${esc(path(it.url))}</span>
-            <span class="inline-flex items-center text-[10.5px] font-medium rounded-[4px] px-1.5 py-px shrink-0 ${tone}">${it.status || "—"}</span></div>
-          <div class="text-[11.5px] text-muted truncate">${esc(it.title || "Untitled page")}${it.server ? ` · ${esc(it.server)}` : ""}</div></div>
-        <span class="text-[11px] text-muted tnum shrink-0 w-14 text-right">${kb(it.size)}</span>
-        <div class="flex items-center gap-1 shrink-0">
-          ${it.file ? `<button data-shot="${idx}" data-tab="shot" class="h-7 px-2 rounded-md text-[11.5px] text-fg2 border border-border hover:bg-surface2">View</button>` : ""}
-          ${it.html ? `<button data-shot="${idx}" data-tab="html" class="h-7 px-2 rounded-md text-[11.5px] text-fg2 border border-border hover:bg-surface2">HTML</button>` : ""}
-        </div></div>`;
+    const hosts = new Set(pages.map((p) => p.ip));
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sh-q" value="${esc(st.q)}" placeholder="Search IP, host, path or title" class="h-9 w-[300px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
+        <div class="inline-flex h-9 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="Show pages">${FILTERS.map(([k, l]) => `<button type="button" data-f="${k}" aria-pressed="${st.f === k}" class="h-8 px-3 rounded-[10px] text-[12.5px] font-medium transition-colors">${l}</button>`).join("")}</div>
+        <span id="sh-count" class="ml-auto text-[12.5px] text-muted tnum"></span></div>
+      <div id="sh-list" class="space-y-4"></div></div>`;
+    const keep = (p) => st.f === "all" || (st.f === "shot" && p.file) || (st.f === "html" && !p.file && p.html) || (st.f === "err" && p.error) || (st.f === "stale" && p.stale);
+    const thumb = (p, idx) => {
+      const ratio = "aspect-[16/10]";
+      if (p.file) return `<button data-shot="${idx}" data-tab="shot" class="block w-full ${ratio} overflow-hidden bg-surface2 border-b border-border" aria-label="Open screenshot of ${esc(p.url)}"><img src="/shots/${encodeURIComponent(p.file)}" alt="" loading="lazy" class="w-full h-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.02]"/></button>`;
+      const [icon, line] = p.error ? ["warning-circle", `HTTP ${p.status} — the server returned an error page`] : p.html ? ["code", "HTML saved · no screenshot"] : ["image", "No screenshot"];
+      return `<button data-shot="${idx}" data-tab="${p.html ? "html" : "shot"}" class="w-full ${ratio} grid place-items-center bg-surface2/70 border-b border-border text-muted" aria-label="Open ${esc(p.url)}"><span class="flex flex-col items-center gap-1.5 px-4 text-center text-[11.5px]">${ph(icon, "text-[22px]")}${line}</span></button>`;
+    };
+    const card = (p) => {
+      const idx = pages.indexOf(p);
+      const tone = !p.status ? "text-muted bg-surface2" : p.status < 300 ? "text-good bg-good/10" : p.status < 400 ? "text-info bg-info/10" : "text-warn bg-warn/10";
+      return `<article class="group card overflow-hidden flex flex-col ${p.stale ? "opacity-70" : ""}">
+        ${thumb(p, idx)}
+        <div class="p-3 flex-1 flex flex-col gap-1.5 min-w-0">
+          <div class="flex items-center gap-2 min-w-0"><span class="font-mono text-[12.5px] font-medium truncate" title="${esc(p.url)}">${esc(p.path)}</span>
+            <span class="ml-auto inline-flex items-center text-[10.5px] font-semibold rounded-[4px] px-1.5 py-px shrink-0 ${tone}">${p.status || "—"}</span></div>
+          <div class="text-[12px] text-fg2 truncate" title="${esc(p.title || "")}">${esc(p.title || (p.error ? "Error page" : "No title"))}</div>
+          <div class="mt-auto pt-1 flex items-center gap-2 text-[11px] text-muted tnum">
+            ${p.stale ? `<span class="inline-flex items-center gap-1 text-warn" title="The latest scan of this service did not find this page again">${ph("clock-counter-clockwise", "text-[12px]")}Not in latest scan</span>` : `<span title="${esc(p.last_seen || "")}">Seen ${dshort(p.last_seen)}</span>`}
+            ${p.size ? `<span>· ${kb(p.size)}</span>` : ""}
+            <span class="ml-auto flex items-center gap-1">
+              ${p.file ? `<button data-shot="${idx}" data-tab="shot" class="h-6 px-2 rounded-md text-[11px] text-fg2 border border-border hover:bg-surface2">View</button>` : ""}
+              ${p.html ? `<button data-shot="${idx}" data-tab="html" class="h-6 px-2 rounded-md text-[11px] text-fg2 border border-border hover:bg-surface2">HTML</button>` : ""}</span></div></div></article>`;
+    };
+    const svcHead = (s, list) => {
+      const addr = `${s.scheme}://${s.host}${(s.scheme === "https" && s.port === 443) || (s.scheme === "http" && s.port === 80) ? "" : ":" + s.port}`;
+      const chips = [s.server, s.tls_grade ? `TLS ${s.tls_grade}` : "", s.waf ? `WAF ${s.waf}` : "", s.cdn ? `CDN ${s.cdn}` : ""].filter(Boolean);
+      return `<div class="px-4 py-3 border-b border-border/70 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        ${ph(s.scheme === "https" ? "lock-simple" : "globe-simple", "text-[15px] text-muted")}
+        <span class="font-mono text-[13px] font-medium">${esc(addr)}</span>
+        ${s.host !== s.ip ? `<span class="font-mono text-[11.5px] text-muted">${esc(s.ip)}:${s.port}</span>` : ""}
+        <span class="text-[12.5px] text-fg2 truncate max-w-[340px]" title="${esc(s.title)}">${esc(s.title || "")}</span>
+        ${chips.map((c) => `<span class="text-[11px] rounded-md border border-border px-1.5 py-px text-fg2">${esc(c)}</span>`).join("")}
+        <span class="ml-auto text-[11.5px] text-muted tnum">${plural(s.pages, "page")} · ${fmt(s.shots)} with screenshot · ${fmt(s.html)} with HTML${s.stale ? ` · ${fmt(s.stale)} not in latest scan` : ""}</span></div>
+        ${list.length ? `<div class="p-4 grid gap-4" style="grid-template-columns:repeat(auto-fill,minmax(230px,1fr))">${list.map(card).join("")}</div>`
+          : `<div class="px-4 py-5 text-[12.5px] text-muted">${s.pages ? "No page on this service matches the current filter." : `No pages captured${s.status >= 400 ? ` — the service answers HTTP ${s.status} at its root and links to nothing` : " yet"}.`}</div>`}`;
     };
     const paint = () => {
+      FILTERS.forEach(([k]) => { const b = v.querySelector(`[data-f="${k}"]`); b.setAttribute("aria-pressed", String(st.f === k)); b.className = `h-8 px-3 rounded-[10px] text-[12.5px] font-medium transition-colors ${st.f === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}`; });
       const q = (st.q || "").toLowerCase();
-      const list = pages.filter((it) => !q || `${it.ip} ${it.url} ${it.title} ${it.server} ${it.port}`.toLowerCase().includes(q));
-      $("#sh-count", v).textContent = `${fmt(list.length)} of ${plural(pages.length, "page")} captured`;
-      if (!pages.length) { $("#sh-list", v).innerHTML = `<div class="card p-10 text-center text-muted text-[13px]">${ph("camera", "text-[26px] text-border block mb-2")}No pages captured yet. A full scan captures each web service's landing page, and mirrors every page the crawler reaches on it (its HTML and a screenshot). Add a seed or run a full scan on a web-facing asset to start.</div>`; return; }
-      if (!list.length) { $("#sh-list", v).innerHTML = `<div class="card p-10 text-center text-muted text-[13px]">No pages match that search.</div>`; return; }
-      // IP → web service (ip:port) → its pages, landing page first, then by path
-      const byIp = {};
-      list.forEach((it) => { ((byIp[it.ip] = byIp[it.ip] || {})[it.port] = byIp[it.ip][it.port] || []).push(it); });
-      $("#sh-list", v).innerHTML = Object.keys(byIp).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((ip) => {
-        const svcs = Object.keys(byIp[ip]).map(Number).sort((a, b) => a - b);
-        const count = Object.values(byIp[ip]).reduce((n, a) => n + a.length, 0);
+      const list = pages.filter((p) => keep(p) && (!q || `${p.ip} ${p.host} ${p.port} ${p.path} ${p.title} ${p.server}`.toLowerCase().includes(q)));
+      $("#sh-count", v).textContent = `${fmt(list.length)} of ${plural(pages.length, "page")} · ${plural(services.length, "web service")} on ${plural(hosts.size || new Set(services.map((s) => s.ip)).size, "host")}`;
+      if (!services.length) { $("#sh-list", v).innerHTML = `<div class="card p-10 text-center max-w-xl mx-auto">${ph("camera", "text-[28px] text-muted block mb-3")}<div class="text-[15px] font-semibold">No web pages captured yet</div><p class="text-[13px] text-fg2 mt-2 leading-relaxed">A full scan finds each web service, follows its own links (same site, up to 3 clicks deep), saves every page's HTML and takes a screenshot of the main pages. Run a full scan on a web-facing seed to fill this page.</p></div>`; return; }
+      const ips = [...new Set(services.map((s) => s.ip))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const shownIps = ips.filter((ip) => !q && st.f === "all" || list.some((p) => p.ip === ip));
+      if (!shownIps.length) { $("#sh-list", v).innerHTML = `<div class="card p-10 text-center text-muted text-[13px]">No pages match. Clear the search or choose “All”.</div>`; return; }
+      $("#sh-list", v).innerHTML = shownIps.map((ip) => {
+        const svcs = services.filter((s) => s.ip === ip).sort((a, b) => a.port - b.port);
+        const names = [...new Set(svcs.map((s) => s.host).filter((h) => h !== ip))];
+        const n = svcs.reduce((a, s) => a + s.pages, 0);
         return `<section class="card overflow-hidden">
-          <header class="px-4 py-2 bg-surface2/60 border-b border-border flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span class="font-mono text-[13px] font-semibold">${esc(ip)}</span>
-            <span class="text-[11.5px] text-muted tnum">${plural(svcs.length, "web service")} · ${plural(count, "page")}</span></header>
-          ${svcs.map((port) => `<div>
-            <div class="px-4 py-1.5 text-[11.5px] text-muted font-mono bg-surface/60 border-b border-border/60">${esc(ip)}:${port}</div>
-            ${byIp[ip][port].sort((a, b) => a.order - b.order || path(a.url).localeCompare(path(b.url))).map(row).join("")}</div>`).join("")}</section>`;
+          <header class="px-4 py-3 bg-surface2/60 border-b border-border flex flex-wrap items-center gap-x-3 gap-y-1">
+            <a href="#" data-ip="${esc(ip)}" class="font-mono text-[14px] font-semibold hover:text-accent">${esc(ip)}</a>
+            ${names.length ? `<span class="text-[12.5px] text-fg2">${names.map(esc).join(", ")}</span>` : ""}
+            <span class="ml-auto text-[12px] text-muted tnum">${plural(svcs.length, "web service")} · ${plural(n, "page")}</span></header>
+          ${svcs.map((s) => svcHead(s, list.filter((p) => p.ip === s.ip && p.port === s.port))).join("")}</section>`;
       }).join("");
-      $("#sh-list", v).querySelectorAll("[data-shot]").forEach((b) => b.onclick = () => openShotViewer(pages, +b.dataset.shot, b.dataset.tab));
+      $("#sh-list", v).querySelectorAll("[data-shot]").forEach((b) => b.onclick = (e) => { e.preventDefault(); openShotViewer(list, list.indexOf(pages[+b.dataset.shot]), b.dataset.tab); });
+      $("#sh-list", v).querySelectorAll("[data-ip]").forEach((a) => a.onclick = (e) => { e.preventDefault(); openHost(a.dataset.ip); });
     };
     $("#sh-q", v).oninput = (e) => { st.q = e.target.value.trim(); paint(); };
+    v.querySelectorAll("[data-f]").forEach((b) => b.onclick = () => { st.f = b.dataset.f; paint(); });
     paint();
   },
 
@@ -3324,6 +3411,9 @@ const VIEWS = {
         ${stageBox('2 · Recon (domain seeds)', null, [
           srow('subfinder', metaPill(f('subfinder') ? 'tool' : 'missing'), swFlag('subfinder_enabled'), f('subfinder')),
           srow('OWASP Amass', metaPill(f('amass') ? 'tool' : 'missing'), swFlag('amass_enabled'), f('amass')),
+          srow('BBOT (recursive recon)', metaPill(f('bbot') ? 'tool' : 'missing'), swFlag('bbot_enabled'), f('bbot')),
+          selRow('bbot_preset', 'BBOT preset', [['aether-free', 'Free modules Aether lacks (passive; safe active ones on authorised seeds)'], ['subdomain-enum', 'subdomain-enum'], ['subdomain-enum,email-enum', 'subdomain-enum + email-enum'], ['subdomain-enum,cloud-enum', 'subdomain-enum + cloud-enum'], ['email-enum', 'email-enum'], ['web', 'web (active modules: authorised seeds only)']]),
+          srow('BBOT active modules (authorised seeds only)', metaPill('tool'), swFlag('bbot_active'), f('bbot')),
           srow('dnsx (resolve)', metaPill(f('dnsx') ? 'tool' : 'missing'), swFlag('dnsx_enabled'), f('dnsx')),
           srow('gau (URL archives)', metaPill(f('gau') ? 'tool' : 'missing'), swFlag('gau'), f('gau')),
           srow('Keyless OSINT feeds', metaPill('keyless'), '<span class="text-[11.5px] text-muted whitespace-nowrap">Anubis · RapidDNS · CertSpotter · HackerTarget · Wayback</span>'),
