@@ -39,7 +39,8 @@ STATUSES = ("pending", "owned", "third-party", "out-of-scope")
 WEIGHTS = {
     "cert_san": 0.55, "cert_san_shared": 0.15, "cert_org": 0.6, "rdap_org": 0.7, "rdap_email": 0.8,
     "rdap_email_domain": 0.5, "ns": 0.5, "ns_self": 0.35, "mx": 0.45, "mx_self": 0.3, "rdns": 0.75,
-    "rdns_seed_ip": 0.4, "favicon": 0.5, "favicon_cdn": 0.25, "dns_resolution": 0.6, "email_domain": 0.35,
+    "rdns_seed_ip": 0.4, "favicon": 0.5, "favicon_cdn": 0.25, "dns_resolution": 0.6, "dns_resolution_cdn": 0.15,
+    "email_domain": 0.35,
     "brand": 0.15,
 }
 PIVOT_LABEL = {
@@ -48,6 +49,7 @@ PIVOT_LABEL = {
     "rdap_email_domain": "RDAP registrant e-mail domain", "ns": "Shared name server", "ns_self": "Name-server domain",
     "mx": "Shared mail exchanger", "mx_self": "Mail-exchanger domain", "rdns": "Reverse DNS", "rdns_seed_ip": "Reverse DNS of a seed IP",
     "favicon": "Favicon hash", "favicon_cdn": "Favicon hash (CDN edge)", "dns_resolution": "DNS resolution",
+    "dns_resolution_cdn": "DNS resolution (via CDN / hosting CNAME)",
     "email_domain": "Harvested e-mail domain", "brand": "Brand name",
 }
 
@@ -141,6 +143,15 @@ def _mx_host(value):
     """'10 mx1.example.com.' -> 'mx1.example.com'."""
     parts = str(value or "").strip().split()
     return clean_host(parts[-1] if parts else "")
+
+
+def split_ips(v):
+    """subdomains.ips is stored comma-separated by the scanner (older rows may hold a JSON list)."""
+    v = str(v or "").strip()
+    if v.startswith("["):
+        lst = _json(v, [])
+        return [str(x).strip() for x in lst] if isinstance(lst, list) else []
+    return [x.strip() for x in v.split(",") if x.strip()]
 
 
 def _json(v, default):
@@ -252,8 +263,7 @@ def seed_context(seed_id, lookup=False):
     elif kind == "cidr" and n <= 4096:
         ctx["ips"] |= {str(x) for x in data}
     for s in db.rows("SELECT host, ips FROM subdomains WHERE target_id=?", (seed_id,)):
-        ips = _json(s["ips"], [])
-        for ip in ips if isinstance(ips, list) else [ips]:
+        for ip in split_ips(s["ips"]):
             if is_ip(ip):
                 ctx["ips"].add(str(ip))
     # certificates served on the seed's addresses
@@ -416,9 +426,18 @@ def propose(seed_id, lookup=False):
             C.add("domain", d, "rdns_seed_ip", f"Seed address {h['ip']} reverse-resolves to {h['hostname']}")
 
     # 6. DNS resolution: the seed's own names pointing at addresses no seed covers
+    #    A name that CNAMEs to a CDN / hosting provider resolves to shared edge addresses: weak evidence only.
+    via = {}
+    for r in db.rows("SELECT host, value FROM dns_records WHERE target_id=? AND type='CNAME'", (seed_id,)):
+        if is_provider(clean_host(r["value"])):
+            via[r["host"]] = clean_host(r["value"])
     for r in db.rows("SELECT host, value FROM dns_records WHERE target_id=? AND type IN ('A','AAAA')", (seed_id,)):
         if registrable(r["host"]) in seed_doms and ip_ok(r["value"]):
-            C.add("ip", r["value"], "dns_resolution", f"{r['host']} resolves to {r['value']}, which no seed covers")
+            if r["host"] in via:
+                C.add("ip", r["value"], "dns_resolution_cdn",
+                      f"{r['host']} resolves to {r['value']} through {via[r['host']]} (a shared CDN / hosting edge)")
+            else:
+                C.add("ip", r["value"], "dns_resolution", f"{r['host']} resolves to {r['value']}, which no seed covers")
 
     # 7. e-mail domains (RDAP registrant e-mail + harvested addresses)
     reg_email = (ctx.get("registrant") or {}).get("email", "")

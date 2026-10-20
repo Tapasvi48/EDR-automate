@@ -1,0 +1,233 @@
+"""BBOT engine tests: parse a recorded BBOT 3.0.2 `--json` run (passive subdomain-enum against scanme.nmap.org,
+tests/fixtures/bbot_scanme_passive.jsonl) plus synthetic active-module events. No BBOT binary or network needed:
+    python -m unittest easm.tests.test_bbot_engine"""
+import json
+import os
+import unittest
+
+from easm import bbot_engine, evidence, scanner
+
+FIX = os.path.join(os.path.dirname(__file__), "fixtures", "bbot_scanme_passive.jsonl")
+SEED_IP = "45.33.32.156"
+
+
+def _recorded():
+    with open(FIX, encoding="utf-8") as fh:
+        return fh.read().splitlines()
+
+
+def _ev(etype, data=None, data_json=None, module="", dist=0, host="", resolved=(), port=None, tags=(), **kw):
+    e = {"type": etype, "id": f"{etype}:x", "scope_distance": dist, "module": module, "tags": list(tags),
+         "resolved_hosts": list(resolved)}
+    if data is not None:
+        e["data"] = data
+    if data_json is not None:
+        e["data_json"] = data_json
+    if host:
+        e["host"] = host
+    if port is not None:
+        e["port"] = port
+    e.update(kw)
+    return json.dumps(e)
+
+
+class EvidenceTokenTests(unittest.TestCase):
+    def test_passive_module_is_passive(self):
+        self.assertEqual(evidence.bbot_token("shodan_idb"), "bbot")
+        self.assertEqual(evidence.classify("bbot"), "passive")
+
+    def test_unknown_module_is_never_claimed_active(self):
+        self.assertEqual(evidence.bbot_token("some_future_module"), "bbot")
+        self.assertEqual(evidence.bbot_token(""), "bbot")
+
+    def test_active_probe_is_active(self):
+        self.assertEqual(evidence.bbot_token("http"), "bbot_active")
+        self.assertEqual(evidence.classify("bbot_active"), "active")
+
+    def test_portscan_is_discovery_only(self):
+        self.assertEqual(evidence.bbot_token("portscan"), "bbot_portscan")
+        self.assertEqual(evidence.classify("bbot_portscan"), "unverified")
+        self.assertEqual(scanner._port_state("bbot_portscan"), "unverified")
+        self.assertEqual(scanner._port_state("bbot"), "claimed")
+        self.assertEqual(scanner._port_state("bbot_portscan+nmap"), "open")
+
+
+class RecordedRunTests(unittest.TestCase):
+    """The recorded passive run: Shodan-derived ports/CPEs/CVEs, the seed's DNS records, an ASN one hop out."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.p = bbot_engine.parse_events(_recorded())
+
+    def test_seed_dns_name_and_addresses(self):
+        self.assertIn("scanme.nmap.org", self.p["subdomains"])
+        self.assertIn(SEED_IP, self.p["subdomains"]["scanme.nmap.org"]["ips"])
+        self.assertIn({"host": "scanme.nmap.org", "type": "A", "value": SEED_IP}, self.p["dns"])
+
+    def test_open_ports_are_passive_claims(self):
+        ports = {port: v for (host, port), v in self.p["ports"].items() if host == "scanme.nmap.org"}
+        self.assertEqual(set(ports), {22, 80, 123, 31337})
+        for v in ports.values():
+            self.assertEqual(v["tokens"], ["bbot"])   # shodan_idb: a database claim, not our measurement
+
+    def test_records_map_to_seed_ip_only(self):
+        recs, skipped = bbot_engine.to_records(self.p, in_seed=lambda ip: ip == SEED_IP)
+        self.assertEqual(set(recs), {SEED_IP})
+        self.assertIn("2600:3c01::f03c:91ff:fe18:bb2f", skipped)  # resolved but not inside the seed
+        r = recs[SEED_IP]
+        self.assertEqual(r["hostname"], "scanme.nmap.org")
+        self.assertEqual({p["port"] for p in r["ports"]}, {22, 80, 123, 31337})
+        self.assertTrue(all(scanner._port_state(p["source"]) == "claimed" for p in r["ports"]))
+        self.assertEqual(r["web"], [])   # no web record is invented from passive data
+
+    def test_shodan_cve_listing_becomes_cve_claims(self):
+        cves = [v for v in self.p["vulns"] if v["vuln_id"].startswith("CVE-")]
+        self.assertGreater(len(cves), 10)
+        top = next(v for v in cves if v["vuln_id"] == "CVE-2017-3167")
+        self.assertEqual(top["severity"], "critical")
+        self.assertAlmostEqual(top["cvss"], 9.8)
+        self.assertEqual(evidence.classify(top["token"]), "passive")
+
+    def test_asn_labels_address_but_is_not_an_asset(self):
+        asn = [ip for ip, r in self.p["ips"].items() if r.get("asn")]
+        self.assertTrue(asn)
+        self.assertEqual(self.p["ips"][asn[0]]["asn"], "AS63949")
+        self.assertNotIn("AS63949", self.p["subdomains"])
+
+    def test_technologies_kept_as_events(self):
+        techs = {t["technology"] for t in self.p["tech"]}
+        self.assertIn("cpe:/a:apache:http_server:2.4.7", techs)
+        self.assertTrue(any(e["type"] == "TECHNOLOGY" for e in self.p["events"]))
+
+
+class SyntheticActiveTests(unittest.TestCase):
+    def setUp(self):
+        lines = [
+            _ev("DNS_NAME", "www.example.com", module="crt", host="www.example.com", resolved=["203.0.113.5"],
+                dns_children={"A": ["203.0.113.5"], "CNAME": ["edge.cdn.example.net"]}),
+            _ev("DNS_NAME", "evil.other.net", module="crt", dist=1, host="evil.other.net"),   # out of scope
+            _ev("OPEN_TCP_PORT", "www.example.com:443", module="portscan", host="www.example.com", port=443,
+                resolved=["203.0.113.5"]),
+            _ev("PROTOCOL", data_json={"host": "www.example.com", "port": 443, "protocol": "HTTPS"},
+                module="fingerprintx", host="www.example.com"),
+            _ev("URL", "https://www.example.com/", module="http", host="www.example.com",
+                resolved=["203.0.113.5"], tags=["status-200", "cdn-cloudflare"]),
+            _ev("TECHNOLOGY", data_json={"host": "www.example.com", "technology": "nginx",
+                                         "url": "https://www.example.com/"}, module="http", host="www.example.com"),
+            _ev("VULNERABILITY", data_json={"host": "www.example.com", "severity": "HIGH",
+                                            "description": "Exposed .git directory", "url": "https://www.example.com/.git/"},
+                module="git", host="www.example.com"),
+            _ev("FINDING", data_json={"host": "www.example.com", "description": "Login page found"},
+                module="hunt", host="www.example.com"),
+            _ev("EMAIL_ADDRESS", "Admin@Example.com", module="emailformat"),
+            _ev("STORAGE_BUCKET", data_json={"name": "example-assets", "url": "https://example-assets.s3.amazonaws.com"},
+                module="bucket_amazon", host="example-assets.s3.amazonaws.com"),
+            _ev("URL_UNVERIFIED", "https://www.example.com/old", module="wayback"),
+            "not json at all",
+        ]
+        self.p = bbot_engine.parse_events(lines)
+
+    def test_out_of_scope_dropped(self):
+        self.assertNotIn("evil.other.net", self.p["subdomains"])
+        self.assertEqual(self.p["out_of_scope"], 1)
+        self.assertEqual(self.p["unverified_urls"], 1)
+
+    def test_active_port_web_and_vulns(self):
+        recs, _ = bbot_engine.to_records(self.p, in_seed=lambda ip: ip == "203.0.113.5")
+        r = recs["203.0.113.5"]
+        port = r["ports"][0]
+        self.assertEqual((port["port"], port["service"]), (443, "https"))
+        self.assertEqual(scanner._port_state(port["source"]), "open")   # portscan + fingerprintx measured it
+        w = r["web"][0]
+        self.assertEqual((w["port"], w["scheme"], w["status"], w["cdn"], w["tech"]), (443, "https", 200, "cloudflare", ["nginx"]))
+        self.assertEqual(evidence.classify(w["source"]), "active")
+        sev = {v["name"]: v["severity"] for v in r["vulns"]}
+        self.assertEqual(sev["Exposed .git directory"], "high")
+        self.assertEqual(sev["Login page found"], "info")
+        self.assertTrue(all(v["vuln_id"].startswith("bbot-") for v in r["vulns"]))
+
+    def test_exclusions_drop_addresses(self):
+        recs, skipped = bbot_engine.to_records(self.p, in_seed=lambda ip: True, excluded=lambda ip: ip == "203.0.113.5")
+        self.assertEqual(recs, {})
+        self.assertIn("203.0.113.5", skipped)
+
+    def test_emails_dns_and_unmapped_types(self):
+        self.assertEqual(self.p["emails"], {"admin@example.com": "emailformat"})
+        self.assertIn({"host": "www.example.com", "type": "CNAME", "value": "edge.cdn.example.net"}, self.p["dns"])
+        self.assertTrue(any(e["type"] == "STORAGE_BUCKET" and e["evidence"] == "active" for e in self.p["events"]))
+
+    def test_url_event_without_a_url_is_dropped(self):
+        # measured on 45.33.32.156: BBOT's http module emitted URL with data=None, which became a web row on port 80
+        # with no host and the literal string "None" in the recon table
+        p = bbot_engine.parse_events([
+            _ev("URL", None, module="http", host="www.example.com", resolved=["203.0.113.5"], tags=["status-200"]),
+            _ev("URL", None, data_json={"url": "http://www.example.com/"}, module="http", host="www.example.com",
+                resolved=["203.0.113.5"], tags=["status-200"]),
+        ])
+        self.assertEqual([("www.example.com", 80)], list(p["web"]))     # the URL-less event was dropped, this one kept
+        self.assertEqual(p["web"][("www.example.com", 80)]["url"], "http://www.example.com/")
+        self.assertTrue(all(e["data"] != "None" for e in p["events"]))
+
+
+class CommandTests(unittest.TestCase):
+    def test_passive_by_default(self):
+        cmd = bbot_engine.build_cmd("scanme.nmap.org", {}, False, "/tmp/o", "n")
+        self.assertIn("-rf", cmd)
+        self.assertEqual(cmd[cmd.index("-rf") + 1], "passive")
+        self.assertEqual(cmd[cmd.index("-p") + 1], "subdomain-enum")
+        self.assertIn("--json", cmd)
+        self.assertIn("portscan", cmd[cmd.index("-em"):])
+
+    def test_active_only_when_allowed(self):
+        cmd = bbot_engine.build_cmd("scanme.nmap.org", {"bbot_preset": "web"}, True, "/tmp/o", "n")
+        self.assertNotIn("-rf", cmd)
+
+    def test_curated_profile_passive_for_unauthorised_seed(self):
+        cmd = bbot_engine.build_cmd("x.com", {"bbot_preset": "aether-free"}, False, "/o", "n")
+        self.assertNotIn("-p", cmd)                       # the curated profile is a module list, not a BBOT preset
+        mods = cmd[cmd.index("-m") + 1:cmd.index("-ef")]
+        self.assertIn("azure_tenant", mods)
+        self.assertNotIn("baddns", mods)                  # active modules are not even requested without authorisation
+        self.assertEqual(cmd[cmd.index("-rf") + 1], "passive")
+        ef = cmd[cmd.index("-ef") + 1:]
+        self.assertEqual(cmd.count("-ef"), 1)             # one flag: a second -ef would replace the first
+        for flag in ("invasive", "loud", "active"):
+            self.assertIn(flag, ef)
+
+    def test_curated_profile_adds_safe_active_modules_when_allowed(self):
+        cmd = bbot_engine.build_cmd("x.com", {"bbot_preset": "aether-free"}, True, "/o", "n")
+        self.assertNotIn("-rf", cmd)
+        mods = cmd[cmd.index("-m") + 1:cmd.index("-ef")]
+        self.assertIn("baddns", mods)
+        self.assertIn("badsecrets", mods)
+        ef = cmd[cmd.index("-ef") + 1:]
+        self.assertIn("invasive", ef)
+        self.assertIn("loud", ef)
+        self.assertNotIn("active", ef)
+        for never in ("lightfuzz", "legba", "medusa", "dnsbrute", "portscan", "nuclei"):
+            self.assertNotIn(never, mods)
+
+    def test_preset_paths_and_flags_rejected(self):
+        cmd = bbot_engine.build_cmd("x.com", {"bbot_preset": "../../etc/evil.yml,--force,subdomain-enum"}, False, "/o", "n")
+        i = cmd.index("-p")
+        self.assertEqual(cmd[i + 1], "subdomain-enum")
+        self.assertNotIn("--force", cmd)
+
+    def test_blacklist_from_exclusions(self):
+        ex = scanner.Exclusions({"scan_exclusions": "10.0.0.0/30, 10.0.1.1-10.0.1.2"}, attributed=["198.51.100.7"])
+        bl = bbot_engine.blacklist(ex, ["partner.example.com"])
+        self.assertIn("10.0.0.0/30", bl)
+        self.assertIn("10.0.1.1/32", bl)
+        self.assertIn("198.51.100.7", bl)
+        self.assertIn("partner.example.com", bl)
+        cmd = bbot_engine.build_cmd("x.com", {}, False, "/o", "n", bl)
+        self.assertIn("-b", cmd)
+
+    def test_eligibility(self):
+        self.assertEqual(bbot_engine.eligible({"value": "scanme.nmap.org"})[0], "scanme.nmap.org")
+        self.assertEqual(bbot_engine.eligible({"value": SEED_IP})[0], SEED_IP)
+        self.assertIsNone(bbot_engine.eligible({"value": "10.0.0.0/16"})[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,6 +32,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(evidence.tokens("internetdb+internetdb+nmap"), ["internetdb", "nmap"])
 
     def test_counted_sql_is_valid_sql(self):
+        db.init_db()          # get_conn opens the file but does not create the schema
         conn = db.get_conn()
         conn.execute("SELECT COUNT(*) FROM vulns WHERE " + evidence.counted_sql("source")).fetchone()
 

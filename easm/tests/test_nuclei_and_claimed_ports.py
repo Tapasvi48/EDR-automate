@@ -44,9 +44,9 @@ class NucleiRunTests(unittest.TestCase):
         for p in self.p:
             p.stop()
 
-    def test_cmd_disables_host_error_skipping(self):
+    def test_cmd_raises_host_error_budget(self):
         cmd = scanner.nuclei_cmd("/x.txt", "/x.out")
-        self.assertIn("-nmhe", cmd)
+        self.assertGreaterEqual(int(cmd[cmd.index("-mhe") + 1]), 100)   # default 30 dropped live hosts under load
         self.assertNotIn("-silent", cmd)      # the skip notices must reach stderr
         self.assertEqual(cmd[cmd.index("-o") + 1], "/x.out")
 
@@ -61,6 +61,25 @@ class NucleiRunTests(unittest.TestCase):
         self.assertEqual(out, [])
         self.assertEqual(st["status"], "partial")
         self.assertEqual(st["skipped"], [f"{IP}:80"])
+
+    def test_crawled_static_assets_are_not_nuclei_targets(self):
+        crawled = [f"http://{IP}:80", f"http://{IP}:80/site.css", f"http://{IP}:80/shared/js/nst.js?v=2",
+                   f"http://{IP}:80/login.php?a=1", f"http://{IP}:80/login.php?a=2", "http://evil.example/x.php"]
+        seen = {}
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(seen=seen)):
+            scanner._run_nuclei(IP, [{"port": 80, "service": "http", "proto": "tcp"}], lambda m: None,
+                                extra_urls=crawled, status={})
+        self.assertEqual(seen["targets"], [f"http://{IP}:80", f"http://{IP}:80/login.php?a=1"])
+        self.assertEqual(len(scanner.nuclei_crawl_targets([f"http://{IP}/p{i}" for i in range(99)])), scanner.NUCLEI_CRAWL_CAP)
+
+    def test_timeout_keeps_findings_already_printed(self):
+        def run(cmd, timeout, cancel_event=None, **kw):
+            raise subprocess.TimeoutExpired(cmd, timeout, output=NUCLEI_LINE + "\n")
+        st = {}
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=run):
+            out = scanner._run_nuclei(IP, [{"port": 80, "service": "http", "proto": "tcp"}], lambda m: None, status=st)
+        self.assertEqual(st["status"], "timeout")
+        self.assertEqual([v["vuln_id"] for v in out], ["apache-mod-negotiation-listing"])
 
     def test_claimed_ports_are_not_nuclei_targets(self):
         seen = {}

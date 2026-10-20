@@ -72,8 +72,9 @@ class DBTestCase(unittest.TestCase):
         return {"port": port, "proto": kw.get("proto", "tcp"), "service": kw.get("service", "http"),
                 "product": "", "version": kw.get("version", ""), "source": source, "tls": kw.get("tls")}
 
-    def apply(self, scan_id, ip, ports=(), vulns=(), partial=False, first=False, **kw):
-        rec = {"ports": [dict(p) for p in ports], "vulns": [dict(v) for v in vulns], "web": [], "hostname": kw.pop("hostname", "")}
+    def apply(self, scan_id, ip, ports=(), vulns=(), web=(), partial=False, first=False, **kw):
+        rec = {"ports": [dict(p) for p in ports], "vulns": [dict(v) for v in vulns],
+               "web": [dict(w) for w in web], "hostname": kw.pop("hostname", "")}
         return scanner._apply_host(scan_id, ip, rec, self.s, first, partial=partial, target_id=kw.pop("target_id", 1), **kw)
 
     def state(self, ip, port, proto="tcp"):
@@ -333,6 +334,22 @@ class ApplyHostTests(DBTestCase):
     def test_open_ports_counts_confirmed_only(self):
         self.apply(1, self.IP, [self.port(self.IP, 80), self.port(self.IP, 9999, source="masscan")], first=True)
         self.assertEqual(db.one("SELECT open_ports FROM hosts")["open_ports"], 1)
+
+    def test_lean_web_record_does_not_blank_measured_detail(self):
+        # measured on 45.33.32.156: BBOT returned a web row with no title / server / tech and the upsert wrote the
+        # blanks over what httpx and whatweb had measured two minutes earlier
+        rich = {"port": 80, "scheme": "http", "status": 200, "title": "Go ahead and ScanMe!", "server": "Apache/2.4.7",
+                "tech": ["Apache HTTP Server:2.4.7"], "headers": {"server": "Apache/2.4.7"}, "missing_headers": ["HSTS"],
+                "tls_grade": "A+", "cdn": "", "waf": "", "source": "httpx+whatweb"}
+        lean = {"port": 80, "scheme": "http", "status": None, "title": "", "server": "", "tech": [],
+                "cdn": "", "waf": "", "source": "bbot_active"}
+        self.apply(1, self.IP, web=[rich])
+        self.apply(2, self.IP, web=[lean])
+        w = db.one("SELECT title, server, tech, status, tls_grade, source FROM web WHERE ip=? AND port=80", (self.IP,))
+        self.assertEqual((w["title"], w["server"], w["status"], w["tls_grade"]),
+                         ("Go ahead and ScanMe!", "Apache/2.4.7", 200, "A+"))
+        self.assertEqual(json.loads(w["tech"]), ["Apache HTTP Server:2.4.7"])
+        self.assertIn("bbot_active", w["source"])      # the engine that also looked is still recorded
 
 
 # ------------------------------------------------------------------ parsers / scope guard helpers
@@ -734,3 +751,107 @@ class DatabaseBackupTests(unittest.TestCase):
         copy = sqlite3.connect(os.path.join(tmp, "backups", kept[-1]))
         self.assertEqual(copy.execute("SELECT x FROM t").fetchone()[0], 42)
         copy.close()
+
+
+class SeedOverlapAndAsnChoiceTests(DBTestCase):
+    """Adding a seed that is already covered is refused; an ASN adds and scans only the subnets the user picked."""
+
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from easm import server
+        cls._token = mock.patch.dict(os.environ, {"EASM_API_TOKEN": "pipeline-test-token"})
+        cls._token.start()
+        cls.client = TestClient(server.app, headers={"Authorization": "Bearer pipeline-test-token"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._token.stop()
+
+    def add(self, value, **extra):
+        return self.client.post("/api/easm/targets", json={"value": value, "autoscan": False, **extra})
+
+    def test_ip_inside_existing_subnet_is_refused(self):
+        self.assertEqual(self.add("198.51.100.0/24").status_code, 200)
+        r = self.add("198.51.100.7")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("already added", r.json()["detail"])
+        self.assertIn("198.51.100.0/24", r.json()["detail"])
+        self.assertEqual(self.add("198.51.100.0/24").status_code, 409)          # the same subnet again
+        self.assertEqual(self.add("198.51.100.10-198.51.100.20").status_code, 409)  # a range inside it
+
+    def test_bigger_range_needs_confirmation(self):
+        self.assertEqual(self.add("203.0.113.5").status_code, 200)
+        r = self.add("203.0.113.0/24")
+        self.assertEqual(r.status_code, 409)
+        self.assertTrue(r.json()["detail"].startswith("Overlaps existing seeds"))
+        self.assertEqual(self.add("203.0.113.0/24", confirm_overlap=True).status_code, 200)
+
+    def test_same_host_name_is_refused(self):
+        self.assertEqual(self.add("shop.example.com").status_code, 200)
+        self.assertEqual(self.add("SHOP.example.com").status_code, 409)
+
+    def test_asn_returns_choices_then_adds_and_scans_only_picked(self):
+        from easm import enrich
+        announced = ["192.0.2.0/24", "198.18.0.0/24", "198.19.0.0/24"]
+        started = []
+        with mock.patch.object(enrich, "asn_cidrs", return_value=announced), \
+             mock.patch.object(scanner, "run_scan", side_effect=lambda tid, *a, **k: started.append(tid) or 1):
+            r = self.client.post("/api/easm/targets", json={"value": "asn:64496"})
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+            self.assertTrue(body["choose"])
+            self.assertEqual([p["cidr"] for p in body["prefixes"]], announced)
+            self.assertEqual(db.one("SELECT COUNT(*) n FROM targets WHERE value IN (?,?,?)", tuple(announced))["n"], 0)
+            self.assertEqual(started, [])                                       # nothing scanned before the choice
+            r = self.client.post("/api/easm/targets", json={"value": "AS64496", "cidrs": ["192.0.2.0/24", "198.18.0.0/24", "10.9.9.0/24"],
+                                                            "scan": ["198.18.0.0/24"]})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["cidrs"], 2)                              # a subnet the ASN does not announce is ignored
+            self.assertEqual(r.json()["scans_started"], 1)
+            added = {x["value"] for x in db.rows("SELECT value FROM targets WHERE note LIKE 'Expanded from AS64496%'")}
+            self.assertEqual(added, {"192.0.2.0/24", "198.18.0.0/24"})
+            self.assertEqual(len(started), 1)
+            again = self.client.post("/api/easm/targets", json={"value": "AS64496"}).json()
+            covered = {p["cidr"]: p["covered_by"] for p in again["prefixes"]}
+            self.assertTrue(covered["192.0.2.0/24"])
+            self.assertEqual(covered["198.19.0.0/24"], "")
+
+
+class PageShotsMergeTests(DBTestCase):
+    """One page per (ip, port, path): the IP-addressed screenshot and the name-addressed HTML merge; styles/scripts
+    are never pages; a page the latest scan of its service did not see again is marked stale."""
+
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from easm import server
+        cls.server = server
+        cls._token = mock.patch.dict(os.environ, {"EASM_API_TOKEN": "pipeline-test-token"})
+        cls._token.start()
+        cls.client = TestClient(server.app, headers={"Authorization": "Bearer pipeline-test-token"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._token.stop()
+
+    def test_merge_skip_assets_and_stale(self):
+        c = db.get_conn()
+        ins = ("INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id, html_path, size, content_type) "
+               "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        c.execute(ins, ("http://192.0.2.10:80", "192.0.2.10", 80, "a.png", "Home", 200, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", 5, None, None, None))
+        c.execute(ins, ("http://www.example.com:80/", "192.0.2.10", 80, None, "Home", 200, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", 5, "/x.html.gz", 900, "text/html"))
+        c.execute(ins, ("http://192.0.2.10:80/site.css", "192.0.2.10", 80, "b.png", "", 200, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", 5, None, None, None))
+        c.execute(ins, ("http://www.example.com:80/old/", "192.0.2.10", 80, None, "Old", 200, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", 3, "/o.html.gz", 50, "text/html"))
+        c.commit()
+        d = self.client.get("/api/easm/page-shots").json()
+        by_path = {r["path"]: r for r in d["rows"] if r["ip"] == "192.0.2.10"}
+        self.assertEqual(set(by_path), {"/", "/old"})                 # the stylesheet is not a page
+        home = by_path["/"]
+        self.assertEqual(home["file"], "a.png")
+        self.assertEqual(home["html_url"], "http://www.example.com:80/")
+        self.assertEqual(home["host"], "www.example.com")
+        self.assertFalse(home["stale"])
+        self.assertTrue(by_path["/old"]["stale"])                     # scan 3 found it, the latest scan (5) did not
+        self.assertEqual(self.server._prune_page_assets(), 1)
+        self.assertIsNone(db.one("SELECT 1 FROM page_shots WHERE url LIKE '%site.css'"))

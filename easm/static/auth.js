@@ -241,7 +241,9 @@ function addAdminPages() {
   const at = NAV.findIndex((n) => n[0] === "settings");
   NAV.splice(at < 0 ? NAV.length : at + 1, 0,
     ["users", "Users", "Administration", "user-gear", "Who can sign in to Aether, and what each role may do."],
+    ["sso", "Single sign-on", "Administration", "identification-card", "Sign in with Microsoft Entra ID or another OpenID Connect directory."],
     ["audit", "Audit log", "Administration", "scroll", "Every change made in the console — who, what, on which object, when and from where."]);
+  VIEWS.sso = ssoView;
   VIEWS.users = usersView;
   VIEWS.audit = auditView;
 }
@@ -354,6 +356,95 @@ async function usersView(v) {
     try { await api(`/auth/users/${u.id}`, { method: "DELETE" }); toast(`${u.username} deleted`); usersView(v); }
     catch (x) { toast(x.message, true); }
   });
+}
+
+/* Single sign-on (Microsoft Entra ID / any OIDC) has its own admin page: setup state, the redirect URI to register,
+   the configuration, a connection test, and the console accounts bound to directory identities. */
+const SSO_FIELDS = [
+  ["sso_label", "Button label", "text", "Entra ID", "Shown on the sign-in page: “Sign in with …”."],
+  ["sso_issuer", "Issuer (tenant) URL", "text", "https://login.microsoftonline.com/<tenant-id>/v2.0", "Entra ID: Overview → Endpoints → the v2.0 issuer for your tenant."],
+  ["sso_client_id", "Application (client) ID", "text", "", "From the app registration's Overview page."],
+  ["sso_client_secret", "Client secret", "password", "", "Certificates & secrets → New client secret. Stored encrypted; shown here as a mask."],
+  ["sso_scopes", "Scopes", "text", "openid profile email", ""],
+  ["sso_allowed_domains", "Allowed e-mail domains", "text", "contoso.com, partner.example", "Empty allows any domain the directory vouches for."],
+  ["sso_allowed_groups", "Groups allowed to sign in", "text", "group object IDs, comma-separated", "Empty means no group gate."],
+  ["sso_analyst_groups", "Groups that get the analyst role", "text", "", ""],
+  ["sso_admin_groups", "Groups that get the admin role", "text", "", ""],
+];
+async function ssoView(v) {
+  const [s, st, users] = await Promise.all([api("/settings").catch(() => ({})), authCall("/sso/status").then((r) => r.data || {}).catch(() => ({})),
+    api("/auth/users").catch(() => ({ users: [] }))]);
+  if (typeof viewStale === "function" && viewStale(v)) return;
+  const redirect = location.origin + "/api/easm/auth/sso/callback";
+  const linked = (users.users || users.rows || users || []).filter?.((u) => u.sso_subject || u.source === "sso") || [];
+  const state = !st.enabled ? ["Switched off", "text-muted", "bg-[#a3aab5]", "The sign-in page shows only the password form."]
+    : (st.problems || []).length ? ["Needs setup", "text-warn", "bg-warn", st.problems.join(" ")]
+    : ["Ready", "text-good", "bg-good", `Users see “Sign in with ${esc(st.label || "Entra ID")}” on the sign-in page.`];
+  const inp = "w-full h-10 rounded-lg border border-border bg-white px-3 text-[13.5px] outline-none placeholder:text-muted focus:border-[#2f6bed] mt-1.5";
+  const field = ([k, label, type, ph_, hint]) => `<label class="block"><span class="text-[12.5px] font-medium text-fg2">${esc(label)}</span>
+      <input name="${k}" type="${type}" value="${esc(s[k] || "")}" placeholder="${esc(ph_)}" autocomplete="off" class="${inp}"/>
+      ${hint ? `<span class="block text-[11.5px] text-muted mt-1">${esc(hint)}</span>` : ""}</label>`;
+  const role = s.sso_default_role || "viewer";
+  v.innerHTML = `<div class="max-w-[980px] space-y-5">
+    <section class="card p-5 flex flex-wrap items-start gap-4">
+      <div class="size-11 rounded-xl grid place-items-center shrink-0" style="background:#e8f1ff;color:#1e50c9">${ph("identification-card", "text-[22px]")}</div>
+      <div class="flex-1 min-w-[260px]"><div class="flex items-center gap-2"><h2 class="text-[15px] font-semibold">Sign in with ${esc(st.label || s.sso_label || "Microsoft Entra ID")}</h2>
+        <span class="inline-flex items-center gap-1.5 text-[12.5px] ${state[1]}"><span class="size-2 rounded-full ${state[2]}"></span>${state[0]}</span></div>
+        <p class="text-[13px] text-fg2 mt-1 leading-relaxed">${state[3]}</p>
+        <p class="text-[12px] text-muted mt-1">OpenID Connect, authorization code with PKCE. Local passwords keep working beside it.</p></div>
+      <label class="flex items-center gap-2 text-[13px] font-medium cursor-pointer select-none"><input type="checkbox" id="sso-on" ${st.enabled ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Single sign-on on</label>
+    </section>
+    <section class="card p-5">
+      <h3 class="text-[13.5px] font-semibold">Register this redirect URI in Entra ID</h3>
+      <p class="text-[12.5px] text-fg2 mt-1">App registrations → your app → Authentication → Add a platform → Web → Redirect URI. Behind a reverse proxy, set <span class="font-mono">EASM_PUBLIC_URL</span> to the address users open.</p>
+      <div class="flex items-center gap-2 mt-3"><input readonly value="${esc(redirect)}" class="${inp} font-mono mt-0" id="sso-redirect"/>
+        <button type="button" id="sso-copy" class="btn btn-ghost h-10 px-3 shrink-0 inline-flex items-center gap-1.5">${ph("copy", "text-[14px]")}Copy</button></div>
+      <p class="text-[12px] text-muted mt-2">Group gates need the <span class="font-mono">groups</span> optional claim on the ID token; without it a group-gated sign-in is refused.</p>
+    </section>
+    <form id="sso-form" class="card p-5 space-y-4">
+      <h3 class="text-[13.5px] font-semibold">Configuration</h3>
+      <div class="grid md:grid-cols-2 gap-4">${SSO_FIELDS.map(field).join("")}
+        <label class="block"><span class="text-[12.5px] font-medium text-fg2">Role for an account created on its first sign-in</span>
+          <select name="sso_default_role" class="${inp}">${["viewer", "analyst", "admin"].map((r) => `<option value="${r}" ${r === role ? "selected" : ""}>${(ROLE_INFO[r] || [r])[0]}</option>`).join("")}</select></label></div>
+      <div class="flex flex-col gap-2 pt-1">
+        <label class="flex items-center gap-2 text-[13px]"><input type="checkbox" name="sso_auto_provision" ${s.sso_auto_provision === "1" ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Create an account the first time an allowed person signs in</label>
+        <label class="flex items-center gap-2 text-[13px]"><input type="checkbox" name="sso_verify_tls" ${s.sso_verify_tls !== "0" ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Verify the identity provider's TLS certificate</label></div>
+      <div class="flex items-center gap-2 pt-2 border-t border-border">
+        <button type="submit" class="btn btn-accent h-9 px-4">Save changes</button>
+        <button type="button" id="sso-test" class="btn btn-ghost h-9 px-4 inline-flex items-center gap-1.5">${ph("plugs-connected", "text-[14px]")}Test connection</button>
+        <span id="sso-msg" class="text-[12.5px] text-muted ml-1"></span></div>
+      <div id="sso-checks" class="hidden"></div>
+    </form>
+    <section class="card p-5">
+      <div class="flex items-center justify-between"><h3 class="text-[13.5px] font-semibold">Directory accounts</h3><a href="#users" class="text-[12.5px] text-[#1e50c9] hover:underline">Manage users</a></div>
+      ${linked.length ? `<ul class="mt-3 divide-y divide-border">${linked.map((u) => `<li class="py-2.5 flex items-center gap-3 text-[13px]">
+          <span class="font-medium">${esc(u.username)}</span>${rolePill(u.role)}<span class="text-muted truncate">${esc(u.email || u.sso_subject || "")}</span>
+          ${u.disabled ? `<span class="ml-auto text-[12px] text-muted">Disabled</span>` : ""}</li>`).join("")}</ul>`
+        : `<p class="text-[13px] text-fg2 mt-2">No account signs in through the directory yet. With automatic accounts on, the first allowed sign-in creates one; otherwise link an identity on the Users page.</p>`}
+    </section></div>`;
+  const form = $("#sso-form", v), msg = $("#sso-msg", v);
+  const values = () => { const b = {}; SSO_FIELDS.forEach(([k]) => { b[k] = form.elements[k].value.trim(); });
+    b.sso_default_role = form.elements.sso_default_role.value;
+    b.sso_auto_provision = form.elements.sso_auto_provision.checked ? "1" : "0";
+    b.sso_verify_tls = form.elements.sso_verify_tls.checked ? "1" : "0";
+    return b; };
+  $("#sso-copy", v).onclick = async () => { try { await navigator.clipboard.writeText(redirect); toast("Redirect URI copied"); } catch (e) { $("#sso-redirect", v).select(); } };
+  $("#sso-on", v).onchange = async (e) => {
+    try { await api("/settings", { method: "PUT", body: { sso_enabled: e.target.checked ? "1" : "0" } }); toast(e.target.checked ? "Single sign-on switched on" : "Single sign-on switched off"); render(); }
+    catch (err) { e.target.checked = !e.target.checked; toast(`Could not change single sign-on: ${err.message}`, true); } };
+  form.onsubmit = async (e) => { e.preventDefault(); const btn = form.querySelector("[type=submit]"); btn.disabled = true;
+    try { await api("/settings", { method: "PUT", body: values() }); toast("Single sign-on settings saved"); render(); }
+    catch (err) { msg.textContent = `Not saved: ${err.message}`; msg.className = "text-[12.5px] text-crit ml-1"; btn.disabled = false; } };
+  $("#sso-test", v).onclick = async (e) => { const b = e.currentTarget; b.disabled = true; msg.textContent = "Testing…"; msg.className = "text-[12.5px] text-muted ml-1";
+    try {
+      const r = await api("/auth/sso/test", { method: "POST", body: values() });
+      msg.textContent = r.ok ? "The identity provider answered and the setup is complete." : "Not ready — see the checks below.";
+      msg.className = `text-[12.5px] ml-1 ${r.ok ? "text-good" : "text-warn"}`;
+      const box = $("#sso-checks", v); box.className = "mt-2 rounded-lg border border-border p-3 space-y-1.5";
+      box.innerHTML = (r.checks || []).map((c) => `<div class="flex items-start gap-2 text-[12.5px]">${ph(c.ok ? "check-circle" : "warning-circle", `text-[15px] shrink-0 ${c.ok ? "text-good" : "text-warn"}`)}<span class="text-fg2">${esc(c.detail)}</span></div>`).join("")
+        || `<div class="text-[12.5px] text-fg2">${esc(r.detail || "No details returned.")}</div>`;
+    } catch (err) { msg.textContent = `Test failed: ${err.message}`; msg.className = "text-[12.5px] text-crit ml-1"; }
+    b.disabled = false; };
 }
 
 async function auditView(v) {

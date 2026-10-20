@@ -270,6 +270,12 @@ DEFAULT_SETTINGS = {
     "screenshot_enabled": "1",             # capture a page screenshot of each web service (httpx + local Chrome)
     "subfinder_enabled": "1",              # passive sub-domain discovery for domain targets
     "amass_enabled": "0",                  # OWASP Amass passive sub-domain enumeration for domain targets
+    "bbot_enabled": "0",                   # BBOT recursive recon engine in the passive/recon phase (easm/bbot_engine.py)
+    "bbot_preset": "aether-free",          # "aether-free" = keyless modules that do what Aether's pipeline does not (bbot_engine); or BBOT preset names
+    "bbot_active": "0",                    # allow BBOT's active modules — and then only on seeds marked authorised
+    "bbot_modules": "",                    # extra BBOT modules to enable (-m)
+    "bbot_exclude_modules": "",            # BBOT modules to exclude (-em)
+    "bbot_timeout": "900",                 # seconds per seed before BBOT is stopped (partial results are kept)
     "dnsx_enabled": "1",                   # resolve the discovered sub-domains
     "takeover_enabled": "1",               # check resolved CNAMEs for dangling subdomain-takeover candidates
     "takeover_http": "1",                  # also HTTP-probe each candidate to confirm the unclaimed fingerprint
@@ -476,6 +482,13 @@ def init_db():
     # count what our own engines measured. Idempotent — a port an active engine confirms is re-stated 'open' by the scan.
     passive_sql, passive_prm = evidence.clause("source", "passive")
     c.execute(f"UPDATE ports SET state='claimed' WHERE state='open' AND {passive_sql}", passive_prm)
+    # An older cache bug stored a source's name list as its string repr, so every character ("a", ")", "'") became a
+    # "subdomain". Writers validate names now; drop the rows that slipped in before that.
+    host_ok = re.compile(r"^(?=.{4,253}$)([a-z0-9_*](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z]{2,63}$")
+    junk = [h for (h,) in c.execute("SELECT DISTINCT host FROM subdomains").fetchall()
+            if not host_ok.match(str(h or "").strip().lower())]
+    for h in junk:
+        c.execute("DELETE FROM subdomains WHERE host=?", (h,))
     for k, v in DEFAULT_SETTINGS.items():
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?,?)", (k, v))
     # Jobs are process-local; a running row after restart has no worker left to finish it.

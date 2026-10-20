@@ -286,7 +286,12 @@ def _run_cancellable_inner(cmd, timeout, cancel_event=None, **kw):
                 raise ScanCancelled("Cancelled by user during a scan step")
             if time.time() > deadline:
                 _kill(signal.SIGKILL)
-                raise subprocess.TimeoutExpired(cmd, timeout)
+                out = ""
+                try:   # collect what the tool printed before it was killed, so callers can keep partial results
+                    out, _err = proc.communicate(timeout=5)
+                except (subprocess.TimeoutExpired, ValueError, OSError):
+                    pass
+                raise subprocess.TimeoutExpired(cmd, timeout, output=out)
 
 
 def have(tool):
@@ -446,13 +451,42 @@ def nuclei_cmd(urlfile, outfile):
     """The nuclei invocation. Root cause of the scan path storing no nuclei findings: nuclei's host-error budget
     (-max-host-error, default 30). Under real scan load (the concurrent UDP nmap pass, a crawl just before), a few
     i/o timeouts made nuclei mark ip:80 / ip:22 "unresponsive permanently", skip them and still exit 0 — measured
-    on scanme: 0 findings in 63 s inside the scan vs 5-12 standalone. So: no host-error skipping (-nmhe), lower
-    concurrency, a longer per-request timeout, and no -silent so the skip notices reach stderr where they are
-    detected (findings still go to the -o JSONL file)."""
+    on scanme: 0 findings in 63 s inside the scan vs 5-12 standalone. Disabling the budget (-nmhe) is no answer:
+    a filtered port then soaks up every template's timeout (>600 s on scanme). Measured: -mhe 150, -c 25,
+    -timeout 5, -retries 1 → 195 s, 7 findings. No -silent, so any remaining skip notice reaches stderr where it
+    is detected and the run reported as partial (findings go to the -o JSONL file and stream on stdout)."""
     return ["nuclei", "-jsonl", "-nc", "-severity", "low,medium,high,critical",
-            "-duc", "-ni", "-exclude-tags", NUCLEI_EXCLUDE_TAGS, "-nmhe",
-            "-rate-limit", "150", "-c", "25", "-bs", "25", "-retries", "2",
-            "-timeout", "10", "-list", urlfile, "-o", outfile]
+            "-duc", "-ni", "-exclude-tags", NUCLEI_EXCLUDE_TAGS, "-mhe", "150",
+            "-rate-limit", "150", "-c", "25", "-bs", "25", "-retries", "1",
+            "-timeout", "5", "-list", urlfile, "-o", outfile]
+
+
+NUCLEI_TIMEOUT = 480   # wall-clock cap per host (s); a timed-out run keeps the findings it already printed
+
+
+_STATIC_EXT_RE = re.compile(r"\.(css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|zip)$", re.I)
+NUCLEI_CRAWL_CAP = 25
+
+
+def nuclei_crawl_targets(urls, cap=NUCLEI_CRAWL_CAP):
+    """Crawled URLs worth a nuclei pass: no static assets (judged on the path, query ignored), one per path, capped."""
+    out, seen = [], set()
+    for u in urls:
+        try:
+            pu = urlparse(str(u))
+        except ValueError:
+            continue
+        path = pu.path or "/"
+        if path in ("", "/") or _STATIC_EXT_RE.search(path):
+            continue   # the bare base URL is already a target; assets only multiply the load
+        key = (pu.netloc.lower(), path)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(str(u))
+        if len(out) >= cap:
+            break
+    return out
 
 
 _NUCLEI_SKIP_RE = re.compile(r"Skipped\s+(\S+)\s+from target list as found unresponsive")
@@ -494,8 +528,11 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=Non
             # exchange / CBC ciphers / logjam DH), which a web-template-only pass never sees.
             urls.append(f"{ip}:{p['port']}")
     if extra_urls:
-        # scope guard: crawled URLs that point at another host are dropped, never scanned
-        urls += _same_host_urls(ip, [u for u in extra_urls if str(u).lower().startswith("http")])
+        # scope guard: crawled URLs that point at another host are dropped, never scanned. Each crawled URL is a
+        # whole extra nuclei target (every template again), so static assets are dropped and the rest capped —
+        # measured on scanme: base URLs + 4 crawled .css/.js = ~15k requests, the host started dropping
+        # connections and nuclei skipped ip:80 and ip:22 entirely.
+        urls += nuclei_crawl_targets(_same_host_urls(ip, [u for u in extra_urls if str(u).lower().startswith("http")]))
     urls = list(dict.fromkeys(urls))[:1500]
     if not urls:
         return []
@@ -509,7 +546,7 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=Non
     proc = None
     try:
         try:
-            proc = _run_cancellable(nuclei_cmd(urlfile, outfile), 300, cancel_event)
+            proc = _run_cancellable(nuclei_cmd(urlfile, outfile), NUCLEI_TIMEOUT, cancel_event)
             st["status"] = "ok" if proc.returncode == 0 or os.path.exists(outfile) else "error"
             skipped = nuclei_skipped_targets(proc.stderr)
             if skipped:
@@ -517,8 +554,11 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=Non
                 st["skipped"] = skipped
                 if st["status"] == "ok":
                     st["status"] = "partial"
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
             st["status"] = "timeout"
+            # the killed process never flushes its -o file; what it already printed on stdout is kept
+            partial_out = e.output if isinstance(e.output, str) else (e.output or b"").decode("utf-8", "ignore")
+            proc = subprocess.CompletedProcess([], -9, partial_out, "")
         except OSError:
             st["status"] = "error"
         text = ""
@@ -697,7 +737,10 @@ def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, erro
         listfile = None
         try:
             if engine == "naabu":
-                cmd = ["naabu", "-silent", "-c", "100", "-rate", per_engine_rate, "-warm-up-time", "1"]
+                # naabu re-sends every probe 3 times by default, so a full 65,535-port sweep took ~3x as long as the
+                # masscan lane beside it (~200s vs ~75s on one IP). masscan already gives every port a second,
+                # independent chance and nmap re-verifies whatever either finds, so one retry is enough here.
+                cmd = ["naabu", "-silent", "-c", "100", "-rate", per_engine_rate, "-warm-up-time", "1", "-retries", "1"]
                 cmd += ["-p", "-"] if full else ["-p", plist]
                 if shard.count(".") == 3 and "-" not in shard and "/" not in shard and " " not in shard:
                     cmd += ["-host", shard]
@@ -1187,10 +1230,18 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                               w.get("source") or "httpx")
         c.execute("""INSERT INTO web(ip, port, scheme, url, status, title, server, tech, headers, missing_headers, tls_grade, tls, cdn, waf, screenshot, source, first_seen, last_seen, last_scan_id)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                     ON CONFLICT(ip, port) DO UPDATE SET scheme=excluded.scheme, status=excluded.status, title=excluded.title, server=excluded.server,
-                     tech=excluded.tech, headers=excluded.headers, missing_headers=excluded.missing_headers, tls_grade=excluded.tls_grade,
+                     ON CONFLICT(ip, port) DO UPDATE SET
+                     scheme=CASE WHEN COALESCE(excluded.scheme,'')<>'' THEN excluded.scheme ELSE web.scheme END,
+                     status=COALESCE(excluded.status, web.status),
+                     title=CASE WHEN COALESCE(excluded.title,'')<>'' THEN excluded.title ELSE web.title END,
+                     server=CASE WHEN COALESCE(excluded.server,'')<>'' THEN excluded.server ELSE web.server END,
+                     tech=CASE WHEN COALESCE(excluded.tech,'[]') NOT IN ('','[]') THEN excluded.tech ELSE web.tech END,
+                     headers=CASE WHEN COALESCE(excluded.headers,'{}') NOT IN ('','{}') THEN excluded.headers ELSE web.headers END,
+                     missing_headers=CASE WHEN COALESCE(excluded.missing_headers,'[]') NOT IN ('','[]') THEN excluded.missing_headers ELSE web.missing_headers END,
+                     tls_grade=COALESCE(excluded.tls_grade, web.tls_grade),
                      tls=CASE WHEN excluded.tls IS NOT NULL THEN excluded.tls ELSE web.tls END,
-                     cdn=excluded.cdn, waf=excluded.waf,
+                     cdn=CASE WHEN COALESCE(excluded.cdn,'')<>'' THEN excluded.cdn ELSE web.cdn END,
+                     waf=CASE WHEN COALESCE(excluded.waf,'')<>'' THEN excluded.waf ELSE web.waf END,
                      source=CASE WHEN COALESCE(excluded.source,'')='' THEN web.source ELSE excluded.source END,
                      screenshot=CASE WHEN COALESCE(excluded.screenshot,'')<>'' THEN excluded.screenshot ELSE web.screenshot END,
                      last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
@@ -1719,11 +1770,12 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
         bbot_ran = set()
         if "passive" in phases and s.get("bbot_enabled", "0") == "1" and not asset_ips:
             from . import bbot_engine
-            b_notes, bbot_ran = bbot_engine.pipeline_step(
+            b_notes, bbot_ran, b_errors = bbot_engine.pipeline_step(
                 by_target, s, excl, sid, tgt_of, merge_into, apply_ip, _store_subdomains, store_dns=_store_dns,
                 phase=lambda m: STATUS.update(phase=m), runner=_run_cancellable,
                 cancel_event=STATUS.get("cancel_event"), checkpoint=lambda: _checkpoint(job))
-            notes.extend(b_notes)
+            notes[:0] = b_notes   # lead the notes: the scan message keeps only the first few
+            degraded.extend(b_errors)
 
         discovered = {}  # ip -> set of ports found by the fast phase
         scoped = bool(asset_ips)  # a per-asset scan (from Assets / IP Addresses) scans ONLY the chosen IPs
@@ -1855,10 +1907,13 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 """nmap one host on its own ports. Known-open ports that this pass does not confirm get one more,
                 more persistent pass (retries 3) before anything may be closed — packet loss must not look like a closure."""
                 errs = []
+                # each pass names itself in the scan timeline, so a slow verification shows which pass and host it is
+                STATUS.update(phase=f"active scan · nmap {ip} · {len(pset)} port(s)")
                 r1 = _nmap_detail(ip, pset, profile, s, lambda m: None, STATUS.get("cancel_event"), errors=errs)
                 got = {p["port"] for v in r1.values() for p in v.get("ports", [])}
                 missing = (set(known_p) & set(pset)) - got
                 if missing:
+                    STATUS.update(phase=f"active scan · re-check {len(missing)} known port(s) on {ip}")
                     errs2 = []
                     r2 = _nmap_detail(ip, missing, profile, s, lambda m: None, STATUS.get("cancel_event"), retries=3, errors=errs2)
                     errs += errs2
@@ -2084,6 +2139,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 # mirror_pages_per_host pages), plus the pages katana found, and keep each page's HTML. Scripts, styles and
                 # images are not mirrored; forms are never submitted.
                 mirror_cap = int(s.get("mirror_pages_per_host") or 100)
+                mirrored = []   # (ip, port, url, info) — also what the page screenshots below are taken of
                 if s.get("mirror_enabled", "1") == "1":
                     mirror_dir = os.path.join(os.path.dirname(db.DB_PATH), "mirror")
                     svc_jobs = []
@@ -2097,7 +2153,6 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                             svc_jobs.append((ip_, port_, f"{sch_}://{hn or ip_}:{port_}/"))
                     if svc_jobs:
                         STATUS.update(total=len(svc_jobs), done=0, phase=f"site mirror · {len(svc_jobs)} service(s)")
-                        mirrored = []   # (ip, port, url, info)
                         with ThreadPoolExecutor(max_workers=max(1, min(4, len(svc_jobs)))) as ex:
                             futs = {ex.submit(enrich.mirror_site, base, mirror_dir, mirror_cap): (ip_, port_) for ip_, port_, base in svc_jobs}
                             for f in as_completed(futs):
@@ -2136,16 +2191,32 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                         if mirrored:
                             notes.append(f"{len(mirrored)} page(s) mirrored")
 
-                # page screenshots: capture the pages katana crawled on each in-scope web host (capped per host so a
-                # large site stays bounded). Only URLs on the host's own IP are captured — never off-site links.
+                # page screenshots: the pages the mirror saved, so each page has its screenshot AND its HTML under one
+                # URL. Per web service: the home page first, then the shallowest paths, up to page_shots_per_host.
+                # Error pages are not mirrored, so they are not captured either. A service the mirror could not reach
+                # falls back to the pages katana crawled on it. Never off-site links, never styles/scripts/images.
                 per_host = int(s.get("page_shots_per_host") or 0)
-                if per_host > 0 and s.get("screenshot_enabled", "1") == "1" and crawl_urls:
+                if per_host > 0 and s.get("screenshot_enabled", "1") == "1" and (mirrored or crawl_urls):
                     def _same_host(ip, u):
                         m = re.match(r"https?://\[?([^/\]:]+)", u)
                         return bool(m) and m.group(1) == ip
-                    # only pages: stylesheets, scripts, images, fonts and documents are not worth a screenshot
-                    _NOT_PAGE = re.compile(r"\.(css|m?js|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|otf|eot|pdf|zip|gz|json|xml|txt|mp4|mp3)(\?|#|$)", re.I)
-                    pg_jobs = {ip: [u for u in urls if _same_host(ip, u) and not _NOT_PAGE.search(u)][:per_host] for ip, urls in crawl_urls.items()}
+                    _NOT_PAGE = enrich._SKIP_EXT
+
+                    def _page_rank(u):
+                        pth = urlparse(u).path or "/"
+                        return (pth.rstrip("/") != "", pth.count("/"), len(pth), pth)
+                    by_svc = {}
+                    for ip_, port_, mu, mi in mirrored:
+                        if (mi.get("status") or 0) < 400 and not _NOT_PAGE.search(urlparse(mu).path or ""):
+                            by_svc.setdefault((ip_, port_), []).append(mu)
+                    pg_jobs = {}
+                    for (ip_, _port), urls in by_svc.items():
+                        pg_jobs.setdefault(ip_, []).extend(sorted(dict.fromkeys(urls), key=_page_rank)[:per_host])
+                    for ip_, urls in crawl_urls.items():
+                        if ip_ in pg_jobs:
+                            continue
+                        pick = [u for u in urls if _same_host(ip_, u) and not _NOT_PAGE.search(urlparse(u).path or "")]
+                        pg_jobs[ip_] = sorted(dict.fromkeys(pick), key=_page_rank)[:per_host]
                     pg_jobs = {ip: urls for ip, urls in pg_jobs.items() if urls}
                     if pg_jobs:
                         STATUS.update(total=len(pg_jobs), done=0, phase=f"page screenshots · {sum(map(len, pg_jobs.values()))} pages")
@@ -2162,10 +2233,11 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                                     shots = []
                                 t_now = db.iso()
                                 for sh in shots:   # thread-local connection (safe in the per-target worker)
+                                    # same URL as the mirrored row → the shot lands on that row (HTML kept)
                                     db.get_conn().execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id)
                                                  VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET file=excluded.file,
-                                                 title=excluded.title, status=excluded.status, last_seen=excluded.last_seen,
-                                                 last_scan_id=excluded.last_scan_id""",
+                                                 title=COALESCE(NULLIF(excluded.title,''), page_shots.title), status=excluded.status,
+                                                 last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
                                               (sh["url"], ip, sh["port"], sh["file"], sh["title"], sh["status"], t_now, t_now, sid))
                                 n_pg += 1
                                 STATUS["done"] = n_pg

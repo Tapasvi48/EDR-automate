@@ -39,6 +39,7 @@ TOOLS = [
     {"key": "nuclei", "label": "nuclei", "bins": ["nuclei"], "cat": "active", "what": "Template web-vuln scan (non-intrusive only)", "wired": "Active phase"},
     {"key": "httpx", "label": "httpx", "bins": ["httpx"], "cat": "web", "what": "Web probe, tech and header fingerprinting", "must_match": "current version", "wired": "Web apps"},
     {"key": "amass", "label": "OWASP Amass", "bins": ["amass"], "cat": "recon", "what": "Passive subdomain enumeration (OWASP)", "wired": "Domain targets"},
+    {"key": "bbot", "label": "BBOT", "bins": ["bbot"], "cat": "recon", "what": "Recursive OSINT/recon engine (blacklanternsecurity); passive modules unless authorised", "wired": "Passive / recon phase"},
     {"key": "subfinder", "label": "subfinder", "bins": ["subfinder"], "cat": "recon", "what": "Passive subdomain discovery", "wired": "Domain targets"},
     {"key": "theharvester", "label": "theHarvester", "bins": ["theHarvester", "theharvester"], "cat": "recon", "what": "OSINT harvest: mail, domains, hosts", "wired": "Domain targets"},
     {"key": "testssl", "label": "testssl.sh", "bins": ["testssl.sh", "testssl"], "cat": "web", "what": "Fast TLS protocol and cipher checks", "wired": "TLS audit"},
@@ -113,13 +114,17 @@ def _resolve(t):
 
 
 def tool_status(force=False):
-    """{key: {label, cat, what, wired, found, path, version}} for the integrations grid. Cached for 10 minutes."""
+    """{key: {label, cat, what, wired, found, path, version}} for the integrations grid. Cached for an hour: the tool
+    set only changes when the image is rebuilt (which restarts the process), and `force` re-reads it on demand.
+    Each probe runs `<tool> --version`; run one after another they cost ~8s cold, so they run concurrently."""
     with _TOOL_LOCK:
-        if not force and _TOOL_CACHE["data"] and time.time() - _TOOL_CACHE["at"] < 600:
+        if not force and _TOOL_CACHE["data"] and time.time() - _TOOL_CACHE["at"] < 3600:
             return _TOOL_CACHE["data"]
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            resolved = list(ex.map(_resolve, TOOLS))
         out = {}
-        for t in TOOLS:
-            path, ver = _resolve(t)
+        for t, (path, ver) in zip(TOOLS, resolved):
             out[t["key"]] = {"label": t["label"], "cat": t["cat"], "what": t["what"], "wired": t.get("wired", ""),
                              "found": bool(path), "path": path, "version": ver}
         _TOOL_CACHE.update(at=time.time(), data=out)

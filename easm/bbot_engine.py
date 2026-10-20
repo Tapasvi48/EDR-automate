@@ -33,6 +33,33 @@ from . import db, evidence
 
 PINNED_VERSION = "3.0.2"           # the version the Dockerfile installs and the module list in evidence.py is from
 DEFAULT_PRESET = "subdomain-enum"
+
+# "aether-free": the BBOT 3.0.2 modules that need no API key AND do something Aether's own pipeline does not already
+# do. Overlaps are left out on purpose (crt, certspotter, hackertarget, rapiddns, anubisdb, dnsdumpster, urlscan,
+# wayback, shodan_idb, portscan, fingerprintx, gowitness, wafw00f, nuclei) so the same lookup is not made twice.
+CURATED_PROFILE = "aether-free"
+FREE_PASSIVE_MODULES = (
+    "crt_db", "myssl", "subdomaincenter",                      # extra certificate / sub-domain sources
+    "azure_tenant", "affiliates", "viewdns",                   # sister domains: same Microsoft tenant, shared records
+    "dnscaa", "dnsbimi", "dnstlsrpt",                          # domains named in CAA / BIMI / TLS-RPT records
+    "github_org", "code_repository", "dockerhub", "trajan",    # public code, images and CI/CD pipelines
+    "google_playstore", "bucket_file_enum",                    # mobile apps, files in open buckets
+    "emailformat", "pgp", "skymem", "social",                  # people: e-mail addresses, social profiles
+)
+# BBOT event types that already land in an Aether table (sub-domains, hosts, ports, web, findings, identities).
+# The Recon intelligence page leaves them out: it shows only what Aether's own pipeline has no place for.
+MAPPED_TYPES = ("DNS_NAME", "IP_ADDRESS", "OPEN_TCP_PORT", "PROTOCOL", "URL", "URL_UNVERIFIED", "HTTP_RESPONSE",
+                "TECHNOLOGY", "FINDING", "VULNERABILITY", "EMAIL_ADDRESS", "ASN", "DNS_NAME_UNRESOLVED", "IP_RANGE")
+FREE_ACTIVE_MODULES = (
+    "http", "sslcert",                                         # the web/cert layer the checks below build on
+    "baddns", "baddns_direct", "baddns_zone",                  # takeover via NS / MX / CNAME, zone transfer
+    "bucket_amazon", "bucket_google", "bucket_microsoft", "bucket_firebase",   # public cloud storage
+    "git", "gitlab_com", "gitlab_onprem",                      # exposed .git folders, GitLab instances
+    # retirejs (old JS libraries) is left out: its dependency install fails in this image (it needs Node.js)
+    "badsecrets", "ntlm", "graphql_introspection",             # known default secrets, NTLM name leaks, GraphQL
+    "oauth", "securitytxt", "robots", "newsletters", "dnscommonsrv",
+    "aspnet_bin_exposure", "ajaxpro",                          # .NET exposures BBOT flags safe
+)
 DEFAULT_TIMEOUT = 900              # seconds per seed
 MAX_SEED_ADDRESSES = 256           # an IP/CIDR seed larger than this is left to masscan/naabu, not BBOT recursion
 MAX_CVES_PER_FINDING = 200
@@ -142,16 +169,29 @@ def build_cmd(seed, settings, allow_active, out_dir, name, black=()):
     """argv for one BBOT run. `allow_active` must already include the authorisation check."""
     path = exe() or "bbot"
     presets = _names(settings.get("bbot_preset"), DEFAULT_PRESET) or [DEFAULT_PRESET]
-    cmd = [path, "-t", seed, "-p", *presets, "-y", "--json", "--silent", "--no-color",
-           "-n", name, "-o", out_dir, "-om", "json"]
-    mods = _names(settings.get("bbot_modules"))
+    curated = CURATED_PROFILE in presets
+    presets = [p for p in presets if p != CURATED_PROFILE]
+    cmd = [path, "-t", seed]
+    if presets:
+        cmd += ["-p", *presets]
+    cmd += ["-y", "--json", "--silent", "--no-color", "-n", name, "-o", out_dir, "-om", "json"]
+    mods = list(FREE_PASSIVE_MODULES) + (list(FREE_ACTIVE_MODULES) if allow_active else []) if curated else []
+    mods = list(dict.fromkeys(mods + _names(settings.get("bbot_modules"))))
     if mods:
         cmd += ["-m", *mods]
     excl_mods = _names(settings.get("bbot_exclude_modules"))
+    excl_flags = []
+    if curated:
+        # the curated profile never runs what BBOT itself marks invasive (fuzzing, password guessing) or loud
+        # (brute force, port scans) — whatever else is enabled beside it
+        excl_flags += ["invasive", "loud"]
     if not allow_active:
         # passive only: keep just the modules BBOT itself flags passive, and drop anything flagged active
-        cmd += ["-rf", "passive", "-ef", "active"]
+        cmd += ["-rf", "passive"]
+        excl_flags.append("active")
         excl_mods = [m for m in dict.fromkeys(excl_mods + ["dnsbrute", "dnsbrute_mutations", "portscan"])]
+    if excl_flags:
+        cmd += ["-ef", *excl_flags]   # one flag, several values: a second -ef would replace the first
     if excl_mods:
         cmd += ["-em", *excl_mods]
     if black:
@@ -323,9 +363,12 @@ def parse_events(lines):
                     p["tokens"].append(token)
                 keep(e, token, host, detail=dj)
         elif et in ("URL", "HTTP_RESPONSE"):
-            url = e.get("data") if et == "URL" else (dj.get("url") or "")
-            scheme, port, uhost = _url_parts(str(url or ""))
-            if not scheme:
+            # BBOT carries the URL in `data` for some modules and only in data_json for others; `_url_parts("")`
+            # still answers with a scheme, so without this guard a URL-less event became a service on port 80
+            # whose stored data was the literal string "None".
+            url = str(e.get("data") or dj.get("url") or "").strip()
+            scheme, port, uhost = _url_parts(url)
+            if not url or not uhost:
                 continue
             h = uhost or host
             w = res["web"].setdefault((h, port), {"scheme": scheme, "url": url, "status": None, "title": "", "server": "",
@@ -532,11 +575,12 @@ def run_seed(seed, settings, allow_active, black=(), runner=None, cancel_event=N
 
 def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_ip, store_subdomains,
                   store_dns=None, phase=lambda m: None, runner=None, cancel_event=None, checkpoint=lambda: None):
-    """The scanner's hook: run BBOT for each eligible seed and land its events. Returns (notes, ran_tokens)."""
-    notes, ran = [], set()
+    """The scanner's hook: run BBOT for each eligible seed and land its events.
+    Returns (notes, ran_tokens, errors): `errors` are failed / timed-out runs, which make the scan DEGRADED."""
+    notes, ran, errors = [], set(), []
     path = exe()
     if not path:
-        return ["BBOT enabled but not installed on this scanner — skipped"], ran
+        return [], ran, ["BBOT enabled but not installed on this scanner — skipped"]
     ensure_schema()
     black = blacklist(excl, attributed_out_hosts())
     want_active = settings.get("bbot_active", "0") == "1"
@@ -551,7 +595,7 @@ def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_
         phase(f"bbot · {seed} · {'active+passive' if allow_active else 'passive'}")
         parsed, err, _cmd = run_seed(seed, settings, allow_active, black, runner=runner, cancel_event=cancel_event)
         if err:
-            notes.append(f"BBOT {seed}: {err}")
+            errors.append(f"BBOT {seed}: {err}")
             c = db.get_conn()
             c.execute("""INSERT INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,created_at,updated_at)
                          VALUES (?,?,?,?,?,'failed',?,?) ON CONFLICT(scan_id,ip,engine) DO UPDATE SET error=excluded.error,
@@ -586,4 +630,4 @@ def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_
         totals["skipped"] += len(skipped)
     notes.append("BBOT: " + ", ".join(f"{v} {k}" for k, v in totals.items() if v) if any(totals.values())
                  else "BBOT: no in-scope events")
-    return notes, ran
+    return notes, ran, errors
