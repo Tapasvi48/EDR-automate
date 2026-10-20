@@ -104,11 +104,19 @@ Attribution (Unverified, Owned, Third-party, Out of scope) is separate from owne
 
 ## 8. Security
 
-- **Authentication.** The app has no login of its own. Bind it to localhost (the default) or put it behind a
-  reverse proxy that authenticates users. Optionally set `EASM_API_TOKEN` so every API call needs a bearer token.
-- **Secrets.** API keys and credentials are stored in the SQLite settings table. The settings endpoint returns them
-  masked; they are never sent back to the browser. Protect the data volume accordingly (disk encryption, file
-  permissions). Encrypting the settings table at rest is a planned improvement.
+- **Authentication.** Every `/api/` call needs a session cookie or, for automation, a bearer token
+  (`EASM_API_TOKEN`), and each one is checked against the caller's role: viewer (read), analyst (read + triage +
+  scanning), admin (everything). Writes additionally require the CSRF token the login response hands back and a
+  matching `Origin`. On first run an `admin` is created from `EASM_ADMIN_USER` / `EASM_ADMIN_PASSWORD`, or with a
+  random password printed once to the container log and a forced change at first sign-in; nothing is hard-coded.
+  Sign-in attempts are rate-limited per user name and per address. Bind the app to localhost (the default) unless
+  you terminate TLS in front of it.
+- **Secrets.** API keys and credentials are stored in the SQLite settings table **encrypted at rest** with a Fernet
+  key (`EASM_SECRET_KEY`, or a `secret.key` file created owner-only beside the database). The settings endpoint
+  returns them masked. Losing that key means re-entering the credentials — the backups in the data volume must be
+  kept together.
+- **Audit.** Every write is recorded in `audit_log` with who, what, the target, the outcome, the role, the source IP
+  and the time — including the ones a role check refused. Read it at `GET /api/easm/audit` or the Audit log page.
 - **Input.** Seeds are validated (IP, CIDR, range, host name or ASN) before they reach any tool. Scanner tools receive
   arguments as lists, never through a shell. Sort and filter parameters are mapped to fixed column names.
 - **Output.** Page content is escaped before it is rendered. Captured HTML is served as `text/plain` and never rendered.
@@ -123,10 +131,12 @@ Attribution (Unverified, Owned, Third-party, Out of scope) is separate from owne
 
 ## 9. Main API endpoints
 
-All under `/api/easm/`.
+All under `/api/easm/`. Public: `GET health` (the container health check) and `POST auth/login`. Everything else
+requires a signed-in caller.
 
 | Area | Endpoints |
 |---|---|
+| Auth | `POST auth/login`, `POST auth/logout`, `GET auth/me`, `POST auth/password`, `GET/POST auth/users`, `PUT/DELETE auth/users/{id}`, `GET audit` |
 | Overview | `GET overview`, `GET dashboards`, `GET scan/status` |
 | Seeds | `GET/POST targets`, `PUT/DELETE targets/{id}` |
 | Scans | `POST scan` (`target_id` or `ips`, `mode`, `deep`), `POST scan/{job}/cancel` |
@@ -147,6 +157,26 @@ All under `/api/easm/`.
 - **A recurring seed never runs:** check the Scan Console for its repeat, and that `auto_scan_minutes` is `1`.
 - **Nessus deep scan fails:** Essentials blocks some API calls. Use the Import results button after running the scan
   in the Nessus UI.
+- **The container stays unhealthy and exits at startup:** run `docker logs` — a FastAPI route function can share the
+  name of a module it imports and silently rebind it (`def integrations()` shadowed the `integrations` module, so
+  `integrations.ensure()` raised `'function' object has no attribute 'ensure'`). Unit tests never noticed because they
+  do not run the startup handler, which is why `easm/tests/test_startup.py` runs it.
+- **Locked out of the admin account:** wait out the sign-in lockout (15 minutes by default) or restart the container,
+  then set a known password with
+  `docker exec -w /app <name> python -c "from easm import auth, db; c=db.get_conn(); c.execute('UPDATE users SET password_hash=?,must_change=0 WHERE username=\'admin\'',(auth.hash_password(\'<new>\'),)); c.commit()"`.
+  No credential is recoverable — passwords are scrypt hashes.
+
+## Running the tests
+
+Standard library only, so they run anywhere the app runs:
+
+```bash
+python -m unittest discover -s easm/tests -t .     # repo root, or inside the container
+python -m pyflakes easm/*.py easm/tests/*.py       # what CI lints first
+```
+
+CI (`.github/workflows/easm-tests.yml`) runs both on every push that touches `easm/`. The tests use a throw-away
+SQLite file and mock every scanner tool, so they scan nothing and need no keys.
 
 ## 11. Known limits
 
