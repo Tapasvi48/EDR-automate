@@ -368,6 +368,58 @@ class ApplyHostTests(DBTestCase):
         self.assertIn("bbot_active", w["source"])      # the engine that also looked is still recorded
 
 
+class WebFingerprintClosureTests(DBTestCase):
+    """`web` is a table of live measurements, not of history: a page that stopped answering must leave the counts."""
+
+    IP = "45.33.32.156"
+    PROBED = {"nmap", "httpx"}
+
+    def _web(self, port=80, status=200, source="httpx"):
+        return {"port": port, "scheme": "http", "status": status, "title": "Go ahead and ScanMe!",
+                "server": "Apache/2.4.7", "tech": [], "headers": {}, "missing_headers": [],
+                "tls_grade": None, "cdn": "", "waf": "", "source": source}
+
+    def row(self, port=80):
+        return db.one("SELECT miss_count FROM web WHERE ip=? AND port=?", (self.IP, port))
+
+    def test_a_page_that_stops_answering_stops_counting(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], web=[self._web()], first=True)
+        self.apply(2, self.IP, [self.port(self.IP, 80)], ran_engines=self.PROBED)
+        self.assertEqual(self.row()["miss_count"], 1)          # one lost request is not a closed site
+        self.apply(3, self.IP, [self.port(self.IP, 80)], ran_engines=self.PROBED)
+        self.assertIsNone(self.row())                          # two authoritative silences: it is gone
+
+    def test_answering_again_resets_the_age(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], web=[self._web()], first=True)
+        self.apply(2, self.IP, [self.port(self.IP, 80)], ran_engines=self.PROBED)
+        self.apply(3, self.IP, [self.port(self.IP, 80)], web=[self._web()], ran_engines=self.PROBED)
+        self.assertEqual(self.row()["miss_count"], 0)
+        self.apply(4, self.IP, [self.port(self.IP, 80)], ran_engines=self.PROBED)
+        self.apply(5, self.IP, [self.port(self.IP, 80)], ran_engines=self.PROBED)
+        self.assertIsNone(self.row())
+
+    def test_silence_from_a_scan_that_never_asked_keeps_the_page(self):
+        # the deep-pass skip records httpx as not-answered, and a fast-only scan never ran it at all
+        self.apply(1, self.IP, [self.port(self.IP, 80)], web=[self._web()], first=True)
+        for sid in (2, 3, 4):
+            self.apply(sid, self.IP, [self.port(self.IP, 80)], ran_engines={"nmap"})
+        self.apply(5, self.IP, [self.port(self.IP, 80)], ran_engines=self.PROBED, failed_engines={"httpx"})
+        self.assertEqual(self.row()["miss_count"], 0)
+
+    def test_a_closed_port_takes_its_page_with_it(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80), self.port(self.IP, 22, service="ssh")],
+                   web=[self._web()], first=True)
+        self.apply(2, self.IP, [self.port(self.IP, 22, service="ssh")], ran_engines=self.PROBED)
+        self.assertIsNotNone(self.row())
+        self.apply(3, self.IP, [self.port(self.IP, 22, service="ssh")], ran_engines=self.PROBED)
+        self.assertEqual(self.state(self.IP, 80), "closed")
+        self.assertIsNone(self.row())
+
+    def test_a_url_nobody_answered_is_not_stored_as_a_web_service(self):
+        self.apply(1, self.IP, [self.port(self.IP, 80)], web=[self._web(status=None)], first=True)
+        self.assertIsNone(self.row())
+
+
 # ------------------------------------------------------------------ parsers / scope guard helpers
 class ParserTests(unittest.TestCase):
     def test_nmap_timedout_host_is_flagged(self):

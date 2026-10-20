@@ -256,6 +256,12 @@ for them (Include deep scan).
 - A port is closed, a finding fixed and a live host marked offline only after `port_close_misses` (default 2)
   *consecutive authoritative* scans failed to re-observe it. A single lost probe no longer flaps a port closed → open
   → "new port" alert. The counters are `ports.miss_count`, `vulns.miss_count`, `hosts.miss_count`.
+- A web fingerprint is a measurement of a live HTTP service, not history, and it ages the same way
+  (`web.miss_count`): two consecutive scans in which httpx answered for the host and got no page for a port it
+  measured open delete the row, and a page that answers again resets the counter. The table used to be upsert-only,
+  so a site that went away kept its title in the Web view and in the exposed-web count forever. When a port closes
+  its fingerprint goes with it, and a row is never *created* without a response code — BBOT reporting a URL with
+  `status: null` refreshes an existing fingerprint (an engine did look) but does not mint a service.
 - A miss only counts when the scan really measured that thing: nmap verification that crashed, timed out
   (`--host-timeout`, truncated XML) or failed marks the host *unreliable* and nothing on it closes; a fast-only scan
   whose discovery lane failed (after one retry) closes nothing and marks no host offline; a UDP pass that failed
