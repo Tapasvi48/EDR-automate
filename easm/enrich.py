@@ -12,6 +12,7 @@
 Everything here is discovery / assessment only and fail-soft: a missing binary, a timeout or an unparsable answer yields an
 empty result and the scan carries on. Findings use the same record shape as the scanner so they flow through the baseline
 diff, alerts and every page unchanged."""
+import contextvars
 import hashlib
 import json
 import os
@@ -24,6 +25,11 @@ from datetime import datetime, timezone
 
 from . import sources
 from .cache import cached_call
+
+# Set by `enrich_host` to a fresh set before it runs a host's engines, read by `_run` when an engine dies. A
+# ContextVar (not a module global) because the engines run in a thread pool per host, and two hosts are enriched
+# at once — the set object is shared into the pool's threads, so each host collects only its own failures.
+_engine_sink = contextvars.ContextVar("easm_engine_sink", default=None)
 
 SEC_HEADERS = [  # httpx key (snake_case), display name, finding id, https only
     ("strict_transport_security", "Strict-Transport-Security", "http-missing-hsts", True),
@@ -83,11 +89,38 @@ def tls_ports(ports, web):
     return sorted(ws)
 
 
-def _run(cmd, stdin=None, timeout=120):
+# The engine tokens the scanner tracks per host (evidence's ran/failed sets). An installed binary is named after its
+# token — `testssl.sh`, `nikto.pl` — so matching on the prefix maps the file back to the engine it stands for.
+# Anything else (a curl fallback, a helper script) is not an engine and is not recorded.
+_ENGINE_TOKENS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "wafw00f", "whatweb", "cdncheck")
+
+
+def _engine_token(binary):
+    name = os.path.basename(str(binary or "")).lower()
+    return next((t for t in _ENGINE_TOKENS if name.startswith(t)), None)
+
+
+# Which engines each pooled job runs. If the job itself dies — not one binary timing out, the whole task raising —
+# every engine it stood for has still not answered, and none of them may be credited with proving absence.
+_JOB_ENGINES = {"tls": ("tlsx", "sslscan", "testssl"), "nikto": ("nikto",), "fp": ("wafw00f", "whatweb", "cdncheck")}
+
+
+def _run(cmd, stdin=None, timeout=120, engine=None):
+    """stdout of an engine, or "" when it answered with nothing.
+
+    An empty string means two different things — "looked and found nothing" and "never got an answer" — and the
+    scanner closes a previous finding only on the first of those. A timeout or an OS-level failure is therefore
+    also recorded in the per-host sink (see `enrich_host`), keyed by the engine that failed, so an engine that died
+    cannot be credited as a measurement that proves absence."""
     try:
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
         return p.stdout or ""
     except (subprocess.TimeoutExpired, OSError):
+        sink = _engine_sink.get()
+        if sink is not None:
+            token = engine or _engine_token(cmd[0] if cmd else "")
+            if token:
+                sink.add(token)
         return ""
 
 
@@ -152,7 +185,8 @@ def screenshot_probe(ip, targets, hostname=None, timeout=None):
     urls = "\n".join(f"{sch}://{host}:{port}" for port, sch in targets)
     timeout = timeout or (40 + 25 * len(targets))
     out = _run([exe, "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", srd, "-st", "12", "-sid", "1",
-                "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "20"], stdin=urls, timeout=timeout)
+                "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "20"], stdin=urls, timeout=timeout,
+               engine="screenshot")
     got = {}
     for line in out.splitlines():
         try:
@@ -281,13 +315,13 @@ def testssl_probe(ip, port, timeout=45):
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
     try:
+        # through `_run` rather than a bare subprocess.run: a testssl that timed out must be named as an engine that
+        # did not answer, or its silence reads as a completed measurement and last scan's finding on this port is closed
+        _run([exe, "--fast", "--quiet", "--warnings", "off", "--jsonfile-pretty", path, f"{ip}:{port}"],
+             timeout=timeout, engine="testssl")
         try:
-            subprocess.run([exe, "--fast", "--quiet", "--warnings", "off", "--jsonfile-pretty", path, f"{ip}:{port}"],
-                           capture_output=True, text=True, timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError):
-            return []
-        try:
-            data = json.load(open(path))
+            with open(path) as fh:
+                data = json.load(fh)
         except (OSError, ValueError):
             return []
     finally:
@@ -296,15 +330,30 @@ def testssl_probe(ip, port, timeout=45):
         except OSError:
             pass
     data = data if isinstance(data, list) else (data.get("scanResult") or data.get("results") or []) if isinstance(data, dict) else []
+    return testssl_items(data, ip, port)
+
+
+def testssl_items(data, ip, port):
+    """testssl.sh's JSON array as finding records."""
     out = []
     for item in data:
         if not isinstance(item, dict):
             continue
         severity = str(item.get("severity") or "").lower()
         finding = str(item.get("finding") or item.get("cve") or "").strip()
-        test_id = str(item.get("id") or "tls-check")
-        if severity not in ("low", "medium", "high", "critical") or not finding:
+        test_id = str(item.get("id") or "")
+        # testssl.sh grades its own checks with a different vocabulary than "low/medium/high/critical": a failed
+        # connect lands in the SAME array as findings as `{"id": "scanProblem", "severity": "FATAL", "finding":
+        # "Can't connect to '45.33.32.156:443' ..."}` (measured 2026-10-20 against a filtered 443), and the two
+        # grades that mean "this is worth looking at, possibly not" are FPR and WARN. So: the engine's own failure
+        # and its meta rows never become a finding, a graded row keeps the grade the tool gave it, and an FPR/WARN
+        # is stored as informational under the tool's own words instead of inventing a severity for it.
+        if not test_id or not finding or severity in ("fatal", "error", "ok", "info", "none", "na", "n/a"):
             continue
+        if severity not in ("low", "medium", "high", "critical"):
+            if severity not in ("fpr", "warn"):
+                continue
+            severity = "info"
         if re.search(r"not vulnerable|not offered|not present|not supported|no vulnerability", finding, re.I):
             continue
         vid = "testssl-" + re.sub(r"[^a-z0-9]+", "-", test_id.lower()).strip("-")[:60]
@@ -416,7 +465,8 @@ def nikto_probe(ip, port, scheme, maxtime=40):
         _run([exe, "-h", f"{scheme}://{ip}:{port}", "-maxtime", f"{maxtime}s", "-Tuning", "123bde", "-nointeractive", "-ask", "no",
               "-Format", "json", "-o", path], timeout=maxtime + 45)
         try:
-            data = json.load(open(path))
+            with open(path) as fh:
+                data = json.load(fh)
         except (OSError, ValueError):
             return []
     finally:
@@ -445,10 +495,14 @@ def nikto_probe(ip, port, scheme, maxtime=40):
 
 # ------------------------------------------------------------------ per-host entry point
 def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
-    """Run the enabled web / TLS engines on one host record. Returns a record to merge ({ports, vulns, web})."""
+    """Run the enabled web / TLS engines on one host record. Returns a record to merge ({ports, vulns, web}) and,
+    under `failed`, the engine binaries that never answered — the scanner must not read their silence as proof
+    that last scan's finding on this host is fixed."""
     ports = rec.get("ports") or []
     web_t = web_targets(ports)
     out = {"ports": [], "vulns": [], "web": []}
+    bad = set()
+    _engine_sink.set(bad)
     if web_t and s.get("httpx_enabled", "1") == "1":
         phase(f"httpx {ip}")
         out["web"], hv = httpx_probe(ip, web_t)
@@ -472,20 +526,32 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                                include_testssl=(idx == 0 and s.get("testssl_enabled", "1") == "1"))
 
     jobs = []
+
+    def _submit(ex, fn, *args):
+        # A worker thread has its own context, so the sink set on this thread would be invisible there and a probe
+        # that times out in the pool would be lost. Re-binding the host's `bad` set inside the task keeps the
+        # failure accounting per host even though pool threads are reused across hosts.
+        def _task():
+            _engine_sink.set(bad)
+            return fn(*args)
+        return ex.submit(_task)
+
     with ThreadPoolExecutor(max_workers=6) as ex:
         if tls_on:
             phase(f"tls {ip} · {len(tl[:6])} port(s)")
-            jobs += [("tls", ex.submit(_one_tls, i, p)) for i, p in enumerate(tl[:6])]
+            jobs += [("tls", _submit(ex, _one_tls, i, p)) for i, p in enumerate(tl[:6])]
         if s.get("nikto_enabled", "1") == "1" and web_t:
             phase(f"nikto {ip}")
-            jobs += [("nikto", ex.submit(nikto_probe, ip, port, scheme)) for port, scheme in web_t[:2]]
+            jobs += [("nikto", _submit(ex, nikto_probe, ip, port, scheme)) for port, scheme in web_t[:2]]
         if out["web"]:
             # works on the httpx rows in place (waf / tech fields only); the TLS merge below touches other fields
-            jobs.append(("fp", ex.submit(_augment_web_fingerprint, ip, out["web"], s, phase)))
+            jobs.append(("fp", _submit(ex, _augment_web_fingerprint, ip, out["web"], s, phase)))
         for kind, fut in jobs:
             try:
                 res = fut.result()
             except Exception:  # noqa: BLE001 — one probe failing must not drop the others' results
+                # The job died, so every engine that job was going to answer for answered with nothing.
+                bad.update(_JOB_ENGINES.get(kind, ()))
                 continue
             if kind == "tls":
                 port, (tls, tv) = res
@@ -498,6 +564,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                             w["tls"] = tls
             elif kind == "nikto":
                 out["vulns"] += res or []
+    out["failed"] = bad
     return out
 
 

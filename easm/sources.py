@@ -305,6 +305,40 @@ def virustotal_ip(ip, key):
             "country": a.get("country") or "", "asn": a.get("as_owner") or "", "flagged": flagged}, None
 
 
+_LEAKIX_SEV = {"critical": "critical", "high": "high", "medium": "medium", "low": "low",
+               "informational": "info", "info": "info", "none": "info"}
+
+
+def _leakix_leaks(ip, leaks):
+    """LeakIX `/host/{ip}` Leaks rows as finding records.
+
+    A leak `type` is what makes a record a leak. LeakIX also returns rows whose `leak` object is empty or carries only
+    a severity; an earlier version called those "exposure" and graded them medium, which turned an absent answer into
+    an alertable finding on the asset. Likewise the severity is LeakIX's own word for the leak it saw — when it does
+    not use one of the grades we model, the row is stored `unknown` rather than being rounded up to medium."""
+    out = []
+    for r in (leaks or [])[:10]:
+        lk = r.get("leak") or {}
+        ltype = str(lk.get("type") or "").strip()
+        if not ltype:
+            continue
+        try:
+            port = int(r.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        out.append({"port": port,
+                    "vuln_id": f"LEAKIX-{ltype}-{port}".replace(" ", "-")[:80],
+                    "name": f"LeakIX leak: {ltype} on {ip}:{port}" + (f" ({lk.get('stage')})" if lk.get("stage") else ""),
+                    "severity": _LEAKIX_SEV.get(str(lk.get("severity") or "").lower(), "unknown"),
+                    "cvss": 0, "source": "leakix", "category": "Data leak (passive)",
+                    "kev": 0, "epss": 0,
+                    "remediation": "Verify the exposed data/service, restrict access, and rotate any credentials it held.",
+                    "info": {"ip": ip, "host": r.get("host"), "port": r.get("port"), "protocol": r.get("protocol"),
+                             "event_source": r.get("event_source"), "dataset": lk.get("dataset"),
+                             "summary": str(r.get("summary") or "")[:400], "seen": r.get("time")}})
+    return out
+
+
 def passive_lookup(ip, s, sources=None):
     """One passive lookup across the enabled internet databases. Returns a scanner-style record:
     {"ports": [...], "vulns": [...], "hostnames": [...], "errors": {...}}. Never touches the target."""
@@ -430,24 +464,7 @@ def passive_lookup(ip, s, sources=None):
                                   "service": str(r.get("protocol") or ""), "product": str(sw.get("name") or ""),
                                   "version": str(sw.get("version") or ""), "source": "leakix"})
             add_ports(svc_ports, "leakix")
-            sev_map = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "info": "info"}
-            for r in (data.get("Leaks") or [])[:10]:
-                lk = r.get("leak") or {}
-                try:
-                    port = int(r.get("port") or 0)
-                except (TypeError, ValueError):
-                    port = 0
-                ltype = lk.get("type") or r.get("event_source") or "exposure"
-                out["vulns"].append({"port": port,
-                                     "vuln_id": f"LEAKIX-{ltype}-{port}".replace(" ", "-")[:80],
-                                     "name": f"LeakIX leak: {ltype} on {ip}:{port}" + (f" ({lk.get('stage')})" if lk.get("stage") else ""),
-                                     "severity": sev_map.get(str(lk.get("severity") or "").lower(), "medium"),
-                                     "cvss": 0, "source": "leakix", "category": "Data leak (passive)",
-                                     "kev": 0, "epss": 0,
-                                     "remediation": "Verify the exposed data/service, restrict access, and rotate any credentials it held.",
-                                     "info": {"ip": ip, "host": r.get("host"), "port": r.get("port"), "protocol": r.get("protocol"),
-                                              "event_source": r.get("event_source"), "dataset": lk.get("dataset"),
-                                              "summary": str(r.get("summary") or "")[:400], "seen": r.get("time")}})
+            out["vulns"] += _leakix_leaks(ip, data.get("Leaks"))
 
     # ---- URLhaus: malicious URLs / payloads (abuse.ch now requires an Auth-Key on every call) ----
     if "urlhaus" in want and s.get("urlhaus_key"):
@@ -831,65 +848,12 @@ def _nessus_download(s, path, timeout=120):
     return r.text, None
 
 
-def _nessus_parse_report(xml_text, want_ips=None):
-    """Parse a .nessus v2 export into {ip: {ports, vulns}}. `want_ips`, if given, limits to those hosts."""
-    import xml.etree.ElementTree as ET
-    want = set(want_ips or [])
-    out = {}
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as e:
-        return out, f"could not parse .nessus export: {e}"
-    for host in root.iter("ReportHost"):
-        name = host.get("name") or ""
-        ip = name
-        for tag in host.iter("tag"):
-            if tag.get("name") == "host-ip" and tag.text:
-                ip = tag.text.strip()
-                break
-        if want and ip not in want and name not in want:
-            continue
-        rec = out.setdefault(ip, {"ports": set(), "vulns": []})
-        for item in host.iter("ReportItem"):
-            try:
-                port = int(item.get("port") or 0)
-            except (TypeError, ValueError):
-                port = 0
-            proto = (item.get("protocol") or "tcp").lower()
-            sev = _nessus_sev(item.get("severity"))
-            if sev == "info" and port == 0:
-                continue
-            if port:
-                rec["ports"].add((port, proto))
-            if sev == "info":
-                continue
-            cves = _clean_cves([e.text for e in item.findall("cve")])
-            pid = item.get("pluginID") or ""
-            vid = cves[0] if cves else f"nessus-{pid}"
-            cvss = 0.0
-            for f in ("cvss3_base_score", "cvss_base_score"):
-                el = item.find(f)
-                if el is not None and el.text:
-                    try:
-                        cvss = float(el.text)
-                        break
-                    except ValueError:
-                        pass
-            def _txt(tag):
-                el = item.find(tag)
-                return (el.text or "").strip() if el is not None else ""
-            rec["vulns"].append({"port": port, "vuln_id": vid, "name": item.get("pluginName") or vid,
-                                 "severity": sev, "cvss": cvss, "source": "nessus",
-                                 "category": item.get("pluginFamily") or "Nessus", "kev": 0, "epss": 0,
-                                 "remediation": _txt("solution"),
-                                 "info": {"plugin_id": pid, "engine": "nessus", "cves": cves[:5],
-                                          "synopsis": _txt("synopsis")[:300]}})
-    return out, ""
-
-
 def nessus_import_all(s, ips=None, phase=lambda m: None, timeout=600):
     """On-demand pull of findings from completed Nessus scans into EASM, without launching anything. With `ips`,
-    only those hosts; otherwise every host in the completed scans. Returns ({ip:{ports,vulns}}, err)."""
+    only those hosts; otherwise every host in the completed scans. Returns ({ip:{ports,vulns}}, err).
+
+    This is the only Nessus results path the product reads: Essentials Free licence-blocks every export format, so
+    there is no .nessus XML file to parse — the server's own JSON result endpoints are the ones that answer."""
     st = nessus_status(s, timeout=10)
     if not st.get("ok"):
         return {}, st.get("error") or "Nessus unreachable"
@@ -992,13 +956,18 @@ def _nessus_read_scan(s, sid, want, merged, phase=lambda m: None, budget=400):
         for v in hd.get("vulnerabilities") or []:
             sev = _nessus_sev(v.get("severity"))
             if sev == "unknown":
-                sev = "info"  # Nessus "info" plugins (severity 0) are kept — they carry the host's recon facts
+                sev = "info"  # Nessus "info" plugins (severity 0)
             pid = v.get("plugin_id") or v.get("pluginID")
             ports, cves, cvss, solution = (set(), [], 0.0, "")
             if pid and budget > 0:
                 budget -= 1
                 ports, cves, cvss, solution = _nessus_plugin_detail(s, sid, hid, pid)
             rec["ports"] |= ports
+            if sev == "info":
+                # "Nessus Scan Information", service detection, TCP timestamps: recon facts, not weaknesses. The
+                # ports the plugin reported are still harvested above; the row itself is not a finding, and storing
+                # it as one inflated every host's risk count and the vulnerabilities tile.
+                continue
             vid = cves[0] if cves else f"nessus-{pid}"
             rec["vulns"].append({"port": (sorted(ports)[0][0] if ports else 0), "vuln_id": vid,
                                  "name": v.get("plugin_name") or vid, "severity": sev, "cvss": cvss,

@@ -196,8 +196,8 @@ window.addEventListener("keydown", (e) => {
    (Enter confirms, Escape cancels), focus returns to where it was. Both resolve, never reject. */
 function dialogShell(o) {
   const prevFocus = document.activeElement;
-  const back = el(`<div class="fixed inset-0 z-[96]" style="background:rgba(23,24,28,.42)"></div>`);
-  const panel = el(`<div role="dialog" aria-modal="true" aria-label="${esc(o.title)}" class="fixed z-[97] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(460px,94vw)] card p-0 overflow-hidden shadow-2xl">
+  const back = el(`<div class="easm-drawer fixed inset-0 z-[96]" style="background:rgba(23,24,28,.42)"></div>`);
+  const panel = el(`<div role="dialog" aria-modal="true" aria-label="${esc(o.title)}" class="easm-drawer fixed z-[97] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(460px,94vw)] card p-0 overflow-hidden shadow-2xl">
     <div class="px-5 py-4 border-b border-border flex items-center gap-2.5">${ph(o.icon || "question", "text-[18px] " + (o.danger ? "text-crit" : "text-accent"))}<div class="text-[15px] font-semibold min-w-0 truncate">${esc(o.title)}</div>
       <button type="button" data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-surface2 text-muted" aria-label="Close">${ph("x", "text-[16px]")}</button></div>
     <form data-form class="p-5 space-y-3">${o.body}
@@ -1238,10 +1238,10 @@ function openVuln(r) {
 
 /* ---------- Configure & Launch — AI pentest campaign creation (attack technique + target + region) ---------- */
 function ptModal(d, tg) {
-  const back = el(`<div class="fixed inset-0 z-[70] bg-black/40 backdrop-blur-[2px]"></div>`);
+  const back = el(`<div class="easm-drawer fixed inset-0 z-[70] bg-black/40 backdrop-blur-[2px]"></div>`);
   const selCls = "h-10 w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none focus:border-borderStrong transition-colors";
   const lbl = (t) => `<label class="block text-[12.5px] font-medium text-fg2 mb-1.5">${t}</label>`;
-  const panel = el(`<div class="fixed z-[75] inset-0 m-auto w-[min(640px,calc(100vw-24px))] max-h-[calc(100dvh-40px)] overflow-y-auto rounded-2xl bg-white shadow-2xl">
+  const panel = el(`<div class="easm-drawer fixed z-[75] inset-0 m-auto w-[min(640px,calc(100vw-24px))] max-h-[calc(100dvh-40px)] overflow-y-auto rounded-2xl bg-white shadow-2xl">
     <div class="px-6 py-4 border-b border-border flex items-center gap-3 sticky top-0 bg-white rounded-t-2xl">
       <span class="size-9 rounded-xl bg-accent/10 text-accent grid place-items-center shrink-0">${ph("rocket-launch", "text-[19px]")}</span>
       <div><div class="text-[15px] font-semibold">New evidence review</div><div class="text-[11.5px] text-muted">Evidence review: pick a technique and a target. It reads your scan results and sends no traffic to targets</div></div>
@@ -1738,7 +1738,7 @@ function wfLog(entry) { const l = store.get("aether.wflog", []); l.unshift(Objec
 function openShotViewer(items, index, tab) {
   let i = index, cur = tab || "shot";
   const btn = (extra) => `style="background:transparent;border:1px solid rgba(255,255,255,.18);color:#fff;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;${extra || ""}"`;
-  const back = el(`<div role="dialog" aria-modal="true" aria-label="Page viewer" style="position:fixed;inset:0;z-index:1000;background:rgba(16,20,24,.94);display:flex;flex-direction:column;color:#fff;font-family:Inter,system-ui,sans-serif">
+  const back = el(`<div class="easm-drawer" role="dialog" aria-modal="true" aria-label="Page viewer" style="position:fixed;inset:0;z-index:1000;background:rgba(16,20,24,.94);display:flex;flex-direction:column;color:#fff;font-family:Inter,system-ui,sans-serif">
     <div style="display:flex;align-items:center;gap:12px;padding:10px 18px;border-bottom:1px solid rgba(255,255,255,.1)">
       <div style="min-width:0;flex:1"><div data-t style="font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div><div data-u style="font-family:'JetBrains Mono',monospace;font-size:11.5px;color:rgba(255,255,255,.65);overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div></div>
       <span data-n style="font-size:12px;color:rgba(255,255,255,.65)"></span>
@@ -1809,8 +1809,8 @@ function openShotViewer(items, index, tab) {
 /* Owner and line of business: one small form, reused for assets and seeds. */
 function openOwnerLobModal(title, current, onSave) {
   const inp = "h-10 w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors mt-1.5";
-  const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
-  const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] card p-0 overflow-hidden">
+  const back = el(`<div class="easm-drawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+  const panel = el(`<div class="easm-drawer fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] card p-0 overflow-hidden">
     <div class="px-5 py-4 border-b border-border flex items-center gap-2.5">${ph("user", "text-[18px] text-accent")}<div class="text-[15px] font-semibold truncate">${esc(title)}</div>
       <button type="button" data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-surface2 text-muted">${ph("x", "text-[16px]")}</button></div>
     <form data-form class="p-5 space-y-3">
@@ -1872,8 +1872,8 @@ async function runWorkflow(label, target) {
       run: async (v) => { if (!isIp) throw new Error(`Tags are stored against assets by address — “${target || "this object"}” has no address to tag.`); await api(`/host/${encodeURIComponent(target)}/tags`, { method: "PUT", body: { tags: v } }); regTags(v); state.tagCatalog = null; return `Tagged ${target} “${v}”`; } },
   }[label];
   if (!spec) { toast(`Workflow “${label}” has no handler in this build.`); return; }
-  const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
-  const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(460px,94vw)] card p-0 overflow-hidden">
+  const back = el(`<div class="easm-drawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+  const panel = el(`<div class="easm-drawer fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(460px,94vw)] card p-0 overflow-hidden">
     <div class="px-5 py-4 border-b border-border flex items-center gap-2.5">${ph(spec.icon, "text-[18px] text-accent")}<div class="text-[15px] font-semibold">${esc(label)}</div>
       <button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-surface2 text-muted">${ph("x", "text-[16px]")}</button></div>
     <form data-form class="p-5 space-y-3">
@@ -1937,8 +1937,8 @@ function openSeedPanel(t) {
 }
 function openAddSeedsModal(onDone, surface = "external") {
   const seedKinds = [["domain", "Domain"], ["subdomain", "Sub-domain"], ["ip", "IP address"], ["cidr", "CIDR / subnet"], ["range", "IP range"]];
-  const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
-  const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(620px,94vw)] max-h-[88vh] overflow-y-auto card p-0">
+  const back = el(`<div class="easm-drawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+  const panel = el(`<div class="easm-drawer fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(620px,94vw)] max-h-[88vh] overflow-y-auto card p-0">
     <div class="px-6 py-4 border-b border-border flex items-center gap-2.5 sticky top-0 bg-white z-10">${ph("crosshair", "text-[18px] text-accent")}<div class="text-[16px] font-semibold">Add seeds</div>
       <button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-surface2 text-muted">${ph("x", "text-[18px]")}</button></div>
     <div class="p-6 space-y-4">
@@ -3623,6 +3623,6 @@ function parseHash() {
   if (moved) { const next = `#${moved}${qs ? "?" + qs : ""}`; history.length > 1 ? history.replaceState(null, "", next) : (location.hash = moved); }
   if (pseudo && pseudo[5] === "cmd") setTimeout(openCmd, 0);
 }
-window.addEventListener("hashchange", () => { document.querySelectorAll(".easm-drawer,.evdrawer,#qs-bulk,.qs-menu-pop").forEach((e) => e.remove()); if (state.mobileOpen) { state.mobileOpen = false; applySidebar(); } parseHash(); render(); window.scrollTo({ top: 0 }); });
+window.addEventListener("hashchange", () => { document.querySelectorAll(".easm-drawer,.evdrawer,#qs-bulk,.qs-menu-pop").forEach((e) => e.remove()); closeCmd(); if (state.mobileOpen) { state.mobileOpen = false; applySidebar(); } parseHash(); render(); window.scrollTo({ top: 0 }); });
 // auth.js: sign-in first (or the forced password change), then the console for the signed-in role
 if (typeof authBoot === "function") authBoot(() => { shell(); parseHash(); render(); }); else { shell(); parseHash(); render(); }

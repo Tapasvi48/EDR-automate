@@ -275,6 +275,41 @@ for them (Include deep scan).
   alerted on and shown as a low-severity "web server misconfiguration". `enrich.nikto_items` drops those entries
   (and the `Suggested security header missing` noise, which is an advice string about a header the site chose not
   to send, not a misconfiguration the engine measured) before anything is stored.
+- testssl.sh grades with its own vocabulary and writes its own death in the same array: against a filtered 443 it
+  emits one row, `{"id": "scanProblem", "severity": "FATAL", "finding": "Can't connect to …"}` (measured
+  2026-10-20). `enrich.testssl_items` drops FATAL/ERROR/OK/N-A rows and anything phrased as a negative
+  ("not vulnerable / not offered / not present"), keeps the tool's own grade for low/medium/high/critical, and
+  stores FPR/WARN as `info` — those two grades mean "worth looking at, possibly nothing".
+- A web/TLS engine that dies for one host is now recorded as having died. `enrich._run` puts the engine's token in a
+  per-host sink (`enrich_host` returns it under `failed`, and the sink is re-bound inside every pooled probe so a
+  timeout in a worker thread is credited to the right host), and the scanner adds those tokens to `failed_by_ip`.
+  Before this, six engines returning data while nikto timed out made the host look fully measured, and last scan's
+  nikto / TLS finding on it took an authoritative "miss" and was auto-fixed. The scan message carries one aggregated
+  note (`web/TLS · nikto no answer on 2 host(s) · their findings stay open`), not one per host.
+- A discovery lane that exits non-zero has failed, even with output. masscan and naabu exit 0 on a sweep that ran to
+  completion whether or not anything was open (measured in the scan image, both with and without an open port), so
+  `scanner._check_rc` no longer accepts a non-zero code just because some ports printed: a sweep cut off half way is
+  silent about the ports it never reached, and that silence would close last scan's open ports.
+
+**What a third-party claim may say (severity and wording)**
+- A passive source never sent a packet to the asset, so its row is a claim, not a measurement. The alert says so:
+  `New high passive intel claim on 203.0.113.9` / `New high vulnerability on 45.33.32.156` for a nuclei finding —
+  the same three-way classification (active / passive / unverified) every table uses. "New high vulnerability"
+  raised by a VirusTotal vendor count previously sent someone to patch a port that was never open.
+- Passive sources do not get to rate the asset. InternetDB CVEs are stored `unknown`/cvss 0 with the vendor's numbers
+  in `info`; BBOT's `shodan_idb` "possible vulnerabilities" banner list now does the same when the emitting module is
+  passive (`evidence.bbot_token` → `bbot`), keeping the database's own severity/cvss as `info.database_severity`.
+  An active BBOT module (nuclei, badsecrets, …) still keeps its measured grade.
+- LeakIX: a `Leaks` row with no `leak.type` is dropped rather than renamed "exposure" and graded medium, and a
+  severity word we do not model becomes `unknown` instead of being rounded up to medium (`sources._leakix_leaks`).
+- AbuseIPDB, LeakIX and URLhaus are in `evidence.PASSIVE`. Missing from that set, their rows classified
+  `unverified`, which dropped them out of the UI's Passive filter and made a source we never touched the target with
+  read like an engine we lost track of.
+- Nessus informational plugins ("Nessus Scan Information", service detection, TCP timestamps, OS detection) are not
+  findings: both import paths (the CSV upload and the API pull in `sources._nessus_read_scan`) keep the ports those
+  plugins reported but store no row. As open findings they inflated every host's risk count and the vulnerabilities
+  tile. (The old `.nessus` XML parser is gone — Essentials Free licence-blocks every export format, so the server's
+  own JSON result endpoints are the only Nessus results path that answers.)
 
 **Scope guard (what active engines may touch)**
 - Seeds with `authorized=0` get passive lookups only.

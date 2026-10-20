@@ -92,8 +92,10 @@
   /* ---- shared modal + localStorage stores for the query-config objects that have no server endpoint ---- */
   const r7inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
   function r7modal(o) {
-    const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
-    const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(${o.wide ? 680 : 460}px,94vw)] r7card p-0 overflow-hidden">
+    // `easm-drawer` is the marker the router's hashchange sweep uses to drop overlays a navigation left behind —
+    // without it a modal stays stacked over the next view, backdrop and all.
+    const back = el(`<div class="easm-drawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+    const panel = el(`<div class="easm-drawer fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(${o.wide ? 680 : 460}px,94vw)] r7card p-0 overflow-hidden">
       <div class="px-5 py-4 border-b border-[#e4e6eb] flex items-center gap-2.5">${ph(o.icon || "sliders-horizontal", "text-[18px] text-[#3c4048]")}<div class="text-[15px] font-semibold text-[#17181c]">${esc(o.title)}</div>
         <button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7] text-[#6b7280]">${ph("x", "text-[16px]")}</button></div>
       <form data-form class="p-5 space-y-3 overflow-y-auto" style="max-height:78vh">${o.body}
@@ -1481,8 +1483,8 @@
     c = Object.assign({ deps: [], ing: 0, fields: [], note: "", status: "", detected: true }, c);
     const deps = c.deps, ing = c.ing;
     let b;
-    const back = el(`<div class="fixed inset-0 z-[70] bg-black/35"></div>`);
-    const panel = el(`<div class="fixed z-[75] top-0 right-0 bottom-0 w-[min(640px,100vw)] bg-white shadow-2xl flex flex-col">
+    const back = el(`<div class="easm-drawer fixed inset-0 z-[70] bg-black/35"></div>`);
+    const panel = el(`<div class="easm-drawer fixed z-[75] top-0 right-0 bottom-0 w-[min(640px,100vw)] bg-white shadow-2xl flex flex-col">
       <div class="px-5 pt-5 border-b border-[#e4e6eb] shrink-0">
         <div class="flex items-start gap-3">
           <span class="size-10 rounded-lg grid place-items-center shrink-0 text-white" style="background:${c.on ? "#17181c" : "#8d95a1"}">${ph(c.i, "text-[18px]")}</span>
@@ -1897,8 +1899,8 @@
 
   function openFeedSchedule(f) {
     const inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
-    const back = el(`<div class="fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
-    const panel = el(`<div class="fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] r7card p-0">
+    const back = el(`<div class="easm-drawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+    const panel = el(`<div class="easm-drawer fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] r7card p-0">
       <div class="px-5 py-4 border-b border-[#e4e6eb] flex items-center gap-2.5">${ph("clock", "text-[18px]")}<div class="text-[15px] font-semibold text-[#17181c]">Schedule · ${esc(f.name)}</div><button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7] text-[#6b7280]">${ph("x", "text-[16px]")}</button></div>
       <form data-form class="p-5 space-y-3">
         <div class="text-[12.5px] text-[#6b7280]">Set how often this feed re-imports scan data for <span class="font-mono text-[#17181c]">${esc(f.prof.split("· ")[1] || "")}</span>.</div>

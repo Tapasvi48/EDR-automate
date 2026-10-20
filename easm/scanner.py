@@ -816,9 +816,14 @@ def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, erro
 
 
 def _check_rc(engine, proc):
-    """masscan/naabu exit non-zero with empty output when they could not run at all (bad interface, no raw socket,
-    unresolvable list). Raise so the lane is retried / reported instead of returning an empty 'nothing open'."""
-    if proc.returncode not in (0, None) and not (proc.stdout or "").strip():
+    """Raise unless the sweep finished. masscan/naabu exit non-zero when they could not run at all (bad interface,
+    no raw socket, unresolvable list), and a lane that dies must not read as "these ports are closed".
+
+    Partial output is the dangerous case, not the safe one: a sweep cut off half way reports the ports it reached and
+    is silent about the rest, and that silence closes last scan's open ports. Measured in the scan image, both engines
+    exit 0 on a sweep that ran to completion whether or not anything was open (naabu against a host with one open port
+    and against one with none, masscan likewise), so any other code means the lane did not finish."""
+    if proc.returncode not in (0, None):
         raise RuntimeError(f"{engine} rc={proc.returncode}: {(proc.stderr or '').strip()[:120]}")
 
 
@@ -1215,16 +1220,21 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
             continue
         sev = v.get("severity") or "unknown"
         tag = " [KEV]" if v.get("kev") else ""
+        # A passive source never touched the asset, so its row is a third-party claim rather than a measured
+        # vulnerability. "New high vulnerability on 1.2.3.4" raised by a VirusTotal vendor count sent someone to
+        # patch a port that was never open — the alert names the evidence class the same way every table does.
+        what = {"passive": "passive intel claim", "unverified": "unconfirmed finding"}.get(evidence.classify(src),
+                                                                                          "vulnerability")
         if not was:
             new_vulns += 1
             cid = _change(scan_id, ip, v["port"], "new_vuln", sev, f"{v['vuln_id']}: {v.get('name')} ({sev}){tag}")
             if settings.get("alert_new_vuln") == "1" and _min_sev_ok(sev, settings.get("alert_min_vuln_severity", "medium")):
-                _raise_alert("new_vuln", sev, ip, v["port"], f"New {sev} vulnerability on {ip}", f"{v['vuln_id']}: {v.get('name')}{tag}", cid)
+                _raise_alert("new_vuln", sev, ip, v["port"], f"New {sev} {what} on {ip}", f"{v['vuln_id']}: {v.get('name')}{tag}", cid)
         elif was["status"] == "fixed":
             # a finding that was fixed (by a scan or by hand) is back: that regression is a change, not a silent reopen
             cid = _change(scan_id, ip, v["port"], "vuln_reopened", sev, f"{v['vuln_id']} is back after being fixed: {v.get('name')} ({sev}){tag}")
             if settings.get("alert_new_vuln") == "1" and _min_sev_ok(sev, settings.get("alert_min_vuln_severity", "medium")):
-                _raise_alert("vuln_reopened", sev, ip, v["port"], f"{sev.capitalize()} vulnerability reappeared on {ip}", f"{v['vuln_id']}: {v.get('name')}{tag}", cid)
+                _raise_alert("vuln_reopened", sev, ip, v["port"], f"{sev.capitalize()} {what} reappeared on {ip}", f"{v['vuln_id']}: {v.get('name')}{tag}", cid)
     # web fingerprints
     for w in rec.get("web", []):
         wsrc = evidence.merge((db.one("SELECT source FROM web WHERE ip=? AND port=?", (ip, w["port"])) or {}).get("source"),
@@ -2155,12 +2165,15 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                                 vulns = []
                                 nuc_status[ip]["status"] = "error"
                             if nuc_status[ip].get("status") in ("timeout", "error", "partial"):
-                                # timed out / failed is not "0 findings": its silence must not fix nuclei findings
+                                # timed out / failed / skipped targets is not "0 findings": its silence must not fix
+                                # nuclei findings. `partial` counts too — a run that dropped a target never measured
+                                # this host's service set, so storing its fingerprint as a deep baseline (below) would
+                                # make the NEXT scan skip nuclei believing it had just completed. Measured on scan 38:
+                                # a partial nuclei pass rewrote hosts.deep_fp and deep_at.
                                 with _apply_lock:
                                     failed_by_ip.setdefault(ip, set()).add("nuclei")
                                     nuclei_failed.append(f"{ip} {nuc_status[ip]['status']}")
-                                if nuc_status[ip].get("status") in ("timeout", "error"):
-                                    deep_hard.add(ip)
+                                deep_hard.add(ip)
                             if vulns:
                                 merge_into(ip, {"ports": [], "vulns": vulns})
                             apply_ip(ip, partial=True)   # DB write stays in the main thread
@@ -2174,6 +2187,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                         workers = max(1, min(16, int(s.get("enrich_workers") or 6) // inner_div))
                         STATUS.update(total=len(todo), done=0, phase=f"web & TLS · {len(todo)} hosts")
                         n_enr = 0
+                        enrich_dead = {}
                         with _apply_lock:   # screenshot cap is shared across the parallel targets
                             shot_allow = set(todo[:max(0, shots_left)])
                             shots_left -= len(shot_allow)
@@ -2195,8 +2209,24 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                                 if er["ports"] or er["vulns"] or er["web"]:
                                     merge_into(ip, er)
                                     apply_ip(ip, partial=True)
+                                # The host's other engines can all return data while one of them died, and
+                                # `enrich_host` still returns normally. Without this the dead engine is credited as
+                                # having run, and last scan's nikto / TLS finding on this host takes an authoritative
+                                # "miss" and is auto-closed on a probe that never answered.
+                                dead = set(er.get("failed") or ()) & _ENRICH_ENGINES
+                                if dead:
+                                    with _apply_lock:
+                                        failed_by_ip.setdefault(ip, set()).update(dead)
+                                    for t in dead:
+                                        enrich_dead.setdefault(t, 0)
+                                        enrich_dead[t] += 1
                                 n_enr += 1
                                 STATUS["done"] = n_enr
+                        if enrich_dead:
+                            # One aggregated note, not one per host: the scan summary only shows the first few notes,
+                            # and a busy target could otherwise fill them with repeats of the same caveat.
+                            notes.append("web/TLS · " + ", ".join(f"{k} no answer on {v} host(s)" for k, v in sorted(enrich_dead.items()))
+                                         + " · their findings stay open")
                 # Remember what the slow engines just measured, so the next scan of an unchanged host can skip them.
                 # The fingerprint is the one taken BEFORE enrich ran, so the comparison is like-for-like. A pass with
                 # the slow engines switched off is not one, and a host whose nuclei or web/TLS pass never answered is

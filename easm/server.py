@@ -1747,6 +1747,12 @@ def import_nessus(data: dict = Body(...)):
                            target_id=COALESCE(hosts.target_id, excluded.target_id)""",
                       (ip, db.ip_to_num(ip), tid, now, now))
         vsrc = evidence.merge((db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, port, vid)) or {}).get("source"), "nessus")
+        if sev == "info":
+            # Nessus exports every informational plugin ("Nessus Scan Information", service detection, TCP
+            # timestamps, OS detection) with Risk = Info or None. Those are recon facts about the host, not
+            # weaknesses: stored as open findings they inflated the per-host risk count and the vulnerabilities
+            # tile. The API pull (sources._nessus_read_scan) drops them for the same reason — both paths agree.
+            continue
         c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
                      VALUES (?,?,?,?,?,?,?, 'open', ?,?, 'Nessus', ?)
                      ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
