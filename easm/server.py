@@ -1928,7 +1928,7 @@ _MODES = {
 
 
 @app.get("/api/easm/integrations")
-def integrations():
+def integrations_status():
     """Everything the Settings → integrations area needs: tool detection, passive sources, deep-scan engine status
     and the console-context preview."""
     s = db.get_settings()
