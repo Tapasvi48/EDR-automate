@@ -1,411 +1,331 @@
 "use client";
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Download, FileSpreadsheet, MoreHorizontal, RotateCcw, ShieldCheck, ShieldOff, Upload } from "lucide-react";
+import { CheckCheck, Download, FileSpreadsheet, List, MoreHorizontal, RotateCcw, ShieldCheck, ShieldOff, Upload } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { api, apiUpload, downloadExcel } from "@/lib/api";
 import { useUrlState } from "@/lib/hooks";
-import { fmtN, fmtRel, pct } from "@/lib/format";
-import { cn } from "@/lib/utils";
-import { Badge, Button, Callout, Card, Field, FilterSelect, Kpi, KpiGrid, Loading, Menu, Modal, PageHeader, SearchInput, Select, Tabs } from "@/components/ui";
+import { fmtN, fmtRel } from "@/lib/format";
+import { Badge, Button, Field, FilterSelect, Kpi, KpiGrid, Menu, Modal, PageHeader, SearchInput, Select, Sheet, useConfirm } from "@/components/ui";
 import { DataTable, type Column } from "@/components/data-table";
-import { EdrBadge, FeasibleBadge, Live, Mono, OsCell, SensorCell, YN } from "@/components/badges";
+import { EdrBadge, Mono, OsCell } from "@/components/badges";
 
-type Dim = "node_type" | "os" | "lob" | "domain";
-const STEPS = [
-  ["Node", "a manual decision on one node"],
-  ["LOB / Domain", "marked not feasible as a whole"],
-  ["Sheet", "Node Type + OS pair set in the feasibility sheet"],
-  ["Agent", "CrowdStrike installed (online or offline) → feasible"],
-  ["OS", "any sensor ever ran on it → feasible · no sensor at all → not feasible"],
-  ["Node type", "an agent on at least one node of the type → feasible · none yet → to be decided"],
-];
+type Action = "mark" | "accept" | "reset";
+type Target = { rows: any[][] } | { keys: any[][] } | { filter: Record<string, string> };
+const FILTER_KEYS = ["lob", "msp", "domain", "node_type", "os", "status", "suggested", "q"];
 
-/** EDR feasibility for every inventory node: automatic from where CrowdStrike is installed and which OS any sensor runs on,
- *  with marks per node type / OS / LOB / domain, a downloadable feasibility sheet and per-node decisions. */
-export default function Feasibility() {
-  const qc = useQueryClient();
-  const [state, set, replaceAll] = useUrlState();
-  const [tab, setTab] = React.useState<string>("pairs");
-  const [sel, setSel] = React.useState<Set<string>>(new Set());
-  const [busy, setBusy] = React.useState(false);
-  const [sheetOpen, setSheetOpen] = React.useState(false);
-  const fileRef = React.useRef<HTMLInputElement>(null);
-  const tableRef = React.useRef<HTMLDivElement>(null);
-  const { data, error, refetch } = useQuery({ queryKey: ["feasibility"], queryFn: () => api<any>("/api/feasibility") });
-  const { data: old } = useQuery({ queryKey: ["feas-sensor-old"], queryFn: () => api<any>("/api/feasibility/nodes", { params: { sensor: "older", size: "1" } }) });
-  if (!data) return <Loading error={error} retry={() => refetch()} />;
-  if (!data.dims) return (
-    <div>
-      <PageHeader title="EDR feasibility" />
-      <Callout tone="warn">The server is running an older version of the console than this page. Restart it (stop it, then <code>./run.sh</code> or <code>./run.sh --demo</code>) and reload.</Callout>
+/** Solid chip = a decision; dashed outline = only a suggestion. */
+function Suggested({ v, remark }: { v?: string; remark?: string }) {
+  const cls = v === "Yes" ? "border-good text-good-fg" : v === "No" ? "border-crit text-crit-fg" : "border-warn text-warn-fg";
+  return (
+    <div className="min-w-[180px]">
+      <span className={`inline-flex whitespace-nowrap rounded-full border border-dashed px-2 text-[11px] font-semibold leading-[18px] ${cls}`}>
+        {v === "Yes" ? "Feasible" : v === "No" ? "Not feasible" : "To be decided"}
+      </span>
+      {remark && <span className="mt-0.5 block text-[11.5px] text-fg-2">{remark}</span>}
     </div>
   );
-  const s = data.summary;
-  const d = data.dims;
+}
+function NodeVerdict({ v, state, title }: { v?: string; state?: string; title?: string }) {
+  if (state === "decided") return <Badge tone={v === "Yes" ? "good" : v === "No" ? "crit" : "warn"} title={title}>{v === "Yes" ? "Feasible" : v === "No" ? "Not feasible" : "To be decided"}</Badge>;
+  return <span title={title} className="inline-flex whitespace-nowrap rounded-full border border-dashed border-warn px-2 text-[11px] font-semibold leading-[18px] text-warn-fg">Suggested: {v === "Yes" ? "Yes" : v === "No" ? "No" : "?"}</span>;
+}
+const StatusBadge = ({ s }: { s?: string }) => s === "decided" ? <Badge tone="violet">Decided</Badge>
+  : s === "partly" ? <span className="inline-flex whitespace-nowrap rounded-full border border-violet bg-violet-soft/50 px-2 text-[11px] font-semibold leading-[18px] text-violet-fg">Partly decided</span>
+  : <span className="inline-flex whitespace-nowrap rounded-full border border-dashed border-warn px-2 text-[11px] font-semibold leading-[18px] text-warn-fg">Pending</span>;
 
-  // optimistic: the button flips at once; the server re-decides in the background and the counts follow
-  const mark = async (dim: Dim, key: string, feasible: "Yes" | "No" | null, label: string) => {
-    const prev = qc.getQueryData(["feasibility"]);
-    qc.setQueryData(["feasibility"], (old: any) => old && ({ ...old, dims: { ...old.dims,
-      [dim]: old.dims[dim].map((r: any) => (r.key === key ? { ...r, mark: feasible } : r)) } }));
-    try {
-      const r = await api<any>("/api/feasibility/mark", { method: "PUT", body: { dim, key, feasible } });
-      const dl = r.delta;
-      const parts = [dl.feasible && `${dl.feasible > 0 ? "+" : ""}${fmtN(dl.feasible)} feasible`, dl.not_feasible && `${dl.not_feasible > 0 ? "+" : ""}${fmtN(dl.not_feasible)} not feasible`,
-        dl.to_be_decided && `${dl.to_be_decided > 0 ? "+" : ""}${fmtN(dl.to_be_decided)} to be decided`].filter(Boolean);
-      toast.success(`${label}: ${feasible ? (feasible === "Yes" ? "marked feasible" : "marked not feasible") : "automatic"}${parts.length ? " · " + parts.join(" · ") : ""}`);
-      refreshAfterChange();
-    } catch (e: any) { qc.setQueryData(["feasibility"], prev); toast.error(e.message); }
-  };
-  // this page's data first; everything else (Overview, All inventory...) is marked stale and reloads when opened
+function RemarkBox({ onChange }: { onChange: (v: string) => void }) {
+  return <Field label="Remark (optional)" className="mt-3"><input className="h-8.5 rounded-lg border border-border-strong bg-surface px-2.5 text-[13px]" placeholder="e.g. OT segment, vendor-managed appliance…" onChange={(e) => onChange(e.target.value)} /></Field>;
+}
+
+/** OS sub-rows of one LOB + MSP + Domain + Node Type row: suggestion, decision and actions per OS group. */
+function OsRows({ row, run, onNodes }: { row: any; run: (a: Action, t: Target, what: string, f?: "Yes" | "No") => void; onNodes: (r: any) => void }) {
+  return (
+    <div className="overflow-x-auto rounded-lg border border-border bg-surface">
+      <table className="w-full text-[12.5px]">
+        <thead className="bg-surface-2 text-left text-[11px] text-muted"><tr>
+          <th className="px-3 py-1.5 font-medium">OS version</th><th className="px-3 py-1.5 font-medium">Suggested</th>
+          <th className="px-3 py-1.5 text-right font-medium">Nodes</th><th className="px-3 py-1.5 text-right font-medium">Installed</th>
+          <th className="px-3 py-1.5 text-right font-medium">Not installed</th><th className="px-3 py-1.5 font-medium">Decision</th><th className="w-10" />
+        </tr></thead>
+        <tbody>
+          {row.os_rows.map((g: any) => {
+            const t: Target = { keys: [g.keys] };
+            const name = `${[row.lob, row.msp, row.domain, row.node_type].filter(Boolean).join(" / ")} / ${g.os || "(unknown OS)"}`;
+            return (
+              <tr key={g.id} className="border-t border-border align-top">
+                <td className="px-3 py-1.5">{g.os || <span className="text-muted">(unknown)</span>}{g.os_status && g.os_status !== "Supported" && <Badge className="ml-1.5" tone={g.os_status === "Legacy" ? "warn" : "crit"}>{g.os_status === "Legacy" ? "Legacy" : "No sensor"}</Badge>}</td>
+                <td className="px-3 py-1.5"><Suggested v={g.suggested} remark={g.suggested_remark} /></td>
+                <td className="px-3 py-1.5 text-right"><button className="tabular text-accent-fg hover:underline" onClick={() => onNodes({ ...g, lob: row.lob })}>{fmtN(g.nodes)}</button></td>
+                <td className="px-3 py-1.5 text-right tabular">{fmtN(g.installed)}</td>
+                <td className="px-3 py-1.5 text-right tabular">{fmtN(g.nodes - g.installed)}</td>
+                <td className="px-3 py-1.5">{g.decision ? (
+                  <span><Badge tone={g.decision === "Yes" ? "good" : "crit"}>{g.decision === "Yes" ? "Feasible" : "Not feasible"}</Badge>
+                    {g.remark && <span className="mt-0.5 block text-[11.5px] text-fg-2">{g.remark}</span>}
+                    <span className="block text-[11px] text-muted">{fmtRel(g.set_at)}{g.set_by ? ` · ${g.set_by}` : ""}</span></span>
+                ) : <StatusBadge s="pending" />}</td>
+                <td className="px-2 py-1">
+                  <Menu width={230} trigger={<Button size="icon" variant="ghost" aria-label={`Decide ${g.os || "unknown OS"}`}><MoreHorizontal /></Button>} items={[
+                    { label: "Mark feasible", icon: <ShieldCheck />, onSelect: () => run("mark", t, name, "Yes") },
+                    { label: "Mark not feasible", icon: <ShieldOff />, onSelect: () => run("mark", t, name, "No") },
+                    ...(!g.decision && g.suggested !== "To be decided" ? [{ label: "Accept suggestion", icon: <CheckCheck />, onSelect: () => run("accept", t, name) }] : []),
+                    ...(g.decision ? [{ label: "Reset to pending", icon: <RotateCcw />, danger: true, onSelect: () => run("reset", t, name) }] : []),
+                    "sep",
+                    { label: "Nodes…", hint: "single-node decisions", icon: <List />, onSelect: () => onNodes({ ...g, lob: row.lob }) },
+                  ]} />
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** EDR feasibility: one row per LOB + MSP + Domain + Node Type (OS versions consolidated, expand for one sub-row per OS). */
+export default function Feasibility() {
+  const qc = useQueryClient();
+  const confirm = useConfirm();
+  const [state, set, replaceAll] = useUrlState();
+  const [sel, setSel] = React.useState<Set<string>>(new Set());
+  const [allMatch, setAllMatch] = React.useState<{ filter: Record<string, string>; total: number } | null>(null);
+  const [meta, setMeta] = React.useState<any>(null);
+  const [drill, setDrill] = React.useState<any>(null);
+  const [sheetOpen, setSheetOpen] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const fileRef = React.useRef<HTMLInputElement>(null);
+  const filterKey = FILTER_KEYS.map((k) => state[k] || "").join("~");
+  React.useEffect(() => { setSel(new Set()); setAllMatch(null); }, [filterKey]);
+
   const refreshAfterChange = () => {
-    qc.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).includes("feasib") || String(q.queryKey[0]).includes("feas-") });
-    qc.invalidateQueries({ predicate: (q) => !String(q.queryKey[0]).includes("feasib"), refetchType: "none" });
+    qc.invalidateQueries({ predicate: (x) => String(x.queryKey[0]).includes("feasib") });
+    qc.invalidateQueries({ predicate: (x) => !String(x.queryKey[0]).includes("feasib"), refetchType: "none" });
   };
-  const decide = async (feasible: "Yes" | "No" | "To be decided" | null, body: any) => {
-    const keys = new Set((body.items || []).map((i: any) => `${i.lob_id}|${i.item_key}`));
-    if (keys.size) qc.setQueriesData({ queryKey: ["/api/feasibility/nodes"] }, (old: any) => old?.rows ? ({ ...old,
-      rows: old.rows.map((r: any) => keys.has(`${r.lob_id}|${r.item_key}`) ? { ...r, feasible: feasible || r.feasible, feasible_reason: feasible ? "Set manually" : r.feasible_reason } : r) }) : old);
+  const facets = meta?.facets || {};
+  const opts = (k: string) => ((facets[k] || []) as any[]).map((o) => ({ value: o.value, label: `${o.label} (${fmtN(o.rows)})` }));
+  const totals = meta?.totals;
+  const filterNow = Object.fromEntries(FILTER_KEYS.filter((k) => state[k]).map((k) => [k, state[k]]));
+
+  /** Dry run -> confirmation with rows / nodes that change -> apply. */
+  const run = async (action: Action, target: Target, what: string, feasible?: "Yes" | "No") => {
+    const body = { action, feasible, ...target };
+    let dry: any;
+    try { dry = await api<any>("/api/feasibility/combos/decide", { method: "POST", body: { ...body, dry_run: true } }); } catch (e: any) { toast.error(e.message); return; }
+    let remark = "";
+    const verb = action === "mark" ? (feasible === "Yes" ? "Mark feasible" : "Mark not feasible") : action === "accept" ? "Accept suggestion" : "Reset to pending";
+    const ok = await confirm({
+      title: `${verb}: ${what}`,
+      ok: `${verb} (${fmtN(dry.nodes_changed)} node${dry.nodes_changed === 1 ? "" : "s"})`,
+      danger: action === "reset" || feasible === "No",
+      body: (
+        <div>
+          <p>In scope: <b>{fmtN(dry.rows)}</b> row{dry.rows === 1 ? "" : "s"}, <b>{fmtN(dry.combos)}</b> OS combination{dry.combos === 1 ? "" : "s"}, <b>{fmtN(dry.nodes)}</b> node{dry.nodes === 1 ? "" : "s"}.</p>
+          <p className="mt-1">Will change: <b>{fmtN(dry.combos_changed)}</b> OS combination{dry.combos_changed === 1 ? "" : "s"} and <b>{fmtN(dry.nodes_changed)}</b> node{dry.nodes_changed === 1 ? "" : "s"}.</p>
+          <p className="mt-2 text-[12px] text-muted">
+            {action === "accept" ? "Each pending OS combination with a Feasible / Not feasible suggestion takes its own suggestion; the suggestion remark becomes the decision remark unless you write one."
+              : action === "reset" ? "The decisions are removed: these OS combinations are pending again and their nodes follow the suggestion. Single-node overrides stay."
+              : "Every OS combination in scope takes this decision; its nodes follow, except nodes with their own override."}
+          </p>
+          {action !== "reset" && <RemarkBox onChange={(v) => (remark = v)} />}
+        </div>
+      ),
+    });
+    if (!ok) return;
     try {
-      const r = await api<any>("/api/feasibility/override", { method: "POST", body: { feasible, ...body } });
-      toast.success(`${fmtN(r.updated)} node${r.updated === 1 ? "" : "s"} ${feasible ? `set to ${({ Yes: "feasible", No: "not feasible", "To be decided": "to be decided" } as any)[feasible]}` : "back to automatic"}`);
+      const r = await api<any>("/api/feasibility/combos/decide", { method: "POST", body: { ...body, remark: remark || undefined } });
+      toast.success(`${verb}: ${fmtN(r.combos_changed)} OS combinations, ${fmtN(r.nodes_changed)} nodes changed`);
+      setSel(new Set()); setAllMatch(null);
       refreshAfterChange();
-    } catch (e: any) { toast.error(e.message); refreshAfterChange(); }
+    } catch (e: any) { toast.error(e.message); }
   };
+  const target = (): [Target, string] => allMatch
+    ? [{ filter: allMatch.filter }, `all ${fmtN(allMatch.total)} matching rows`]
+    : [{ rows: [...sel].map((s) => JSON.parse(s)) }, `${fmtN(sel.size)} selected row${sel.size === 1 ? "" : "s"}`];
+  const bulk = (a: Action, f?: "Yes" | "No") => { const [t, w] = target(); run(a, t, w, f); };
+
   const upload = async (f: File) => {
     const fd = new FormData();
     fd.append("file", f);
     setBusy(true);
     try {
       const r = await apiUpload<any>("/api/feasibility/sheet", fd, () => {});
-      toast.success(`Sheet applied · ${fmtN(r.pairs_stored)} Node Type + OS decisions (of ${fmtN(r.pairs)} rows), ${fmtN(r.lob_no)} LOB and ${fmtN(r.domain_no)} domain marked not feasible`);
+      toast.success(`Sheet applied · ${fmtN(r.pairs_stored)} Node Type + OS rows decided (of ${fmtN(r.pairs)}), ${fmtN(r.lob_no)} LOB and ${fmtN(r.domain_no)} domain set not feasible`);
       refreshAfterChange();
     } catch (e: any) { toast.error(e.message); } finally { setBusy(false); if (fileRef.current) fileRef.current.value = ""; }
   };
-  const showNodes = (patch: Record<string, string>) => { replaceAll(patch); setTimeout(() => tableRef.current?.scrollIntoView({ behavior: "smooth" }), 50); };
-  const on = (k: string, v: string) => state[k] === v;
-  const filterNow = Object.fromEntries(Object.entries(state).filter(([k]) => !["page", "size", "sort", "dir"].includes(k)));
 
+  const rowName = (r: any) => [r.lob, r.msp, r.domain, r.node_type].filter(Boolean).join(" / ");
   const cols: Column[] = [
     { key: "lob", label: "LOB", render: (r) => <b>{r.lob}</b> },
-    { key: "ip", label: "IP", render: (r) => <Mono>{r.ip}</Mono> },
-    { key: "node_name", label: "Node name" },
-    { key: "node_type", label: "Node type" },
-    { key: "domain", label: "Domain" },
-    { key: "os", label: "OS", render: (r) => <OsCell os={r.os_resolved} src={r.os_source} /> },
-    { key: "live", label: "Live / Non Live", sort: false, hidden: true, render: (r) => <Live v={r.live} /> },
-    { key: "edr", label: "EDR", render: (r) => <EdrBadge s={r.edr_state} /> },
-    { key: "sensor", label: "Sensor", sort: false, render: (r) => r.edr_state === "Not Installed" ? <span className="text-muted">–</span> : <SensorCell v={r.cs_agent_version} level={r.sensor_level} /> },
-    { key: "feasible", label: "EDR feasible", render: (r) => <FeasibleBadge v={r.feasible} reason={r.feasible_reason} /> },
-    { key: "reason", label: "Why", render: (r) => <span className={cn("text-[12px]", /^(Set manually|Feasibility sheet)/.test(r.feasible_reason || "") ? "font-medium text-accent-fg" : "text-fg-2")}>{r.feasible_reason}</span> },
-    { key: "edr_feasible", label: "Inventory says", sort: false, hidden: true, render: (r) => <YN v={r.edr_feasible} /> },
+    { key: "msp", label: "MSP", render: (r) => r.msp || <span className="text-muted">–</span> },
+    { key: "domain", label: "Domain", render: (r) => r.domain || <span className="text-muted">–</span> },
+    { key: "node_type", label: "Node type", render: (r) => r.node_type || <span className="text-muted">–</span> },
+    { key: "os", label: "OS versions", sort: false, render: (r) => (
+      <span className="block max-w-[260px] truncate text-[12.5px]" title={r.os_list.join("\n")}>
+        {r.os_list.slice(0, 3).join(", ")}{r.os_list.length > 3 && <span className="text-muted"> (+{r.os_list.length - 3})</span>}
+      </span>
+    ) },
+    { key: "nodes", label: "Nodes", num: true, render: (r) => <span className="tabular">{fmtN(r.nodes)}</span> },
+    { key: "installed", label: "EDR installed", num: true, render: (r) => <span className={r.installed ? "tabular text-good-fg" : "tabular text-muted"}>{fmtN(r.installed)}</span> },
+    { key: "not_installed", label: "Not installed", num: true, render: (r) => <span className="tabular">{fmtN(r.not_installed)}</span> },
+    { key: "feasible", label: "Feasible", num: true, render: (r) => <span className={r.feasible ? "tabular font-medium text-good-fg" : "tabular text-muted"}>{fmtN(r.feasible)}</span> },
+    { key: "not_feasible", label: "Not feasible", num: true, render: (r) => <span className={r.not_feasible ? "tabular font-medium text-crit-fg" : "tabular text-muted"}>{fmtN(r.not_feasible)}{r.to_be_decided > 0 && <span className="block text-[11px] font-normal text-warn-fg">{fmtN(r.to_be_decided)} to decide</span>}</span> },
+    { key: "status", label: "Status", render: (r) => (
+      <span className="inline-flex flex-col gap-0.5">
+        <StatusBadge s={r.status} />
+        {r.status !== "decided" && <span className="text-[11px] text-muted">{fmtN(r.pending_nodes)} nodes / {r.pending_combos} OS pending</span>}
+        {r.overrides > 0 && <span className="text-[11px] text-violet-fg" title="Nodes with their own decision">+{r.overrides} node decision{r.overrides === 1 ? "" : "s"}</span>}
+      </span>
+    ) },
+    { key: "remark", label: "Remark", sort: false, wrap: true, render: (r) => <span className="block min-w-[220px] text-[12px] text-fg-2">{r.remark}</span> },
+    { key: "decided", label: "Decision remark / at", wrap: true, render: (r) => r.set_at ? (
+      <span className="block min-w-[150px] text-[12px]">{r.decision_remark && <span className="block">{r.decision_remark}</span>}<span className="text-muted" title={r.set_at}>{fmtRel(r.set_at)}{r.set_by ? ` · ${r.set_by}` : ""}</span></span>
+    ) : <span className="text-muted">–</span> },
     { key: "act", label: "", sort: false, render: (r) => {
-      const item = { items: [{ lob_id: r.lob_id, item_key: r.item_key }] };
+      const t: Target = { rows: [r.keys] };
       return (
-        <Menu width={220} trigger={<Button size="icon" variant="ghost" aria-label="Decide"><MoreHorizontal /></Button>} items={[
-          { label: "Mark feasible", icon: <ShieldCheck />, onSelect: () => decide("Yes", item) },
-          { label: "Mark not feasible", icon: <ShieldOff />, onSelect: () => decide("No", item) },
-          ...(r.feasible_reason?.startsWith("Set manually") ? ["sep" as const, { label: "Back to automatic", icon: <RotateCcw />, onSelect: () => decide(null, item) }] : []),
+        <Menu width={250} trigger={<Button size="icon" variant="ghost" aria-label="Decide row"><MoreHorizontal /></Button>} items={[
+          { label: "Mark feasible", hint: `all ${r.combos} OS in this row`, icon: <ShieldCheck />, onSelect: () => run("mark", t, rowName(r), "Yes") },
+          { label: "Mark not feasible", hint: `all ${r.combos} OS in this row`, icon: <ShieldOff />, onSelect: () => run("mark", t, rowName(r), "No") },
+          ...(r.pending_combos > 0 ? [{ label: "Accept suggestion", hint: "each OS takes its own suggestion", icon: <CheckCheck />, onSelect: () => run("accept", t, rowName(r)) }] : []),
+          ...(r.status !== "pending" ? [{ label: "Reset to pending", icon: <RotateCcw />, danger: true, onSelect: () => run("reset", t, rowName(r)) }] : []),
         ]} />
       );
     } },
   ];
-
-  const tabs = [
-    { id: "pairs", label: "Decide by Node type + OS", count: s.to_be_decided || undefined },
-    { id: "node_type", label: "Node types", count: d.node_type.length },
-    { id: "os", label: "Operating systems", count: d.os.length },
-    { id: "lob", label: "LOBs", count: d.lob.length },
-    { id: "domain", label: "Domains", count: d.domain.length },
-  ];
+  const nSel = allMatch ? allMatch.total : sel.size;
 
   return (
     <div>
       <PageHeader title="EDR feasibility"
-        sub="Decided automatically from where CrowdStrike is already installed and which OS any sensor runs on. Mark a node type, OS, LOB or domain, or use the feasibility sheet, to change it."
+        sub="One row per LOB + MSP + Domain + Node Type; click a row for one sub-row per OS. The console suggests feasibility from where EDR already runs and which OS the sensor supports; an OS combination stays Pending until you decide it. Nodes with EDR installed are feasible on their own; a single-node decision (Nodes…) wins over the row."
         actions={<>
-          <Button onClick={() => downloadExcel("/api/sensor-support/export")} title="Every OS with its last sensor version (where a source states it) and feasibility, plus the N / N-1 / N-2 sensor builds"><Download /> OS vs sensor (Excel)</Button>
-          <Button onClick={() => setSheetOpen(true)}><Download /> Feasibility sheet</Button>
+          <Button onClick={() => downloadExcel("/api/sensor-support/export")} title="Every OS with its last sensor version, plus the N / N-1 / N-2 sensor builds"><Download /> OS vs sensor</Button>
+          <Button onClick={() => setSheetOpen(true)}><FileSpreadsheet /> Feasibility sheet</Button>
           <Button variant="primary" onClick={() => fileRef.current?.click()} disabled={busy}><Upload /> Upload sheet</Button>
           <input ref={fileRef} type="file" accept=".xlsx,.xlsm" className="hidden" onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
         </>} />
+      <SheetDialog open={sheetOpen} onOpenChange={setSheetOpen} lobs={(facets.lob || []).map((o: any) => ({ id: o.value, name: o.label }))} />
 
-      <SheetDialog open={sheetOpen} onOpenChange={setSheetOpen} lobs={data.lobs} nodeTypes={d.node_type.map((a: any) => a.value)} />
-
-      <KpiGrid className="mb-4 grid-cols-[repeat(auto-fill,minmax(135px,1fr))]">
-        <Kpi label="Inventory nodes" value={s.nodes} tone="info" foot={`OS known for ${fmtN(s.nodes - s.os_unknown)}`} active={!Object.keys(filterNow).length} onClick={() => replaceAll({})} />
-        <Kpi label="Feasible" value={s.feasible} tone="good" foot={`${pct(s.feasible, s.nodes)}%${s.feasible_legacy_os ? ` · ${fmtN(s.feasible_legacy_os)} on old-sensor OS` : ""}`} active={on("feasible", "Yes")} onClick={() => showNodes({ feasible: "Yes" })} />
-        <Kpi label="Not feasible" value={s.not_feasible} tone="crit"
-          foot={[s.by_os && `OS ${fmtN(s.by_os)}`, s.by_node_type && `type ${fmtN(s.by_node_type)}`, (s.by_lob + s.by_domain) > 0 && `LOB/domain ${fmtN(s.by_lob + s.by_domain)}`].filter(Boolean).join(" · ") || "none"}
-          active={on("feasible", "No")} onClick={() => showNodes({ feasible: "No" })} />
-        <Kpi label="To be decided" value={s.to_be_decided} tone="warn" foot="node type with no agent yet" active={on("feasible", "To be decided")} onClick={() => showNodes({ feasible: "To be decided" })} />
-        <Kpi label="EDR applicable" value={s.applicable} foot="= feasible" />
-        <Kpi label="Sensor older than N-2" value={old?.total ?? "–"} foot="installed agents to upgrade" active={on("sensor", "older")} onClick={() => showNodes({ sensor: "older" })} />
-        <Kpi label="Your decisions" value={s.manual + s.by_sheet} tone="violet" foot={`${fmtN(s.by_sheet)} from sheet · ${fmtN(s.manual)} per node`} active={on("reason", "Feasibility sheet")} onClick={() => showNodes({ reason: "Feasibility sheet" })} />
+      <KpiGrid className="mb-4 grid-cols-[repeat(auto-fill,minmax(170px,1fr))]">
+        <Kpi label="Rows" value={totals?.rows ?? "–"} tone="info" foot={meta ? `${fmtN(totals.combos)} OS combinations · ${fmtN(meta.summary.nodes)} nodes` : undefined} active={!Object.keys(filterNow).length} onClick={() => replaceAll({})} />
+        <Kpi label="Pending rows" value={totals?.pending_rows ?? "–"} tone="warn" foot={meta ? `${fmtN(meta.summary.pending)} nodes on a suggestion` : undefined} active={state.status === "pending" && Object.keys(filterNow).length === 1} onClick={() => replaceAll({ status: "pending" })} />
+        <Kpi label="Partly decided rows" value={totals?.partly_rows ?? "–"} tone="serious" active={state.status === "partly"} onClick={() => replaceAll({ status: "partly" })} />
+        <Kpi label="Decided rows" value={totals?.decided_rows ?? "–"} tone="good" active={state.status === "decided"} onClick={() => replaceAll({ status: "decided" })} />
+        <Kpi label="Nodes decided" value={meta ? `${meta.summary.nodes ? Math.round((1000 * meta.summary.decided) / meta.summary.nodes) / 10 : 0}%` : "–"} tone="violet"
+          foot={meta ? `${fmtN(meta.summary.decided)} of ${fmtN(meta.summary.nodes)} (incl. EDR installed)` : undefined} />
       </KpiGrid>
 
-      <Card className="mb-4">
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-border px-4 py-3 text-[12px]">
-          <span className="mr-1 font-medium text-fg-2">Order of decision:</span>
-          {STEPS.map(([t, h], i) => (
-            <span key={t} title={h} className="inline-flex items-center gap-1.5">
-              {i > 0 && <span className="text-muted">→</span>}
-              <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2 py-0.5"><b className="tabular text-accent-fg">{i + 1}</b>{t}</span>
-            </span>
-          ))}
-          {d.sheet?.n > 0 && (
-            <span className="ml-auto inline-flex items-center gap-2 text-muted"><FileSpreadsheet className="size-3.5" />{fmtN(d.sheet.n)} sheet decisions · {fmtRel(d.sheet.at)}
-              <button className="text-crit-fg hover:underline" onClick={async () => { await api("/api/feasibility/sheet", { method: "DELETE" }); toast.success("Sheet decisions cleared"); qc.invalidateQueries(); }}>Clear</button></span>
-          )}
-        </div>
-        <div className="px-4 pt-3 pb-4">
-          <Tabs value={tab} onChange={setTab} tabs={tabs} />
-          {tab === "pairs" && <PairTable onChanged={refreshAfterChange} onShow={(nt, os) => showNodes({ ...(nt ? { node_type: nt } : {}), ...(os ? { q: os } : {}) })} />}
-          {tab === "node_type" && <DimTable dim="node_type" rows={d.node_type} busy={busy} onMark={mark} onShow={(v) => showNodes({ node_type: v })}
-            hint="Feasible when CrowdStrike is installed (online or offline) on at least one node of that type, in any LOB. A type with no agent yet is to be decided until you mark it." />}
-          {tab === "os" && <DimTable dim="os" rows={d.os} busy={busy} onMark={mark} onShow={(v) => showNodes({ q: v })}
-            hint="Feasible when any CrowdStrike sensor release runs on it (old sensors included: the last version is shown). Not feasible only when no sensor supports it and no agent runs on it. Unknown OS → decided by node type." />}
-          {tab === "lob" && <DimTable dim="lob" rows={d.lob} busy={busy} onMark={mark} onShow={(_, k) => showNodes({ lob: k })}
-            hint="Mark a whole LOB not feasible (e.g. an OT or telco-core LOB where no endpoint agent may run). Automatic = decided per node." />}
-          {tab === "domain" && <DimTable dim="domain" rows={d.domain} busy={busy} onMark={mark} onShow={(v) => showNodes({ q: v })}
-            hint="Mark a whole domain not feasible. Automatic = decided per node." />}
-        </div>
-      </Card>
-
-      <div ref={tableRef} />
-      {sel.size > 0 && (
+      {nSel > 0 && (
         <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded-xl border border-accent/40 bg-accent-soft/40 px-3 py-2 text-[12.5px]">
-          <b>{fmtN(sel.size)} nodes selected</b><span className="text-muted">set to</span>
-          {([["Yes", "Feasible"], ["No", "Not feasible"], ["To be decided", "To be decided"]] as const).map(([v, l]) => (
-            <Button key={v} size="sm" onClick={() => { decide(v, { items: [...sel].map((k) => ({ lob_id: +k.split("|")[0], item_key: k.slice(k.indexOf("|") + 1) })) }); setSel(new Set()); }}>{l}</Button>
-          ))}
-          <Button size="sm" variant="ghost" onClick={() => { decide(null, { items: [...sel].map((k) => ({ lob_id: +k.split("|")[0], item_key: k.slice(k.indexOf("|") + 1) })) }); setSel(new Set()); }}><RotateCcw /> Back to automatic</Button>
+          <b>{allMatch ? `All ${fmtN(allMatch.total)} matching rows` : `${fmtN(sel.size)} rows selected`}</b><span className="text-muted">→</span>
+          <Button size="sm" onClick={() => bulk("mark", "Yes")}><ShieldCheck /> Mark feasible</Button>
+          <Button size="sm" onClick={() => bulk("mark", "No")}><ShieldOff /> Mark not feasible</Button>
+          <Button size="sm" onClick={() => bulk("accept")}><CheckCheck /> Accept suggestion</Button>
+          <Button size="sm" variant="ghost" onClick={() => bulk("reset")}><RotateCcw /> Reset to pending</Button>
+          <Button size="sm" variant="ghost" className="ml-auto" onClick={() => { setSel(new Set()); setAllMatch(null); }}>Clear selection</Button>
         </div>
       )}
-      <DataTable endpoint="/api/feasibility/nodes" exportPath="/api/feasibility/export" columns={cols} state={state} setState={set}
-        storageKey="feasibility2" noun="nodes" rowKey={(r: any) => `${r.lob_id}|${r.item_key}`} onReset={() => replaceAll({})}
-        selected={sel} onSelectedChange={setSel}
+      <DataTable endpoint="/api/feasibility/combos" exportPath="/api/feasibility/combos/export" columns={cols} state={state} setState={set}
+        storageKey="feasibility-rows" noun="rows" rowKey={(r: any) => r.id} onReset={() => replaceAll({})} onData={setMeta}
+        renderExpanded={(r: any) => <OsRows row={r} run={run} onNodes={setDrill} />}
+        selected={sel} onSelectedChange={(s) => { setAllMatch(null); setSel(s); }} selectedCount={allMatch ? allMatch.total : undefined}
+        onSelectAllMatching={(filter, total) => { setSel(new Set()); setAllMatch({ filter: Object.fromEntries(Object.entries(filter).filter(([k]) => FILTER_KEYS.includes(k))), total }); }}
         filters={
           <div className="flex w-full flex-wrap items-center gap-2">
-            <SearchInput className="w-[260px] max-w-full" value={state.q || ""} onChange={(v) => set({ q: v })} placeholder="IP, name, OS, node type, domain…" />
-            <FilterSelect label="LOB" value={state.lob} onChange={(v) => set({ lob: v })} any="All" options={data.lobs.map((l: any) => ({ value: l.id, label: l.name }))} />
-            <FilterSelect label="Node type" value={state.node_type} onChange={(v) => set({ node_type: v })} any="All" options={d.node_type.filter((a: any) => a.key).map((a: any) => a.value)} />
-            <FilterSelect label="EDR feasible" value={state.feasible} onChange={(v) => set({ feasible: v })} any="Any" options={[["Yes", "Feasible"], ["No", "Not feasible"], ["To be decided", "To be decided"]]} />
-            <FilterSelect label="Sensor" value={state.sensor} onChange={(v) => set({ sensor: v })} any="Any" options={[["N", "N"], ["N-1", "N-1"], ["N-2", "N-2"], ["older", "Older than N-2"]]} />
-            <FilterSelect label="Why" value={state.reason} onChange={(v) => set({ reason: v })} any="Any"
-              options={[["EDR installed", "EDR installed"], ["Node type", "Node type (automatic)"], ["OS supported", "OS supported"], ["OS not supported", "OS not supported"],
-                ["Node type marked", "Node type marked"], ["OS marked", "OS marked"], ["LOB marked", "LOB marked"], ["Domain marked", "Domain marked"],
-                ["Feasibility sheet", "Feasibility sheet"], ["Set manually", "Set manually"]]} />
-            <div className="ml-auto">
-              <Menu width={260} trigger={<Button size="sm">Set for all filtered…</Button>} items={[
-                { label: "Mark all feasible", hint: "every node matching the filters", icon: <ShieldCheck />, onSelect: () => decide("Yes", { filter: filterNow }) },
-                { label: "Mark all not feasible", hint: "every node matching the filters", icon: <ShieldOff />, onSelect: () => decide("No", { filter: filterNow }) },
-                "sep",
-                { label: "Clear per-node decisions", hint: "back to automatic", icon: <RotateCcw />, onSelect: () => decide(null, { filter: filterNow }) },
-              ]} />
-            </div>
+            <SearchInput className="w-[220px] max-w-full" value={state.q || ""} onChange={(v) => set({ q: v })} placeholder="Search rows, remarks…" />
+            <FilterSelect label="LOB" value={state.lob} onChange={(v) => set({ lob: v })} any="All" options={opts("lob")} />
+            <FilterSelect label="MSP" value={state.msp} onChange={(v) => set({ msp: v })} any="All" options={opts("msp")} />
+            <FilterSelect label="Domain" value={state.domain} onChange={(v) => set({ domain: v })} any="All" options={opts("domain")} />
+            <FilterSelect label="Node type" value={state.node_type} onChange={(v) => set({ node_type: v })} any="All" options={opts("node_type")} />
+            <FilterSelect label="OS" value={state.os} onChange={(v) => set({ os: v })} any="All" options={opts("os")} />
+            <FilterSelect label="Status" value={state.status} onChange={(v) => set({ status: v })} any="Any" single options={[["pending", "Pending (any OS)"], ["partly", "Partly decided"], ["decided", "Decided"]]} />
+            <FilterSelect label="Suggested" value={state.suggested} onChange={(v) => set({ suggested: v })} any="Any" options={[["Yes", "Feasible"], ["No", "Not feasible"], ["To be decided", "To be decided"]]} />
           </div>
         } />
+
+      <NodesSheet row={drill} onClose={() => setDrill(null)} onChanged={refreshAfterChange} />
     </div>
   );
 }
 
+/** The nodes of one row; a decision here is a single-node override (wins over the row's decision). */
+function NodesSheet({ row, onClose, onChanged }: { row: any; onClose: () => void; onChanged: () => void }) {
+  const [st, setSt] = React.useState<Record<string, string>>({});
+  const confirm = useConfirm();
+  React.useEffect(() => setSt({}), [row?.id]);
+  const setState = React.useCallback((patch: Record<string, string | number | undefined>, opts?: { resetPage?: boolean }) => setSt((o) => {
+    const n: Record<string, string> = { ...o };
+    Object.entries(patch).forEach(([k, v]) => (v === undefined || v === null || v === "" ? delete n[k] : (n[k] = String(v))));
+    if (opts?.resetPage !== false && !("page" in patch)) delete n.page;
+    return n;
+  }), []);
+  const fixed = React.useMemo<Record<string, string>>(() => (row ? { combo: JSON.stringify(row.keys) } : ({} as Record<string, string>)), [row]);
+  if (!row) return null;
+  const override = async (r: any, feasible: "Yes" | "No" | null) => {
+    if (!(await confirm({ title: feasible ? `Set ${r.node_name || r.ip} ${feasible === "Yes" ? "feasible" : "not feasible"}?` : `Clear the decision on ${r.node_name || r.ip}?`,
+      body: feasible ? "1 node gets its own decision, which wins over the row's decision." : "1 node follows its row again.", ok: "Apply", danger: feasible === "No" }))) return;
+    try {
+      await api("/api/feasibility/override", { method: "POST", body: { feasible, items: [{ lob_id: r.lob_id, item_key: r.item_key }] } });
+      toast.success(feasible ? "Node decision saved" : "Node follows its row again");
+      onChanged();
+    } catch (e: any) { toast.error(e.message); }
+  };
+  const cols: Column[] = [
+    { key: "ip", label: "IP", render: (r) => <Mono>{r.ip}</Mono> },
+    { key: "node_name", label: "Node name" },
+    { key: "os", label: "OS", render: (r) => <OsCell os={r.os_resolved} src={r.os_source} /> },
+    { key: "edr", label: "EDR", render: (r) => <EdrBadge s={r.edr_state} /> },
+    { key: "feasible", label: "Verdict", render: (r) => <NodeVerdict v={r.feasible} state={r.feasible_state} title={r.feasible_reason} /> },
+    { key: "reason", label: "Reason", wrap: true, render: (r) => (
+      <span className="text-[12px]">{r.feasible_reason}{r.feasible_by || r.feasible_at ? <span className="block text-[11px] text-muted">{[r.feasible_by, r.feasible_at && fmtRel(r.feasible_at)].filter(Boolean).join(" · ")}</span> : null}</span>
+    ) },
+    { key: "act", label: "", sort: false, render: (r) => (
+      <Menu width={220} trigger={<Button size="icon" variant="ghost" aria-label="Decide node"><MoreHorizontal /></Button>} items={[
+        { label: "Node feasible", icon: <ShieldCheck />, onSelect: () => override(r, "Yes") },
+        { label: "Node not feasible", icon: <ShieldOff />, onSelect: () => override(r, "No") },
+        ...(r.feasible_source === "node" ? ["sep" as const, { label: "Follow the row again", icon: <RotateCcw />, onSelect: () => override(r, null) }] : []),
+      ]} />
+    ) },
+  ];
+  return (
+    <Sheet open={!!row} onOpenChange={(o) => !o && onClose()} width={1100} title={[row.lob, row.msp, row.domain, row.node_type, row.os || "(unknown OS)"].filter(Boolean).join(" / ")}
+      sub={`Row: ${row.decision ? `decided ${row.decision === "Yes" ? "feasible" : "not feasible"}` : `pending · suggested ${row.suggested}`} — a node decision here wins over the row`}>
+      <DataTable endpoint="/api/feasibility/nodes" exportPath="/api/feasibility/export" columns={cols} state={st} setState={setState} fixed={fixed}
+        storageKey="feasibility-row-nodes" noun="nodes" rowKey={(r: any) => `${r.lob_id}|${r.item_key}`} onReset={() => setSt({})} maxHeight="calc(100vh - 240px)" />
+    </Sheet>
+  );
+}
+
 /** Download the feasibility sheet for everything, or one LOB / inventory type / node type at a time. */
-function SheetDialog({ open, onOpenChange, lobs, nodeTypes }: { open: boolean; onOpenChange: (v: boolean) => void; lobs: any[]; nodeTypes: string[] }) {
+function SheetDialog({ open, onOpenChange, lobs }: { open: boolean; onOpenChange: (v: boolean) => void; lobs: { id: string; name: string }[] }) {
   const [lob, setLob] = React.useState("");
   const [type, setType] = React.useState("");
   const [nt, setNt] = React.useState("");
-  const { data: types } = useQuery({ queryKey: ["lob-types", lob], enabled: !!lob, queryFn: () => api<any>(`/api/lobs/${lob}/types`) });
+  const { data: types } = useQuery({ queryKey: ["lob-types", lob], enabled: !!lob && open, queryFn: () => api<any>(`/api/lobs/${lob}/types`) });
+  const { data: dims } = useQuery({ queryKey: ["feasibility-dims"], enabled: open, queryFn: () => api<any>("/api/feasibility") });
   const typeOpts: [string, string][] = [["main", "Main inventory"], ...((types?.rows || []) as any[]).map((t) => [String(t.id), `${t.name} (${fmtN(t.nodes)} nodes)`] as [string, string])];
   const download = () => { downloadExcel("/api/feasibility/sheet", { lob: lob || undefined, type: type || undefined, node_type: nt || undefined }); onOpenChange(false); };
   return (
     <Modal open={open} onOpenChange={onOpenChange} title="Download feasibility sheet"
       footer={<><Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button><Button variant="primary" onClick={download}><Download /> Download</Button></>}>
       <p className="mb-4 text-[13px] text-fg-2">
-        One row per Node Type + OS pair with <b>Feasible</b> and <b>Suggested</b> next to them. Work through it one LOB and one type at a time:
-        decisions in a LOB sheet apply to that LOB only, and uploading a sheet changes only the rows in it.
+        One row per Node Type + OS pair with <b>Feasible</b> and <b>Suggested</b>. A Yes / No you fill in becomes the decision of every
+        matching row on this page (in the LOB of the sheet, or every LOB). Upload it with <b>Upload sheet</b>.
       </p>
       <div className="grid gap-3 sm:grid-cols-3">
         <Field label="LOB">
-          <Select className="max-w-none" value={lob} onChange={(v) => { setLob(v); setType(""); }} placeholder="All LOBs" options={lobs.map((l) => ({ value: l.id, label: l.name }))} />
+          <Select className="max-w-none" value={lob} onChange={(v) => { setLob(v); setType(""); }} placeholder="All LOBs" options={lobs.map((l) => ({ value: l.id, label: l.name.replace(/ \(\d+\)$/, "") }))} />
         </Field>
         <Field label="Inventory type" hint={lob ? undefined : "pick a LOB first"}>
           <Select className="max-w-none" value={type} onChange={setType} placeholder="All types" options={lob ? typeOpts : []} disabled={!lob} />
         </Field>
         <Field label="Node type">
-          <Select className="max-w-none" value={nt} onChange={setNt} placeholder="All node types" options={nodeTypes} />
+          <Select className="max-w-none" value={nt} onChange={setNt} placeholder="All node types" options={((dims?.dims?.node_type || []) as any[]).filter((a) => a.key).map((a) => a.value)} />
         </Field>
       </div>
     </Modal>
-  );
-}
-
-const VERDICT: Record<string, [string, string]> = { Yes: ["good", "Feasible"], No: ["crit", "Not feasible"], "To be decided": ["warn", "To be decided"] };
-
-/** One row per node type / OS / LOB / domain: evidence, the automatic verdict and your mark. */
-function DimTable({ dim, rows, busy, onMark, onShow, hint }: {
-  dim: Dim; rows: any[]; busy: boolean; hint: string;
-  onMark: (dim: Dim, key: string, v: "Yes" | "No" | null, label: string) => void; onShow: (value: string, key: string) => void;
-}) {
-  const [q, setQ] = React.useState("");
-  const scopeOnly = dim === "lob" || dim === "domain";
-  const shown = rows.filter((r) => !q || r.value.toLowerCase().includes(q.toLowerCase()));
-  const title = { node_type: "Node type", os: "OS", lob: "LOB", domain: "Domain" }[dim];
-  return (
-    <div>
-      <div className="mb-3 flex flex-wrap items-center gap-3">
-        <p className="min-w-0 flex-1 text-[12.5px] text-fg-2">{hint}</p>
-        {rows.length > 8 && <SearchInput className="w-[220px]" value={q} onChange={setQ} placeholder={`Find ${title.toLowerCase()}…`} />}
-      </div>
-      <div className="max-h-[420px] overflow-y-auto rounded-lg border border-border scroll-thin">
-        <table className="w-full text-[13px]">
-          <thead className="sticky top-0 z-[1] bg-surface-2 text-left text-[11.5px] text-muted">
-            <tr>
-              <th className="px-3 py-2 font-medium">{title}</th>
-              {dim === "os" && <th className="whitespace-nowrap px-3 py-2 font-medium" title="Only where a source (CrowdStrike FAQ, Macnica notices, Dell KB) states it">Last sensor version</th>}
-              <th className="px-3 py-2 text-right font-medium">Nodes</th>
-              <th className="px-3 py-2 font-medium">With EDR</th>
-              {!scopeOnly && <th className="px-3 py-2 font-medium">Feasibility</th>}
-              <th className="px-3 py-2 font-medium">Your decision</th>
-              <th className="whitespace-nowrap px-3 py-2 font-medium">Result (nodes)</th>
-            </tr>
-          </thead>
-          <tbody>
-            {shown.map((r) => {
-              const v = VERDICT[r.auto];
-              // two choices; picking what the console decides on its own stores nothing (it keeps following the evidence)
-              const autoVal = scopeOnly ? "Yes" : r.auto;
-              const current = r.mark || (autoVal === "No" ? "No" : autoVal === "Yes" ? "Yes" : null);
-              const pick = (val: "Yes" | "No") => (scopeOnly ? (val === "No" ? "No" : null) : val === autoVal ? null : val);
-              const opts: [string, "Yes" | "No"][] = [["Feasible", "Yes"], ["Not feasible", "No"]];
-              return (
-                <tr key={r.key || "(none)"} className="border-t border-border align-middle">
-                  <td className="px-3 py-2">
-                    <button className="whitespace-nowrap text-left font-medium hover:text-accent-fg hover:underline disabled:no-underline" disabled={!r.key} onClick={() => onShow(r.value, r.key)}>{r.value}</button>
-                  </td>
-                  {dim === "os" && (
-                    <td className="px-3 py-2 text-[12px]">
-                      {r.last_sensor ? <span className={/^\d/.test(r.last_sensor) ? "font-mono" : ""}>{r.last_sensor}</span> : <span className="text-muted">–</span>}
-                    </td>
-                  )}
-                  <td className="px-3 py-2 text-right tabular">{fmtN(r.nodes)}</td>
-                  <td className="px-3 py-2">
-                    <div className="flex items-center gap-2">
-                      <div className="h-1.5 w-16 overflow-hidden rounded-full bg-surface-3"><div className="h-full bg-good" style={{ width: `${pct(r.installed, r.nodes)}%` }} /></div>
-                      <span className={cn("tabular text-[12px]", r.installed ? "text-good-fg" : "text-muted")}>{fmtN(r.installed)}</span>
-                    </div>
-                  </td>
-                  {!scopeOnly && (
-                    <td className="px-3 py-2">
-                      {v ? <span className="inline-flex items-center gap-1.5" title={r.why}><Badge tone={v[0] as any}>{v[1]}</Badge></span> : <span className="text-[12px] text-muted" title={r.why}>by {dim === "os" ? "node type" : "OS"}</span>}
-                    </td>
-                  )}
-                  <td className="whitespace-nowrap px-3 py-2">
-                    {r.key ? (
-                      <div className="inline-flex rounded-lg border border-border-strong bg-surface p-0.5" role="group">
-                        {opts.map(([l, val]) => {
-                          const active = current === val;
-                          return (
-                            <button key={l} disabled={active} onClick={() => onMark(dim, r.key, pick(val), r.value)}
-                              title={r.mark && active ? "Your decision" : active ? "What the console decides from the evidence" : undefined}
-                              className={cn("h-6 whitespace-nowrap rounded-md px-2 text-[11.5px] font-medium transition-colors",
-                                active ? (val === "No" ? "bg-crit-soft text-crit-fg" : "bg-good-soft text-good-fg") : "text-fg-2 hover:text-fg")}>{l}</button>
-                          );
-                        })}
-                      </div>
-                    ) : <span className="text-[12px] text-muted">–</span>}
-                    {r.mark && <span className="ml-2 whitespace-nowrap text-[11px] font-medium text-violet-fg" title="Set by you: picking the other option goes back to what the evidence says when it matches">set by you</span>}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-[12px] tabular">
-                    <span className="text-good-fg">{fmtN(r.feasible)}</span>
-                    {r.not_feasible > 0 && <span className="text-crit-fg"> · {fmtN(r.not_feasible)} no</span>}
-                    {r.to_be_decided > 0 && <span className="text-warn-fg"> · {fmtN(r.to_be_decided)} tbd</span>}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
-
-
-/** The quick way: every Node type + OS combination, the undecided ones first; decide a pair (or several) for all LOBs in one click. */
-function PairTable({ onChanged, onShow }: { onChanged: () => void; onShow: (nodeType: string, os: string) => void }) {
-  const qc = useQueryClient();
-  const [status, setStatus] = React.useState("To be decided");
-  const [q, setQ] = React.useState("");
-  const [picked, setPicked] = React.useState<Set<string>>(new Set());
-  const { data, error } = useQuery({ queryKey: ["feas-pairs", status, q], queryFn: () => api<any>("/api/feasibility/pairs", { params: { status, q } }) });
-  const rows: any[] = data?.rows || [];
-  const key = (r: any) => `${r.node_type}|${r.os_key}`;
-  const set = async (pairs: any[], feasible: "Yes" | "No" | null) => {
-    try {
-      const r = await api<any>("/api/feasibility/pair", { method: "PUT", body: { pairs: pairs.map((p) => ({ node_type: p.node_type, os: p.os, os_key: p.os_key })), feasible } });
-      toast.success(`${fmtN(r.updated)} pair${r.updated === 1 ? "" : "s"} ${feasible ? (feasible === "Yes" ? "set feasible" : "set not feasible") : "back to automatic"} for all LOBs`);
-      setPicked(new Set()); qc.invalidateQueries({ queryKey: ["feas-pairs"] }); onChanged();
-    } catch (e: any) { toast.error(e.message); }
-  };
-  const chosen = rows.filter((r) => picked.has(key(r)));
-  return (
-    <div>
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <p className="min-w-0 flex-1 text-[12.5px] text-fg-2">Each row is a Node type + OS combination across all LOBs. Undecided ones come first; tick several and decide them together. Decisions apply to every LOB (per-LOB: the feasibility sheet).</p>
-        <FilterSelect label="Show" value={status} onChange={setStatus} any="All pairs" options={[["To be decided", "With nodes to decide"], ["No", "With not-feasible nodes"], ["Yes", "With feasible nodes"], ["decided", "Decided by you"]]} />
-        <SearchInput className="w-[200px]" value={q} onChange={setQ} placeholder="Node type or OS…" />
-      </div>
-      {chosen.length > 0 && (
-        <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[12.5px]">
-          <b>{chosen.length} pairs</b><span className="text-muted">→</span>
-          <Button size="sm" onClick={() => set(chosen, "Yes")}><ShieldCheck /> Feasible</Button>
-          <Button size="sm" onClick={() => set(chosen, "No")}><ShieldOff /> Not feasible</Button>
-          <Button size="sm" variant="ghost" onClick={() => set(chosen, null)}><RotateCcw /> Automatic</Button>
-        </div>
-      )}
-      {!data ? <Loading error={error} /> : (
-        <div className="max-h-[420px] overflow-y-auto rounded-lg border border-border scroll-thin">
-          <table className="w-full text-[13px]">
-            <thead className="sticky top-0 z-[1] bg-surface-2 text-left text-[11.5px] text-muted"><tr>
-              <th className="w-8 px-3 py-2"><input type="checkbox" className="accent-[var(--accent)]" checked={rows.length > 0 && rows.every((r) => picked.has(key(r)))}
-                onChange={(e) => setPicked(e.target.checked ? new Set(rows.map(key)) : new Set())} /></th>
-              <th className="px-3 py-2 font-medium">Node type</th><th className="px-3 py-2 font-medium">OS</th><th className="px-3 py-2 font-medium">Sensor support</th>
-              <th className="px-3 py-2 text-right font-medium">Nodes</th><th className="px-3 py-2 font-medium">With EDR</th>
-              <th className="px-3 py-2 font-medium">Now</th><th className="px-3 py-2 font-medium">Decide (all LOBs)</th></tr></thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={key(r)} className="border-t border-border">
-                  <td className="px-3 py-2"><input type="checkbox" className="accent-[var(--accent)]" checked={picked.has(key(r))}
-                    onChange={(e) => { const n = new Set(picked); e.target.checked ? n.add(key(r)) : n.delete(key(r)); setPicked(n); }} /></td>
-                  <td className="px-3 py-2"><button className="font-medium hover:text-accent-fg hover:underline" onClick={() => onShow(r.node_type, r.os)}>{r.node_type || "(blank)"}</button></td>
-                  <td className="px-3 py-2">{r.os || <span className="text-muted">(unknown)</span>}</td>
-                  <td className="px-3 py-2">{r.support ? <Badge tone={r.support === "Supported" ? "good" : r.support === "Legacy" ? "warn" : "crit"}>{r.support}</Badge> : <span className="text-[12px] text-muted">not in catalog</span>}</td>
-                  <td className="px-3 py-2 text-right tabular">{fmtN(r.nodes)}<span className="block text-[11px] text-muted">{r.lobs} LOB{r.lobs === 1 ? "" : "s"}</span></td>
-                  <td className="px-3 py-2"><span className={cn("tabular text-[12px]", r.installed ? "text-good-fg" : "text-muted")}>{fmtN(r.installed)}</span></td>
-                  <td className="whitespace-nowrap px-3 py-2 text-[12px] tabular">
-                    {r.feasible > 0 && <span className="text-good-fg">{fmtN(r.feasible)} yes </span>}
-                    {r.not_feasible > 0 && <span className="text-crit-fg">{fmtN(r.not_feasible)} no </span>}
-                    {r.to_be_decided > 0 && <span className="font-semibold text-warn-fg">{fmtN(r.to_be_decided)} to decide</span>}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    <div className="inline-flex rounded-lg border border-border-strong bg-surface p-0.5">
-                      {([["Yes", "Feasible"], ["No", "Not feasible"]] as const).map(([v, l]) => (
-                        <button key={v} onClick={() => set([r], r.decision === v ? null : v)} title={r.decision === v ? "Your decision — click to go back to automatic" : undefined}
-                          className={cn("h-6 rounded-md px-2 text-[11.5px] font-medium", r.decision === v ? (v === "No" ? "bg-crit-soft text-crit-fg" : "bg-good-soft text-good-fg") : "text-fg-2 hover:text-fg")}>{l}</button>
-                      ))}
-                    </div>
-                    {r.decision && <span className="ml-2 text-[11px] font-medium text-violet-fg">set by you</span>}
-                  </td>
-                </tr>
-              ))}
-              {!rows.length && <tr><td colSpan={8} className="px-3 py-6 text-center text-[12.5px] text-muted">{status === "To be decided" ? "Nothing left to decide" : "No pairs"}</td></tr>}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
   );
 }

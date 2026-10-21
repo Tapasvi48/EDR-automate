@@ -763,7 +763,7 @@ def refresh_matches(c, lob_id=None, checkpoint=None):
         return ({"active": 0, "hidden": 1}.get(h["console_state"], 2), -(_ts_num(h["last_seen"])))
 
     where, params = ("WHERE lob_id=?", (lob_id,)) if lob_id else ("", ())
-    items = db.rows(c, f"""SELECT lob_id, item_key, ip, node_name, live, edr_feasible, edr_installed, os, node_type, domain
+    items = db.rows(c, f"""SELECT lob_id, item_key, ip, node_name, live, edr_feasible, edr_installed, os, node_type, domain, msp
                             FROM inventory_current {where}""", params)
     from . import feasibility
     from .vulns import scan_os
@@ -849,20 +849,15 @@ def refresh_matches(c, lob_id=None, checkpoint=None):
         c.execute("DELETE FROM match_candidates")
     c.executemany("""INSERT INTO match_candidates(lob_id, item_key, ip, node_name, aid, cs_hostname, reason, found_at)
                      VALUES (?,?,?,?,?,?,?,?)""", candidates)
-    from .sensor_support import classifier
-    cls = classifier(c)
-    ev_items = [(it["node_type"], os_, state in INSTALLED_STATES) for it, state, os_, _ in pending]
-    if lob_id:  # nodes of the other LOBs count as evidence too
-        ev_items += [(r["node_type"], r["os_resolved"], r["edr_state"] in INSTALLED_STATES) for r in
-                     c.execute("SELECT node_type, os_resolved, edr_state FROM inventory_current WHERE lob_id<>?", (lob_id,))]
-    decide = feasibility.decider(c, feasibility.build_evidence(c, cls, ev_items))
-    results = []
-    for it, state, os_, os_src in pending:
+    # feasibility is decided per LOB + MSP + domain + node type + OS combination, so a LOB is decided on its own nodes
+    node_rows = [{"lob_id": it["lob_id"], "item_key": it["item_key"], "node_type": it["node_type"], "domain": it["domain"],
+                  "msp": it["msp"], "os_resolved": os_, "edr_state": state, "edr_feasible": it["edr_feasible"]} for it, state, os_, _ in pending]
+    results, states = [], []
+    for (it, state, os_, os_src), (_, dd) in zip(pending, feasibility.decide_all(c, node_rows)):
         installed = state in INSTALLED_STATES
-        feasible, why, os_status = decide(it["lob_id"], it["item_key"], installed=installed, os_=os_,
-                                          node_type=it["node_type"], domain=it["domain"], inv_feasible=it["edr_feasible"])
-        results.append((1 if feasibility.is_applicable(feasible, installed) else 0, coverage_status(feasible, state),
-                        feasible, why, os_, os_src, os_status))
+        results.append((1 if feasibility.is_applicable(dd.feasible, installed) else 0, coverage_status(dd.feasible, state),
+                        dd.feasible, dd.reason, os_, os_src, dd.os_status))
+        states.append((dd.state, dd.source, dd.by, dd.at, dd.os_key, it["lob_id"], it["item_key"]))
     updates = [(*u[:12], *results[u[12]], *u[13:]) for u in updates]
     # write only the rows whose match / feasibility changed: after a sync or scan almost none do, and rewriting lakhs of
     # unchanged rows (and their indexes) was the slowest part of a re-match
@@ -876,6 +871,12 @@ def refresh_matches(c, lob_id=None, checkpoint=None):
            cs_online_state=?, cs_last_seen=?, cs_agent_version=?, cs_os=?, edr_actual=?, verification=?,
            edr_state=?, applicable=?, coverage_status=?, feasible=?, feasible_reason=?, os_resolved=?, os_source=?, os_support=?
            WHERE lob_id=? AND item_key=?""", updates)
+    # decided / pending, who decided and the OS group: also only where they changed
+    cur_st = {(r[5], r[6]): tuple(r[:5]) for r in c.execute(
+        f"""SELECT feasible_state, feasible_source, feasible_by, feasible_at, os_group_key, lob_id, item_key
+            FROM inventory_current {where}""", params)}
+    c.executemany("""UPDATE inventory_current SET feasible_state=?, feasible_source=?, feasible_by=?, feasible_at=?, os_group_key=?
+                     WHERE lob_id=? AND item_key=?""", [u for u in states if cur_st.get((u[5], u[6])) != tuple(u[:5])])
     step()
     tag_duplicates(c, lob_id)
     rebuild_host_map(c)
@@ -901,18 +902,13 @@ def refresh_feasibility(c):
     """Re-decide EDR feasibility only (marks, the feasibility sheet, per-node decisions and OS catalog edits change nothing
     else): matching, scans, NIAM and risk stay as they are, so this takes a fraction of refresh_matches()."""
     from . import feasibility, registry
-    from .sensor_support import classifier
-    rows = db.rows(c, """SELECT lob_id, item_key, node_type, domain, os_resolved, edr_state, edr_feasible FROM inventory_current""")
-    decide = feasibility.decider(c, feasibility.build_evidence(
-        c, classifier(c), [(r["node_type"], r["os_resolved"], r["edr_state"] in INSTALLED_STATES) for r in rows]))
     upd = []
-    for r in rows:
+    for r, dd in feasibility.decide_all(c):
         installed = r["edr_state"] in INSTALLED_STATES
-        f, why, os_status = decide(r["lob_id"], r["item_key"], installed=installed, os_=r["os_resolved"], node_type=r["node_type"],
-                                   domain=r["domain"], inv_feasible=r["edr_feasible"])
-        upd.append((1 if feasibility.is_applicable(f, installed) else 0, coverage_status(f, r["edr_state"]), f, why, os_status,
-                    r["lob_id"], r["item_key"]))
-    c.executemany("""UPDATE inventory_current SET applicable=?, coverage_status=?, feasible=?, feasible_reason=?, os_support=?
+        upd.append((1 if feasibility.is_applicable(dd.feasible, installed) else 0, coverage_status(dd.feasible, r["edr_state"]),
+                    dd.feasible, dd.reason, dd.os_status, dd.state, dd.source, dd.by, dd.at, dd.os_key, r["lob_id"], r["item_key"]))
+    c.executemany("""UPDATE inventory_current SET applicable=?, coverage_status=?, feasible=?, feasible_reason=?, os_support=?,
+                     feasible_state=?, feasible_source=?, feasible_by=?, feasible_at=?, os_group_key=?
                      WHERE lob_id=? AND item_key=?""", upd)
     registry.refresh(c)  # All inventory / Overview read feasibility and applicability from here
 

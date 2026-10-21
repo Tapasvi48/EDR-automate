@@ -46,6 +46,10 @@ async def lifespan(app):
             db.after_commit(lambda: inventory.refresh_async("Finishing the update interrupted by the restart", registry_only=not full))
         elif settings.get("registry_rev") != reg_rev:  # exposure / matrix code changed: matrix NAT feeds matching too, so a full re-match in the background
             db.after_commit(lambda: inventory.refresh_async("Recalculating matches and internet exposure after the upgrade"))
+        if (settings.get("feasibility_rev") != feasibility.REV
+                or c.execute("SELECT 1 FROM inventory_current WHERE feasible_state IS NULL LIMIT 1").fetchone()):
+            inventory.refresh_feasibility(c)  # EDR feasibility rules / columns changed in this release
+            c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('feasibility_rev', ?)", (feasibility.REV,))
         c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('registry_rev', ?)", (reg_rev,))
     if not config.DEMO:
         sync.start_scheduler()

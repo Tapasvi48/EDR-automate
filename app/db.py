@@ -486,6 +486,23 @@ CREATE TABLE IF NOT EXISTS feasibility_overrides (
     lob_id INTEGER NOT NULL, item_key TEXT NOT NULL, feasible TEXT NOT NULL, note TEXT, set_at TEXT,
     PRIMARY KEY (lob_id, item_key)
 );
+
+-- RETIRED: EDR feasibility marks on a whole scope (dim lob | msp | domain | node_type | os). Converted once into
+-- feasibility_combos decisions (settings flag feasibility_combos_v1) and kept unread as an audit trail
+CREATE TABLE IF NOT EXISTS feasibility_marks (
+    lob_id INTEGER NOT NULL DEFAULT 0, dim TEXT NOT NULL, key TEXT NOT NULL, label TEXT, feasible TEXT NOT NULL,
+    note TEXT, set_by TEXT, set_at TEXT,
+    PRIMARY KEY (lob_id, dim, key)
+);
+
+-- EDR feasibility decision per combination of LOB, MSP, domain, node type and OS group (keys normalised: trimmed,
+-- single-spaced, lower case; os_key = the OS group of the sensor catalog). Every node of the combination takes it,
+-- unless the node has its own override (feasibility_overrides)
+CREATE TABLE IF NOT EXISTS feasibility_combos (
+    lob_id INTEGER NOT NULL, msp TEXT NOT NULL DEFAULT '', domain TEXT NOT NULL DEFAULT '', node_type TEXT NOT NULL DEFAULT '',
+    os_key TEXT NOT NULL DEFAULT '', feasible TEXT NOT NULL, remark TEXT, set_by TEXT, set_at TEXT,
+    PRIMARY KEY (lob_id, msp, domain, node_type, os_key)
+);
 CREATE INDEX IF NOT EXISTS ix_reg_ip ON asset_registry(ip_num);
 CREATE INDEX IF NOT EXISTS ix_reg_aid ON asset_registry(aid);
 CREATE INDEX IF NOT EXISTS ix_reg_ipt ON asset_registry(ip);
@@ -636,6 +653,14 @@ MIGRATIONS = [
     ("inventory_rows", "niam_integrated", "TEXT"), ("inventory_rows", "ne_id", "TEXT"),
     ("inventory_current", "niam_integrated", "TEXT"),  # as the inventory says; blank -> NIAM dump decides
     ("inventory_current", "ne_id", "TEXT"),        # internet-facing as computed from the row; inbound_internet may be a manual override
+    # EDR feasibility workbench: decided (a person / a certain fact) or pending (only a suggestion), and who decided it
+    ("inventory_current", "feasible_state", "TEXT"),   # decided | pending
+    ("inventory_current", "feasible_source", "TEXT"),  # node | domain | msp | lob | pair | node_type | os | edr | edr_type | os_support | evidence | none
+    ("inventory_current", "feasible_by", "TEXT"),      # who made the deciding mark / override (Basic-auth user), if known
+    ("inventory_current", "feasible_at", "TEXT"),      # when the deciding mark / override was made
+    ("inventory_current", "os_group_key", "TEXT"),     # OS group (catalog entry) used for OS / Node Type x OS marks
+    ("feasibility_overrides", "set_by", "TEXT"),
+    ("feasibility_pairs", "set_by", "TEXT"),
 ]
 
 
@@ -945,6 +970,14 @@ def _init_db():
             c.execute("""INSERT OR IGNORE INTO feasibility_pairs(lob_id, node_type, os_key, node_type_label, os_label, feasible, remarks, set_at)
                          SELECT 0, node_type, os_key, node_type_label, os_label, feasible, remarks, set_at FROM feasibility_sheet""")
             c.execute("DELETE FROM feasibility_sheet")
+        if not c.execute("SELECT 1 FROM settings WHERE key='feasibility_marks_v2'").fetchone():
+            from .feasibility import migrate_marks  # node type / OS / LOB / domain marks: settings JSON -> feasibility_marks
+            migrate_marks(c)
+            c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('feasibility_marks_v2', '1')")
+        if not c.execute("SELECT 1 FROM settings WHERE key='feasibility_combos_v1'").fetchone():
+            from .feasibility import migrate_marks_to_combos  # scope / pair marks -> per-combination decisions
+            migrate_marks_to_combos(c)
+            c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('feasibility_combos_v1', '1')")
         for k, v in config.DEFAULT_SETTINGS.items():
             c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
         if not c.execute("SELECT 1 FROM settings WHERE key='ip_canon_v1'").fetchone():
