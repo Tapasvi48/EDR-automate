@@ -1435,23 +1435,46 @@ def deep_engine_set(s):
     return {e.strip() for e in val.replace(" ", ",").split(",") if e.strip() and e.strip() not in ("off", "none", "")}
 
 
+DEEP_ENGINES = {"openvas": "OpenVAS", "nessus": "Nessus"}
+
+
+def deep_engine_blockers(engines, s):
+    """{engine key: why it cannot run} for the engines Settings asks for. A runnable engine is absent, and so is an
+    engine that was not asked for. This is the only place that knows what an engine needs, so the scan's skip note and
+    the API's "you cannot ask for Nessus yet" refusal cannot drift apart from the run check.
+
+    An engine that cannot reach or authenticate to its server is not a runnable engine: the shipped defaults leave
+    `openvas_enabled=1` pointing at a host with no Greenbone credentials, and Nessus needs a URL plus either a
+    user/password session or an access/secret key pair."""
+    out = {}
+    for e in engines:
+        if e not in DEEP_ENGINES:
+            out[e] = "is not a known deep engine"
+        elif e == "openvas":
+            if s.get("openvas_enabled") != "1":
+                out[e] = "is turned off"
+            elif not (s.get("openvas_host") or "").strip():
+                out[e] = "has no GVM host (Connectors → OpenVAS)"
+            elif not (s.get("openvas_user") and s.get("openvas_pass")):
+                out[e] = "has no Greenbone credentials (Connectors → OpenVAS)"
+        else:
+            if s.get("nessus_enabled") != "1":
+                out[e] = "is turned off"
+            elif not s.get("nessus_url"):
+                out[e] = "has no URL"
+            elif not ((s.get("nessus_user") and s.get("nessus_pass"))
+                      or (s.get("nessus_access_key") and s.get("nessus_secret_key"))):
+                out[e] = "has no credentials (user/password or access/secret key)"
+    return out
+
+
 def deep_engines_to_run(engines, s):
     """Which of the requested deep engines the settings actually allow running: [(key, label)]. The deep phase runs
-    this list and the automatic-deep rule below checks it, so the two can never disagree about whether a deep scan
-    is even possible.
-
-    An engine that cannot authenticate is not a runnable engine: the shipped defaults leave `openvas_enabled=1` with
-    no Greenbone credentials, and Nessus needs either a user/password session or API keys. Without this the automatic
-    pass would spend a doomed attempt (and a `… skipped` note) on every scan of every seed."""
-    out = []
-    if "openvas" in engines and s.get("openvas_enabled") == "1" \
-            and s.get("openvas_user") and s.get("openvas_pass"):
-        out.append(("openvas", "OpenVAS"))
-    if "nessus" in engines and s.get("nessus_enabled") == "1" and s.get("nessus_url") \
-            and ((s.get("nessus_user") and s.get("nessus_pass"))
-                 or (s.get("nessus_access_key") and s.get("nessus_secret_key"))):
-        out.append(("nessus", "Nessus"))
-    return out
+    this list and the automatic-deep rule below checks it, so the two can never disagree about whether a deep scan is
+    even possible. Without this the automatic pass would spend a doomed attempt (and a `… skipped` note) on every scan
+    of every seed."""
+    blocked = deep_engine_blockers(engines, s)
+    return [(k, DEEP_ENGINES[k]) for k in ("openvas", "nessus") if k in engines and k not in blocked]
 
 
 def _auto_deep_reason(tids, s, scan_id=None, now=None):
@@ -2549,18 +2572,10 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             kept = set(scoped_hosts)
             deep_tids = [tid for tid, ips in hosts_by_tid.items() if any(ip in kept for ip in ips)]
             if not engines_to_run:
-                missing = []
-                if not engines:
-                    missing.append("no engine selected in Settings (deep_scan_engine is off)")
-                else:
-                    if "openvas" in engines:
-                        missing.append("OpenVAS (disabled or not configured)")
-                    if "nessus" in engines:
-                        missing.append("Nessus (disabled, no URL, or not installed)")
-                    other = engines - {"openvas", "nessus"}
-                    if other:
-                        missing.append(f"unknown deep engine(s): {', '.join(sorted(other))}")
-                notes.append("Deep scan: " + "; ".join(missing) + " — skipped")
+                blocked = deep_engine_blockers(engines, s)
+                why = "; ".join(f"{DEEP_ENGINES.get(k, k)} {v}" for k, v in sorted(blocked.items())) \
+                    or "no engine selected in Settings (deep_scan_engine is off)"
+                notes.append("Deep scan: " + why + " — skipped")
             elif not scoped_hosts:
                 notes.append("Deep scan: no host in scope to assess this run")
             else:

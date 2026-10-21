@@ -798,13 +798,12 @@ def start_scan(data: dict = Body(default={})):
     if deep and mode in ("passive", "fast"):
         mode = "full"   # a deep scan is always on top of the full scan
     scan_settings = db.get_settings()
-    if mode == "nessus" and (scan_settings.get("nessus_enabled") != "1" or not scan_settings.get("nessus_url")):
-        raise HTTPException(400, "Nessus is not connected — add its URL and API keys in Settings → Connectors first")
-    if mode == "openvas":
-        if scan_settings.get("openvas_enabled") != "1":
-            raise HTTPException(400, "OpenVAS is turned off — switch it on in Settings → Connectors first")
-        if not (scan_settings.get("openvas_host") or "").strip():
-            raise HTTPException(400, "OpenVAS is not configured — set its host and port in Settings → Connectors first")
+    if mode in ("nessus", "openvas"):
+        # the same question the deep phase asks, so a request cannot start a scan whose engine then does nothing
+        blocked = scanner.deep_engine_blockers({mode}, scan_settings)
+        if blocked:
+            label = scanner.DEEP_ENGINES[mode]
+            raise HTTPException(400, f"{label} {list(blocked.values())[0]} — fix it on the Connectors page first")
     if asset_ips:
         for ip in asset_ips:
             h = db.one("SELECT target_id FROM hosts WHERE ip=? AND up=1", (ip,))
@@ -1771,8 +1770,9 @@ def import_nessus_results(data: dict = Body(default={})):
     leaves the UI's JSON result endpoints readable. `ips` limits to those hosts; otherwise all completed-scan
     hosts are imported. `target_id` attaches new hosts to a seed; otherwise they land on the external surface."""
     s = db.get_settings()
-    if s.get("nessus_enabled") != "1" or not s.get("nessus_url"):
-        raise HTTPException(400, "Nessus is not connected — add its URL and credentials in Settings → Connectors first")
+    blocked = scanner.deep_engine_blockers({"nessus"}, s)
+    if blocked:
+        raise HTTPException(400, f"Nessus {list(blocked.values())[0]} — fix it on the Connectors page first")
     want = sorted({str(ip).strip() for ip in (data.get("ips") or []) if str(ip).strip()})
     tid = data.get("target_id")
     tid = int(tid) if str(tid or "").isdigit() else None

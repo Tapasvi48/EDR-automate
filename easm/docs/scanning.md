@@ -261,8 +261,9 @@ Each seed keeps the date of its last full 1–65,535 TCP sweep (`targets.last_fu
 
 Recurring scans use each seed's **repeat** (default weekly for new seeds). The background scheduler is on by default
 (`auto_scan_minutes` = 1). It runs a seed when its repeat is due, so a weekly seed gets a top-port sweep each week
-and a full sweep each month. Deep scans (Nessus / OpenVAS) never start on their own; they run only when a user asks
-for them (Include deep scan).
+and a full sweep each month. A deep scan (Nessus / OpenVAS) is only ever added to a scheduled run by the two
+cadence switches below — with both off, or with no engine that can actually run, the deep pass stays exactly what
+it was: something a user ticks ("Include deep scan") and nothing else.
 
 ## Closure, honesty and scope rules (scan-pipeline hardening)
 
@@ -363,10 +364,15 @@ Settings → Deep-Scan Policy has two cadence switches, and the worker now reads
   that found nothing — the good news — recorded nothing and the seed stayed "due" forever, re-running Nessus on
   every subsequent scan.
 - Nothing is automatic when no engine can actually run: `deep_scan_engine: off`, or an engine that is disabled,
-  has no URL or **cannot authenticate** (Nessus needs a user/password or an access/secret key pair; OpenVAS needs
-  its username and password). Credentials are part of "configured" — the shipped defaults leave `openvas_enabled=1`
+  has no URL/host or **cannot authenticate** (Nessus needs a user/password or an access/secret key pair; OpenVAS needs
+  its host plus username and password). Credentials are part of "configured" — the shipped defaults leave `openvas_enabled=1`
   with no Greenbone password, so a fresh install runs no automatic pass at all and never logs a doomed attempt.
   An explicit on-demand request is never overridden by any of this.
+- `scanner.deep_engine_blockers()` is the single answer to "can this engine run?". Three places read it: the automatic
+  cadence rule, the scan's `Deep scan: Nessus has no credentials … — skipped` note, and the API. It used to be three
+  different checks, so `POST /api/easm/scan {mode:"nessus"}` accepted a scan whose deep phase then did nothing (the
+  gate looked only at the switch and the URL, not the keys), and Connectors → *Import results* refused with a message
+  about the URL while the real problem was missing credentials. Now the refusal quotes the same reason the scan would.
 - The pass runs on the seeds this scan measured, exclusion-filtered, and the scan message leads with
   `Automatic deep scan (first scan of this seed)` so an unrequested licence-spending pass is never invisible.
   `last_deep_scan_at` is shown on the seed drawer ("Last deep scan") so the next due pass is checkable.

@@ -636,6 +636,24 @@ class ApiValidationTests(DBTestCase):
         self.assertEqual(self.client.post("/api/easm/scan", json={"target_id": "abc"}).status_code, 400)
         self.assertEqual(self.client.post("/api/easm/scan", json={"ips": "1.2.3.4"}).status_code, 400)
 
+    def test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run(self):
+        """Asking for `mode: nessus` used to start a job whose deep phase then did nothing, because the API only
+        checked the switch and the URL while the run also needs credentials. Both now ask one question."""
+        tid = self.client.post("/api/easm/targets", json={"value": "45.33.32.156", "autoscan": False}).json()["id"]
+        r = self.client.post("/api/easm/scan", json={"target_id": tid, "mode": "nessus"})
+        self.assertEqual((r.status_code, r.json()["detail"].startswith("Nessus is turned off")), (400, True))
+        db.set_settings({"nessus_enabled": "1", "nessus_url": ""})
+        r = self.client.post("/api/easm/scan", json={"target_id": tid, "mode": "nessus"})
+        self.assertEqual((r.status_code, r.json()["detail"].startswith("Nessus has no URL")), (400, True))
+        db.set_settings({"nessus_url": "https://nessus:8834"})
+        r = self.client.post("/api/easm/scan", json={"target_id": tid, "mode": "nessus"})
+        self.assertEqual((r.status_code, "credentials" in r.json()["detail"]), (400, True))
+        db.set_settings({"nessus_user": "scanner", "nessus_pass": "secret"})
+        with mock.patch.object(scanner, "run_scan", return_value=7) as run:
+            r = self.client.post("/api/easm/scan", json={"target_id": tid, "mode": "nessus"})
+        self.assertEqual((r.status_code, r.json().get("job_id")), (200, 7))
+        self.assertEqual(run.call_args.kwargs["mode"], "nessus")
+
     def test_vuln_and_alert_status_validation(self):
         self.c.execute("INSERT INTO vulns(ip, port, vuln_id, name, severity, source, status) VALUES ('1.2.3.4', 80, 'x', 'x', 'high', 'nmap', 'open')")
         self.c.execute("INSERT INTO alerts(at, kind, severity, ip, title, status) VALUES (?, 'new_port', 'high', '1.2.3.4', 't', 'open')", (db.iso(),))
@@ -1080,6 +1098,24 @@ class DeepScanCadenceTests(DBTestCase):
         self.assertEqual(scanner.deep_engines_to_run({"openvas", "nessus"}, {**self.s, "openvas_enabled": "1",
                                                                               "openvas_user": "gvm", "openvas_pass": "p"}),
                          [("openvas", "OpenVAS"), ("nessus", "Nessus")])
+
+    def test_the_blocker_says_what_to_fix(self):
+        """The scan's skip note and the API's refusal both quote these strings, so each one has to name the missing
+        thing — "not configured" on a card that shows Nessus as connected is not actionable."""
+        self.assertEqual(scanner.deep_engine_blockers({"nessus"}, self.s), {})
+        self.assertEqual(scanner.deep_engine_blockers({"nessus"}, {**self.s, "nessus_enabled": "0"}),
+                         {"nessus": "is turned off"})
+        self.assertEqual(scanner.deep_engine_blockers({"nessus"}, {**self.s, "nessus_url": ""}),
+                         {"nessus": "has no URL"})
+        self.assertEqual(scanner.deep_engine_blockers({"nessus"}, {**self.s, "nessus_user": "", "nessus_pass": ""}),
+                         {"nessus": "has no credentials (user/password or access/secret key)"})
+        self.assertEqual(scanner.deep_engine_blockers({"openvas"}, {**self.s, "openvas_enabled": "1",
+                                                                   "openvas_user": "gvm", "openvas_pass": "p"}), {})
+        self.assertEqual(scanner.deep_engine_blockers({"openvas"}, {**self.s, "openvas_host": ""}),
+                         {"openvas": "has no GVM host (Connectors → OpenVAS)"})
+        self.assertEqual(scanner.deep_engine_blockers({"Qualys"}, self.s), {"Qualys": "is not a known deep engine"})
+        # an engine Settings did not ask about is not reported as blocked
+        self.assertEqual(scanner.deep_engine_blockers({"nessus"}, {**self.s, "openvas_enabled": "0"}), {})
 
     def test_the_shipped_defaults_launch_nothing(self):
         """A fresh install ships `openvas_enabled=1` with no Greenbone credentials and both cadence switches on.
