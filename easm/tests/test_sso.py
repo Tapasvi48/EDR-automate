@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import time
+import unittest
 import urllib.parse
 from unittest import mock
 
@@ -658,3 +659,19 @@ class CoexistenceTests(SsoBase):
         r = c.post("/api/easm/auth/password", json={"current": PW, "new": "a-brand-new-password"})
         self.assertEqual(r.status_code, 400, r.text)
         self.assertIn("directory", r.json()["detail"])
+
+
+class GroupClaimTests(unittest.TestCase):
+    """Entra ID sends `groups`; AD FS sends `group` (and may send `role`/`roles`) — every one feeds the group gate."""
+
+    def test_entra_and_adfs_group_claims(self):
+        self.assertEqual(sso._groups_of({"groups": ["A1", "b2"]}), ["a1", "b2"])
+        self.assertEqual(sso._groups_of({"group": "EASM-Admins"}), ["easm-admins"])
+        self.assertEqual(sso._groups_of({"group": ["EASM-Users"], "role": "EASM-Admins", "groups": ["easm-users"]}),
+                         ["easm-users", "easm-admins"])
+        self.assertEqual(sso._groups_of({}), [])
+
+    def test_pkce_challenge_is_rfc7636_s256(self):
+        # RFC 7636 appendix B test vector
+        self.assertEqual(sso.create_s256_code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+                         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")

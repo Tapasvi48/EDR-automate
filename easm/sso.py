@@ -25,10 +25,7 @@ Who is admitted (group-gated just-in-time provisioning, the policy the operator 
 
 Local password sign-in keeps working all the while (`easm/auth.py`); SSO is an additional door, not a replacement.
 Every outcome — signed in, provisioned, refused, or failed mid-flow — is written to the audit log with via="sso"."""
-import base64
 import hashlib
-import hmac
-import json
 import os
 import re
 import secrets
@@ -39,10 +36,11 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
-from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from authlib.common.encoding import json_loads, to_bytes, urlsafe_b64decode
+from authlib.jose import JsonWebKey, JsonWebToken
+from authlib.jose import errors as jose_errors
+from authlib.oauth2.rfc7636 import create_s256_code_challenge
+from authlib.oidc.core import CodeIDToken
 
 from . import auth, db, integrations
 
@@ -57,9 +55,8 @@ NO_SECRET_MESSAGE = "No client secret is stored — Entra ID and Keycloak issue 
                     "endpoint refuses the code exchange without it."
 
 # only asymmetric algorithms with a key from the JWKS — no HS*, no "none"
-ALGS = {"RS256": ("rsa", hashes.SHA256), "RS384": ("rsa", hashes.SHA384), "RS512": ("rsa", hashes.SHA512),
-        "ES256": ("ec", hashes.SHA256), "ES384": ("ec", hashes.SHA384), "ES512": ("ec", hashes.SHA512)}
-_CURVES = {"P-256": ec.SECP256R1, "P-384": ec.SECP384R1, "P-521": ec.SECP521R1}
+ALGS = ("RS256", "RS384", "RS512", "ES256", "ES384", "ES512")
+_JWT = JsonWebToken(list(ALGS))   # Authlib refuses any other algorithm, "none" and HS* included
 _UNUSABLE = auth.NO_PASSWORD_PREFIX    # the account signs in through the directory, not with a local password
 
 _CACHE = {}
@@ -192,129 +189,99 @@ def jwks(c, meta, refresh=False):
 
 
 # ------------------------------------------------------------------ id_token parsing and verification
-def _b64_json(seg):
-    raw = base64.urlsafe_b64decode(str(seg) + "=" * (-len(seg) % 4))
-    val = json.loads(raw.decode("utf-8"))
-    if not isinstance(val, dict):
-        raise ValueError("expected a JSON object")
-    return val
+def _jws_header(token):
+    """The JOSE header of a compact JWS, after checking the token's shape and that header and payload are JSON."""
+    parts = str(token or "").split(".")
+    if len(parts) != 3 or len(str(token)) > MAX_TOKEN:
+        raise ValueError("the id_token is not a well-formed JWS")
+    try:
+        header = json_loads(urlsafe_b64decode(to_bytes(parts[0] + "=" * (-len(parts[0]) % 4))))
+        payload = json_loads(urlsafe_b64decode(to_bytes(parts[1] + "=" * (-len(parts[1]) % 4))))
+    except (ValueError, TypeError, UnicodeDecodeError):
+        raise ValueError("the id_token header or payload is not valid JSON")
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise ValueError("the id_token header or payload is not valid JSON")
+    return header
 
 
-def _b64_raw(seg):
-    return base64.urlsafe_b64decode(str(seg) + "=" * (-len(seg) % 4))
+_CLAIM_WORDS = {"sub": "subject", "exp": "expiry", "iat": "issue time", "iss": "issuer", "aud": "audience"}
 
 
-def _public_key(jwk):
-    """A public key object from a JWK, refusing a key whose type does not match the algorithm we are about to verify."""
-    kty = str(jwk.get("kty") or "").upper()
-    if kty == "RSA":
-        try:
-            n = int.from_bytes(_b64_raw(jwk["n"]), "big")
-            e = int.from_bytes(_b64_raw(jwk["e"]), "big")
-            return rsa.RSAPublicNumbers(e, n).public_key()
-        except (KeyError, TypeError, ValueError):
-            raise ValueError("an RSA JWK in this keyset is malformed")
-    if kty == "EC":
-        curve = _CURVES.get(str(jwk.get("crv") or ""))
-        if not curve:
-            raise ValueError(f"unsupported EC curve {jwk.get('crv')!r} in the keyset")
-        try:
-            x = int.from_bytes(_b64_raw(jwk["x"]), "big")
-            y = int.from_bytes(_b64_raw(jwk["y"]), "big")
-            return ec.EllipticCurvePublicNumbers(x, y, curve()).public_key()
-        except (KeyError, TypeError, ValueError):
-            raise ValueError("an EC JWK in this keyset is malformed")
-    raise ValueError(f"unsupported key type {kty or jwk.get('kty')!r} in the keyset")
-
-
-def _matches(jwk, want_kty):
-    return str(jwk.get("kty") or "").upper() == want_kty.upper()
+def _claim_of(err):
+    m = re.search(r"'([^']+)'", str(getattr(err, "description", "") or ""))
+    return getattr(err, "claim_name", None) or (m.group(1) if m else "")
 
 
 def verify_token(token, c, meta, *, aud, nonce=None, access_token=None, now=None):
-    """The verified claims of an id_token. Every failure raises ValueError with a short reason."""
+    """The verified claims of an id_token. Every failure raises ValueError with a short reason.
+
+    Signature, key handling and the OpenID Connect ID-token rules (iss, aud, azp, exp, nbf, iat, nonce, at_hash) are
+    Authlib's (authlib.jose + authlib.oidc.core.CodeIDToken); this function picks the key from the issuer's JWKS,
+    restricts the algorithms to asymmetric ones, and turns Authlib's errors into messages an operator can act on."""
     now = now if now is not None else time.time()
-    parts = str(token or "").split(".")
-    if len(parts) != 3 or len(token) > MAX_TOKEN:
-        raise ValueError("the id_token is not a well-formed JWS")
-    try:
-        header, claims = _b64_json(parts[0]), _b64_json(parts[1])
-    except (ValueError, UnicodeDecodeError):
-        raise ValueError("the id_token header or payload is not valid JSON")
+    header = _jws_header(token)
     alg = str(header.get("alg") or "")
     if alg not in ALGS:
         raise ValueError(f"id_token algorithm {alg or '(blank)'} is not accepted (need one of {', '.join(sorted(ALGS))})")
-    want_kty, hash_cls = ALGS[alg]
+    kty = "EC" if alg.startswith("ES") else "RSA"
     kid = str(header.get("kid") or "")
-    keys = jwks(c, meta)
-    cand = [k for k in keys if _matches(k, want_kty)] if not kid else \
-           [k for k in keys if str(k.get("kid") or "") == kid and _matches(k, want_kty)]
+
+    def usable(keys):
+        return [k for k in keys if str(k.get("kty") or "").upper() == kty and (not kid or str(k.get("kid") or "") == kid)]
+    cand = usable(jwks(c, meta))
     if not cand:
-        keys = jwks(c, meta, refresh=True)     # the keyset rotated under us: fetch it once, then give up
-        cand = [k for k in keys if (not kid or str(k.get("kid") or "") == kid) and _matches(k, want_kty)]
+        cand = usable(jwks(c, meta, refresh=True))     # the keyset rotated under us: fetch it once, then give up
     if not cand:
-        raise ValueError(f"no key for {want_kty} kid {kid or '(missing)'} in the issuer's JWKS")
-    signing_input = (parts[0] + "." + parts[1]).encode("ascii")
-    sig = _b64_raw(parts[2])
-    verified = False
+        raise ValueError(f"no key for {kty.lower()} kid {kid or '(missing)'} in the issuer's JWKS")
+    issuer = meta["issuer"].rstrip("/")
+    options = {"iss": {"essential": True, "values": [issuer, issuer + "/"]}, "aud": {"essential": True, "value": aud},
+               "sub": {"essential": True}, "exp": {"essential": True}}
+    params = {"client_id": aud, "nonce": nonce, "access_token": access_token}
+    claims = None
     for jwk in cand:
         try:
-            pub = _public_key(jwk)
-            if want_kty == "rsa":
-                pub.verify(sig, signing_input, padding.PKCS1v15(), hash_cls())
-            else:
-                if len(sig) not in (64, 96, 132):
-                    raise ValueError("the ECDSA signature is not the fixed-width JWS form")
-                half = len(sig) // 2
-                der = encode_dss_signature(int.from_bytes(sig[:half], "big"), int.from_bytes(sig[half:], "big"))
-                pub.verify(der, signing_input, ec.ECDSA(hash_cls()))
-            verified = True
+            key = JsonWebKey.import_key(jwk)
+            claims = _JWT.decode(token, key, claims_cls=CodeIDToken, claims_options=options, claims_params=params)
             break
-        except (InvalidSignature, ValueError):
-            continue
-    if not verified:
+        except (jose_errors.BadSignatureError, jose_errors.DecodeError, ValueError, TypeError):
+            continue    # wrong key for this signature, or a malformed key in the set: try the next candidate
+    if claims is None:
         raise ValueError("the id_token signature does not verify against any key in the issuer's JWKS")
-
-    iss = str(claims.get("iss") or "")
-    if iss.rstrip("/") != meta["issuer"].rstrip("/"):
-        raise ValueError(f"id_token issuer {iss!r} is not the configured issuer")
-    auds = claims.get("aud")
-    auds = auds if isinstance(auds, list) else [auds]
-    auds = [str(a) for a in auds if a]
-    if aud not in auds:
-        raise ValueError(f"this token was not issued for our client id (aud: {', '.join(auds) or 'none'})")
-    if len(auds) > 1 and str(claims.get("azp") or "") != aud:
-        raise ValueError("a multi-audience token must name our client id in azp")
-    exp, nbf = claims.get("exp"), claims.get("nbf")
-    if not isinstance(exp, (int, float)):
-        raise ValueError("the id_token has no expiry")
-    if now > float(exp) + CLOCK_SKEW:
+    try:
+        claims.validate(now=int(now), leeway=CLOCK_SKEW)
+    except jose_errors.ExpiredTokenError:
         raise ValueError("the id_token has expired")
-    if isinstance(nbf, (int, float)) and now < float(nbf) - CLOCK_SKEW:
+    except jose_errors.InvalidTokenError:
         raise ValueError("the id_token is not valid yet")
+    except jose_errors.MissingClaimError as e:
+        name = _claim_of(e)
+        if name == "nonce":
+            raise ValueError("the id_token nonce does not match the one this browser asked for")
+        raise ValueError(f"the id_token has no {_CLAIM_WORDS.get(name, name or 'required claim')}")
+    except jose_errors.InvalidClaimError as e:
+        name = _claim_of(e)
+        if name == "iss":
+            raise ValueError(f"id_token issuer {claims.get('iss')!r} is not the configured issuer")
+        if name == "aud":
+            auds = claims.get("aud") if isinstance(claims.get("aud"), list) else [claims.get("aud")]
+            raise ValueError(f"this token was not issued for our client id (aud: {', '.join(str(a) for a in auds if a) or 'none'})")
+        if name == "azp":
+            raise ValueError("a multi-audience token must name our client id in azp")
+        if name == "nonce":
+            raise ValueError("the id_token nonce does not match the one this browser asked for")
+        if name == "at_hash":
+            raise ValueError("the access token does not match the id_token's at_hash")
+        if name in ("sub", "exp", "iat"):   # present but empty / of the wrong type is as good as absent
+            raise ValueError(f"the id_token has no {_CLAIM_WORDS[name]}")
+        raise ValueError(f"the id_token claim {name or '(unknown)'} is not valid")
+    except jose_errors.JoseError as e:
+        raise ValueError(f"the id_token is not valid: {getattr(e, 'description', None) or e.error}")
     if not str(claims.get("sub") or ""):
         raise ValueError("the id_token has no subject")
-    if nonce is not None:
-        sent = str(nonce)
-        got = str(claims.get("nonce") or "")
-        if not got or not _const_eq(got, sent):
-            raise ValueError("the id_token nonce does not match the one this browser asked for")
-    if access_token and claims.get("at_hash"):
-        digest = _digest(hash_cls, str(access_token).encode("ascii"))
-        want = base64.urlsafe_b64encode(digest[: len(digest) // 2]).decode("ascii").rstrip("=")
-        if not _const_eq(str(claims["at_hash"]), want):
-            raise ValueError("the access token does not match the id_token's at_hash")
-    return claims
-
-
-def _digest(hash_cls, data):
-    h = hashlib.new(hash_cls().name)   # the same hash the signature algorithm uses
-    h.update(data)
-    return h.digest()
-
-
-def _const_eq(a, b):
-    return hmac.compare_digest(str(a), str(b))
+    auds = claims.get("aud") if isinstance(claims.get("aud"), list) else [claims.get("aud")]
+    if len([a for a in auds if a]) > 1 and str(claims.get("azp") or "") != aud:
+        raise ValueError("a multi-audience token must name our client id in azp")
+    return dict(claims)
 
 
 # ------------------------------------------------------------------ the login attempt we started (state + nonce + PKCE verifier)
@@ -365,12 +332,16 @@ def _email_of(claims):
 
 
 def _groups_of(claims):
-    g = claims.get("groups")
-    if isinstance(g, str):
-        g = [g]
-    if not isinstance(g, list):
-        return []
-    return [str(x).strip().lower() for x in g if str(x or "").strip()]
+    """Group values from the ID token. Entra ID sends `groups` (object IDs); AD FS sends `group` (group names, from a
+    'Token-Groups' issuance rule) and may send `role` / `roles` — all of them count, so a group gate works with both."""
+    out = []
+    for key in ("groups", "group", "roles", "role"):
+        g = claims.get(key)
+        if isinstance(g, str):
+            g = [g]
+        if isinstance(g, list):
+            out += [str(x).strip().lower() for x in g if str(x or "").strip()]
+    return list(dict.fromkeys(out))
 
 
 def _display_name_of(claims):
@@ -500,7 +471,7 @@ def sso_start(request: Request, next: str = "/"):
     if "code" not in _supported_responses(meta):
         return _back(request, "the issuer does not offer the authorization code flow")
     state, nonce, verifier = _new_state(request, _safe_next(next))
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    challenge = create_s256_code_challenge(verifier)   # RFC 7636 S256, via Authlib
     params = {
         "response_type": "code", "client_id": c["client_id"], "redirect_uri": _redirect_uri(request),
         "scope": c["scopes"], "state": state, "nonce": nonce,

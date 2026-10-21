@@ -463,7 +463,7 @@ def nikto_probe(ip, port, scheme, maxtime=40):
         # Tuning 1 interesting files, 2 misconfiguration, 3 info disclosure, b software id, d web-service, e admin console.
         # Left out on purpose: 4 injection, 5 remote retrieval, 6 DoS, 7 retrieval, 8 command exec, 9 SQLi, a auth bypass, c source inclusion.
         _run([exe, "-h", f"{scheme}://{ip}:{port}", "-maxtime", f"{maxtime}s", "-Tuning", "123bde", "-nointeractive", "-ask", "no",
-              "-Format", "json", "-o", path], timeout=maxtime + 45)
+              "-Format", "json", "-o", path], timeout=maxtime + 20)   # -maxtime overruns by seconds, not by 45
         try:
             with open(path) as fh:
                 data = json.load(fh)

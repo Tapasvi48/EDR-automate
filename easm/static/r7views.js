@@ -161,13 +161,26 @@
       const all = tg.rows || [];
       const scope = state.r7seedScope === "internal" ? "internal" : "external";
       const isInt = (r) => r.surface === "internal";
-      const seeds = all.filter((r) => (scope === "internal" ? isInt(r) : !isInt(r)));
+      const inScope = all.filter((r) => (scope === "internal" ? isInt(r) : !isInt(r)));
       const counts = { external: all.filter((r) => !isInt(r)).length, internal: all.filter(isInt).length };
       const seg = (k, label) => `<button data-seed-scope="${k}" class="r7tab ${scope === k ? "on" : ""} shrink-0">${label} <span class="tnum text-muted">${fmt(counts[k])}</span></button>`;
       const typeOf = (r) => /cidr|range/i.test(r.kind || "") ? "Network range" : /ip/i.test(r.kind || "") ? "IP address" : "Domain";
-      const rowHtml = (r) => `<tr class="border-b border-[#edeff2] last:border-0">
-        <td class="pl-5 pr-2 py-3.5 font-mono"><button data-seed-open="${r.id}" class="block truncate max-w-[200px] text-left text-accent hover:underline" title="Open seed details">${esc(r.value)}</button></td>
+      const prefixOf = (r) => { const m = /\/(\d{1,3})$/.exec(String(r.value || "")); return m ? +m[1] : null; };
+      const fromAsn = (r) => /^Expanded from /.test(r.note || "");
+      // filters and selection survive re-renders (scan / enable / delete repaint the tab)
+      const F = state.r7seedF = Object.assign({ q: "", type: "", prefix: "", status: "", src: "" }, state.r7seedF || {});
+      const sel = state.r7seedSel = state.r7seedSel instanceof Set ? state.r7seedSel : new Set();
+      const prefixes = [...new Set(inScope.map(prefixOf).filter((x) => x != null))].sort((a, b) => b - a);
+      const shown = () => inScope.filter((r) => (!F.q || `${r.value} ${r.label} ${r.owner || ""} ${r.lob || ""} ${r.asns || ""} ${r.tags || ""}`.toLowerCase().includes(F.q.toLowerCase()))
+        && (!F.type || typeOf(r) === F.type) && (!F.prefix || prefixOf(r) === +F.prefix)
+        && (!F.status || (F.status === "on" ? !!r.enabled : !r.enabled)) && (!F.src || (F.src === "asn" ? fromAsn(r) : !fromAsn(r))));
+      const selectCls = "h-9 rounded-xl border border-border bg-surface px-2.5 text-[13px] outline-none cursor-pointer focus:border-borderStrong";
+      const opt = (val, label, cur) => `<option value="${esc(val)}" ${String(cur) === String(val) ? "selected" : ""}>${esc(label)}</option>`;
+      const rowHtml = (r) => `<tr class="border-b border-[#edeff2] last:border-0 ${r.enabled ? "" : "opacity-60"}">
+        <td class="pl-5 pr-1 py-3.5 w-9"><input type="checkbox" data-sel="${r.id}" ${sel.has(r.id) ? "checked" : ""} class="size-4 accent-[#2f6bed]" aria-label="Select ${esc(r.value)}"/></td>
+        <td class="px-2 py-3.5 font-mono"><button data-seed-open="${r.id}" class="block truncate max-w-[200px] text-left text-accent hover:underline" title="Open seed details">${esc(r.value)}</button>${fromAsn(r) ? `<div class="text-[11px] text-muted font-sans">${esc((r.note || "").replace(/^Expanded from (\S+).*/, "from $1"))}</div>` : ""}</td>
         <td class="px-2 py-3.5">${typeOf(r)}</td>
+        <td class="px-2 py-3.5">${r.enabled ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-good"><span class="size-2 rounded-full bg-good"></span>Enabled</span>` : `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>Disabled</span>`}</td>
         <td class="px-2 py-3.5"><span class="block truncate max-w-[150px]">${esc(r.owner || "—")}</span></td>
         <td class="px-2 py-3.5 font-mono"><span class="block truncate max-w-[150px]" title="${esc(r.asns || "")}">${esc(r.asns || "Pending")}</span></td>
         <td class="px-2 py-3.5 tnum">${fmt(r.hosts_up || 0)}</td>
@@ -178,23 +191,81 @@
         <td class="pl-2 pr-5 py-3.5"><div class="flex items-center justify-end gap-1"><button data-seed-scan="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-accent hover:bg-[#eef3fb]" title="Scan this seed now" aria-label="Scan seed">${ph("play", "text-[14px]")}</button><button data-seed-del="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-crit hover:bg-[#fdecec]" title="Delete this seed and all its data" aria-label="Delete seed">${ph("trash", "text-[15px]")}</button></div></td></tr>`;
       v.innerHTML = `<div class="space-y-4 anim"><div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab on shrink-0">Seeds</button></div>
         <div class="inline-flex rounded-xl border border-border bg-surface p-0.5">${seg("external", "External")}${seg("internal", "Internal")}</div>
-        <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold">${fmt(seeds.length)} ${scope} seeds</div><div class="flex gap-2"><button id="seed-export" class="r7btn h-9">Export CSV</button><button id="seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add ${scope} seeds</button></div></div>
-        <div class="overflow-x-auto"><table class="w-full min-w-[1000px] text-[14px]"><thead><tr class="border-b border-[#e4e6eb] text-left"><th class="pl-5 pr-2 py-3">Seed</th><th class="px-2 py-3">Type</th><th class="px-2 py-3">Owner / LOB</th><th class="px-2 py-3">ASN</th><th class="px-2 py-3">Live hosts</th><th class="px-2 py-3">Open ports</th><th class="px-2 py-3">Repeat</th><th class="px-2 py-3">Last scan</th><th class="px-2 py-3">Assets</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead><tbody>${seeds.map(rowHtml).join("") || emptyRow(10, `No ${scope} seeds yet.`)}</tbody></table></div></div></div>`;
+        <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold"><span id="seed-n"></span></div><div class="flex gap-2"><button id="seed-export" class="r7btn h-9">Export CSV</button><button id="seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add ${scope} seeds</button></div></div>
+        <div class="px-5 py-3 flex flex-wrap items-center gap-2 border-b border-[#e4e6eb]">
+          <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sf-q" value="${esc(F.q)}" placeholder="Search seed, owner, ASN or tag" class="h-9 w-[240px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong"/></div>
+          <select id="sf-type" class="${selectCls}" aria-label="Seed type">${opt("", "All types", F.type)}${["IP address", "Network range", "Domain"].map((x) => opt(x, x, F.type)).join("")}</select>
+          <select id="sf-prefix" class="${selectCls}" aria-label="Subnet size">${opt("", "Any subnet size", F.prefix)}${prefixes.map((x) => opt(x, `/${x} subnets`, F.prefix)).join("")}</select>
+          <select id="sf-status" class="${selectCls}" aria-label="Status">${opt("", "Enabled and disabled", F.status)}${opt("on", "Enabled only", F.status)}${opt("off", "Disabled only", F.status)}</select>
+          <select id="sf-src" class="${selectCls}" aria-label="Source">${opt("", "Any source", F.src)}${opt("asn", "Expanded from an ASN", F.src)}${opt("manual", "Added directly", F.src)}</select>
+          <button id="sf-clear" class="text-[12.5px] text-accent hover:underline ml-1">Clear filters</button></div>
+        <div id="seed-bulk" class="hidden px-5 py-2.5 flex flex-wrap items-center gap-2 border-b border-[#e4e6eb] bg-[#f3f7ff]"></div>
+        <div class="overflow-x-auto"><table class="w-full min-w-[1100px] text-[14px]"><thead><tr class="border-b border-[#e4e6eb] text-left"><th class="pl-5 pr-1 py-3 w-9"><input type="checkbox" id="sel-all" class="size-4 accent-[#2f6bed]" aria-label="Select all shown seeds"/></th><th class="px-2 py-3">Seed</th><th class="px-2 py-3">Type</th><th class="px-2 py-3">Status</th><th class="px-2 py-3">Owner / LOB</th><th class="px-2 py-3">ASN</th><th class="px-2 py-3">Live hosts</th><th class="px-2 py-3">Open ports</th><th class="px-2 py-3">Repeat</th><th class="px-2 py-3">Last scan</th><th class="px-2 py-3">Assets</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead><tbody id="seed-body"></tbody></table></div></div></div>`;
+      const body = $("#seed-body", v), bulk = $("#seed-bulk", v);
+      const paintBulk = () => {
+        const n = sel.size;
+        bulk.classList.toggle("hidden", !n);
+        bulk.innerHTML = n ? `<span class="text-[13px] font-medium">${plural(n, "seed")} selected</span>
+          <button data-bulk="scan" class="r7btn h-8">${ph("play", "text-[13px]")}Scan</button>
+          <button data-bulk="enable" class="r7btn h-8">Enable</button>
+          <button data-bulk="disable" class="r7btn h-8">Disable</button>
+          <button data-bulk="delete" class="r7btn h-8 !text-crit">${ph("trash", "text-[13px]")}Delete</button>
+          <button data-bulk="none" class="text-[12.5px] text-accent hover:underline ml-auto">Clear selection</button>` : "";
+        bulk.querySelectorAll("[data-bulk]").forEach((b) => b.onclick = () => runBulk(b.dataset.bulk));
+      };
+      const paint = () => {
+        const rows = shown();
+        $("#seed-n", v).textContent = `${fmt(rows.length)} of ${plural(inScope.length, scope + " seed")}`;
+        body.innerHTML = rows.map(rowHtml).join("") || emptyRow(12, inScope.length ? "No seeds match these filters." : `No ${scope} seeds yet.`);
+        const allBox = $("#sel-all", v);
+        allBox.checked = rows.length > 0 && rows.every((r) => sel.has(r.id));
+        allBox.indeterminate = !allBox.checked && rows.some((r) => sel.has(r.id));
+        body.querySelectorAll("[data-sel]").forEach((c) => c.onchange = () => { const id = +c.dataset.sel; c.checked ? sel.add(id) : sel.delete(id); paint(); });
+        body.querySelectorAll("[data-seed-open]").forEach((b) => b.onclick = () => { const r = all.find((x) => String(x.id) === b.dataset.seedOpen); if (r) openSeedPanel(r); });
+        body.querySelectorAll("[data-seed-scan]").forEach((b) => b.onclick = async () => {
+          try { const r = await api("/scan", { method: "POST", body: { target_id: +b.dataset.seedScan, mode: "full", deep: !!state.deepScan } }); toast(r.ok ? "Full scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+          catch (e) { toast(e.message, true); }
+        });
+        body.querySelectorAll("[data-seed-del]").forEach((b) => b.onclick = async () => {
+          const r = all.find((x) => String(x.id) === b.dataset.seedDel);
+          if (!r || !(await askConfirm({ title: `Delete the seed ${r.value}?`, danger: true, verb: "Delete seed and its data",
+            body: "Every host, port, finding, sub-domain, scan and change this seed produced is deleted with it. This cannot be undone." }))) return;
+          try { await api(`/targets/${r.id}`, { method: "DELETE" }); sel.delete(r.id); toast("Seed and its data deleted"); r7assets(v); } catch (e) { toast(e.message, true); }
+        });
+        paintBulk();
+      };
+      const runBulk = async (what) => {
+        if (what === "none") { sel.clear(); paint(); return; }
+        const picked = all.filter((r) => sel.has(r.id));
+        if (!picked.length) return;
+        if (what === "delete" && !(await askConfirm({ title: `Delete ${plural(picked.length, "seed")}?`, danger: true, verb: `Delete ${plural(picked.length, "seed")}`,
+          body: `Every host, port, finding, sub-domain, scan and change these seeds produced is deleted with them. This cannot be undone.\n\n${picked.slice(0, 8).map((r) => r.value).join("\n")}${picked.length > 8 ? `\n…and ${picked.length - 8} more` : ""}` }))) return;
+        if (what === "scan" && picked.length > 3 && !(await askConfirm({ title: `Scan ${plural(picked.length, "seed")}?`, verb: "Start scans",
+          body: `Up to ${state.maxScans || 3} scans run at a time; the rest are refused until one finishes. Disabled seeds are skipped.` }))) return;
+        let ok = 0; const fails = [];
+        for (const r of picked) {
+          try {
+            if (what === "delete") await api(`/targets/${r.id}`, { method: "DELETE" });
+            else if (what === "enable" || what === "disable") await api(`/targets/${r.id}`, { method: "PUT", body: { enabled: what === "enable" ? 1 : 0 } });
+            else if (what === "scan") { if (!r.enabled) { fails.push(`${r.value}: disabled`); continue; } const res = await api("/scan", { method: "POST", body: { target_id: r.id, mode: "full" } }); if (!res.ok) { fails.push(`${r.value}: ${res.message || "not started"}`); continue; } }
+            ok++;
+          } catch (e) { fails.push(`${r.value}: ${e.message}`); }
+        }
+        const verb = { delete: "deleted", enable: "enabled", disable: "disabled", scan: "scan started" }[what];
+        toast(`${plural(ok, "seed")} ${verb}${fails.length ? ` · ${fails.length} not: ${fails[0]}${fails.length > 1 ? " …" : ""}` : ""}`, !!fails.length && !ok);
+        if (what === "delete") picked.forEach((r) => sel.delete(r.id));
+        if (what === "scan" && ok && typeof pollStatus === "function") pollStatus();
+        r7assets(v);
+      };
+      $("#sel-all", v).onchange = (e) => { shown().forEach((r) => e.target.checked ? sel.add(r.id) : sel.delete(r.id)); paint(); };
+      $("#sf-q", v).oninput = (e) => { F.q = e.target.value.trim(); paint(); };
+      [["#sf-type", "type"], ["#sf-prefix", "prefix"], ["#sf-status", "status"], ["#sf-src", "src"]].forEach(([id, k]) => { $(id, v).onchange = (e) => { F[k] = e.target.value; paint(); }; });
+      $("#sf-clear", v).onclick = () => { Object.assign(F, { q: "", type: "", prefix: "", status: "", src: "" }); r7assets(v); };
       v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; r7assets(v); });
       v.querySelectorAll("[data-seed-scope]").forEach((b) => b.onclick = () => { state.r7seedScope = b.dataset.seedScope; r7assets(v); });
       $("#seed-add", v).onclick = () => openAddSeedsModal(() => { state.r7asTab = "seeds"; r7assets(v); }, scope);
-      $("#seed-export", v).onclick = () => { qsDownload(`${scope}_seeds.csv`, qsCsv([["Seed", "Type", "Owner / LOB", "ASN", "Live hosts", "Open ports", "Repeat hours", "Last scan"], ...seeds.map((r) => [r.value, typeOf(r), r.owner || "", r.asns || "", r.hosts_up || 0, r.open_ports || 0, r.schedule_minutes ? r.schedule_minutes / 60 : "", r.last_scan_at || ""])])); toast(`Exported ${seeds.length} ${scope} seed${seeds.length === 1 ? "" : "s"}`); };
-      v.querySelectorAll("[data-seed-open]").forEach((b) => b.onclick = () => { const r = all.find((x) => String(x.id) === b.dataset.seedOpen); if (r) openSeedPanel(r); });
-      v.querySelectorAll("[data-seed-scan]").forEach((b) => b.onclick = async () => {
-        try { const r = await api("/scan", { method: "POST", body: { target_id: +b.dataset.seedScan, mode: "full", deep: !!state.deepScan } }); toast(r.ok ? "Full scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
-        catch (e) { toast(e.message, true); }
-      });
-      v.querySelectorAll("[data-seed-del]").forEach((b) => b.onclick = async () => {
-        const r = seeds.find((x) => String(x.id) === b.dataset.seedDel) || all.find((x) => String(x.id) === b.dataset.seedDel);
-        if (!r || !(await askConfirm({ title: `Delete the seed ${r.value}?`, danger: true, verb: "Delete seed and its data",
-          body: "Every host, port, finding, sub-domain, scan and change this seed produced is deleted with it. This cannot be undone." }))) return;
-        try { await api(`/targets/${r.id}`, { method: "DELETE" }); toast("Seed and its data deleted"); r7assets(v); } catch (e) { toast(e.message, true); }
-      });
+      $("#seed-export", v).onclick = () => { const rows = shown(); qsDownload(`${scope}_seeds.csv`, qsCsv([["Seed", "Type", "Status", "Owner / LOB", "ASN", "Live hosts", "Open ports", "Repeat hours", "Last scan"], ...rows.map((r) => [r.value, typeOf(r), r.enabled ? "enabled" : "disabled", r.owner || "", r.asns || "", r.hosts_up || 0, r.open_ports || 0, r.schedule_minutes ? r.schedule_minutes / 60 : "", r.last_scan_at || ""])])); toast(`Exported ${plural(rows.length, scope + " seed")}`); };
+      paint();
       return;
     }
     const COLS = 15;

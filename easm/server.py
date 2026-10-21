@@ -20,7 +20,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import attribution, auth, db, evidence, integrations, intel, ml, notify, scanner, sources, sso
+from . import attribution, auth, db, evidence, integrations, intel, ml, notify, policy, scanner, sources, sso
 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source")
@@ -756,6 +756,54 @@ def del_target(tid: int):
 
 
 # ------------------------------------------------------------------ scans
+def _scan_groups(entries):
+    """{seed id: set of IPs, or None for the whole seed} for a selection of assets, plus the entries no seed covers.
+    An IP maps to its host's seed (or the seed whose range contains it); a domain / host name maps to the domain seed
+    itself, a host carrying that name, or the seed whose sub-domain list holds it."""
+    seeds = db.rows("SELECT id, value FROM targets")
+    groups, unknown = {}, []
+
+    def add(tid, ip=None):
+        if ip is None:
+            groups[tid] = None
+        elif groups.get(tid, set()) is not None:
+            groups.setdefault(tid, set()).add(ip)
+    for e in entries:
+        kind = db.parse_scope(e)[0]
+        if kind == "ip":
+            h = db.one("SELECT target_id FROM hosts WHERE ip=?", (e,))
+            tid = h["target_id"] if h and h["target_id"] else None
+            if tid is None:
+                sp = _scope_span(e)
+                for s in seeds:
+                    ss = _scope_span(s["value"])
+                    if ss and ss[0] == sp[0] and ss[1] <= sp[1] <= ss[2]:
+                        tid = s["id"]
+                        break
+            if tid:
+                add(tid, e)
+            else:
+                unknown.append(e)
+        elif kind == "host":
+            name = e.lower().rstrip(".")
+            seed = next((s for s in seeds if str(s["value"] or "").strip().lower() == name), None)
+            if seed:
+                add(seed["id"])
+                continue
+            h = db.one("SELECT ip, target_id FROM hosts WHERE lower(hostname)=? AND target_id IS NOT NULL", (name,))
+            if h:
+                add(h["target_id"], h["ip"])
+                continue
+            sd = db.one("SELECT target_id FROM subdomains WHERE lower(host)=? AND target_id IS NOT NULL", (name,))
+            if sd:
+                add(sd["target_id"])
+            else:
+                unknown.append(e)
+        else:
+            unknown.append(e)
+    return groups, unknown
+
+
 @app.post("/api/easm/scan")
 def start_scan(data: dict = Body(default={})):
     tid = data.get("target_id")
@@ -771,18 +819,20 @@ def start_scan(data: dict = Body(default={})):
         raise HTTPException(400, "ips must be a list of IP addresses")
     if len(raw_ips) > 4096:
         raise HTTPException(400, "Too many assets in one scan (max 4096)")
-    asset_ips = sorted({str(ip).strip() for ip in raw_ips if str(ip).strip()})
-    bad = [ip for ip in asset_ips if db.ip_to_num(ip) is None and db.parse_scope(ip)[0] != "ip"]
-    if bad:
-        raise HTTPException(400, f"Not an IP address: {bad[0][:60]}")
-    if not tid and asset_ips:   # asset-level scan resolves the host(s) to the scope they were found in
-        hosts = [db.one("SELECT target_id FROM hosts WHERE ip=?", (ip,)) for ip in asset_ips]
-        targets_found = {h["target_id"] for h in hosts if h and h["target_id"] is not None}
-        if len(targets_found) != 1 or any(h is None for h in hosts):
-            raise HTTPException(400, "Selected assets must belong to one known scan scope")
-        tid = next(iter(targets_found))
-        if not tid:
-            raise HTTPException(404, "That asset is not part of any scope")
+    entries = sorted({str(ip).strip() for ip in raw_ips if str(ip).strip()})
+    asset_ips, groups = [], None
+    if entries:
+        # each selected asset — an IP or a domain / host name — is resolved to the seed it belongs to; a selection
+        # that spans several seeds becomes one scan per seed. Domains used to be refused as "not an IP address".
+        groups, unknown = _scan_groups(entries)
+        if unknown:
+            raise HTTPException(400, f"{unknown[0][:80]} is not part of any seed — add it as a seed first")
+        if tid and set(groups) != {tid}:
+            raise HTTPException(400, "Selected assets do not all belong to the chosen seed")
+        if len(groups) == 1:
+            tid, only = next(iter(groups.items()))
+            asset_ips = sorted(only) if only else []
+            groups = None
     if tid:
         t = db.one("SELECT * FROM targets WHERE id=?", (tid,))
         if not t:
@@ -804,11 +854,20 @@ def start_scan(data: dict = Body(default={})):
         if blocked:
             label = scanner.DEEP_ENGINES[mode]
             raise HTTPException(400, f"{label} {list(blocked.values())[0]} — fix it on the Connectors page first")
-    if asset_ips:
-        for ip in asset_ips:
-            h = db.one("SELECT target_id FROM hosts WHERE ip=? AND up=1", (ip,))
-            if not h or h["target_id"] != tid:
-                raise HTTPException(400, f"{ip} is not a live host in the selected scope")
+    if groups:   # several seeds: one scan each, as many as the concurrency cap allows
+        jobs, refused = [], []
+        for g_tid, g_ips in sorted(groups.items()):
+            t = db.one("SELECT label, enabled FROM targets WHERE id=?", (g_tid,))
+            if not t or not t["enabled"]:
+                refused.append(f"{(t or {}).get('label') or g_tid}: seed is disabled")
+                continue
+            jid = scanner.run_scan(g_tid, None, trigger="manual", mode=mode, asset_ips=sorted(g_ips) if g_ips else None, deep=deep)
+            if jid is None:
+                refused.append(f"{t['label']}: {scanner.refusal_reason(g_tid)}")
+            else:
+                jobs.append(jid)
+        return {"ok": bool(jobs), "mode": mode, "job_id": jobs[0] if jobs else None, "jobs": jobs, "started": len(jobs),
+                "refused": refused, "message": "; ".join(refused) if refused else ""}
     job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep)
     if job_id is None:
         return {"ok": False, "message": scanner.refusal_reason(tid)}
@@ -2558,6 +2617,26 @@ def put_settings(data: dict = Body(...)):
     clean = {k: _validate_setting(k, v) for k, v in kept.items()}
     db.set_settings(clean)
     return get_settings()
+
+
+# ------------------------------------------------------------------ scan policies (what a scheduled scan runs, per cadence)
+@app.get("/api/easm/policies")
+def get_policies():
+    return policy.overview()
+
+
+@app.put("/api/easm/policies")
+def put_policies(request: Request, data: dict = Body(...)):
+    """Body: {"policies": {cadence: {step: value, …}}} (or the cadence map itself). Partial policies merge onto the
+    stored one; the merged policy is validated and nothing is written unless every cadence sent is valid. Admin only."""
+    updates = data.get("policies") if isinstance(data.get("policies"), dict) else data
+    who = (getattr(request.state, "principal", None) or {}).get("username") or ""
+    saved, errors = policy.save(updates, who=who)
+    if errors:
+        first = next(iter(errors.items()))
+        raise HTTPException(400, f"{first[0]}: {first[1][0]}" if first[0] != "_" else first[1][0])
+    request.state.audit_target = ",".join(sorted(updates))
+    return policy.overview()
 
 
 # ------------------------------------------------------------------ EASM insights dashboards (Rapid7 Surface Command style)

@@ -440,6 +440,8 @@ def init_db():
     scols = {r[1] for r in c.execute("PRAGMA table_info(scans)")}
     if "asset_ips" not in scols:
         c.execute("ALTER TABLE scans ADD COLUMN asset_ips TEXT")
+    from . import policy   # scan policies: their table and scans.policy (lazy import: policy imports db)
+    policy.init_schema(c)
     hcols = {r[1] for r in c.execute("PRAGMA table_info(hosts)")}
     for col in ("asn", "asn_holder", "netname", "country", "org", "identity_at"):  # whois / ASN identity per host
         if col not in hcols:

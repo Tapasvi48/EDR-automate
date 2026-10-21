@@ -295,8 +295,15 @@ def _run_cancellable_inner(cmd, timeout, cancel_event=None, **kw):
                 raise subprocess.TimeoutExpired(cmd, timeout, output=out)
 
 
+_WHICH = {}   # tool → (found?, when looked up). A scan asks `have("nmap")` / `have("nuclei")` per host and per phase.
+
+
 def have(tool):
-    return shutil.which(tool) is not None
+    """Is `tool` on PATH? Cached for 10 minutes: the tool set only changes when the image is rebuilt."""
+    hit = _WHICH.get(tool)
+    if hit is None or time.time() - hit[1] > 600:
+        hit = _WHICH[tool] = (shutil.which(tool) is not None, time.time())
+    return hit[0]
 
 
 def port_risk(port, service=""):
@@ -1632,9 +1639,11 @@ def parse_cdncheck(text):
     return out
 
 
-def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False):
+def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False, policy=None):
     """Start a scan in its own background thread. Several scans can run at once (up to `max_concurrent_scans`).
     mode: full (passive → fast ports → active), fast (passive → fast ports), passive (internet databases only).
+    `policy` (a cadence: daily / weekly / monthly / first, see easm/policy.py) narrows a scheduled full scan to that
+    cadence's steps; None (every manual scan) runs every step Settings switches on.
     Returns the job_id, or None when the concurrency cap is reached (the caller shows 'queue is full')."""
     cap = int(db.get_settings().get("max_concurrent_scans") or 3)
     target_id = int(target_id) if target_id else None
@@ -1648,7 +1657,8 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
             return None
         job = _new_job((scope or {}).get("label") if scope else "all enabled seeds", mode, target_id)
         job["asset_ips"] = list(asset_ips or [])
-    th = threading.Thread(target=_worker_guarded, args=(job, target_id, profile, trigger, mode, list(asset_ips or []), bool(deep)), daemon=True, name=f"easm-scan-{job['job_id']}")
+        job["policy"] = policy if (policy and mode == "full") else None
+    th = threading.Thread(target=_worker_guarded, args=(job, target_id, profile, trigger, mode, list(asset_ips or []), bool(deep), job["policy"]), daemon=True, name=f"easm-scan-{job['job_id']}")
     try:
         th.start()
     except RuntimeError:
@@ -1710,7 +1720,7 @@ def retry_passive_source(failure_id):
     return True
 
 
-def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=False):
+def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=False, policy=None):
     """Pipeline worker: passive internet databases → fast port discovery → active scan (nmap -sV, nuclei,
     optional Nessus / OpenVAS deep scan). Results merge into one record per IP and land progressively; the final
     apply does the baseline diff (closed ports / fixed vulns) and raises changes + alerts.
@@ -1720,6 +1730,11 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
     c = db.get_conn()
     c.execute("PRAGMA busy_timeout=20000")  # several scans may write at once; wait rather than fail on a locked DB
     s = db.get_settings()
+    if policy:
+        # a scheduled scan runs its cadence's steps: the step toggles are narrowed, so every rule below (which
+        # engines ran and may close their findings, sweep stamps, deep fingerprints) follows the policy
+        from . import policy as _policy
+        s = _policy.effective_settings(s, _policy.get(policy))
     profile = "standard"   # one full scan every time — there is no profile choice
     if target_id:
         targets = db.rows("SELECT * FROM targets WHERE id=? AND enabled=1", (target_id,))
@@ -1734,6 +1749,8 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
     use_nmap = have("nmap") and s.get("nmap_enabled") == "1"
     sid = c.execute("INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips) VALUES (?,?,?,?, 'running', ?, ?, ?, ?)",
                     (target_id, scope_label, mode, profile, db.iso(), "nmap" if use_nmap else "passive-only", trigger, json.dumps(asset_ips or []))).lastrowid
+    if policy:
+        c.execute("UPDATE scans SET policy=? WHERE id=?", (policy, sid))
     c.commit()
     STATUS.update(scan_id=sid, target=scope_label, mode=mode)
     # phase selection: an explicit mode always runs its phases; "full" obeys the Settings toggles
@@ -1883,33 +1900,69 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             db.get_conn().commit()
 
         # ---------------- phase 1: passive — internet databases (no packets to the target) ----------------
-        if "passive" in phases:
-            STATUS.update(total=len(small_ips), done=0, phase="passive · internet databases")
+        def _passive_pass(progress=True):
+            """Internet-database lookups for the expanded addresses. Runs on the worker thread, or alongside the
+            port sweep on a thread of its own (its own SQLite connection, merges under the lock)."""
+            pc = db.get_conn()
+            if progress:
+                STATUS.update(total=len(small_ips), done=0, phase="passive · internet databases")
             errs, n_done = {}, 0
             for ip, prec in sources.passive_many([ip for _, ip in small_ips], s):
                 _checkpoint(job)
                 tid = tgt_of(ip)
                 for srcname, _e in (prec.get("errors") or {}).items():
                     errs[srcname] = errs.get(srcname, 0) + 1
-                    failed_by_ip.setdefault(ip, set()).add(str(srcname).lower())
-                    c.execute("""INSERT INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,created_at,updated_at)
+                    with _apply_lock:
+                        failed_by_ip.setdefault(ip, set()).add(str(srcname).lower())
+                    pc.execute("""INSERT INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,created_at,updated_at)
                                  VALUES (?,?,?,?,?,'failed',?,?) ON CONFLICT(scan_id,ip,engine) DO UPDATE SET error=excluded.error,status='failed',updated_at=excluded.updated_at""",
-                              (sid, tid, ip, srcname, str(_e)[:300], db.iso(), db.iso()))
+                               (sid, tid, ip, srcname, str(_e)[:300], db.iso(), db.iso()))
                 if not (prec.get("errors") or {}):
                     # A later successful attempt clears an older outstanding failure for this provider/asset.
                     for srcname in (s.get("passive_sources") or "").split(","):
-                        c.execute("UPDATE scan_engine_failures SET status='resolved',error='',updated_at=? WHERE target_id=? AND ip=? AND engine=? AND status='failed'",
-                                  (db.iso(), tid, ip, srcname.strip()))
+                        pc.execute("UPDATE scan_engine_failures SET status='resolved',error='',updated_at=? WHERE target_id=? AND ip=? AND engine=? AND status='failed'",
+                                   (db.iso(), tid, ip, srcname.strip()))
                 if prec.get("ports") or prec.get("vulns") or prec.get("hostnames"):
-                    rec = rec_for(ip)
-                    _merge_rec(rec, prec)
-                    if prec.get("hostnames") and not rec.get("hostname"):
-                        rec["hostname"] = prec["hostnames"][0]
+                    merge_into(ip, prec)
+                    with _apply_lock:
+                        rec = merged[ip]
+                        if prec.get("hostnames") and not rec.get("hostname"):
+                            rec["hostname"] = prec["hostnames"][0]
                     apply_ip(ip, partial=True)
                 n_done += 1
-                STATUS["done"] = n_done
+                if progress:
+                    STATUS["done"] = n_done
+            pc.commit()
             if errs:
                 notes.append("passive: " + ", ".join(f"{k}×{v}" for k, v in errs.items()))
+
+        # The internet-database lookups send nothing to the target and the port sweep needs nothing from them (it
+        # reads the ports already stored; passive claims are never 'open'), so they run side by side and the
+        # sweep no longer waits for them. Both are joined before the active phase, which verifies passive claims.
+        # A domain seed's sub-domain / DNS recon joins them unless BBOT runs (BBOT feeds ports to the active phase).
+        bbot_wanted = "passive" in phases and s.get("bbot_enabled", "0") == "1" and not asset_ips
+        side = {"ex": None, "futs": []}
+        overlap = "passive" in phases and use_nmap and "fast" in phases and bool(active_by_target)
+        if overlap:
+            STATUS.update(phase="passive · internet databases (alongside the port sweep)")
+            side["ex"] = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"easm-side-{sid}")
+            side["futs"].append(side["ex"].submit(_passive_pass, False))
+        elif "passive" in phases:
+            _passive_pass()
+
+        def _join_side():
+            """Wait for the side passes. Their errors (a cancel included) surface here exactly as they did when the
+            passes ran inline — a passive pass that died must not be credited as having run."""
+            if not side["futs"]:
+                return
+            if any(not f.done() for f in side["futs"]):
+                STATUS.update(phase="passive · waiting for internet databases / recon")
+            try:
+                for f in side["futs"]:
+                    f.result()
+            finally:
+                side["futs"] = []
+                side["ex"].shutdown(wait=False, cancel_futures=True)
 
         # ---------------- recon: sub-domains of domain targets (intelligence only — never scanned automatically) ----------------
         passive_sources = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",")}
@@ -1945,8 +1998,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                             notes.append(f"{len(tk)} takeover candidate(s)" + (f", {n_new} new" if n_new else ""))
 
         # ---------------- recon: BBOT (optional engine, off by default; passive unless bbot_active + authorised seed) ------
-        bbot_ran = set()
-        bbot_wanted = "passive" in phases and s.get("bbot_enabled", "0") == "1" and not asset_ips
+        bbot_ran = set()   # bbot_wanted is decided above, with the passive phase
 
         def _bbot_pass(report):
             nonlocal bbot_ran
@@ -1963,7 +2015,10 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
         def _quiet(_m):
             return None
 
-        if "passive" in phases and (recon_on or bbot_wanted):
+        if overlap and recon_on and not bbot_wanted:
+            # sub-domain / DNS / takeover recon writes only its own tables: it runs beside the port sweep too
+            side["futs"].append(side["ex"].submit(_recon_pass, _quiet))
+        elif "passive" in phases and (recon_on or bbot_wanted):
             if recon_on and bbot_wanted:
                 # The two name-harvesting passes are independent and both are dominated by external-API latency: run
                 # one after the other and a passive scan of a domain pays subfinder + crt.sh (84 s measured) plus
@@ -2024,6 +2079,8 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             def _disc_one(tid, t, ips):
                 tgt_row = db.one("SELECT last_full_sweep_at FROM targets WHERE id=?", (tid,)) or {}
                 full_due = not _fresh(tgt_row.get("last_full_sweep_at"), s)
+                if s.get("policy_sweep") in ("top", "full"):   # a scheduled scan's policy names its sweep
+                    full_due = s["policy_sweep"] == "full"
                 phase_fn = lambda m: STATUS.update(phase=m)
                 cancel = STATUS.get("cancel_event")
                 if ips is not None and not ips:
@@ -2106,6 +2163,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             if disc_errors:
                 degraded.append(f"discovery failed ({'; '.join(sorted(set(disc_errors))[:2])})")
 
+        _join_side()   # the active phase verifies passive claims too, so the side passes must be in
         # ---------------- phase 3: active — service versions on the known ports, then nuclei ----------------
         if use_nmap and "active" in phases and active_by_target:
             STATUS.update(total=max(1, len(active_by_target)), done=0, phase="active scan")
@@ -2217,6 +2275,10 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 # Skip only on an identical TCP service fingerprint within deep_recheck_hours — and record the skipped
                 # engines as "did not answer" so their old findings stay open instead of being closed on silence.
                 slow_on = any(s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
+                # a light policy (daily: httpx / tlsx only) is not a deep pass: it must not stamp the fingerprint
+                # that lets the next scan skip nuclei and the crawl
+                slow_full = s.get("policy_sweep") is None or all(
+                    s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
                 skip_deep = set()
                 deep_hard = set()     # hosts whose slow engines did not answer at all — not a baseline to skip on
                 deep_fp = {ip: deep_fingerprint((merged.get(ip) or {}).get("ports") or []) for ip in tips}
@@ -2373,7 +2435,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 hc = db.get_conn()
                 for ip in tips:
                     fp = deep_fp.get(ip) or ""
-                    if not fp or not slow_on or ip in skip_deep or ip in deep_hard:
+                    if not fp or not slow_on or not slow_full or ip in skip_deep or ip in deep_hard:
                         continue
                     hc.execute("UPDATE hosts SET deep_fp=?, deep_at=? WHERE ip=?", (fp, db.iso(), ip))
                 hc.commit()
@@ -2551,7 +2613,11 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 for f in as_completed(futs):
                     f.result()   # surface ScanCancelled / a genuine error
         # ---------------- optional deep vulnerability scan (Nessus / OpenVAS) ----------------
-        if not deep and mode == "full" and not asset_ips:
+        pol_deep = s.get("policy_deep")   # a scheduled scan's policy: off / due (the toggles below) / on
+        if not deep and pol_deep == "on" and mode == "full" and not asset_ips and deep_engines_to_run(deep_engine_set(s), s):
+            deep = True
+            notes[:0] = ["Deep scan (scan policy)"]
+        if not deep and mode == "full" and not asset_ips and pol_deep != "off":
             # the two Settings toggles that used to be read by nobody: a seed's first scan, and every
             # DEEP_RECHECK_DAYS after its last deep pass, run the engine without the operator clicking anything.
             reason = _auto_deep_reason(list(by_target), s, sid)
@@ -2690,7 +2756,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
         else:
             rows = c.execute(f"SELECT ip FROM hosts WHERE ({stale})").fetchall()
         need = [r["ip"] for r in rows if db.ip_to_num(r["ip"]) is not None][:600]
-        if need:
+        if need and s.get("policy_identity", "1") == "1":
             STATUS.update(total=len(need), done=0, phase=f"identity · ASN / whois · {len(need)} hosts")
             idents = {}
             for ip in need:
@@ -2945,8 +3011,10 @@ def scheduler_tick(now=None):
         return []
     cap = int(s.get("max_concurrent_scans") or 3)
     started = []
+    from . import policy   # lazy: policy imports scanner for the full-sweep freshness rule
     for t in due_targets(now):
-        jid = run_scan(t["id"], trigger="scheduled")
+        # the seed's tier picks the scan policy: first / monthly (full sweep due) / weekly / daily
+        jid = run_scan(t["id"], trigger="scheduled", policy=policy.cadence_for(t, s, now))
         if jid is not None:
             started.append(jid)
             continue

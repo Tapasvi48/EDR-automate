@@ -11,3 +11,4 @@ falcon-mcp==0.19.0   # official CrowdStrike Falcon MCP server (Falcon MCP page);
 PyYAML>=6.0   # CQL Hub import (query YAML files)
 requests>=2.31   # easm connector tests, RDAP/BGP and OSINT calls import it directly
 cryptography>=42   # encrypts stored API keys at rest (db.py)
+Authlib==1.6.5   # OpenID Connect: ID-token signature + claim validation and PKCE for single sign-on (easm/sso.py)

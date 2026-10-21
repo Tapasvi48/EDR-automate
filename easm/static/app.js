@@ -115,7 +115,6 @@ const portStatePill = (st) => {
   if (s === "unverified") return `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-surface2 px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-muted" title="${esc(PORT_STATE_TIP.unverified)}">${ph("question", "text-[11px]")} Unverified</span>`;
   return `<span class="text-muted text-[11.5px]" title="${esc(PORT_STATE_TIP[s] || "")}">${esc(s)}</span>`;
 };
-const PORT_STATE_SEG = { param: "state", label: "State", options: [["open", "Open"], ["claimed", "Claimed"], ["unverified", "Unverified"], ["live", "All"]] };
 
 /* An OS name is a claim of differing strength: a fingerprint we ran, a guess read from a service banner, or the OS of
    an internal record this address correlates to. The table shows the name; the tooltip says how it was learned. */
@@ -296,6 +295,7 @@ const NAV = [
   ["overview", "Overview", "", "compass", "Your attack surface at a glance — the ASM overview."],
   ["dashboards", "Dashboards", "", "chart-pie-left", "External attack-surface insights — summary, vulnerabilities, risky services, applications."],
   ["dashboard", "Scan Console", "", "radar", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
+  ["policies", "Scan Policies", "", "sliders-horizontal", "What each scheduled scan runs — every day, every week, every month and a seed's first scan."],
   ["assets", "Assets", "Inventory", "monitor", "Every asset with its owner and running services."],
   ["qips", "IP Addresses", "Inventory", "wifi-high", "Every external IP address — the unified query view."],
   ["qservices", "Network Services", "Inventory", "plugs-connected", "Every service endpoint exposed on the surface."],
@@ -1867,7 +1867,13 @@ function setSeedOwnerLob(t, after) {
 async function scanIpsNow(ips) {
   ips = (ips || []).filter(Boolean);
   if (!ips.length) { toast("Select at least one address.", true); return; }
-  try { const r = await api("/scan", { method: "POST", body: { mode: "full", ips, deep: !!state.deepScan } }); toast(r.ok ? `Full scan started for ${ips.length} address${ips.length === 1 ? "" : "es"}` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+  try {
+    // ips may hold domains too: the server resolves each asset to its seed and starts one scan per seed
+    const r = await api("/scan", { method: "POST", body: { mode: "full", ips, deep: !!state.deepScan } });
+    const many = r.started > 1 ? ` — ${plural(r.started, "scan")} (one per seed)` : "";
+    toast(r.ok ? `Full scan started for ${plural(ips.length, "asset")}${many}${r.message ? ". Not started: " + r.message : ""}` : (r.message || "Scan not started"), !r.ok);
+    if (r.ok && typeof pollStatus === "function") pollStatus();
+  }
   catch (e) { toast(e.message, true); }
 }
 async function runWorkflow(label, target) {
@@ -2653,7 +2659,7 @@ const VIEWS = {
     ["tls", "TLS", (r) => { const t = jparse(r.tls, null); return t ? `${gradePill(t.grade)} <span class="text-muted text-[11px]">${t.days_left != null ? (t.days_left < 0 ? '<span class="text-crit">expired</span>' : t.days_left + "d") : ""}</span>` : "—"; }],
     ["risk", "Risk", (r) => `${riskDot(r.risk)} ${r.risk}`],
     ["last_seen", "Seen", (r) => rel(r.last_seen)],
-  ], [["new", "New only"], ["risky", "High-risk only"]], null, "No ports in this state yet — run a scan to populate the surface.", null, {}, [EV_SEG, PORT_STATE_SEG]); },
+  ], [["new", "New only"], ["risky", "High-risk only"]], null, "No ports in this state yet — run a scan to populate the surface.", null, {}, [EV_SEG]); },
 
   async web(v) { await tableView(v, "web", "/web", [
     ["shot", "", (r) => r.screenshot ? shotThumb(r.ip, r, false) : `<span class="grid place-items-center w-28 h-20 rounded-lg border border-border bg-surface2 text-muted">${ph("image", "text-[18px]")}</span>`],
@@ -2920,14 +2926,11 @@ const VIEWS = {
     const hd = await api("/hosts?size=500").catch(() => ({ rows: [] }));
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const hmap = {}; (hd.rows || []).forEach((h) => { hmap[h.ip] = { hostname: h.hostname || "", asn: h.asn || "—" }; });
-    const pstate = ["open", "claimed", "unverified", "live"].includes(rq.state) ? rq.state : "open";
+    const pstate = "open";
     const svcFetch = (st) => api(`/ports?state=${pstate}&sort=port&dir=asc&size=10000${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`).then((d) => ({ all: (d.rows || []).map((r) => ({ ...r, _s: [r.ip, r.asn, r.port, r.proto, hmap[r.ip]?.hostname, r.service, r.product, r.version].filter(Boolean).join(" ") })) }));
     svcFetch.client = true;
     let host_ = el(`<div></div>`);
-    const stHref = (k) => `#qservices?state=${k}${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`;
-    // state filter: open (counted) / claimed (a third-party database only) / unverified (discovery only) / all
-    const stateBar = el(`<div class="mb-3 flex flex-wrap items-center gap-2 text-[12.5px] anim"><span class="text-muted">State</span><div class="inline-flex h-8 items-center rounded-xl border border-border bg-surface p-0.5" role="group" aria-label="Port state">${PORT_STATE_SEG.options.map(([k, l]) => `<a href="${stHref(k)}" aria-pressed="${pstate === k}" title="${esc(PORT_STATE_TIP[k] || "Open, claimed and unverified")}" class="h-7 inline-flex items-center px-3 rounded-[10px] font-medium transition-colors ${pstate === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${esc(l)}</a>`).join("")}</div>${pstate !== "open" ? `<span class="text-muted">${pstate === "claimed" ? esc(PORT_STATE_TIP.claimed) + " — not counted as open." : pstate === "unverified" ? esc(PORT_STATE_TIP.unverified) : "Claimed and unverified ports are labelled and never counted as open."}</span>` : ""}</div>`);
-    v.innerHTML = ""; v.append(stateBar);
+    v.innerHTML = "";   // no state filter here: this page lists what our scans measured open (claimed ports stay labelled on each asset)
     if (rq.port) {
       const banner = el(`<div class="card px-4 py-2.5 mb-3 flex items-center gap-2 text-[12.5px] anim"><span class="text-muted">Filtered by</span><span class="font-mono rounded-md bg-accent/12 text-accent px-2 py-0.5">port ${esc(String(rq.port))}</span><a href="#qservices${pstate !== "open" ? "?state=" + pstate : ""}" class="ml-auto text-accent font-medium hover:underline">Clear filter</a></div>`);
       v.append(banner);

@@ -434,7 +434,7 @@ def authenticate(request):
 _ADMIN_READ = [re.compile(p) for p in (r"^/api/easm/auth/users(/|$)", r"^/api/easm/audit(/|$)")]
 _ADMIN_WRITE = [(None, re.compile(p)) for p in (
     r"^/api/easm/settings/?$", r"^/api/easm/connectors(/|$)", r"^/api/easm/notify(/|$)", r"^/api/easm/nessus/test/?$",
-    r"^/api/easm/auth/users(/|$)", r"^/api/easm/auth/sso/(test|link)")] + [("DELETE", re.compile(r"^/api/easm/targets/[^/]+/?$"))]
+    r"^/api/easm/auth/users(/|$)", r"^/api/easm/auth/sso/(test|link)", r"^/api/easm/policies/?$")] + [("DELETE", re.compile(r"^/api/easm/targets/[^/]+/?$"))]
 _SELF_SERVICE = {"/api/easm/auth/logout", "/api/easm/auth/password"}
 # the single sign-on round trip runs in the browser before anyone is signed in: /start sends the user to the IdP and
 # /callback comes back with it. /status only says whether the door exists. The state/nonce check in easm/sso.py is what
