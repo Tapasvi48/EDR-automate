@@ -1421,6 +1421,59 @@ def _slow_pass_due(ip, fp, s):
     return True, ""
 
 
+DEEP_RECHECK_DAYS = 14   # what the `deep_scan_biweekly` toggle means, in days
+
+
+def deep_engine_set(s):
+    """The deep engines Settings selects — `nessus`, `openvas`, both, or none when it says off. The raw setting used
+    to be split literally, so "off" arrived as an engine nobody recognised and the skip note read
+    `Deep scan:  — skipped`."""
+    val = str(s.get("deep_scan_engine") or "openvas").strip().lower()
+    return {e.strip() for e in val.replace(" ", ",").split(",") if e.strip() and e.strip() not in ("off", "none", "")}
+
+
+def deep_engines_to_run(engines, s):
+    """Which of the requested deep engines the settings actually allow running: [(key, label)]. The deep phase runs
+    this list and the automatic-deep rule below checks it, so the two can never disagree about whether a deep scan
+    is even possible.
+
+    An engine that cannot authenticate is not a runnable engine: the shipped defaults leave `openvas_enabled=1` with
+    no Greenbone credentials, and Nessus needs either a user/password session or API keys. Without this the automatic
+    pass would spend a doomed attempt (and a `… skipped` note) on every scan of every seed."""
+    out = []
+    if "openvas" in engines and s.get("openvas_enabled") == "1" \
+            and s.get("openvas_user") and s.get("openvas_pass"):
+        out.append(("openvas", "OpenVAS"))
+    if "nessus" in engines and s.get("nessus_enabled") == "1" and s.get("nessus_url") \
+            and ((s.get("nessus_user") and s.get("nessus_pass"))
+                 or (s.get("nessus_access_key") and s.get("nessus_secret_key"))):
+        out.append(("nessus", "Nessus"))
+    return out
+
+
+def _auto_deep_reason(tids, s, scan_id=None, now=None):
+    """Why the deep pass should run without the operator asking: `first_scan_deep` (a seed's first scan) or
+    `deep_scan_biweekly` (no deep pass recorded for this seed in DEEP_RECHECK_DAYS). Returns a phrase for the scan
+    message, or None to leave the scan as it is.
+
+    None whenever no deep engine can actually run — an automatic pass against an unconfigured Nessus would add a
+    "Deep scan: … skipped" note to every scan and change nothing else."""
+    if not deep_engines_to_run(deep_engine_set(s), s):
+        return None
+    first_on, biweekly_on = s.get("first_scan_deep") == "1", s.get("deep_scan_biweekly") == "1"
+    if not (first_on or biweekly_on):
+        return None
+    for tid in tids:
+        if first_on and not db.one("""SELECT 1 FROM scans WHERE target_id=? AND status IN ('ok','error')
+                                     AND (? IS NULL OR id<>?) LIMIT 1""", (tid, scan_id, scan_id)):
+            return "first scan of this seed"
+        if biweekly_on:
+            last = (db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,)) or {}).get("t")
+            if not last or str(last) < db.iso((now or db.now()) - timedelta(days=DEEP_RECHECK_DAYS)):
+                return f"no deep scan of this seed in {DEEP_RECHECK_DAYS} days"
+    return None
+
+
 class _PhaseJob(dict):
     """A scan's status dict that also keeps a timeline of its phases (start/end per phase), so the UI and the
     status API show where the time went. Every STATUS.update(phase=...) goes through here."""
@@ -2472,62 +2525,74 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 for f in as_completed(futs):
                     f.result()   # surface ScanCancelled / a genuine error
         # ---------------- optional deep vulnerability scan (Nessus / OpenVAS) ----------------
+        if not deep and mode == "full" and not asset_ips:
+            # the two Settings toggles that used to be read by nobody: a seed's first scan, and every
+            # DEEP_RECHECK_DAYS after its last deep pass, run the engine without the operator clicking anything.
+            reason = _auto_deep_reason(list(by_target), s, sid)
+            if reason:
+                deep = True
+                notes[:0] = [f"Automatic deep scan ({reason})"]
         if deep or mode in ("nessus", "openvas"):
-            # deep vulnerability scan (Nessus or OpenVAS): only when the user requested it for this scan
-            deep_engines = {e.strip() for e in (s.get("deep_scan_engine") or "openvas").split(",") if e.strip()}
-
-            def _deep_scan_requested():
-                # the deep scan never runs on its own: only when the user asked for it (Include deep scan),
-                # or when the scan itself is an explicit Nessus/OpenVAS run
-                return deep or mode in ("nessus", "openvas")
-
-            if _deep_scan_requested():
-                # an explicit "deep scan · <engine>" request runs that engine, whatever the default engine setting says
-                engines = {mode} if mode in ("nessus", "openvas") else deep_engines
-                engines_to_run = []
-                if "openvas" in engines and s.get("openvas_enabled") == "1":
-                    engines_to_run.append(("openvas", "OpenVAS"))
-                if "nessus" in engines and s.get("nessus_enabled") == "1" and s.get("nessus_url"):
-                    engines_to_run.append(("nessus", "Nessus"))
-                if not engines_to_run:
-                    missing = []
+            # an explicit "deep scan · <engine>" request runs that engine, whatever the default engine setting says;
+            # anything else obeys Settings → deep_scan_engine.
+            engines = {mode} if mode in ("nessus", "openvas") else deep_engine_set(s)
+            engines_to_run = deep_engines_to_run(engines, s)
+            # the addresses the engine will assess, kept per seed so the cadence stamp lands only on seeds it
+            # really covered — a whole sweep must not mark an untouched seed as deep scanned.
+            hosts_by_tid = {tid: (ips if ips is not None else
+                                  [r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE up=1 AND target_id=?", (tid,))])
+                            for tid, (t, ips) in active_by_target.items()}
+            scoped_hosts = excl.filter(sorted({ip for ips in hosts_by_tid.values() for ip in ips}))
+            kept = set(scoped_hosts)
+            deep_tids = [tid for tid, ips in hosts_by_tid.items() if any(ip in kept for ip in ips)]
+            if not engines_to_run:
+                missing = []
+                if not engines:
+                    missing.append("no engine selected in Settings (deep_scan_engine is off)")
+                else:
                     if "openvas" in engines:
                         missing.append("OpenVAS (disabled or not configured)")
                     if "nessus" in engines:
                         missing.append("Nessus (disabled, no URL, or not installed)")
-                    notes.append("Deep scan: " + "; ".join(missing) + " — skipped")
-                else:
-                    for engine_key, engine_label in engines_to_run:
-                        STATUS.update(total=1, done=0, phase=f"{engine_label.lower()} deep vulnerability scan")
-                        scoped_hosts = excl.filter(sorted({ip for tid, (t, ips) in active_by_target.items() for ip in (ips if ips is not None else
-                                         [r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE up=1 AND target_id=?", (tid,))])}))
-                        if engine_key == "openvas":
-                            res, err = sources.openvas_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
-                        else:
-                            res, err = sources.nessus_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
-                        if err:
-                            notes.append(f"{engine_label}: {err}")
-                            if engine_key == "nessus":
-                                nessus_failed = True
-                        else:
-                            # it completed, so it may close findings of its own — even when this run found nothing
-                            deep_ran.add(engine_key)
-                        if res:
-                            n = 0
-                            for ip, nrec in res.items():
-                                if tgt_of(ip) is None:
-                                    continue
-                                _merge_rec(rec_for(ip), {"ports": [{"port": p, "proto": pr, "service": "", "product": "",
-                                                                     "version": "", "source": engine_key} for p, pr in sorted(nrec["ports"])],
-                                                          "vulns": nrec["vulns"], "source": engine_key,
-                                                          "os_guess": nrec.get("os"), "os_source": nrec.get("os_source"),
-                                                          "hostname": nrec.get("hostname")})
-                                apply_ip(ip, partial=True)
-                                n += 1
-                            for tid in by_target:
-                                c.execute("UPDATE targets SET last_deep_scan_at=? WHERE id=?", (db.iso(), tid))
-                            STATUS["done"] = 1
-                            notes.append(f"{engine_label} imported findings for {n} hosts")
+                    other = engines - {"openvas", "nessus"}
+                    if other:
+                        missing.append(f"unknown deep engine(s): {', '.join(sorted(other))}")
+                notes.append("Deep scan: " + "; ".join(missing) + " — skipped")
+            elif not scoped_hosts:
+                notes.append("Deep scan: no host in scope to assess this run")
+            else:
+                for engine_key, engine_label in engines_to_run:
+                    STATUS.update(total=1, done=0, phase=f"{engine_label.lower()} deep vulnerability scan")
+                    if engine_key == "openvas":
+                        res, err = sources.openvas_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
+                    else:
+                        res, err = sources.nessus_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
+                    if err:
+                        notes.append(f"{engine_label}: {err}")
+                        if engine_key == "nessus":
+                            nessus_failed = True
+                    else:
+                        # It completed, so it may close findings of its own — even when this run found nothing. The
+                        # cadence stamp used to sit inside `if res:`, so a clean deep pass overwrote nothing and the
+                        # seed stayed "due" forever: `deep_scan_biweekly` then re-ran Nessus on every single scan.
+                        deep_ran.add(engine_key)
+                        for tid in deep_tids:
+                            c.execute("UPDATE targets SET last_deep_scan_at=? WHERE id=?", (db.iso(), tid))
+                        c.commit()
+                    if res:
+                        n = 0
+                        for ip, nrec in res.items():
+                            if tgt_of(ip) is None:
+                                continue
+                            _merge_rec(rec_for(ip), {"ports": [{"port": p, "proto": pr, "service": "", "product": "",
+                                                                 "version": "", "source": engine_key} for p, pr in sorted(nrec["ports"])],
+                                                      "vulns": nrec["vulns"], "source": engine_key,
+                                                      "os_guess": nrec.get("os"), "os_source": nrec.get("os_source"),
+                                                      "hostname": nrec.get("hostname")})
+                            apply_ip(ip, partial=True)
+                            n += 1
+                        STATUS["done"] = 1
+                        notes.append(f"{engine_label} imported findings for {n} hosts")
 
         # ---------------- final apply: baseline diff (close ports, fix vulns, raise changes + alerts) ----------------
         # Only what this scan actually measured may close anything:

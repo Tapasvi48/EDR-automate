@@ -783,6 +783,49 @@ class WorkerIntegrationTests(DBTestCase):
         self.assertEqual(db.one("SELECT status FROM scans ORDER BY id DESC LIMIT 1")["status"], "cancelled")
         self.assertFalse(job["running"])
 
+    def test_settings_run_the_deep_pass_on_a_seeds_first_scan(self):
+        """`first_scan_deep` was a switch with nothing behind it: the deep engine only ran when the operator
+        ticked 'Include deep scan'. Now a seed's first scan reaches the engine by itself."""
+        db.set_settings({"nessus_enabled": "1", "nessus_url": "https://nessus:8834",
+                         "nessus_user": "scanner", "nessus_pass": "secret",
+                         "deep_scan_engine": "nessus", "first_scan_deep": "1", "deep_scan_biweekly": "0"})
+        tid = self.add_target(self.IP)
+        with mock.patch.object(scanner.sources, "nessus_run", return_value=({}, None)) as run:
+            r = self.scan(tid)
+        self.assertEqual(run.call_count, 1, "the first scan never reached the configured deep engine")
+        self.assertIn("Automatic deep scan (first scan of this seed)", r["message"])
+        # the second scan of the same seed is not a first scan, so the cadence rule alone decides
+        with mock.patch.object(scanner.sources, "nessus_run", return_value=({}, None)) as run2:
+            r2 = self.scan(tid)
+        self.assertEqual(run2.call_count, 0, "the deep engine ran again with no rule asking for it")
+        self.assertNotIn("Automatic deep scan", r2["message"])
+
+    def test_a_clean_deep_pass_keeps_the_seed_current(self):
+        """`deep_scan_biweekly` stamped the seed only when the engine RETURNED findings. A deep pass that found
+        nothing — the good news — left the seed 'due' forever, so the next scan (and the one after it) re-ran
+        Nessus. The cadence is stamped on the completed pass itself."""
+        db.set_settings({"nessus_enabled": "1", "nessus_url": "https://nessus:8834",
+                         "nessus_user": "scanner", "nessus_pass": "secret",
+                         "deep_scan_engine": "nessus", "first_scan_deep": "0", "deep_scan_biweekly": "1"})
+        tid = self.add_target(self.IP)
+        self.c.execute("INSERT INTO scans(target_id, scope, kind, profile, status, started_at)"
+                       " VALUES (?,?,'full','standard','ok',?)", (tid, self.IP, db.iso()))
+        self.c.commit()
+        with mock.patch.object(scanner.sources, "nessus_run", return_value=({}, None)):
+            self.scan(tid)
+        self.assertTrue(db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,))["t"],
+                        "a deep scan that found nothing left the seed permanently due")
+        with mock.patch.object(scanner.sources, "nessus_run", return_value=({}, None)) as run:
+            r = self.scan(tid)
+        self.assertEqual(run.call_count, 0, "the second scan re-ran a deep pass the first one just completed")
+        self.assertNotIn("Automatic deep scan", r["message"])
+        # a failed engine leaves the seed due — the pass did not happen
+        self.c.execute("UPDATE targets SET last_deep_scan_at=NULL WHERE id=?", (tid,))
+        self.c.commit()
+        with mock.patch.object(scanner.sources, "nessus_run", return_value=({}, "connection refused")):
+            self.scan(tid)
+        self.assertIsNone(db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,))["t"])
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -993,3 +1036,87 @@ class DeepPassSkipTests(DBTestCase):
         self.apply(5, self.IP, [self.port(self.IP, 80)], ran_engines=ran)
         self.apply(6, self.IP, [self.port(self.IP, 80)], ran_engines=ran)
         self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='CVE-2021-41773'")["status"], "fixed")
+
+
+class DeepScanCadenceTests(DBTestCase):
+    """When Settings is allowed to run Nessus/OpenVAS by itself — the rule the scan worker asks before it spends
+    the operator's scanner licence on a pass nobody asked for."""
+
+    def setUp(self):
+        super().setUp()
+        self.s.update({"nessus_enabled": "1", "nessus_url": "https://nessus:8834",
+                       "nessus_user": "scanner", "nessus_pass": "secret",
+                       "deep_scan_engine": "nessus",
+                       "first_scan_deep": "1", "deep_scan_biweekly": "1"})
+
+    def scanned(self, tid, days_ago=0, status="ok"):
+        cur = self.c.execute("INSERT INTO scans(target_id, scope, kind, profile, status, started_at) VALUES (?,?,'full','standard',?,?)",
+                             (tid, "x", status, db.iso(db.now() - timedelta(days=days_ago))))
+        self.c.commit()
+        return cur.lastrowid
+
+    def deeped(self, tid, days_ago=0):
+        self.c.execute("UPDATE targets SET last_deep_scan_at=? WHERE id=?",
+                       (db.iso(db.now() - timedelta(days=days_ago)), tid))
+        self.c.commit()
+
+    def test_the_engine_setting_is_read_as_a_list_of_engines(self):
+        self.assertEqual(scanner.deep_engine_set({"deep_scan_engine": "nessus,openvas"}), {"nessus", "openvas"})
+        self.assertEqual(scanner.deep_engine_set({"deep_scan_engine": " nessus, openvas "}), {"nessus", "openvas"})
+        self.assertEqual(scanner.deep_engine_set({"deep_scan_engine": "off"}), set())
+        self.assertEqual(scanner.deep_engine_set({}), {"openvas"})   # the shipped default
+
+    def test_only_a_configured_engine_can_run(self):
+        self.assertEqual(scanner.deep_engines_to_run({"nessus"}, self.s), [("nessus", "Nessus")])
+        self.assertEqual(scanner.deep_engines_to_run({"nessus"}, {**self.s, "nessus_enabled": "0"}), [])
+        self.assertEqual(scanner.deep_engines_to_run({"nessus"}, {**self.s, "nessus_url": ""}), [])
+        # an engine that cannot authenticate is not runnable — the keys are as much "configured" as the URL
+        self.assertEqual(scanner.deep_engines_to_run({"nessus"}, {**self.s, "nessus_user": "", "nessus_pass": ""}), [])
+        self.assertEqual(scanner.deep_engines_to_run({"nessus"}, {**self.s, "nessus_user": "", "nessus_pass": "",
+                                                                 "nessus_access_key": "a", "nessus_secret_key": "s"}),
+                         [("nessus", "Nessus")])
+        self.assertEqual(scanner.deep_engines_to_run({"openvas"}, {**self.s, "deep_scan_engine": "openvas",
+                                                                  "openvas_enabled": "1", "openvas_user": "gvm"}), [])
+        self.assertEqual(scanner.deep_engines_to_run({"openvas", "nessus"}, {**self.s, "openvas_enabled": "1",
+                                                                              "openvas_user": "gvm", "openvas_pass": "p"}),
+                         [("openvas", "OpenVAS"), ("nessus", "Nessus")])
+
+    def test_the_shipped_defaults_launch_nothing(self):
+        """A fresh install ships `openvas_enabled=1` with no Greenbone credentials and both cadence switches on.
+        The automatic pass must not spend a doomed attempt — and a `… skipped` note — on every scan of every seed."""
+        tid = self.add_target()
+        self.assertIsNone(scanner._auto_deep_reason([tid], dict(db.DEFAULT_SETTINGS)))
+
+    def test_first_scan_of_a_seed_asks_for_the_deep_pass(self):
+        s = {**self.s, "deep_scan_biweekly": "0"}
+        tid = self.add_target()
+        self.assertEqual(scanner._auto_deep_reason([tid], s), "first scan of this seed")
+        self.scanned(tid, status="cancelled")
+        self.assertEqual(scanner._auto_deep_reason([tid], s),
+                         "first scan of this seed")            # a cancelled run measured nothing
+        sid = self.scanned(tid)
+        self.assertIsNone(scanner._auto_deep_reason([tid], s))          # the seed has been scanned
+        self.assertEqual(scanner._auto_deep_reason([tid], s, sid),      # that row is THIS run, not evidence
+                         "first scan of this seed")
+
+    def test_biweekly_uses_the_last_deep_stamp_not_the_last_scan(self):
+        s = {**self.s, "first_scan_deep": "0"}
+        tid = self.add_target()
+        self.scanned(tid)
+        self.assertIn("no deep scan of this seed in 14 days", scanner._auto_deep_reason([tid], s))
+        self.deeped(tid, days_ago=3)
+        self.assertIsNone(scanner._auto_deep_reason([tid], s))
+        self.deeped(tid, days_ago=15)
+        self.assertIn("no deep scan of this seed in 14 days", scanner._auto_deep_reason([tid], s))
+
+    def test_nothing_is_automatic_without_an_engine(self):
+        tid = self.add_target()
+        bare = {"deep_scan_engine": "off", "nessus_enabled": "0", "openvas_enabled": "0",
+                "first_scan_deep": "1", "deep_scan_biweekly": "1"}
+        self.assertIsNone(scanner._auto_deep_reason([tid], bare))
+        self.assertIsNone(scanner._auto_deep_reason([tid], {**self.s, "nessus_enabled": "0"}))
+        self.assertIsNone(scanner._auto_deep_reason([tid], {**self.s, "nessus_url": ""}))
+
+    def test_both_toggles_off_never_runs_the_deep_scan(self):
+        tid = self.add_target()
+        self.assertIsNone(scanner._auto_deep_reason([tid], {**self.s, "first_scan_deep": "0", "deep_scan_biweekly": "0"}))

@@ -195,7 +195,9 @@ docker compose -f easm/docker-compose.yml -f easm/docker-compose.openvas.yml up 
 Then Settings / Connectors → set `deep_scan_engine=openvas`, `openvas_enabled=1`, `openvas_host=openvas`,
 `openvas_port=9390`, and the admin credentials. The **Test** button on the OpenVAS connector confirms the GMP
 handshake. Until a reachable Greenbone server is configured, the deep-scan stage is skipped (the rest of the
-scan is unaffected). Nessus is the paid alternative (`nessus_enabled=1` + URL + API keys).
+scan is unaffected). Nessus is the paid alternative (`nessus_enabled=1` + URL + API keys). Once an engine *is*
+configured, the cadence switches in **Deep-Scan Policy** make it run without anyone clicking Include deep scan —
+see "The deep pass the operator never asked for" below.
 
 ### Nessus results, imported or run
 
@@ -349,11 +351,33 @@ for them (Include deep scan).
 - The scheduler backs off on the last *attempt* (a failing seed is retried once per its interval, not every minute),
   skips busy seeds without stopping the pass, and starts only once per process.
 
+**The deep pass the operator never asked for**
+
+Settings → Deep-Scan Policy has two cadence switches, and the worker now reads them:
+
+- `first_scan_deep` — a seed's **first scan** (no completed scan of that seed before this one; a cancelled run
+  proves nothing) reaches the engine by itself.
+- `deep_scan_biweekly` — **no deep pass recorded for the seed in 14 days** (`targets.last_deep_scan_at`, the column
+  that used to be written and never read).
+- The stamp moves with the *completed pass*, not with its findings. It used to sit inside `if res:`, so a deep scan
+  that found nothing — the good news — recorded nothing and the seed stayed "due" forever, re-running Nessus on
+  every subsequent scan.
+- Nothing is automatic when no engine can actually run: `deep_scan_engine: off`, or an engine that is disabled,
+  has no URL or **cannot authenticate** (Nessus needs a user/password or an access/secret key pair; OpenVAS needs
+  its username and password). Credentials are part of "configured" — the shipped defaults leave `openvas_enabled=1`
+  with no Greenbone password, so a fresh install runs no automatic pass at all and never logs a doomed attempt.
+  An explicit on-demand request is never overridden by any of this.
+- The pass runs on the seeds this scan measured, exclusion-filtered, and the scan message leads with
+  `Automatic deep scan (first scan of this seed)` so an unrequested licence-spending pass is never invisible.
+  `last_deep_scan_at` is shown on the seed drawer ("Last deep scan") so the next due pass is checkable.
+- What it costs: `sources.nessus_run()` carries a 1800 s budget per engine, so the first automatic pass can add up
+  to half an hour to that scan. Measured 2026-10-21 on `easm-verify`, whose Nessus answers: seed `103.178.50.245`
+  had `last_deep_scan_at = NULL`, so scan 43 launched Nessus by itself — **21 m 44 s** end to end (the same seed
+  without the deep pass is ~5 m), it imported one Nessus finding, stamped `last_deep_scan_at`, and the next scan
+  skips it. Every seed that has never been deep-scanned is therefore due at once — turn the cadence switches off,
+  or set `deep_scan_engine: off`, to keep scheduled scans short and run the deep pass only on request.
+
 **Not implemented yet (recommended)**
-- `first_scan_deep` / `deep_scan_biweekly` settings are not wired: deep (Nessus/OpenVAS) scans only run on request.
-  Wiring them means an automatic, long, credential-free deep scan on new seeds — a product decision.
-- Passive-only ports (InternetDB claims) are stored with state `open` and so count in open-port totals; a separate
-  `claimed` state would keep third-party claims out of counts entirely.
 - Per-target packet-rate budgets across concurrent scans (today: per-scan rate split across lanes + the global
   process cap); a token-bucket per seed would bound the offered load exactly.
 - katana / httpx / enrichment subprocesses are not cancellable mid-run (they finish within their own timeouts
