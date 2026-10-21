@@ -651,14 +651,18 @@ def report_text(rep):
 
 
 def _channels(s):
-    return [k for k, ok in (("webhook", bool(s.get("webhook_url"))), ("teams", bool(s.get("teams_webhook_url"))),
-                            ("splunk", bool(s.get("splunk_hec_url") and s.get("splunk_hec_token")))) if ok]
+    """The alert channels the summary can travel on — the same answer notify.dispatch uses, so the report never
+    claims a channel that the Connectors switch has turned off."""
+    return notify.channels(s)
 
 
 def send_report(s=None):
     """Deliver the summary through the existing alert channels (notify.dispatch). Returns (ok, detail)."""
     s = s or db.get_settings()
     if not _channels(s):
+        off = [n for n, _, _ in notify.CHANNELS if notify.channel_state(s, n) == "off"]
+        if off:
+            return False, ("Configured but switched off on the Connectors page: " + ", ".join(off))
         return False, "No delivery channel configured — set a webhook, Teams or Splunk HEC on the Connectors page"
     hours = int(s.get("report_hours") or 168)
     rep = build_report(hours)

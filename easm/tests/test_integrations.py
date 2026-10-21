@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from easm import db, integrations
+from easm import db, integrations, notify
 
 _TMP = None
 _ORIG = None
@@ -368,6 +368,51 @@ class RouteTests(Base):
         self.assertEqual(cl.get("/api/easm/exports/..%2Feasm.db").status_code, 404)
         self.assertIn("text", cl.get("/api/easm/report/preview?hours=24").json())
         self.assertIn("ticketing", cl.get("/api/easm/integrations/status").json())
+
+
+class AlertDeliveryTests(Base):
+    """The Connectors page gives Teams and Splunk an on/off switch next to the URL. Delivery used to look only at the
+    URL, so switching a channel off changed what the card showed and nothing else — alerts kept posting to it."""
+
+    def test_a_configured_and_switched_on_channel_is_used(self):
+        s = self.settings(teams_webhook_url="https://outlook.test.invalid/hook")
+        self.assertEqual(notify.channel_state(s, "teams"), "ready")
+        with mock.patch.object(notify, "_post", return_value=(True, "HTTP 200")) as p:
+            res = notify.dispatch("new_port", "high", "203.0.113.5", 443, "Port opened", "8443/tcp")
+        self.assertEqual(list(res), ["teams"])
+        self.assertIn("outlook.test.invalid", p.call_args[0][0])
+
+    def test_switching_a_channel_off_stops_it_receiving(self):
+        s = self.settings(teams_webhook_url="https://outlook.test.invalid/hook", notify_teams="0",
+                          splunk_hec_url="https://splunk.test.invalid:8088", splunk_hec_token="hec", notify_splunk="0",
+                          webhook_url="https://hook.test.invalid/w")
+        self.assertEqual(notify.channel_state(s, "teams"), "off")
+        self.assertEqual(notify.channel_state(s, "splunk"), "off")
+        self.assertEqual(notify.channels(s), ["webhook"])        # the generic webhook card has no switch: a URL is on
+        with mock.patch.object(notify, "_post", return_value=(True, "HTTP 200")) as p:
+            res = notify.dispatch("new_port", "high", "203.0.113.5", 443, "Port opened", "8443/tcp")
+        self.assertEqual(sorted(res), ["webhook"])
+        self.assertEqual(p.call_count, 1)
+
+    def test_a_channel_missing_half_of_its_settings_is_not_configured(self):
+        s = self.settings(splunk_hec_url="https://splunk.test.invalid:8088")
+        self.assertEqual(notify.channel_state(s, "splunk"), "not_configured")
+        self.assertEqual(notify.channels(s), [])
+
+    def test_the_test_button_still_answers_for_a_switched_off_channel(self):
+        """Test proves the wiring, so an operator can verify a channel before switching it on."""
+        s = self.settings(teams_webhook_url="https://outlook.test.invalid/hook", notify_teams="0")
+        with mock.patch.object(notify, "_post", return_value=(True, "HTTP 202")) as p:
+            ok, detail = notify.test("teams", s)
+        self.assertTrue(ok)
+        self.assertEqual(p.call_count, 1)
+
+    def test_the_summary_report_blames_the_switch_not_the_url(self):
+        s = self.settings(teams_webhook_url="https://outlook.test.invalid/hook", notify_teams="0")
+        ok, detail = integrations.send_report(s)
+        self.assertFalse(ok)
+        self.assertIn("switched off", detail)
+        self.assertNotIn("No delivery channel", detail)
 
 
 if __name__ == "__main__":

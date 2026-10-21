@@ -1035,11 +1035,14 @@ def _raise_alert(kind, severity, ip, port, title, detail, change_id):
     except Exception:  # noqa: BLE001 - notification must never break a scan
         delivered = {}
     settings = db.get_settings()
-    for channel, configured in (("teams", bool(settings.get("teams_webhook_url"))),
-                                ("splunk", bool(settings.get("splunk_hec_url") and settings.get("splunk_hec_token")))):
-        ok, message = delivered.get(channel, (False, "Not configured" if not configured else "Delivery failed"))
+    for channel, _, _ in notify.CHANNELS:
+        state = notify.channel_state(settings, channel)
+        ok, message = delivered.get(channel, (False, ""))
+        status = "sent" if ok else ("failed" if state == "ready" else state)
+        detail = message or {"ready": "Delivery failed", "off": "Switched off on the Connectors page",
+                             "not_configured": "Not configured"}[state]
         db.get_conn().execute("INSERT OR REPLACE INTO alert_delivery(alert_id, channel, status, detail, updated_at) VALUES (?,?,?,?,?)",
-                              (alert_id, channel, "sent" if ok else ("failed" if configured else "not_configured"), message, db.iso()))
+                              (alert_id, channel, status, detail, db.iso()))
     db.get_conn().commit()
 
 

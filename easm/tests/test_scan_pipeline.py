@@ -1120,3 +1120,28 @@ class DeepScanCadenceTests(DBTestCase):
     def test_both_toggles_off_never_runs_the_deep_scan(self):
         tid = self.add_target()
         self.assertIsNone(scanner._auto_deep_reason([tid], {**self.s, "first_scan_deep": "0", "deep_scan_biweekly": "0"}))
+
+
+class AlertDeliveryLedgerTests(DBTestCase):
+    """Every raised alert records one row per delivery channel, and the status has to say why a channel stayed quiet:
+    a URL that is configured but switched off on the Connectors page is not the same fact as no URL at all."""
+
+    IP = "203.0.113.77"
+
+    def test_the_ledger_covers_every_channel_with_its_own_reason(self):
+        db.set_settings({"teams_webhook_url": "https://outlook.office.com/webhook/x", "notify_teams": "0",
+                         "splunk_hec_url": "https://splunk:8088", "splunk_hec_token": "hec"})
+        with mock.patch.object(scanner.notify, "dispatch", return_value={"splunk": (True, "HTTP 200")}) as d:
+            scanner._raise_alert("new_port", "high", self.IP, 8443, "Port opened", "8443/tcp", None)
+        self.assertEqual(d.call_args[0][0], "new_port")        # dispatch is asked, and only Teams stayed quiet
+        rows = {r["channel"]: (r["status"], r["detail"]) for r in db.rows("SELECT channel, status, detail FROM alert_delivery")}
+        self.assertEqual(rows["webhook"][0], "not_configured")
+        self.assertEqual(rows["teams"], ("off", "Switched off on the Connectors page"))
+        self.assertEqual(rows["splunk"][0], "sent")
+
+    def test_a_ready_channel_that_fails_is_recorded_as_failed(self):
+        db.set_settings({"webhook_url": "https://hook/x"})
+        with mock.patch.object(scanner.notify, "dispatch", return_value={"webhook": (False, "HTTP 403: forbidden")}):
+            scanner._raise_alert("new_host", "medium", self.IP, None, "Host appeared", "", None)
+        r = db.one("SELECT status, detail FROM alert_delivery WHERE channel='webhook'")
+        self.assertEqual((r["status"], r["detail"]), ("failed", "HTTP 403: forbidden"))

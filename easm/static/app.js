@@ -1022,6 +1022,17 @@ const evBlock = (title, rows, tone) => `<div class="r7card p-4 ${tone === "befor
   <div class="flex items-center gap-2 mb-1.5"><span class="text-[11px] font-semibold uppercase tracking-wide ${tone === "before" ? "text-[#8d95a1]" : "text-[#2f6bed]"}">${esc(title)}</span></div>
   ${rows.filter(Boolean).join("") || `<div class="text-[13px] text-[#6b7280]">No record retained.</div>`}</div>`;
 
+// Alert delivery, recorded per channel by the scanner. A channel that is configured but switched off on the
+// Connectors page is "off" — a different fact from "not configured", and reporting it as that would blame the URL.
+const deliveryRows = (list) => [
+  ["webhook", "Webhook", "Webhook"], ["teams", "Microsoft Teams", "Teams"], ["splunk", "Splunk HEC", "Splunk"],
+].map(([ch, name, short]) => {
+  const d = (list || []).find((x) => x.channel === ch) || {};
+  const s = { sent: ["Delivered", "good"], failed: ["Failed", "crit"], off: ["Switched off", "muted"] }[d.status]
+    || ["Not configured", "muted"];
+  return { name, short, status: s[0], tone: s[1], detail: d.detail || "" };
+});
+
 async function openEvent(eid, tab) {
   document.querySelectorAll(".evdrawer").forEach((e) => e.remove());
   const back = el(`<div class="evdrawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.35)"></div>`);
@@ -1042,10 +1053,8 @@ async function openEvent(eid, tab) {
 
   const deliveryHtml = (ev.delivery || []).length
     ? `<div class="mt-4"><div class="text-[14px] font-semibold text-[#17181c] mb-2">Alert delivery</div>
-      ${["teams", "splunk"].map((ch) => { const d = (ev.delivery || []).find((x) => x.channel === ch);
-        const st = d ? (d.status === "sent" ? "Delivered" : d.status === "failed" ? "Failed" : "Not configured") : "Not configured";
-        const dup = !d || !d.detail || String(d.detail).trim().toLowerCase() === st.toLowerCase();
-        return evProp(ch === "teams" ? "Microsoft Teams" : "Splunk HEC", `<span class="${st === "Delivered" ? "text-[#1e7f4f]" : st === "Failed" ? "text-[#b3261e]" : "text-[#6b7280]"}">${st}</span>${dup ? "" : ` <span class="text-[12px] text-[#6b7280]">· ${esc(String(d.detail).slice(0, 90))}</span>`}`); }).join("")}</div>`
+      ${deliveryRows(ev.delivery).map((d) => evProp(d.name,
+        `<span class="${d.tone === "good" ? "text-[#1e7f4f]" : d.tone === "crit" ? "text-[#b3261e]" : "text-[#6b7280]"}">${d.status}</span>${!d.detail || d.detail.trim().toLowerCase().startsWith(d.status.toLowerCase()) ? "" : ` <span class="text-[12px] text-[#6b7280]">· ${esc(d.detail.slice(0, 90))}</span>`}`)).join("")}</div>`
     : "";
 
   const drows = (list) => (list || []).map((x) => {
@@ -2830,7 +2839,7 @@ const VIEWS = {
       <div class="card overflow-hidden">${data.rows.length ? `<ul class="divide-y divide-border/60">${data.rows.map((a) => `<li class="flex items-start gap-4 px-5 py-4">
           <span class="mt-0.5">${badge(a.severity)}</span>
           <div class="min-w-0 flex-1"><div class="text-[13.5px] font-medium">${esc(a.title)}</div><div class="text-[12.5px] text-muted mt-0.5">${esc(a.detail || "")}</div>
-            <div class="flex flex-wrap items-center gap-3 mt-2 text-[12px] text-muted">${a.ip ? `<span>${ipLink(a.ip, a.port ? `<span class="font-mono text-muted">:${a.port}</span>` : "")}</span>` : ""}<span>${rel(a.at)}</span>${(a.delivery || []).map((d) => `<span class="${d.status === "sent" ? "text-good" : d.status === "failed" ? "text-crit" : "text-muted"}" title="${esc(d.detail || "")}">${d.channel === "teams" ? "Teams" : "Splunk"}: ${d.status === "sent" ? "sent" : d.status === "failed" ? "failed" : "not configured"}</span>`).join("")}${a.remark ? `<span>Closure: ${esc(a.remark)}</span>` : ""}</div></div>
+            <div class="flex flex-wrap items-center gap-3 mt-2 text-[12px] text-muted">${a.ip ? `<span>${ipLink(a.ip, a.port ? `<span class="font-mono text-muted">:${a.port}</span>` : "")}</span>` : ""}<span>${rel(a.at)}</span>${deliveryRows(a.delivery).filter((d) => d.tone !== "muted" || d.status === "Switched off").map((d) => `<span class="${d.tone === "good" ? "text-good" : d.tone === "crit" ? "text-crit" : "text-muted"}" title="${esc(d.detail)}">${d.short}: ${d.status.toLowerCase()}</span>`).join("")}${a.remark ? `<span>Closure: ${esc(a.remark)}</span>` : ""}</div></div>
           <div class="flex items-center gap-1.5 shrink-0">${tab === "open" ? `<button data-ack="${a.id}" class="btn btn-ghost h-8 px-3 text-[12px]">Acknowledge</button><button data-close="${a.id}" class="h-8 px-2.5 rounded-lg text-[12px] text-muted hover:text-fg transition-colors">Close</button>` : `<button data-reopen="${a.id}" class="btn btn-ghost h-8 px-3 text-[12px]">Reopen</button>`}</div></li>`).join("")}</ul>`
         : `<div class="px-5 py-16 text-center"><span class="inline-grid place-items-center size-11 rounded-2xl bg-good/10 text-good mb-3">${ph("check-circle", "text-[24px]")}</span><div class="text-[14px] font-medium">${tab === "open" ? "No open alerts" : "Nothing here"}</div><div class="text-[12.5px] text-muted mt-1">${tab === "open" ? "A new open port, a new finding or an expiring certificate will appear here." : "Items you triage move to this tab."}</div></div>`}</div></div>`;
     v.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { state.alertTab = b.dataset.tab; render(); });
@@ -3130,7 +3139,7 @@ const VIEWS = {
             <td class="px-2 py-3">${badge(r.severity)}</td>
             <td class="px-2 py-3 text-fg2 tnum whitespace-nowrap">${dshort(r.at)} <span class="text-muted">· ${rel(r.at)}</span>
               ${r.status !== "open" ? `<div class="text-[11px] text-muted mt-0.5">updated ${dshort(r.updated_at)}</div>` : ""}</td>
-            <td class="px-2 py-3 whitespace-nowrap">${r.src === "alert" ? ["teams", "splunk"].map((ch) => { const dv = (r.delivery || []).find((x) => x.channel === ch); const label = dv?.status === "sent" ? "Sent" : dv?.status === "failed" ? "Failed" : "Not configured"; const tone = dv?.status === "sent" ? "text-good" : dv?.status === "failed" ? "text-crit" : "text-muted"; return `<span class="mr-2 ${tone}" title="${esc(dv?.detail || "Configure delivery on the Connectors page")}">${ch === "teams" ? "Teams" : "Splunk"}: ${label}</span>`; }).join("") : `<span class="text-muted">—</span>`}</td>
+            <td class="px-2 py-3 whitespace-nowrap">${r.src === "alert" ? deliveryRows(r.delivery).map((d) => `<span class="mr-2 ${d.tone === "good" ? "text-good" : d.tone === "crit" ? "text-crit" : "text-muted"}" title="${esc(d.detail || "Configure delivery on the Connectors page")}">${d.short}: ${d.status}</span>`).join("") : `<span class="text-muted">—</span>`}</td>
             <td class="pl-2 pr-5 py-3 whitespace-nowrap">${r.status === "closed"
               ? `<span class="state-pill" style="background:#e6f6ee;color:#0f9d63;border-color:#bfe6cf">Closed</span><button data-ev-reopen="${r.id}" class="ml-2 text-[11px] text-muted hover:text-accent">Reopen</button>`
               : `<span class="state-pill">Open</span><button data-ev-close="${r.id}" class="ml-2 text-[11px] text-accent hover:underline">Close</button>`}

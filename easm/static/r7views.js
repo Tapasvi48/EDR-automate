@@ -1441,7 +1441,7 @@
       fields: [r7f("export_hours", "Every (hours)"), r7f("export_format", "Format", "select", "", [["csv", "CSV"], ["json", "JSON"], ["both", "CSV and JSON"]]),
         r7f("export_keep", "Files kept per kind")] });
     out.push({ id: "summary_report", n: "Scheduled summary report", p: "Aether", i: "newspaper", cat: "Reporting", ver: "built-in",
-      desc: "Sends a short surface summary (findings, changes, alerts, riskiest hosts) through the configured webhook, Teams and Splunk alert channels. Test sends one now.", detected: true,
+      desc: "Sends a short surface summary (findings, changes, alerts, riskiest hosts) through the alert channels that are on — webhook, Teams, Splunk. Test sends one now.", detected: true,
       on: s.report_enabled === "1", sw: "report_enabled", test: "summary_report",
       fields: [r7f("report_hours", "Every (hours, also the reporting period)")] });
     /* single sign-on has its own page under Administration → Single sign-on (auth.js ssoView) */

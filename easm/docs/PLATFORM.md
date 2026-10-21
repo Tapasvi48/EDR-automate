@@ -202,3 +202,29 @@ SQLite file and mock every scanner tool, so they scan nothing and need no keys.
   scanning.md for the trade-off.
 - Multi-host ranges have been reviewed in code but not tested end to end against a live range.
 - Identities from web pages are only as complete as the pages the scan reaches.
+
+## 12. Alert delivery
+
+Every raised alert (`scanner._raise_alert`) is fanned out by `notify.dispatch()` and recorded per channel, so the app
+can always say where an alert went and where it did not.
+
+| Channel | Configured by | Switch | Payload |
+| --- | --- | --- | --- |
+| Generic webhook | `webhook_url` | none — a URL is what "on" means | Slack-compatible JSON (`text` + the structured fields) |
+| Microsoft Teams | `teams_webhook_url` | `notify_teams` | Office 365 MessageCard, colour-coded by severity |
+| Splunk HEC | `splunk_hec_url` + `splunk_hec_token` | `notify_splunk` | one `/services/collector/event` per alert, `Authorization: Splunk <token>` |
+
+A channel is used only when it is **configured and switched on** — `notify.channel_state()` answers `ready`, `off` or
+`not_configured`, and it is the only answer the send path, the `alert_delivery` ledger and the scheduled summary report
+(`integrations.send_report`) work from. Before that, the two switches on the Connectors page were read by nothing: any
+configured URL received every alert while the card next to it said "off".
+
+`alert_delivery` keeps one row per alert per channel — `sent`, `failed` (with the endpoint's own error), `off`
+(`Switched off on the Connectors page`) or `not_configured` (`Not configured`) — and the three surfaces that show it (the
+event drawer, the alerts list and the events table) render the same four states. The distinction matters when an alert
+does not arrive: `not_configured` means fill in a URL, `off` means the URL is already there and the switch is not.
+
+Delivery is fail-soft — a bad or unreachable endpoint costs a scan nothing beyond its own 10 s timeout, and never blocks
+the scan that raised the alert. The **Test** button (`notify.test`) deliberately ignores the switches: it posts a sample
+to the named channel so an operator can prove the wiring before turning it on, and a "Working" tick next to a switched-off
+card means exactly that — reachable, and not being used.

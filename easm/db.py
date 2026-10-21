@@ -303,8 +303,7 @@ DEFAULT_SETTINGS = {
     "gau_enabled": "1",                    # gau: hostnames from Wayback/CommonCrawl/OTX/urlscan URL archives (slow, ~100 s)
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
-    "osint_virustotal": "0",               # VirusTotal passive host report (needs a free API key)
-    "vt_key": "",                          # optional free VirusTotal API v3 key
+    "vt_key": "",                          # optional free VirusTotal API v3 key; the on/off switch is passive_sources
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key
     "chaos_key": "",                       # optional free ProjectDiscovery Chaos API key
     "urlscan_key": "",                     # optional free urlscan.io API key
@@ -396,7 +395,7 @@ def init_db():
     c.executescript(SCHEMA)
     # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
     for dead in ("shodan_key", "censys_id", "censys_secret", "sn1per_enabled", "sn1per_path", "sn1per_mode",
-                 "reconng_enabled", "osint_urlscan"):
+                 "reconng_enabled", "osint_urlscan", "osint_virustotal"):
         c.execute("DELETE FROM settings WHERE key=?", (dead,))
     c.execute("UPDATE targets SET profile='standard' WHERE lower(COALESCE(profile,''))='telco'")
     c.execute("UPDATE settings SET value='standard' WHERE key='scan_profile' AND lower(value)='telco'")
