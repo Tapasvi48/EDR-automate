@@ -1927,6 +1927,7 @@ function openSeedPanel(t) {
     ${dprop("Open ports", `<span class="tnum">${fmt(t.open_ports || 0)}</span><span class="text-[12px] text-muted ml-2">currently open ports on those hosts</span>`)}
     ${dprop("Created", dform(t.created_at))}
     ${dprop("Last scan", `${t.last_scan_at ? rel(t.last_scan_at) : "never"}${t.last_scan_status ? ` <span class="text-[12px] ml-1 ${t.last_scan_status === "error" ? "text-crit" : "text-good"}">(${esc(t.last_scan_status)})</span>` : ""}`)}
+    ${dprop("Last deep scan", `${t.last_deep_scan_at ? rel(t.last_deep_scan_at) : "never"}<span class="text-[12px] text-muted ml-2">Nessus / OpenVAS, run automatically on the first scan and every 14 days when an engine is configured</span>`)}
     <div class="mt-4 flex flex-wrap gap-2">
       <button data-seedscan="${t.id}" class="btn btn-accent inline-flex items-center gap-2 h-10 px-4">${ph("play", "text-[13px]")}Scan now</button>
       <button data-seedown="${t.id}" class="btn btn-ghost inline-flex items-center gap-2 h-10 px-4">${ph("user", "text-[14px]")}Edit owner &amp; LOB</button>
