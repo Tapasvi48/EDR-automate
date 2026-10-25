@@ -735,13 +735,19 @@ def edit_target(tid: int, data: dict = Body(...)):
 @app.delete("/api/easm/targets/{tid}")
 def del_target(tid: int):
     """Delete a seed AND all of its scan results. Host/port/vuln/web/screenshot rows are keyed by IP, so we only
-    remove IP-keyed rows whose IP no longer belongs to any remaining host — an IP shared with another seed keeps
-    its data. target-keyed tables (subdomains, DNS, takeovers, scans) are removed outright."""
+    remove IP-keyed rows whose IP no longer belongs to any remaining host — another seed that still claims the
+    address keeps its data. target-keyed tables (subdomains, DNS, takeovers, scans, identities, BBOT events) are
+    removed outright, as is the attribution queue, which keys its rows on the seed."""
     c = db.get_conn()
     ips = [r["ip"] for r in c.execute("SELECT ip FROM hosts WHERE target_id=?", (tid,)).fetchall()]
-    for t in ("subdomains", "dns_records", "takeovers", "scans", "scan_engine_failures"):
+    for t in ("subdomains", "dns_records", "takeovers", "scans", "scan_engine_failures", "identities", "bbot_events"):
         try:
             c.execute(f"DELETE FROM {t} WHERE target_id=?", (tid,))
+        except sqlite3.OperationalError:
+            pass
+    for t in ("attribution_candidates",):
+        try:
+            c.execute(f"DELETE FROM {t} WHERE seed_id=?", (tid,))
         except sqlite3.OperationalError:
             pass
     c.execute("DELETE FROM hosts WHERE target_id=?", (tid,))

@@ -399,6 +399,10 @@ Settings → Deep-Scan Policy has two cadence switches, and the worker now reads
 - The pass runs on the seeds this scan measured, exclusion-filtered, and the scan message leads with
   `Automatic deep scan (first scan of this seed)` so an unrequested licence-spending pass is never invisible.
   `last_deep_scan_at` is shown on the seed drawer ("Last deep scan") so the next due pass is checkable.
+- **Cancel reaches the engine, not just the reader.** `nessus_run` and `openvas_run` get the scan's `cancel_event`
+  and, on a cancel, stop their own task (`POST /scans/<id>/stop`, `gmp.stop_task`) and return `sources.CANCELLED`,
+  which the worker raises as `ScanCancelled`. The distinction matters: `({}, "")` reads as a completed clean pass,
+  which would stamp `last_deep_scan_at` and mark a scan nobody finished as having assessed the seed for a fortnight.
 - What it costs: `sources.nessus_run()` carries a 1800 s budget per engine, so the first automatic pass can add up
   to half an hour to that scan. Measured 2026-10-21 on `easm-verify`, whose Nessus answers: seed `103.178.50.245`
   had `last_deep_scan_at = NULL`, so scan 43 launched Nessus by itself — **21 m 44 s** end to end (the same seed
@@ -411,3 +415,5 @@ Settings → Deep-Scan Policy has two cadence switches, and the worker now reads
   process cap); a token-bucket per seed would bound the offered load exactly.
 - katana / httpx / enrichment subprocesses are not cancellable mid-run (they finish within their own timeouts
   after Cancel); `requests` timeouts are per-socket-operation, not a total deadline.
+- Nothing bounds a scan's **total** wall-clock: each stage carries its own timeout, so a scan over a wide seed can
+  still run for hours while Cancel works at every stage boundary.

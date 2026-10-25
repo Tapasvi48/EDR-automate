@@ -844,6 +844,42 @@ class WorkerIntegrationTests(DBTestCase):
             self.scan(tid)
         self.assertIsNone(db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,))["t"])
 
+    def test_a_cancelled_deep_engine_cancels_the_scan_and_stays_due(self):
+        """A deep engine that stopped because the operator cancelled is not a completed pass. It used to report
+        'no findings', so the run finished as ok and the seed was stamped current — twice over: the stop looked like
+        success, and the operator's cancel never reached the scanner's own queue."""
+        db.set_settings({"nessus_enabled": "1", "nessus_url": "https://nessus:8834",
+                         "nessus_user": "scanner", "nessus_pass": "secret",
+                         "deep_scan_engine": "nessus", "first_scan_deep": "1", "deep_scan_biweekly": "1"})
+        tid = self.add_target(self.IP)
+        with mock.patch.object(scanner.sources, "nessus_run",
+                               return_value=({}, scanner.sources.CANCELLED)) as run:
+            r = self.scan(tid)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(r["status"], "cancelled")
+        self.assertIsNone(db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,))["t"],
+                          "a stopped deep pass was stamped as if it had completed")
+
+    def test_the_deep_engines_are_handed_the_scan_cancel_event(self):
+        """The engine polls a scanner of its own for as long as a whole scan; without the event it cannot be stopped."""
+        db.set_settings({"nessus_enabled": "1", "nessus_url": "https://nessus:8834",
+                         "nessus_user": "scanner", "nessus_pass": "secret",
+                         "deep_scan_engine": "nessus,openvas", "first_scan_deep": "1", "deep_scan_biweekly": "0"})
+        tid = self.add_target(self.IP)
+        seen = {}
+
+        def spy(s, ips, phase=None, timeout=None, cancel=None):
+            seen["cancel"] = cancel
+            return {}, scanner.sources.CANCELLED
+
+        db.set_settings({"openvas_enabled": "1", "openvas_user": "gvm", "openvas_pass": "p",
+                         "openvas_host": "10.0.0.9"})
+        with mock.patch.object(scanner.sources, "nessus_run", side_effect=spy), \
+             mock.patch.object(scanner.sources, "openvas_run", side_effect=spy):
+            self.scan(tid)
+        self.assertIsInstance(seen.get("cancel"), threading.Event,
+                              "the deep engine got no way to notice a cancel")
+
 
 if __name__ == "__main__":
     unittest.main()
