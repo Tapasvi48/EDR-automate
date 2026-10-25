@@ -31,6 +31,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from . import db
 from .cache import cached_call, peek
 
+# A deep engine that stopped because the operator cancelled its scan. The worker turns this into a ScanCancelled, so
+# a cancelled pass never reads as "the engine ran and found nothing" (which would close previous findings).
+CANCELLED = "cancelled by user"
+
 # ------------------------------------------------------------------ tool catalogue
 TOOLS = [
     {"key": "nmap", "label": "nmap", "bins": ["nmap"], "cat": "discovery", "what": "Port scan, service/version, safe scripts", "wired": "Active phase"},
@@ -928,7 +932,7 @@ def _nessus_plugin_detail(s, sid, hid, pid):
     return ports, cves, cvss, solution
 
 
-def _nessus_read_scan(s, sid, want, merged, phase=lambda m: None, budget=400):
+def _nessus_read_scan(s, sid, want, merged, phase=lambda m: None, budget=400, cancel=None):
     """Walk one scan's hosts → host detail → plugin detail (JSON) and fold findings into `merged`. This is the only
     results path Essentials Free allows (exports are licence-blocked). Returns (any_host, matched, budget_left)."""
     any_host = matched = False
@@ -939,6 +943,8 @@ def _nessus_read_scan(s, sid, want, merged, phase=lambda m: None, budget=400):
     if hosts:
         any_host = True
     for h in hosts:
+        if cancel is not None and cancel.is_set():
+            break   # a cancel must not spend one API call per host on a scan nobody is waiting for any more
         hid = h.get("host_id")
         hd, err = _nessus_call(s, f"/scans/{sid}/hosts/{hid}", timeout=30)
         if err or not hd:
@@ -983,7 +989,7 @@ def _nessus_read_scan(s, sid, want, merged, phase=lambda m: None, budget=400):
     return any_host, matched, budget
 
 
-def _nessus_import_completed(s, ips, phase=lambda m: None, timeout=600):
+def _nessus_import_completed(s, ips, phase=lambda m: None, timeout=600, cancel=None):
     """Pull findings from completed scans (newest first) that cover `ips`. Returns ({ip:{ports,vulns}}, err)."""
     want = set(ips)
     data, err = _nessus_call(s, "/scans", timeout=30)
@@ -997,9 +1003,11 @@ def _nessus_import_completed(s, ips, phase=lambda m: None, timeout=600):
     merged, matched, any_host = {}, False, False
     deadline, budget = time.time() + timeout, 400
     for sc in completed[:12]:
+        if cancel is not None and cancel.is_set():
+            return {}, CANCELLED
         if time.time() > deadline:
             break
-        ah, m, budget = _nessus_read_scan(s, sc.get("id"), want, merged, phase, budget)
+        ah, m, budget = _nessus_read_scan(s, sc.get("id"), want, merged, phase, budget, cancel=cancel)
         any_host = any_host or ah
         matched = matched or m
         if want and want.issubset(set(merged.keys())):
@@ -1009,8 +1017,11 @@ def _nessus_import_completed(s, ips, phase=lambda m: None, timeout=600):
     return merged, ""
 
 
-def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
+def nessus_run(s, ips, phase=lambda m: None, timeout=1800, cancel=None):
     """Run a Nessus deep scan for `ips` and import the results. Returns ({ip: {ports, vulns}}, err).
+
+    `cancel` is the scan's cancel_event: a cancelled scan stops the Nessus task instead of letting it run for the
+    rest of its deadline, and returns CANCELLED so the worker raises ScanCancelled rather than reading "no findings".
 
     It creates → launches → polls → reads a scan over the REST API, authenticating the way the Nessus web UI does
     (session token + X-API-Token), which lets even Nessus Essentials launch scans. If the server still refuses
@@ -1024,7 +1035,7 @@ def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
         return {}, st.get("error") or "Nessus unreachable"
 
     def _import_mode():
-        out, err = _nessus_import_completed(s, ips, phase, timeout)
+        out, err = _nessus_import_completed(s, ips, phase, timeout, cancel=cancel)
         if err == "no_completed_scan":
             return {}, (f"{st.get('nessus_type') or 'This Nessus edition'} can't launch scans over the API "
                         "(Tenable restriction), and no completed scan was found to import. Run a scan in the "
@@ -1076,6 +1087,11 @@ def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
         return {}, f"launch: {err}"
     deadline, last = time.time() + timeout, ""
     while time.time() < deadline:
+        if cancel is not None and cancel.is_set():
+            # the operator stopped the scan, so stop the Nessus task too — otherwise it keeps hammering the targets
+            # for the rest of its deadline with nobody reading the result, and the next cancel behaves the same way
+            _nessus_call(s, f"/scans/{scan_id}/stop", method="POST", body={}, timeout=20)
+            return {}, CANCELLED
         data, err = _nessus_call(s, f"/scans/{scan_id}", timeout=30)
         if err:
             return {}, f"poll: {err}"
@@ -1088,10 +1104,12 @@ def nessus_run(s, ips, phase=lambda m: None, timeout=1800):
         time.sleep(6)
     else:
         return {}, "Nessus scan timed out"
+    if cancel is not None and cancel.is_set():
+        return {}, CANCELLED
     # read the finished scan's results through the per-host/per-plugin JSON walk (gives ports, CVEs, CVSS,
     # remediation — the scan-detail "hosts" rollup carries none of those on Essentials)
     out = {}
-    _nessus_read_scan(s, scan_id, set(ips), out, phase)
+    _nessus_read_scan(s, scan_id, set(ips), out, phase, cancel=cancel)
     return out, ""
 
 
@@ -1099,9 +1117,10 @@ def _openvas_sev(threat):
     return {"high": "high", "medium": "medium", "low": "low", "log": "info", "critical": "critical"}.get(str(threat or "").lower(), "info")
 
 
-def openvas_run(s, ips, phase=lambda m: None, timeout=7200):
+def openvas_run(s, ips, phase=lambda m: None, timeout=7200, cancel=None):
     """Launch a Greenbone/OpenVAS (GVM) scan over GMP and import results. Returns ({ip:{ports,vulns}}, err).
-    Free alternative to Nessus. Requires a reachable GVM and `python-gvm` (pip install python-gvm)."""
+    Free alternative to Nessus. Requires a reachable GVM and `python-gvm` (pip install python-gvm).
+    `cancel` is the scan's cancel_event: a cancelled scan stops the GVM task and returns CANCELLED."""
     import xml.etree.ElementTree as ET
     ips = [i for i in ips if i][:4096]
     if not ips:
@@ -1141,6 +1160,9 @@ def openvas_run(s, ips, phase=lambda m: None, timeout=7200):
             deadline = time.time() + timeout
             report_id, last = None, ""
             while time.time() < deadline:
+                if cancel is not None and cancel.is_set():
+                    gmp.stop_task(task_id)   # same reason as Nessus: a cancel must stop the engine, not just the reader
+                    return {}, CANCELLED
                 t = ET.fromstring(gmp.get_task(task_id)).find(".//task")
                 status = (t.findtext("status") or "") if t is not None else ""
                 if status != last:
@@ -1154,6 +1176,8 @@ def openvas_run(s, ips, phase=lambda m: None, timeout=7200):
                 time.sleep(10)
             else:
                 return {}, "OpenVAS scan timed out"
+            if cancel is not None and cancel.is_set():
+                return {}, CANCELLED
             if not report_id:
                 return {}, "OpenVAS produced no report"
             rep = ET.fromstring(gmp.get_report(report_id, details=True, filter_string="rows=-1"))

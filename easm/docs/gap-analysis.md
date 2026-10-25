@@ -410,7 +410,7 @@ Every value the product shows must be traceable to a measurement, and an alert m
   the URL, so it launched a job whose deep phase immediately skipped itself for want of credentials, and the import
   endpoint could send an operator to fix a URL that was already set when the missing piece was the API key pair.
   OpenVAS gained the host check its API gate had and the deep phase lacked.
-- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (346 after §6.6).
+- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (360 after §6.6 and §6.8).
 
 ### 6.6 This round: two named policies, and an SSO door with three fields
 
@@ -479,7 +479,43 @@ Tests: `easm/tests/test_policy.py` rewritten for the two-policy model (validatio
 gates, the scheduler handing out `weekly`, `_worker` narrowing a real run, the API), plus `DirectoryAddressTests`,
 `TransportRulesTests` and `StartedByWhomTests` in `easm/tests/test_sso.py`. Suite: **346 tests, OK**.
 
-### 6.7 References (open-source projects)
+### 6.8 This round: Stop reaches the deep engines, and deleting a seed deletes it
+
+**A cancelled scan used to leave the scanner running** (`easm/sources.py`, `easm/scanner.py`). Every stage of the
+pipeline takes the job's `cancel_event` — `_run_cancellable` kills masscan/nmap/nuclei, `_checkpoint` bails between
+hosts, BBOT gets the event — except the two deep engines, which poll a scanner of their own for as long as a whole
+scan (`nessus_run` polls to a 30-minute deadline, `openvas_run` to two hours). Pressing Stop during a Nessus pass
+therefore stopped nothing: the worker sat in `time.sleep(6)` until Nessus finished, and on the *import* path walked
+every completed scan and every host in it. Worse than the wasted licence and the packets nobody asked for, the engine
+then returned its findings with no error, so the run wrote `status='ok'` and stamped `targets.last_deep_scan_at`, and
+the seed was considered assessed for fourteen days by a scan the operator stopped in the first minute.
+
+- `nessus_run`, `_nessus_read_scan`, `_nessus_import_completed` and `openvas_run` take `cancel=None`, check it before
+  every poll and every per-host call, and **stop the remote task** — `POST /scans/<id>/stop` for Nessus,
+  `gmp.stop_task()` for GVM — so the engine's own queue is cleared, not just EASM's reading of it.
+- They return the sentinel `sources.CANCELLED` instead of `({}, "")`. That distinction is the whole fix: "no findings"
+  is a completed pass, and the deep stage stamps its cadence on a completed pass (§6.6). `scanner` turns the sentinel
+  into `ScanCancelled`, so the run lands on the existing `status='cancelled'` path, seeds stay due, and nothing is
+  baselined from a half-scan.
+- `cancel` defaults to `None`, so a caller with no job behind it is unaffected — including the deep stage's own
+  `phase` callback and the Connectors self-test, which only ever asks `nessus_status`/`openvas_status`.
+
+**Deleting a seed left three tables behind** (`easm/server.py::del_target`). It swept the tables an IP-keyed asset
+view reads, plus `subdomains`, `dns_records`, `takeovers`, `scans` and `scan_engine_failures` — but not `identities`
+or `bbot_events`, both keyed by `target_id`, and not `attribution_candidates`, which keys on `seed_id`. A removed
+organisation kept its harvested emails and BBOT event rows in the database forever, and stayed in the ownership
+review queue as a pending candidate pointing at a seed that no longer exists (`attribution_candidates.seed_id` is
+`NOT NULL` with no FK). The delete now covers all three, tolerating a database that predates any of them.
+
+Tests: `easm/tests/test_deep_cancel.py` (a cancel landing mid-poll stops the Nessus task and is not polled again; a
+scan that reaches `completed` after the cancel is not imported; the API-blocked import fallback stops too; the
+host-by-host result walk stops after one host; `openvas_run` calls `stop_task` and never reads the report — all
+against a recording stub, no Nessus, no GMP) and `easm/tests/test_seed_deletion.py` (the seed plus its identities,
+BBOT events and queue rows go; the surviving seed's surface is untouched; an unscanned seed deletes cleanly). Two
+worker-level tests in `test_scan_pipeline.py`: a deep engine returning `CANCELLED` yields `status='cancelled'` and a
+`NULL` cadence stamp, and both engines are handed a real `threading.Event`. Suite: **360 tests, OK**.
+
+### 6.9 References (open-source projects)
 
 - BBOT: https://github.com/blacklanternsecurity/bbot ; docs https://www.blacklanternsecurity.com/bbot/ (presets, modules, event types, output modules)
 - reNgine: https://github.com/yogeshojha/rengine (YAML scan engines, subscans, projects, roles, GPT reports, PDF reports)

@@ -2713,10 +2713,15 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
             else:
                 for engine_key, engine_label in engines_to_run:
                     STATUS.update(total=1, done=0, phase=f"{engine_label.lower()} deep vulnerability scan")
+                    # the engine polls a scanner of its own for as long as a whole scan, so it gets the cancel event:
+                    # a cancelled scan stops the remote task instead of running on with nobody reading its results
+                    cancel = STATUS.get("cancel_event")
                     if engine_key == "openvas":
-                        res, err = sources.openvas_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
+                        res, err = sources.openvas_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m), cancel=cancel)
                     else:
-                        res, err = sources.nessus_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m))
+                        res, err = sources.nessus_run(s, scoped_hosts, phase=lambda m: STATUS.update(phase=m), cancel=cancel)
+                    if err == sources.CANCELLED:
+                        raise ScanCancelled(f"{engine_label} deep scan stopped")
                     if err:
                         notes.append(f"{engine_label}: {err}")
                         if engine_key == "nessus":
