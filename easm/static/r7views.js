@@ -150,6 +150,7 @@
   async function r7assets(v) {
     const st = state.r7as = Object.assign({ q: "", page: 1, size: 25 }, state.r7as || {});
     st.org = st.asn = st.country = st.os = st.netname = ""; st.risky = false;
+    st.watched = !!st.watched; st.critical = !!st.critical; st.newports = !!st.newports;
     // scope deep-links from a seed click: #assets?target=|cidr=|domain=|ips= — the table then shows that seed's assets only
     const arq = state.routeQuery || {};
     if (arq.target || arq.cidr || arq.domain || arq.ips) st.scope = arq.target ? "target=" + arq.target : arq.cidr ? "cidr=" + encodeURIComponent(arq.cidr) : arq.domain ? "domain=" + encodeURIComponent(arq.domain) : "ips=" + encodeURIComponent(arq.ips);
@@ -272,7 +273,7 @@
     st.selected = st.selected || [];
     const osOf = (r) => r.os_guess || (r.asset && r.asset.os) || "";
     const distinct = (rows, f) => [...new Set(rows.map(f).map((x) => (x == null ? "" : String(x).trim())).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-    const anyFilter = () => !!st.q;
+    const anyFilter = () => !!(st.q || st.watched || st.critical || st.newports);
 
 
 
@@ -288,6 +289,9 @@
       <div class="flex flex-wrap items-center gap-2">
         <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="as-q" value="${esc(st.q)}" placeholder="Search IP, hostname, ASN or org" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
         ${st.scope ? `<span class="inline-flex items-center gap-1.5 h-8 px-3 rounded-[14px] text-[12.5px] bg-[#e8ebf0] text-[#3c4048]">${ph("crosshair", "text-[13px]")}Scoped to ${esc(decodeURIComponent(st.scope.split("=")[1] || ""))}<button id="as-scope-x" class="ml-0.5 cursor-pointer hover:text-crit">×</button></span>` : ""}
+        <button id="as-watch" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.watched ? "bg-[#fff4d6] border-[#e6c15a] text-[#7a5a00]" : "border-border text-fg2 hover:border-borderStrong"}">${ph(st.watched ? "star-fill" : "star", "text-[13px]")}Watchlist</button>
+        <button id="as-crit" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.critical ? "bg-[#fbe9e1] border-[#e3a48f] text-[#8a2d16]" : "border-border text-fg2 hover:border-borderStrong"}">${ph("warning-octagon", "text-[13px]")}Critical only</button>
+        <button id="as-newp" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.newports ? "bg-[#e7ecfe] border-[#a9bcf2] text-[#1d3fa8]" : "border-border text-fg2 hover:border-borderStrong"}">${ph("clock-counter-clockwise", "text-[13px]")}New ports · 7d</button>
         <span class="ml-auto text-[12px] text-muted">Use the funnel on a column to select values</span></div>
       <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] w-full min-w-[1440px]">
         <thead><tr class="border-b border-border text-left text-fg2">
@@ -327,7 +331,7 @@
       const findings = r.vulns || 0;
       return `<tr data-host="${esc(ip)}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
         <td class="pl-5 pr-2 py-3.5"><input data-select-ip="${esc(ip)}" type="checkbox" ${st.selected.includes(ip) ? "checked" : ""} aria-label="Select ${esc(ip)}"/></td>
-        <td class="pl-5 pr-2 py-3.5">${ipLink(ip)}${sub ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]">${esc(sub)}</div>` : ""}</td>
+        <td class="pl-5 pr-2 py-3.5"><div class="flex items-start gap-1.5"><button data-watch="${esc(ip)}" class="shrink-0 mt-0.5 ${r.watched ? "text-[#d29a00]" : "text-muted hover:text-[#d29a00]"} transition-colors" title="${r.watched ? "Remove from watchlist" : "Add to watchlist"}" aria-label="${r.watched ? "Remove from watchlist" : "Add to watchlist"}">${ph(r.watched ? "star-fill" : "star", "text-[15px]")}</button><div class="min-w-0">${ipLink(ip)}${sub ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]">${esc(sub)}</div>` : ""}</div></div></td>
         <td class="px-2 py-3.5 text-fg2">IP address</td>
         <td class="px-2 py-3.5 text-fg2">${r.ip.includes(":") ? "IPv6" : "IPv4"}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || '')}">${esc(r.netname || "—")}</span></td>
@@ -338,9 +342,9 @@
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: a.os })}</span></td>
         <td class="px-2 py-3.5"><span class="tnum text-fg">${fmt(r.open_ports || ports.length || 0)}</span>${portList ? `<div class="text-[11.5px] text-muted mt-0.5 font-mono">${esc(portList)}</div>` : ""}</td>
         <td class="px-2 py-3.5">${r7nessusPill(r.nessus_status)}</td>
-        <td class="px-2 py-3.5"><span class="tnum ${findings ? "text-crit font-medium" : "text-muted"}">${fmt(findings)}</span></td>
-        <td class="px-2 py-3.5">${riskPill(r.risk || 0)}</td>
-        <td class="pl-2 pr-5 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}</td></tr>`;
+        <td class="px-2 py-3.5"><span class="tnum ${findings ? "text-crit font-medium" : "text-muted"}">${fmt(findings)}</span>${r.vulns_critical ? `<div class="text-[11px] text-crit font-medium mt-0.5">${fmt(r.vulns_critical)} critical</div>` : ""}${r.vulns_high ? `<div class="text-[11px] text-serious mt-0.5">${fmt(r.vulns_high)} high</div>` : ""}</td>
+        <td class="px-2 py-3.5">${riskPill(r.risk || 0)}${r.critical_ports ? `<div class="text-[10.5px] text-crit mt-0.5">${plural(r.critical_ports, "critical port")}</div>` : ""}</td>
+        <td class="pl-2 pr-5 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}${r.new_ports_7d ? `<div class="text-[10.5px] text-accent mt-0.5">${plural(r.new_ports_7d, "new port")} · 7d</div>` : ""}${r.last_change_at ? `<div class="text-[10.5px] text-muted mt-0.5">changed ${rel(r.last_change_at)}</div>` : ""}</td></tr>`;
     };
 
     v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; r7assets(v); });
@@ -361,6 +365,12 @@
       $("#as-next", v).onclick = () => { if (st.page < pages) { st.page++; draw(rows); } };
       const updateNessus = () => { const w = $("#as-wf", v); if (w) w.disabled = !st.selected.length; const b = $("#as-nessus", v); if (b) { b.disabled = !st.selected.length; b.innerHTML = `${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}`; } };
       v.querySelectorAll("[data-select-ip]").forEach((cb) => { cb.onclick = (e) => e.stopPropagation(); cb.onchange = (e) => { e.stopPropagation(); st.selected = e.target.checked ? [...new Set([...st.selected, e.target.dataset.selectIp])] : st.selected.filter((ip) => ip !== e.target.dataset.selectIp); updateNessus(); }; });
+      v.querySelectorAll("[data-watch]").forEach((b) => b.onclick = async (e) => {
+        e.preventDefault(); e.stopPropagation(); b.disabled = true;
+        const on = !(rows.find((r) => r.ip === b.dataset.watch) || {}).watched;
+        try { await api(`/hosts/${encodeURIComponent(b.dataset.watch)}/watch`, { method: "PUT", body: { watched: on } }); toast(on ? "Added to watchlist" : "Removed from watchlist"); load(); }
+        catch (err) { toast(err.message, true); b.disabled = false; }
+      });
       const pageSelect = $("#as-select-page", v);
       if (pageSelect) { pageSelect.checked = slice.length > 0 && slice.every((r) => st.selected.includes(r.ip)); pageSelect.onchange = () => { const ips = slice.map((r) => r.ip); st.selected = pageSelect.checked ? [...new Set([...st.selected, ...ips])] : st.selected.filter((ip) => !ips.includes(ip)); draw(rows); }; }
     };
@@ -369,6 +379,9 @@
       skeleton();
       const qs = new URLSearchParams({ size: 500 });
       if (st.q) qs.set("q", st.q);
+      if (st.watched) qs.set("watched", "1");
+      if (st.critical) qs.set("critical", "1");
+      if (st.newports) qs.set("new_ports", "1");
       if (st.scope) st.scope.split("&").forEach((kv) => { const [k, val] = kv.split("="); if (k) qs.set(k, decodeURIComponent(val || "")); });
       let d; try { d = await api("/hosts?" + qs); } catch (e) { const b = $("#as-body", v); if (b) b.innerHTML = emptyRow(COLS, e.message || "Could not load assets."); return; }
       if (!$("#as-total", v)) return;   // the user navigated away while the fetch was in flight — the nodes this paints into are gone
@@ -379,6 +392,9 @@
 
     let timer;
     $("#as-q", v).oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { st.q = e.target.value.trim(); st.page = 1; load(); }, 280); };
+    $("#as-watch", v).onclick = () => { st.watched = !st.watched; st.page = 1; r7assets(v); };
+    $("#as-crit", v).onclick = () => { st.critical = !st.critical; st.page = 1; r7assets(v); };
+    $("#as-newp", v).onclick = () => { st.newports = !st.newports; st.page = 1; r7assets(v); };
     const sx = $("#as-scope-x", v); if (sx) sx.onclick = () => { st.scope = ""; st.page = 1; history.replaceState(null, "", location.pathname + location.search + "#assets"); r7assets(v); };
     const kick = async (mode, label) => {
       try { const r = await api("/scan", { method: "POST", body: { mode } }); toast(r.ok ? `${label} started` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }

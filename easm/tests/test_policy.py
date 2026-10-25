@@ -74,8 +74,9 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(d["ondemand"]["udp"] or d["ondemand"]["katana"] or d["ondemand"]["mirror"])
         self.assertEqual(d["ondemand"]["web"], ["httpx", "tlsx"])
         self.assertEqual(d["ondemand"]["deep"], "off")
-        # weekly: everything, with the full sweep and a deep scan when Settings says one is due
-        self.assertEqual(d["weekly"]["ports"], "full")
+        # weekly: everything, with an automatic sweep (top ports; full 65,535 when the seed is due) and a deep scan
+        # when Settings says one is due. A weekly full sweep does not scale to a million-address seed.
+        self.assertEqual(d["weekly"]["ports"], "auto")
         self.assertEqual(d["weekly"]["passive"], list(policy.PASSIVE_TOOLS))
         self.assertEqual(d["weekly"]["web"], list(policy.WEB_TOOLS))
         self.assertTrue(all(d["weekly"][k] for k in policy.BOOL_STEPS if k != "bbot"))
@@ -232,8 +233,9 @@ class EffectiveSettingsTests(unittest.TestCase):
         self.assertEqual(get(("masscan", "naabu")), "both")
 
     def test_the_full_sweep_is_a_setting_the_pipeline_reads(self):
-        self.assertEqual(policy.effective_settings(self.S, policy.DEFAULTS["weekly"])["policy_sweep"], "full")
+        self.assertEqual(policy.effective_settings(self.S, policy.DEFAULTS["weekly"])["policy_sweep"], "auto")
         self.assertEqual(policy.effective_settings(self.S, policy.DEFAULTS["ondemand"])["policy_sweep"], "top")
+        self.assertEqual(policy.effective_settings(self.S, dict(policy.DEFAULTS["weekly"], ports="full"))["policy_sweep"], "full")
 
     def test_policy_never_switches_on_what_settings_switch_off(self):
         pol = dict(policy.DEFAULTS["weekly"], bbot=True)

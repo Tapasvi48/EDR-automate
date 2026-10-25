@@ -19,7 +19,11 @@ const jparse = (s, d) => { try { return JSON.parse(s); } catch { return d; } };
 const store = { get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
 
 /* Phosphor icon font (one icon family, one weight) */
-const ph = (name, cls = "") => `<i class="ph ph-${name} ${cls}" aria-hidden="true"></i>`;
+/* Phosphor's filled weight is a class before the icon name (ph-fill ph-star), never a -fill suffix, so a caller
+   asking for "star-fill" would otherwise render an empty <i>. */
+const ph = (name, cls = "") => (name.endsWith("-fill")
+  ? `<i class="ph ph-fill ph-${name.slice(0, -5)} ${cls}" aria-hidden="true"></i>`
+  : `<i class="ph ph-${name} ${cls}" aria-hidden="true"></i>`);
 
 /* --------------------------------------------------------------- evidence provenance
    An active engine touched the target and measured the answer; a passive database only claims it.
@@ -295,6 +299,7 @@ const NAV = [
   ["overview", "Overview", "", "compass", "Your attack surface at a glance — the ASM overview."],
   ["dashboards", "Dashboards", "", "chart-pie-left", "External attack-surface insights — summary, vulnerabilities, risky services, applications."],
   ["dashboard", "Scan Console", "", "radar", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
+  ["artifacts", "Scan Artifacts", "", "scroll", "Every command a scan ran — exact arguments, exit code, duration and output tail."],
   ["policies", "Scan Policies", "", "sliders-horizontal", "Which tools run in a Scan now and in the weekly scan — per stage, per tool."],
   ["assets", "Assets", "Inventory", "monitor", "Every asset with its owner and running services."],
   ["qips", "IP Addresses", "Inventory", "wifi-high", "Every external IP address — the unified query view."],
@@ -726,6 +731,7 @@ async function openHost(ip) {
   const topbar = `<div class="shrink-0 border-b border-border px-5 py-3 flex items-center gap-3 bg-white">
       <button class="asset-back btn btn-ghost h-9 px-3.5 flex items-center gap-1.5">${ph("arrow-left", "text-[15px]")}<span>Back</span></button>
       <span class="font-mono text-[14px] font-semibold">${esc(ip)}</span>
+      <button id="asset-watch" class="btn btn-ghost size-8 grid place-items-center" aria-label="Toggle watchlist" title="Watchlist">${ph("star", "text-[16px]")}</button>
       <span class="eyebrow hidden sm:inline">Asset detail</span>
       <div class="ml-auto flex items-center gap-2.5"><span class="kbd hidden sm:inline">esc</span>
         <button class="asset-close btn btn-ghost size-9 grid place-items-center" aria-label="Close asset">${ph("x", "text-[16px]")}</button></div></div>`;
@@ -817,6 +823,13 @@ async function openHost(ip) {
       </div>`;
     $(".asset-back", page).onclick = close;
     $(".asset-close", page).onclick = close;
+    const paintWatch = () => { const b = $("#asset-watch", page); if (!b) return; b.innerHTML = ph(h.watched ? "star-fill" : "star", "text-[16px]"); b.classList.toggle("text-[#d29a00]", !!h.watched); b.title = h.watched ? "Remove from watchlist" : "Add to watchlist"; };
+    paintWatch();
+    $("#asset-watch", page).onclick = async () => {
+      const b = $("#asset-watch", page); b.disabled = true;
+      try { const r = await api(`/hosts/${encodeURIComponent(ip)}/watch`, { method: "PUT", body: { watched: !h.watched } }); h.watched = r.watched ? 1 : 0; paintWatch(); toast(h.watched ? "Added to watchlist" : "Removed from watchlist"); }
+      catch (e) { toast(e.message, true); } finally { b.disabled = false; }
+    };
     const kickAsset = async (btn, mode, label) => {
       const prev = btn.innerHTML; btn.disabled = true; btn.innerHTML = `${ph("circle-notch", "spin text-[14px]")}Starting…`;
       try {
@@ -2407,7 +2420,8 @@ const VIEWS = {
         <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">
           <button data-sc-run="${r.id}" class="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("play", "text-[12px]")}Run now</button>
           ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="ml-1.5 inline-flex items-center h-8 px-2.5 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">Cancel</button>` : ""}
-          <a href="#assets?target=${r.id}" class="inline-flex items-center h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5">Assets</a></td></tr>`;
+          <a href="#assets?target=${r.id}" class="inline-flex items-center h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5">Assets</a>
+          ${r.job ? `<a href="#artifacts?job=${r.job.job_id}" class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5" title="Commands this scan ran">${ph("scroll", "text-[12px]")}Artifacts</a>` : ""}</td></tr>`;
     };
     const TRIG = { "manual": "Manual", "seed-added": "Seed added", "schedule": "Scheduled", "daily-delta": "Scheduled", "weekly-full": "Scheduled", "api": "API" };
     const kpi = (rows, n, label, tone, icon, tab) => `<button data-sc-tab="${tab}" class="card card-hover p-4 text-left block"><div class="flex items-center justify-between"><span class="text-[12px] text-muted">${label}</span>${ph(icon, "text-[16px] " + (tone || "text-muted"))}</div><div class="text-[26px] font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div></button>`;
@@ -2441,7 +2455,7 @@ const VIEWS = {
       $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
         const dur = r.started_at ? fmtDur(Math.round(((r.finished_at ? new Date(r.finished_at) : new Date()) - new Date(r.started_at)) / 1000)) : "—";
         const st = (r.status || "").toLowerCase();
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}</td></tr>`;
+        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
       }).join("") : emptyRow(7, "No scans have run yet.");
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
       v.querySelectorAll("[data-sc-tab]").forEach((b) => b.onclick = () => { state.scTab = b.dataset.scTab; paint(); });
@@ -2466,6 +2480,105 @@ const VIEWS = {
       const fa = document.activeElement; if (fa && fa.tagName === "SELECT" && v.contains(fa)) return;
       load();
     }, 2500);
+  },
+
+  /* Scan Artifacts — the command ledger for one run: argv, exit status, duration, output tail. This is the
+     "why do you say that port is open" evidence trail, alongside the live feed in Scan Console. */
+  async artifacts(v) {
+    const routeKey = state.routeQuery.job ? `job:${state.routeQuery.job}` : state.routeQuery.scan ? `scan:${state.routeQuery.scan}` : "";
+    state.artKey = routeKey || state.artKey || "";
+    state.artQ = state.artQ || ""; state.artTool = state.artTool || "";
+    let timer = null, cache = { rows: [], sel: null };
+    const exit = (r) => r.cancelled ? `<span class="pill-grey">cancelled</span>` : r.timed_out ? `<span class="pill-amber">timeout</span>`
+      : (r.exit_code === 0 || r.exit_code === null || r.exit_code === undefined) ? `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11px] font-medium" style="color:#1e7f4f;background:#dcefe4">exit ${r.exit_code ?? "—"}</span>`
+      : `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11px] font-medium" style="color:#b3261e;background:#fbe9e1">exit ${r.exit_code}</span>`;
+    const visible = () => cache.rows.filter((r) => (!state.artTool || r.tool === state.artTool)
+      && (!state.artQ || `${r.command || ""} ${r.output || ""} ${r.ip || ""}`.toLowerCase().includes(state.artQ.toLowerCase())));
+    /* Typing in the filter must not refetch: the rows are already here, so only the list and its counter repaint. */
+    const repaintList = () => {
+      const box = $("#art-list", v), shown = visible();
+      if (!box) return;
+      box.innerHTML = shown.length ? shown.map((r, i) => `<details class="border-b border-border/60 last:border-0" ${i === 0 ? "open" : ""}>
+        <summary class="px-4 py-3 cursor-pointer list-none flex flex-wrap items-center gap-2.5 hover:bg-surface2/50">
+          <span class="inline-flex items-center rounded-md bg-surface2 border border-border px-2 py-0.5 text-[11.5px] font-medium shrink-0">${esc(r.tool || "tool")}</span>
+          <span class="font-mono text-[11.5px] text-fg2 truncate flex-1 min-w-[220px]" title="${esc(r.command)}">${esc(r.command || "—")}</span>
+          ${r.ip ? `<span class="font-mono text-[11px] text-muted shrink-0">${esc(r.ip)}</span>` : ""}
+          ${r.phase ? `<span class="text-[11px] text-muted shrink-0">${esc(String(r.phase).split(" · ")[0])}</span>` : ""}
+          <span class="text-[11px] text-muted tnum shrink-0">${fmtDur(Math.round((r.duration_ms || 0) / 1000))}</span>${exit(r)}</summary>
+        <div class="px-4 pb-4"><div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted mb-2"><span>${r.bytes_out ? fmt(r.bytes_out) + " bytes" : "no output"}</span>${r.truncated ? `<span class="text-warn">output truncated</span>` : ""}${r.output_clipped ? `<span class="text-warn">shortened for this response</span>` : ""}<span>${r.created_at ? rel(r.created_at) : ""}</span></div>
+          <pre class="rounded-lg bg-[#101418] text-[#d7e2ee] p-3 text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-[420px] overflow-auto">${esc(r.output || "(no output)")}</pre></div></details>`).join("")
+        : emptyRow(1, cache.rows.length ? "No command matches these filters." : (cache.sel ? "No commands were recorded for this run. Passive-only scans make API calls, not subprocess calls." : "Pick a scan above to inspect its commands."));
+      const count = $("#art-count", v); if (count) count.textContent = `${fmt(shown.length)} of ${fmt(cache.rows.length)} commands`;
+    };
+    const kpi = (n, label, tone) => `<div class="card p-4"><div class="text-[12px] text-muted">${label}</div><div class="text-[24px] font-semibold tnum mt-1 ${tone || ""}">${n}</div></div>`;
+    const statsHtml = () => {
+      const rows = cache.rows;
+      const bad = rows.filter((r) => r.timed_out || r.cancelled || (r.exit_code !== null && r.exit_code !== undefined && r.exit_code !== 0)).length;
+      const ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0);
+      const bytes = rows.reduce((a, r) => a + (r.bytes_out || 0), 0);
+      return `${kpi(fmt(rows.length), "Commands")}${kpi(fmt(bad), "Errors", bad ? "text-crit" : "text-good")}${kpi(fmtDur(Math.round(ms / 1000)), "Tool time")}${kpi(fmt(bytes) + " B", "Output captured")}`;
+    };
+    const toolHtml = () => {
+      const tools = [...new Set(cache.rows.map((r) => r.tool).filter(Boolean))].sort();
+      if (state.artTool && !tools.includes(state.artTool)) state.artTool = "";
+      return `<option value="">All tools</option>${tools.map((t) => `<option value="${esc(t)}" ${state.artTool === t ? "selected" : ""}>${esc(t)}</option>`).join("")}`;
+    };
+    /* Fetch only the command rows. The live poll uses this so an analyst's open output panels survive a refresh. */
+    const pull = async () => {
+      const sel = cache.sel;
+      if (!sel) { cache.rows = []; return false; }
+      const params = sel.key.startsWith("job:") ? `job_id=${sel.key.slice(4)}` : `scan_id=${sel.key.slice(5)}`;
+      const data = await api(`/scan/artifacts?${params}&limit=1000`).catch(() => ({ rows: [], live: [] }));
+      if (viewStale(v)) return null;
+      cache.rows = (data.live && data.live.length) ? data.live : (data.rows || []);
+      return !!(sel.key.startsWith("job:") && (data.live || []).length);
+    };
+    const paint = () => {
+      const box = $("#art-kpis", v); if (box) box.innerHTML = statsHtml();
+      const t = $("#art-tool", v); if (t) t.innerHTML = toolHtml();
+      repaintList();
+    };
+    const load = async () => {
+      const st = await api("/scan/status");
+      if (viewStale(v)) return;
+      // only a running job is offered live: once it finishes its commands carry the scan id, so the run below is the
+      // same ledger with a permanent key. Listing both would show one scan twice, the job half of it labelled "Running".
+      const jobs = (st.jobs || []).filter((j) => j.running);
+      const runs = st.runs || [];
+      const opts = [
+        ...jobs.map((j) => ({ key: `job:${j.job_id}`, label: `Running · ${j.target || "scan"} #${j.job_id}`, live: true })),
+        ...runs.map((r) => ({ key: `scan:${r.id}`, label: `Run #${r.id} · ${r.scope || "—"} · ${r.started_at ? rel(r.started_at) : ""}`, live: false })),
+      ];
+      if (!opts.some((o) => o.key === state.artKey)) state.artKey = opts[0]?.key || "";
+      cache.sel = opts.find((o) => o.key === state.artKey);
+      const live = !!(await pull());
+      const options = toolHtml();
+      const shown = visible().length;
+      v.innerHTML = `<div class="space-y-4 anim">
+        <div class="flex flex-wrap items-center gap-2">
+          <div><div class="text-[20px] font-semibold">Scan artifacts</div><div class="text-[12.5px] text-muted mt-0.5">Every external command this run executed — arguments, exit status, timing and the tail of its output.${live ? " Updating live." : " Stored with the scan."}</div></div>
+          <div class="ml-auto flex flex-wrap items-center gap-2">
+            <select id="art-run" class="h-9 rounded-lg border border-border bg-white px-2 text-[12.5px] max-w-[360px]">${opts.length ? opts.map((o) => `<option value="${o.key}" ${o.key === state.artKey ? "selected" : ""}>${esc(o.label)}</option>`).join("") : `<option>No scans yet</option>`}</select>
+            <button id="art-refresh" class="btn btn-ghost h-9 px-3">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
+          </div></div>
+        <div id="art-kpis" class="grid grid-cols-2 md:grid-cols-4 gap-3">${statsHtml()}</div>
+        <div class="card overflow-hidden">
+          <div class="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2">
+            <select id="art-tool" class="h-8 rounded-lg border border-border bg-white px-2 text-[12.5px]">${options}</select>
+            <input id="art-q" value="${esc(state.artQ)}" placeholder="Filter command or output…" class="h-8 w-[260px] rounded-lg border border-border bg-white px-2.5 text-[12.5px] outline-none focus:border-borderStrong"/>
+            <span id="art-count" class="text-[11.5px] text-muted ml-auto">${fmt(shown)} of ${fmt(cache.rows.length)} commands</span></div>
+          <div id="art-list"></div></div>
+        <div class="text-[11.5px] text-muted">Output is a bounded tail (Settings → artifact_max_kb) so a verbose tool cannot fill the database. A blank exit code means the command was cancelled or failed to start.</div></div>`;
+      repaintList();
+      const runSel = $("#art-run", v); if (runSel) runSel.onchange = (e) => { state.artKey = e.target.value; const [kind, id] = e.target.value.split(":"); location.hash = `artifacts?${kind}=${id}`; load(); };
+      const toolSel = $("#art-tool", v); if (toolSel) toolSel.onchange = (e) => { state.artTool = e.target.value; repaintList(); };
+      const q = $("#art-q", v); if (q) q.oninput = (e) => { state.artQ = e.target.value.trim(); repaintList(); };
+      const rf = $("#art-refresh", v); if (rf) rf.onclick = () => load();
+      if (timer) clearInterval(timer);
+      timer = cache.sel && jobs.some((j) => `job:${j.job_id}` === cache.sel.key)
+        ? setInterval(() => { if (state.route !== "artifacts" || !document.getElementById("art-list")) { clearInterval(timer); return; } pull().then(paint); }, 3000) : null;
+    };
+    await load();
   },
 
   // Subdomain-takeover risk: dangling CNAMEs pointing at claimable third-party services (real detection).
@@ -2901,9 +3014,17 @@ const VIEWS = {
     if (rq.cidr) qs.push(`cidr=${encodeURIComponent(rq.cidr)}`);
     state.qipsFilter = qs.length ? Object.fromEntries(qs.map((x) => x.split("=")).map(([k, v]) => [k, decodeURIComponent(v)])) : null;
     // client mode: fetch the full set once so search, sort, column filters and pagination all run over every row
-    const cut30 = Date.now() - 30 * 864e5;
-    const ipsFetch = (st) => api(`/hosts?size=5000` + (state.qipsFilter ? Object.entries(state.qipsFilter).map(([k, val]) => `&${k}=${encodeURIComponent(val)}`).join("") : "")).then((d) => ({ all: (d.rows || []).filter((r) => !rq.new30 || (r.first_seen && new Date(r.first_seen).getTime() >= cut30)).map((r) => ({ ...r, _s: [r.ip, r.netname, r.asn, r.org, r.asn_holder, r.hostname, r.os_guess, r.country].filter(Boolean).join(" ") })) }));
-    ipsFetch.client = true;
+    // Server mode: sort, search and page in SQLite over the whole inventory. The old client mode fetched 5,000 rows
+    // and silently dropped the rest, which is exactly the wrong failure on a million-address surface.
+    const ipsFetch = (st) => {
+      const q = new URLSearchParams({ page: st.page, size: st.size });
+      if (st.q) q.set("q", st.q);
+      if (state.qipsFilter) Object.entries(state.qipsFilter).forEach(([k, val]) => q.set(k, val));
+      if (rq.new30) q.set("new30", "1");
+      if (st.sort) { const map = { 0: "ip", 2: "netname", 3: "asn", 4: "org", 5: "os_guess", 8: "attribution" };
+        q.set("sort", map[st.sort.i] || "ip"); q.set("dir", st.sort.dir < 0 ? "desc" : "asc"); }
+      return api(`/hosts?${q.toString()}`);
+    };
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
       ["IP Address", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "Public?", "Cloud Provider", "Attribution", "Tags"], "IP Address",
       ipsFetch,
@@ -2930,12 +3051,17 @@ const VIEWS = {
   },
   async qservices(v) {
     const rq = state.routeQuery || {};
-    const hd = await api("/hosts?size=500").catch(() => ({ rows: [] }));
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    const hmap = {}; (hd.rows || []).forEach((h) => { hmap[h.ip] = { hostname: h.hostname || "", asn: h.asn || "—" }; });
     const pstate = "open";
-    const svcFetch = (st) => api(`/ports?state=${pstate}&sort=port&dir=asc&size=10000${rq.port ? "&port=" + encodeURIComponent(rq.port) : ""}`).then((d) => ({ all: (d.rows || []).map((r) => ({ ...r, _s: [r.ip, r.asn, r.port, r.proto, hmap[r.ip]?.hostname, r.service, r.product, r.version].filter(Boolean).join(" ") })) }));
-    svcFetch.client = true;
+    // Server mode, like All IP Addresses: 10k rows was a client-side cap that hid >99% of a million-host surface.
+    const svcFetch = (st) => {
+      const q = new URLSearchParams({ state: pstate, page: st.page, size: st.size });
+      if (st.q) q.set("q", st.q);
+      if (rq.port) q.set("port", rq.port);
+      if (st.sort) { const map = { 0: "ip", 2: "port", 8: "risk", 10: "last_seen" }; q.set("sort", map[st.sort.i] || "port"); q.set("dir", st.sort.dir < 0 ? "desc" : "asc"); }
+      else { q.set("sort", "port"); q.set("dir", "asc"); }
+      return api(`/ports?${q.toString()}`);
+    };
     let host_ = el(`<div></div>`);
     v.innerHTML = "";   // no state filter here: this page lists what our scans measured open (claimed ports stay labelled on each asset)
     if (rq.port) {
@@ -3471,19 +3597,23 @@ const VIEWS = {
       <div class="flex items-start gap-2.5 mt-4 text-[11.5px] text-muted leading-snug">${ph('info', 'text-[14px] shrink-0 mt-0.5')}<span>Every toggle here maps to the exact source the pipeline uses. API keys for the keyed sources are entered on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page.</span></div>`;
 
     const scale = `<div class="grid sm:grid-cols-2 gap-3">
-        ${num('max_concurrent_scans', 'Scans at the same time', 'How many scan jobs the queue runs in parallel. Raise it on a beefy scanner host; each job opens its own sockets.', 'jobs', 1, 32)}
+        ${num('max_concurrent_scans', 'Scans at the same time', 'How many scan jobs the queue runs in parallel. Raise it on a beefy scanner host; each job opens its own sockets.', 'jobs', 1, 16)}
         ${num('scan_target_workers', 'Seeds in parallel', 'Within one scan, how many seed targets are discovered and assessed at once. The main speed-up for scans with many seeds.', 'seeds', 1, 16)}
         ${num('passive_workers', 'Passive lookup workers', 'Parallel internet-database lookups across IPs in the passive phase.', 'IPs', 1, 24)}
-        ${num('deep_workers', 'Deep-scan workers', 'Worker pool for nuclei, katana and the active phase per host.', 'workers', 1, 64)}
-        ${num('enrich_workers', 'Enrichment workers', 'Hosts fingerprinted (web, TLS, screenshots) in parallel.', 'hosts', 1, 64)}
+        ${num('deep_workers', 'Deep-scan workers', 'Worker pool for nuclei, katana and the active phase per host.', 'workers', 1, 32)}
+        ${num('enrich_workers', 'Enrichment workers', 'Hosts fingerprinted (web, TLS, screenshots) in parallel.', 'hosts', 1, 16)}
         ${num('rate_limit', 'nmap packet rate', 'nmap --min-rate. Higher is faster and louder on the target network.', 'p/sec', 100, 20000)}
         ${num('fast_rate', 'Discovery rate', 'naabu / masscan rate for the fast port phase. Sharding divides it across the lanes, so the offered rate stays the same.', 'p/sec', 100, 50000)}
         ${num('discovery_shard_ips', 'Discovery shard size', 'A single range seed bigger than this is sliced into shards of this many addresses and swept in parallel (0 disables sharding). A /8 becomes 256 /16 sweeps instead of one long scan.', 'addrs', 0, 1048576)}
         ${num('host_timeout', 'Host timeout', 'nmap --host-timeout: stop waiting on a filtered host instead of stalling the scan.', 'sec', 30, 3600)}
-        ${num('passive_max_ips', 'Passive per-IP limit', 'Above this scope size the per-IP passive lookups are skipped — they cannot keep up with very large ranges.', 'IPs', 1, 2000000)}
+        ${num('passive_max_ips', 'Passive per-IP limit', 'Above this scope size the per-IP passive lookups are skipped — they cannot keep up with very large ranges.', 'IPs', 1, 1048576)}
         ${num('nvd_max_lookups', 'NVD CVE enrichment budget', 'How many CVEs a scan scores from NIST NVD. NVD allows 5 requests per 30 s without a key (so 10 costs about a minute) and 50 with a free key. Answers are cached for a day, so the next scan picks up the rest; known-exploited (KEV) and high-EPSS CVEs are served first.', 'CVEs', 0, 500)}
-        ${num('max_scope', 'Largest seed scope', 'Addresses a single seed may hold. The default is a /8.', 'addrs', 256, 4294967296)}
+        ${num('max_scope', 'Largest seed scope', 'Addresses a single seed may hold. The default is a /8.', 'addrs', 256, 16777216)}
         ${num('screenshot_cap', 'Screenshots per scan', 'Upper bound on captured page images, so a big range stays bounded.', 'pages', 0, 1000)}
+        ${num('artifact_max_kb', 'Output kept per command', 'Tail of each tool\'s stdout/stderr stored as a scan artifact (the exact argv, exit code and duration are always kept). 0 stores nothing, and the Scan Artifacts page then shows only commands from running scans.', 'KB', 0, 1024)}
+        ${num('artifact_max_rows', 'Commands stored per scan', 'How many tool invocations one scan may write to the database. A /8 runs tens of thousands of commands; the live scan view always keeps the latest 200.', 'commands', 0, 20000)}
+        ${num('artifact_max_mb', 'Output stored per scan', 'Total command output one scan may write, across every tool it ran.', 'MB', 0, 1024)}
+        ${num('artifact_retention_days', 'Keep artifacts for', 'Stored command artifacts older than this are deleted as later scans record theirs.', 'days', 1, 3650)}
         ${num('deep_recheck_hours', 'Deep re-check interval', 'The slow engines (nuclei, katana, web & TLS fingerprint) are skipped on a host whose open ports and service versions are identical to the last deep pass until this many hours have passed. Findings those engines reported stay open through the skip; 0 re-runs them on every scan.', 'hours', 0, 720)}
         ${num('bbot_timeout', 'BBOT time budget', 'BBOT is the recursive recon engine: it follows the names its own sources return. This caps the whole BBOT step for one seed — a slow certificate-transparency mirror is stopped at the budget while the fast modules that cover something the other engines do not have already answered. Lower it for a faster scan, raise it to let the slow sources finish.', 'sec', 10, 1800)}</div>`;
 

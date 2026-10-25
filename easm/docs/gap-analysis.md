@@ -410,7 +410,7 @@ Every value the product shows must be traceable to a measurement, and an alert m
   the URL, so it launched a job whose deep phase immediately skipped itself for want of credentials, and the import
   endpoint could send an operator to fix a URL that was already set when the missing piece was the API key pair.
   OpenVAS gained the host check its API gate had and the deep phase lacked.
-- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (364 after §6.6 and §6.8).
+- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (373 after §6.6–§6.9).
 
 ### 6.6 This round: two named policies, and an SSO door with three fields
 
@@ -527,9 +527,62 @@ hand-edited or legacy one) — it now refuses with a 400 that says what to do.
 
 Tests: `easm/tests/test_pentest_api.py` — the POST cannot persist a credential and the GET cannot echo one, a
 key saved by the older build is blanked by `init_db`, a stepless campaign is refused rather than crashing, and a
-normal campaign still walks its flow to `completed`. Suite: **364 tests, OK**.
+normal campaign still walks its flow to `completed`.
 
-### 6.9 References (open-source projects)
+**A setting no code reads** (`easm/db.py`, `easm/server.py`). Every one of the ~160 keys in `DEFAULT_SETTINGS` was
+checked for a reader. `scan_profile` was the only dead one: it survived the move to the unified pipeline, was still
+offered as a `fast|standard|thorough` enum on `PUT /api/easm/settings`, still rewrote `targets.profile` on old
+databases, and still came back on every settings read — config an operator could set and no engine obeyed. The key,
+its migration and its enum are gone, and start-up deletes any row a previous build saved. Five apparent misses in the
+same sweep were false positives — `jira_enabled`/`servicenow_enabled` (read through `f"{x}_enabled"`), the notify
+channel pairs (read from tuples in `notify.CHANNELS`), and the policy gates (read through `policy.gate`) — so they
+stay.
+
+Tests: `test_an_older_database_comes_up_clean` in `easm/tests/test_startup.py` runs the real start-up handler against
+a database carrying both leftovers and asserts neither survives. Suite: **365 tests, OK**.
+
+### 6.9 This round: the command ledger, the watchlist, and Settings that match the API
+
+**"Why do you say this port is open?" now has an answer** (`easm/scanner.py`, `easm/db.py`,
+`easm/server.py::scan_artifacts`, `static/app.js`, `docs/scanning-delta.md`). Every command the pipeline runs used to
+disappear into the parser: the scan reported findings, and the argv, exit status and output that produced them were
+gone. `_run_cancellable` now records each invocation — tool, phase, destination IP, exact command, exit code, duration,
+timed-out/cancelled flags and a bounded output *tail* (nmap's result table and a failure's real error line are both at
+the end) — into the live job, streamed through `/api/easm/scan/status`, and durably into `scan_artifacts` with the
+scan id back-filled when the worker opens its `scans` row. Four Settings fields bound it (`artifact_max_kb` per
+command, `artifact_max_rows`/`artifact_max_mb` per scan, `artifact_retention_days`), the capture cannot fail a scan,
+and the **Scan Artifacts** page reads the same table the Scan Console links point at.
+
+**Asset triage needed a watchlist and two honest filters** (`easm/server.py::hosts`, `static/r7views.js`,
+`static/app.js`). `hosts` was re-reading the last 500 Nessus scan rows *per asset* to paint one column, and returned
+only a raw finding count. The page now builds that index once, and the query carries `vulns_critical`, `vulns_high`,
+`critical_ports`, `new_ports_7d` and `last_change_at` in SQL. On it: a per-row star backed by `hosts.watched`
+(index-backed, `PUT /api/easm/hosts/{ip}/watch`, mirrored in the asset drawer), a Watchlist filter, Critical-only and
+New-ports-7d — each a real `WHERE` clause, each covered by a test that reads the same numbers the tile shows.
+
+**Settings controls that disagreed with the API** (`easm/static/app.js`, `easm/server.py::_NUM_SETTINGS`). Five numeric
+fields offered values `PUT /api/easm/settings` rejects with a 400 — `deep_workers` up to 64 against a server cap of
+32, `enrich_workers` 64/16, `max_concurrent_scans` 32/16, `max_scope` a /4 against a /8, `passive_max_ips` 2M/1.05M.
+The input maxima now match the validated envelope, so the slider cannot ask for something the backend refuses. The
+same sweep removed an unread `tools` aggregate from the artifacts endpoint. The disagreement is now structurally
+impossible to re-introduce: `easm/tests/test_settings_bounds.py` parses every `num(...)` and `selRow(...)` control out
+of `static/app.js` (a bracket-aware reader, because help text contains parentheses) and asserts each key is a stored
+setting — `PUT /api/easm/settings` drops unknown keys silently, so an unwired control would otherwise read as saved —
+that each field's `min`/`max` lies inside `_NUM_SETTINGS`, and that every select option passes `_validate_setting`.
+
+**A filled icon variant that rendered nothing** (`static/app.js::ph`). Phosphor's weights are classes *before* the
+name (`ph-fill ph-star`), never a suffix, so `ph("star-fill")` emitted `ph ph-star-fill` — a selector that exists in
+no stylesheet. The watchlist star was invisible exactly when it was on, the one state it had to show. `ph()` now maps a
+`-fill` suffix to the documented form (verified against `src/fill/style.css`; no base icon name ends in `-fill`).
+
+Tests: `test_host_watchlist_and_asset_aggregates`, `test_scan_artifacts_are_recorded_and_filterable` and
+`test_a_command_becomes_a_live_and_durable_artifact` (a real `echo` through `_run_cancellable` lands in both the live
+job and `scan_artifacts`) in `easm/tests/test_scan_pipeline.py`, and the four settings-contract tests in
+`test_settings_bounds.py`. The artifacts endpoint also caps one response at 16 KB of output per command inside an
+8 MB budget, flagged as `output_clipped` and labelled in the UI — `test_the_artifact_response_carries_a_bounded_output`.
+Suite: **373 tests, OK**.
+
+### 6.10 References (open-source projects)
 
 - BBOT: https://github.com/blacklanternsecurity/bbot ; docs https://www.blacklanternsecurity.com/bbot/ (presets, modules, event types, output modules)
 - reNgine: https://github.com/yogeshojha/rengine (YAML scan engines, subscans, projects, roles, GPT reports, PDF reports)

@@ -689,6 +689,97 @@ class ApiValidationTests(DBTestCase):
         self.assertEqual(r.json()["size"], 5000)
         self.assertIn("total", r.json())
 
+    def test_host_watchlist_and_asset_aggregates(self):
+        self.c.execute("""INSERT INTO hosts(ip, ip_num, target_id, up, risk, first_seen, last_seen)
+                          VALUES ('10.1.2.3', ?, 1, 1, 90, ?, ?)""",
+                       (int(__import__("ipaddress").ip_address("10.1.2.3")), db.iso(), db.iso()))
+        self.c.execute("""INSERT INTO ports(ip, port, proto, service, state, risk, first_seen, last_seen)
+                          VALUES ('10.1.2.3', 3389, 'tcp', 'rdp', 'open', 90, ?, ?)""", (db.iso(), db.iso()))
+        self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, source, status, last_seen)
+                          VALUES ('10.1.2.3', 3389, 'CVE-1', 'bad', 'critical', 'nmap', 'open', ?)""", (db.iso(),))
+        self.c.commit()
+        r = self.client.get("/api/easm/hosts", params={"ip": "10.1.2.3"})
+        self.assertEqual(r.status_code, 200, r.text)
+        row = r.json()["rows"][0]
+        self.assertEqual((row["vulns"], row["vulns_critical"], row["critical_ports"], row["new_ports_7d"]), (1, 1, 1, 1))
+        self.assertEqual(self.client.get("/api/easm/hosts", params={"watched": "1"}).json()["total"], 0)
+        r = self.client.put("/api/easm/hosts/10.1.2.3/watch", json={"watched": True})
+        self.assertEqual((r.status_code, r.json()["watched"]), (200, True))
+        self.assertEqual(self.client.get("/api/easm/hosts", params={"watched": "1"}).json()["total"], 1)
+        self.assertEqual(self.client.get("/api/easm/hosts", params={"critical": "1"}).json()["total"], 1)
+        self.assertEqual(self.client.put("/api/easm/hosts/10.9.9.9/watch", json={"watched": True}).status_code, 404)
+
+    def test_scan_artifacts_are_recorded_and_filterable(self):
+        self.c.execute("""INSERT INTO scans(target_id,scope,kind,profile,status,started_at,finished_at)
+                          VALUES (1,'10.0.0.0/24','full','standard','ok',?,?)""", (db.iso(), db.iso()))
+        sid = self.c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        self.c.execute("""INSERT INTO scan_artifacts(scan_id,job_id,target_id,ip,phase,tool,command,exit_code,
+                          duration_ms,bytes_out,truncated,timed_out,cancelled,output,created_at)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (sid, 9, 1, "10.0.0.5", "fast", "nmap", "nmap -sV 10.0.0.5", 0, 1200, 22, 0, 0, 0,
+                        "80/tcp open http", db.iso()))
+        self.c.execute("""INSERT INTO scan_artifacts(scan_id,job_id,target_id,ip,phase,tool,command,exit_code,
+                          duration_ms,bytes_out,truncated,timed_out,cancelled,output,created_at)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (sid, 9, 1, "10.0.0.6", "active", "nuclei", "nuclei -u https://10.0.0.6", 2, 800, 12, 0, 0, 0,
+                        "template error", db.iso()))
+        self.c.commit()
+        r = self.client.get("/api/easm/scan/artifacts", params={"scan_id": sid})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(r.json()["rows"]), 2)
+        r = self.client.get("/api/easm/scan/artifacts", params={"scan_id": sid, "tool": "nmap"})
+        self.assertEqual([x["tool"] for x in r.json()["rows"]], ["nmap"])
+        r = self.client.get("/api/easm/scan/artifacts", params={"scan_id": sid, "q": "template"})
+        self.assertEqual([x["tool"] for x in r.json()["rows"]], ["nuclei"])
+        self.assertEqual(self.client.get("/api/easm/scan/artifacts").status_code, 400)
+
+    def test_the_artifact_response_carries_a_bounded_output(self):
+        """A command may hold artifact_max_kb of stored tail; the API must not hand a whole scan's worth of it over in
+        one body. The row keeps its exit code, duration and byte count, and says the text was shortened."""
+        self.c.execute("""INSERT INTO scans(target_id,scope,kind,profile,status,started_at,finished_at)
+                          VALUES (1,'10.0.0.0/24','full','standard','ok',?,?)""", (db.iso(), db.iso()))
+        sid = self.c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        big = ("x" * 40000) + "\nEND OF LOG"
+        for i in range(4):
+            self.c.execute("""INSERT INTO scan_artifacts(scan_id,job_id,target_id,ip,phase,tool,command,exit_code,
+                              duration_ms,bytes_out,truncated,timed_out,cancelled,output,created_at)
+                              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (sid, 9, 1, "10.0.0.%d" % i, "active", "nmap", "nmap 10.0.0.%d" % i, 0, 500,
+                            len(big), 1, 0, 0, big, db.iso()))
+        self.c.commit()
+        rows = self.client.get("/api/easm/scan/artifacts", params={"scan_id": sid}).json()["rows"]
+        self.assertEqual(len(rows), 4)
+        for r in rows:
+            self.assertLessEqual(len(r["output"]), 16 * 1024)
+            self.assertTrue(r["output_clipped"])
+            self.assertEqual(r["bytes_out"], len(big))          # the stored size is still reported
+            self.assertEqual(r["exit_code"], 0)
+        self.assertTrue(rows[0]["output"].endswith("END OF LOG"), "the tail, not the head, survives")
+
+    def test_a_command_becomes_a_live_and_durable_artifact(self):
+        with scanner._JOBS_LOCK:
+            job = scanner._new_job("artifact test", "full", None)
+        try:
+            started = time.time()
+            proc = scanner._run_cancellable(["echo", "hello", "10.9.8.7"], 5, job["cancel_event"])
+            self.assertEqual(proc.returncode, 0)
+            self.assertGreaterEqual(time.time(), started)
+            live = job.get("artifacts") or []
+            self.assertEqual(len(live), 1)
+            self.assertEqual(live[0]["tool"], "echo")
+            self.assertEqual(live[0]["ip"], "10.9.8.7")
+            self.assertIn("hello", live[0]["output"])
+            r = self.client.get("/api/easm/scan/artifacts", params={"job_id": job["job_id"]})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertTrue(r.json()["live"])
+            row = db.one("SELECT * FROM scan_artifacts WHERE job_id=?", (job["job_id"],))
+            self.assertIsNotNone(row)
+            self.assertEqual(row["tool"], "echo")
+            self.assertIn("hello", row["output"])
+        finally:
+            with scanner._JOBS_LOCK:
+                scanner.JOBS.pop(job["job_id"], None)
+
 
 # ------------------------------------------------------------------ whole worker, tools mocked (no packets sent)
 class WorkerIntegrationTests(DBTestCase):

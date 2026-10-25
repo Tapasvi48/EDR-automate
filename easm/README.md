@@ -131,8 +131,11 @@ scanner's source IP so the traffic is expected.
 - [`docs/scan-tool-audit.md`](docs/scan-tool-audit.md) — measured from live instrumented scans: the exact command each tool
   runs, what it returned, how long it took, what each could do better and what the scan misses.
 - [`docs/scan-methodology.md`](docs/scan-methodology.md) — why each phase exists and how the coverage model is built.
+- [`docs/scanning-delta.md`](docs/scanning-delta.md) — policy modes, evidence classes, scan artifacts, 1M-address
+  scaling limits and the optional DMZ/sandboxed scanner.
 
 ## API (served under `/api/easm/`)
 
 `overview`, `targets` (GET/POST/PUT/DELETE), `scan` + `scan/status`, `baseline/accept`, `ports`, `vulns` (+ PUT status),
-`hosts` + `host/{ip}`, `changes`, `alerts` (+ PUT status, `ack-all`), `settings` (GET/PUT).
+`hosts` + `host/{ip}` + `hosts/{ip}/watch`, `changes`, `alerts` (+ PUT status, `ack-all`), `scan/artifacts`,
+`settings` (GET/PUT).

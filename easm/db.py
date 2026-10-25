@@ -98,10 +98,20 @@ CREATE TABLE IF NOT EXISTS scan_engine_failures (
   UNIQUE(scan_id, ip, engine));
 CREATE INDEX IF NOT EXISTS ix_engine_failures_status ON scan_engine_failures(status, updated_at);
 
+-- every external command a scan ran: the exact argv, exit code, duration and a bounded output tail. This is the
+-- audit trail behind a finding ("which tool said this, with what arguments, and what did it print?").
+CREATE TABLE IF NOT EXISTS scan_artifacts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, scan_id INTEGER, job_id INTEGER, target_id INTEGER, ip TEXT,
+  phase TEXT, tool TEXT, command TEXT, exit_code INTEGER, duration_ms INTEGER, bytes_out INTEGER DEFAULT 0,
+  truncated INTEGER DEFAULT 0, timed_out INTEGER DEFAULT 0, cancelled INTEGER DEFAULT 0, output TEXT, created_at TEXT);
+CREATE INDEX IF NOT EXISTS ix_artifacts_scan ON scan_artifacts(scan_id, id);
+CREATE INDEX IF NOT EXISTS ix_artifacts_job ON scan_artifacts(job_id, id);
+CREATE INDEX IF NOT EXISTS ix_artifacts_tool ON scan_artifacts(tool, created_at);
+
 CREATE TABLE IF NOT EXISTS hosts (
   ip TEXT PRIMARY KEY, ip_num INTEGER, target_id INTEGER, hostname TEXT, os_guess TEXT, up INTEGER DEFAULT 1,
   first_seen TEXT, last_seen TEXT, last_scan_id INTEGER, open_ports INTEGER DEFAULT 0, risk INTEGER DEFAULT 0,
-  asn TEXT, asn_holder TEXT, netname TEXT, country TEXT, org TEXT, identity_at TEXT);
+  asn TEXT, asn_holder TEXT, netname TEXT, country TEXT, org TEXT, identity_at TEXT, watched INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_hosts_num ON hosts(ip_num);
 CREATE INDEX IF NOT EXISTS ix_hosts_tgt ON hosts(target_id);
 CREATE INDEX IF NOT EXISTS ix_hosts_scan ON hosts(last_scan_id);
@@ -113,6 +123,7 @@ CREATE TABLE IF NOT EXISTS ports (
   tls TEXT, http TEXT, risk INTEGER DEFAULT 0, baselined INTEGER DEFAULT 0, first_seen TEXT, last_seen TEXT,
   last_scan_id INTEGER, PRIMARY KEY (ip, port, proto));
 CREATE INDEX IF NOT EXISTS ix_ports_ip ON ports(ip);
+CREATE INDEX IF NOT EXISTS ix_ports_ip_state_risk ON ports(ip, state, risk);
 CREATE INDEX IF NOT EXISTS ix_ports_state ON ports(state);
 CREATE INDEX IF NOT EXISTS ix_ports_risk ON ports(state, risk);
 
@@ -127,6 +138,7 @@ CREATE INDEX IF NOT EXISTS ix_vulns_status ON vulns(status);
 CREATE INDEX IF NOT EXISTS ix_ports_scan ON ports(last_scan_id, state);
 CREATE INDEX IF NOT EXISTS ix_vulns_scan ON vulns(last_scan_id);
 CREATE INDEX IF NOT EXISTS ix_vulns_ip_status ON vulns(ip, status);
+CREATE INDEX IF NOT EXISTS ix_vulns_ip_status_sev ON vulns(ip, status, severity);
 
 -- fingerprinted web services (one row per http/https endpoint): tech stack, security headers, TLS grade, screenshot
 CREATE TABLE IF NOT EXISTS web (
@@ -140,6 +152,7 @@ CREATE TABLE IF NOT EXISTS changes (
   scan_id INTEGER, acknowledged INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_changes_at ON changes(at);
 CREATE INDEX IF NOT EXISTS ix_changes_ip ON changes(ip);
+CREATE INDEX IF NOT EXISTS ix_changes_ip_at ON changes(ip, at);
 CREATE INDEX IF NOT EXISTS ix_changes_scan ON changes(scan_id);
 CREATE INDEX IF NOT EXISTS ix_scans_target ON scans(target_id, id);
 
@@ -208,7 +221,6 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 DEFAULT_SETTINGS = {
     # ---- pipeline ----
-    "scan_profile": "standard",            # legacy compatibility; new scans use the unified default pipeline
     "passive_enabled": "1",                # phase 1: passive lookup from internet databases (no packets to the target)
     "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
     "fast_enabled": "1",                   # phase 2: fast SYN/top-port discovery (naabu, masscan or nmap without -sV)
@@ -339,9 +351,13 @@ DEFAULT_SETTINGS = {
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
     "port_close_misses": "2",              # consecutive authoritative scans a port/finding must be missing before it is closed/fixed
-    "max_tool_procs": "12",
+    "artifact_max_kb": "64",                # per-command output tail kept in scan_artifacts (0 disables persistence)
+    "artifact_max_rows": "2000",            # most command rows one scan may persist (live view keeps the latest 200)
+    "artifact_max_mb": "16",                # most output bytes one scan may persist, across all of its commands
+    "artifact_retention_days": "30",       # prune stored command artifacts older than this; live scan view is unaffected
+    "max_tool_procs": "12",                # process-wide cap on concurrent heavy scan tools (nmap/masscan/naabu/nuclei) across all scans
     "scan_exclusions": "",                 # never send packets here: comma/space list of IPs, CIDRs or a-b ranges (overrides any seed)
-    "cdn_skip_full_sweep": "1",            # cdncheck IPs before the sweep; CDN / shared-edge IPs get the top-port sweep only                # process-wide cap on concurrent heavy scan tools (nmap/masscan/naabu/nuclei) across all scans
+    "cdn_skip_full_sweep": "1",            # cdncheck IPs before the sweep; CDN / shared-edge IPs get the top-port sweep only
     # ---- scale (large ranges) ----
     "passive_max_ips": "8192",             # above this scope size the passive per-IP phase is skipped (it cannot do lakhs)
     "max_scope": "16777216",               # largest scope (addresses) a single target may hold (default /8 = 16.7M)
@@ -409,13 +425,12 @@ def init_db():
     c.executescript(SCHEMA)
     # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
     for dead in ("shodan_key", "censys_id", "censys_secret", "sn1per_enabled", "sn1per_path", "sn1per_mode",
-                 "reconng_enabled", "osint_urlscan", "osint_virustotal"):
+                 "reconng_enabled", "osint_urlscan", "osint_virustotal", "scan_profile"):
         c.execute("DELETE FROM settings WHERE key=?", (dead,))
     # the campaign access key was never read by any engine, so a pasted credential sat in a plaintext column and came
     # back on every list call; the form no longer asks, and values saved before that are dropped
     c.execute("UPDATE pentest_campaigns SET access_key='' WHERE COALESCE(access_key,'')<>''")
     c.execute("UPDATE targets SET profile='standard' WHERE lower(COALESCE(profile,''))='telco'")
-    c.execute("UPDATE settings SET value='standard' WHERE key='scan_profile' AND lower(value)='telco'")
     passive = c.execute("SELECT value FROM settings WHERE key='passive_sources'").fetchone()
     if passive:
         allowed = {"internetdb", "crtsh", "virustotal", "alienvault", "abuseipdb", "leakix", "urlhaus"}
@@ -463,6 +478,10 @@ def init_db():
     for col in ("asn", "asn_holder", "netname", "country", "org", "identity_at"):  # whois / ASN identity per host
         if col not in hcols:
             c.execute(f"ALTER TABLE hosts ADD COLUMN {col} TEXT")
+    if "watched" not in hcols:  # analyst star / watchlist flag; filterable in the asset table
+        c.execute("ALTER TABLE hosts ADD COLUMN watched INTEGER DEFAULT 0")
+    # created after the migration above: on an older DB the SCHEMA pass would reference a column that does not exist yet
+    c.execute("CREATE INDEX IF NOT EXISTS ix_hosts_watched ON hosts(watched, up)")
     # deep-pass freshness: the fingerprint of the service set the last slow engines (nuclei / web+TLS / crawl) were
     # run against, and when. An unchanged fingerprint within deep_recheck_hours lets the next scan skip them.
     for col, decl in (("deep_fp", "TEXT"), ("deep_at", "TEXT")):

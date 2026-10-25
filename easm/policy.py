@@ -29,7 +29,7 @@ PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "R
 REPUTATION_TOKENS = ("alienvault", "virustotal", "abuseipdb", "leakix", "urlhaus")
 ENGINES = ("masscan", "naabu")
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f")
-PORT_CHOICES = ("off", "top", "full")
+PORT_CHOICES = ("off", "top", "auto", "full")
 DEEP_CHOICES = ("off", "due", "on")
 
 # step key → how the UI shows it. `type`: bool | ports | tools | deep
@@ -38,8 +38,8 @@ STEPS = [
      "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, subfinder + dnsx sub-domains, "
              "takeover check and the keyless OSINT sources."},
     {"key": "ports", "label": "Port sweep", "type": "ports",
-     "what": "Top ports (plus every port already known open), or all 65,535 — on a range, only on hosts that answer "
-             "a ping or a top port."},
+     "what": "Top ports (plus every port already known open), an automatic choice (top ports, with a full 65,535 sweep "
+             "when the seed is due for one), or all 65,535 — on a range, only on hosts that answer a ping or a top port."},
     {"key": "engines", "label": "Discovery engine", "type": "tools", "tools": list(ENGINES),
      "what": "masscan is the fastest raw SYN sweep; adding naabu double-checks it but halves each engine's packet rate."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
@@ -68,16 +68,18 @@ DEFAULTS = {
     "ondemand": {"passive": ["internetdb", "crtsh", "subfinder", "dnsx", "takeover"], "ports": "top", "engines": ["masscan"],
                  "verify": True, "udp": False, "katana": False, "nuclei": True, "web": ["httpx", "tlsx"],
                  "mirror": False, "identity": True, "bbot": False, "deep": "off"},
-    # thorough: full sweep of the live hosts, every web / TLS tool, crawl, mirror, deep scan when due
-    "weekly": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
+    # thorough: every web / TLS tool, crawl, mirror, deep scan when due. Ports are "auto": a top-port sweep each
+    # week, and a full 65,535 sweep only when `full_sweep_days` says this seed is due — a weekly full sweep of a
+    # million addresses is not a scan, it is a denial of service against your own uplink.
+    "weekly": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "udp": True,
                "katana": True, "nuclei": True, "web": list(WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
                "deep": "due"},
 }
 DEFAULT_NOTES = {
     "ondemand": "Fast: passive recon, a top-port sweep (plus every port already known open), nmap verification, "
                 "nuclei and httpx / tlsx. A /24 typically finishes in minutes.",
-    "weekly": "Thorough: a full 65,535-port sweep of every live host, UDP, katana, nuclei, the full web / TLS set, "
-              "site mirror and screenshots, and a deep scan when Settings says one is due.",
+    "weekly": "Thorough: top ports plus a full 65,535-port sweep when this seed is due (full_sweep_days), UDP, katana, "
+              "nuclei, the full web / TLS set, site mirror and screenshots, and a deep scan when Settings says one is due.",
 }
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
@@ -129,7 +131,7 @@ def validate(pol):
     if out["ports"] != "off" and not out["engines"]:
         errs.append("a port sweep needs a discovery engine (masscan or naabu)")
     if out["verify"] and out["ports"] == "off":
-        errs.append("nmap verification needs a port sweep (top or full) to verify")
+        errs.append("nmap verification needs a port sweep (off is not a sweep)")
     if not out["verify"]:
         on = [k for k in NEEDS_VERIFY if out[k]]
         if on:
@@ -263,6 +265,8 @@ def summary(cadence, pol, s=None):
     eng = " + ".join(pol["engines"]) or "no engine"
     if pol["ports"] == "top":
         parts.append(f"a top-{top} port sweep with {eng}")
+    elif pol["ports"] == "auto":
+        parts.append(f"a top-{top} port sweep with {eng}, and a full 65,535-port sweep when this seed is due")
     elif pol["ports"] == "full":
         parts.append(f"a full 65,535-port sweep of the live hosts with {eng}")
     if pol["verify"]:
