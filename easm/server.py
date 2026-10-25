@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from datetime import timedelta
 
@@ -91,6 +92,9 @@ def _startup():
     integrations.ensure()
     attribution.ensure()
     integrations.start_scheduler()
+    # probe the installed tools once now, in the background, so the first Settings / Connectors view after a restart
+    # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
+    threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
 
 
 # ------------------------------------------------------------------ asset context from the main console (read-only)
@@ -678,7 +682,7 @@ def add_target(request: Request, data: dict = Body(...)):
                 except sqlite3.IntegrityError:
                     skipped.append(cidr)
             db.get_conn().commit()
-            started = sum(1 for tid in scan_ids if scanner.run_scan(tid, None, trigger="seed-added", mode="full"))
+            started = sum(1 for tid in scan_ids if scanner.run_scan(tid, None, trigger="seed-added", mode="full", policy="ondemand"))
             return {"ok": True, "expanded_from": value, "cidrs": len(created), "skipped": skipped,
                     "scans_started": started, "scan_started": started > 0}
         if is_asn:
@@ -711,7 +715,7 @@ def add_target(request: Request, data: dict = Body(...)):
     # service identification and safe targeted checks. Nessus remains a separate on-demand action.
     job_id = None
     if data.get("autoscan", True):
-        job_id = scanner.run_scan(tid, None, trigger="seed-added", mode="full")
+        job_id = scanner.run_scan(tid, None, trigger="seed-added", mode="full", policy="ondemand")
     return {"ok": True, "id": tid, "scan_started": bool(job_id)}
 
 
@@ -861,14 +865,14 @@ def start_scan(data: dict = Body(default={})):
             if not t or not t["enabled"]:
                 refused.append(f"{(t or {}).get('label') or g_tid}: seed is disabled")
                 continue
-            jid = scanner.run_scan(g_tid, None, trigger="manual", mode=mode, asset_ips=sorted(g_ips) if g_ips else None, deep=deep)
+            jid = scanner.run_scan(g_tid, None, trigger="manual", mode=mode, asset_ips=sorted(g_ips) if g_ips else None, deep=deep, policy="ondemand")
             if jid is None:
                 refused.append(f"{t['label']}: {scanner.refusal_reason(g_tid)}")
             else:
                 jobs.append(jid)
         return {"ok": bool(jobs), "mode": mode, "job_id": jobs[0] if jobs else None, "jobs": jobs, "started": len(jobs),
                 "refused": refused, "message": "; ".join(refused) if refused else ""}
-    job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep)
+    job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep, policy="ondemand")
     if job_id is None:
         return {"ok": False, "message": scanner.refusal_reason(tid)}
     return {"ok": True, "mode": mode, "job_id": job_id}
@@ -901,6 +905,11 @@ def _job_progress(job):
     eta = None
     if job.get("running") and elapsed and overall > 0.03:
         eta = int(elapsed * (1 - overall) / overall)
+    # during port discovery the worker knows the sweep's real length (addresses x ports / rate): never report less
+    if job.get("running") and "fast" in phase and job.get("disc_eta_end"):
+        rem = int(job["disc_eta_end"] - time.time())
+        if rem > 0:
+            eta = max(eta or 0, rem)
     return overall, eta, elapsed
 
 
@@ -2550,6 +2559,7 @@ _NUM_SETTINGS = {
     "deep_recheck_hours": (0, 720),        # 0 = run the slow engines on every scan
 }
 _ENUM_SETTINGS = {
+    "sso_provider": ("entra", "adfs", "okta", "keycloak", "oidc"),
     "tcp_discovery_engine": ("masscan", "naabu", "both"),
     "alert_min_vuln_severity": ("critical", "high", "medium", "low", "info"),
     "scan_profile": ("fast", "standard", "thorough"),
@@ -2576,6 +2586,19 @@ def _validate_setting(k, v):
         if sv.lower() not in _ENUM_SETTINGS[k]:
             raise HTTPException(400, f"{k} must be one of {', '.join(_ENUM_SETTINGS[k])}")
         return sv.lower()
+    if k == "sso_ca_pem":
+        if not sv:
+            return ""
+        if len(sv) > 65536:
+            raise HTTPException(400, "The CA certificate is larger than 64 KB")
+        try:
+            from cryptography import x509
+            certs = x509.load_pem_x509_certificates(sv.encode())
+        except Exception:  # noqa: BLE001 - any parse failure is the operator's input, reported plainly
+            raise HTTPException(400, "The CA certificate is not PEM. Paste the Base-64 .cer / .pem (-----BEGIN CERTIFICATE-----).")
+        if not certs:
+            raise HTTPException(400, "No certificate found in the pasted PEM")
+        return sv
     if k == "deep_scan_engine":
         parts = [x.strip().lower() for x in sv.split(",") if x.strip()]
         if any(x not in ("nessus", "openvas", "off") for x in parts):
@@ -2629,13 +2652,21 @@ def get_policies():
 def put_policies(request: Request, data: dict = Body(...)):
     """Body: {"policies": {cadence: {step: value, …}}} (or the cadence map itself). Partial policies merge onto the
     stored one; the merged policy is validated and nothing is written unless every cadence sent is valid. Admin only."""
-    updates = data.get("policies") if isinstance(data.get("policies"), dict) else data
     who = (getattr(request.state, "principal", None) or {}).get("username") or ""
-    saved, errors = policy.save(updates, who=who)
-    if errors:
-        first = next(iter(errors.items()))
-        raise HTTPException(400, f"{first[0]}: {first[1][0]}" if first[0] != "_" else first[1][0])
-    request.state.audit_target = ",".join(sorted(updates))
+    targets = []
+    if "weekly_enabled" in data:   # the Weekly policy's schedule switch
+        db.set_settings({"weekly_scan_enabled": "1" if data["weekly_enabled"] else "0"})
+        targets.append("weekly-schedule")
+    updates = data.get("policies") if isinstance(data.get("policies"), dict) else {k: v for k, v in data.items() if k in policy.CADENCES}
+    if updates:
+        saved, errors = policy.save(updates, who=who)
+        if errors:
+            first = next(iter(errors.items()))
+            raise HTTPException(400, f"{first[0]}: {first[1][0]}" if first[0] != "_" else first[1][0])
+        targets += sorted(updates)
+    elif not targets:
+        raise HTTPException(400, "send {policies: {ondemand|weekly: {step: value}}} and/or {weekly_enabled: true|false}")
+    request.state.audit_target = ",".join(targets)
     return policy.overview()
 
 

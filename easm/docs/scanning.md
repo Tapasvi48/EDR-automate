@@ -249,21 +249,44 @@ reported as `imported · 6 finding(s) imported from a Nessus scan result` rather
 - Every measured engine command, its output volume and its wall time — plus what each tool could still do better
   and what the scan misses — is in [docs/scan-tool-audit.md](scan-tool-audit.md).
 
-## Sweep tiers and recurring scans
+## Scan policies: what a scan runs, step by step
 
-Each seed keeps the date of its last full 1–65,535 TCP sweep (`targets.last_full_sweep_at`). Every scan then chooses:
+Settings decides which tools exist and which are allowed. A **scan policy** decides, for one kind of scan, which of
+those steps actually run — and it can only switch steps **off**: a tool Settings has off (or that is not installed)
+stays off whatever the policy says. `policy.effective_settings()` narrows the settings dict handed to the pipeline, so
+the pipeline's own rules — which engines ran and may therefore close their findings, the sweep stamps, the deep-pass
+fingerprints — follow the policy without a second copy of that logic. `scans.policy` records what a scan ran.
 
-- **Full sweep** when the seed's last full sweep is older than `full_sweep_days` (default 30), or it has never run.
-- **Top-port sweep** otherwise (`warm_top_ports`, default 1,000, plus the major and telecom ports).
-- A host that answers a top-port sweep but has never had a full sweep gets one straight away.
-- Known open ports are re-verified with nmap on every scan. A port nmap does not confirm gets one more, more
-  persistent pass before it can be closed.
+There are two policies (`#policies`):
 
-Recurring scans use each seed's **repeat** (default weekly for new seeds). The background scheduler is on by default
-(`auto_scan_minutes` = 1). It runs a seed when its repeat is due, so a weekly seed gets a top-port sweep each week
-and a full sweep each month. A deep scan (Nessus / OpenVAS) is only ever added to a scheduled run by the two
-cadence switches below — with both off, or with no engine that can actually run, the deep pass stays exactly what
-it was: something a user ticks ("Include deep scan") and nothing else.
+| Policy | Runs on | Default |
+|--------|---------|---------|
+| **On-demand** | every scan started with *Scan now* (a seed, all seeds, the Scan Console, an asset subset) and a newly added seed | fast and useful: passive recon (InternetDB, crt.sh, subfinder, dnsx, takeover), a top-port sweep with masscan, nmap verification, nuclei, httpx + tlsx, identity. No UDP, no crawl, no mirror, no full sweep, no deep scan, no BBOT. |
+| **Weekly** | the recurring scan, when **Weekly scan** is switched on | thorough: every passive source including the OSINT feeds, a full 65,535-port sweep, UDP, katana, nuclei, the whole web / TLS set, site mirror and screenshots, identity, and the deep pass when it is due. |
+
+Each step is editable, including the tool-level ones: the passive sources, the discovery engine (masscan, naabu or
+both — masscan alone is the fastest raw SYN sweep), and the web / TLS tools. Validation refuses a policy that could
+not work: a port sweep with no engine, verification with no sweep, or the crawl / nuclei / web / mirror steps without
+verification (they work on what nmap verified).
+
+**When the Weekly policy runs.** `weekly_scan_enabled` (the switch on the Policies page) makes every enabled seed
+re-scan **7 days** after its last scan. A seed with its own repeat interval keeps that interval — the weekly default
+only fills the gap for seeds that never asked for a schedule. `auto_scan_minutes` is the global scheduler tick; with
+both switches off nothing is ever scanned on its own.
+
+**A full sweep is only for hosts that are there.** On a multi-address scope, the full sweep is two-stage: a top-port
+sweep plus an nmap ping sweep (`nmap -sn` with ICMP echo/timestamp and SYN/ACK probes to the common service ports)
+finds the live addresses, and only those get all 65,535 ports. A /24 with 20 live hosts is ~1.6 M probes instead of
+~16.8 M. `full_sweep_live_only = 0` restores the sweep-everything behaviour; a single address always gets the full
+sweep directly. The scan note says `full sweep: N live host(s) of M address(es) (top ports + ping)`.
+
+**nuclei's templates are refreshed.** The detection content is baked into the image at build and goes stale within a
+week. The scheduler runs `nuclei -update-templates` once at start-up (delayed so it never competes with the boot) and
+then every `nuclei_template_days` (default 7), never while a scan is running, unless `nuclei_template_update = 0`. An
+offline scanner keeps the templates it has.
+
+Every scan still keeps the seed's own sweep stamp (`targets.last_full_sweep_at`, `full_sweep_days`) and the known-open
+port re-verification described under *Making scans faster*; the policy chooses the depth, the stamps record what ran.
 
 ## Closure, honesty and scope rules (scan-pipeline hardening)
 

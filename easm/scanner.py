@@ -709,7 +709,47 @@ def top_tcp_ports(n):
     return ports
 
 
-def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None):
+def _count_addrs(value):
+    """How many addresses a space-separated scope string covers (host names count as one each)."""
+    n = 0
+    for tok in str(value or "").split():
+        _kind, _data, size = db.parse_scope(tok)
+        n += max(1, int(size or 1))
+    return n
+
+
+def _ping_sweep(value, s, phase, cancel_event=None, exclude=None):
+    """Live addresses in a range, found with nmap host discovery (ICMP echo / timestamp + TCP SYN/ACK to the common
+    service ports). It is the second half of the liveness test for a full sweep: an address that answers no ping AND
+    no top port is not given a 65,535-port sweep. Costs seconds on a /24. Returns a set of IPs (empty on any error)."""
+    if not have("nmap") or s.get("nmap_enabled") != "1":
+        return set()
+    phase("fast ports · host discovery (ping sweep)")
+    cmd = ["nmap", "-sn", "-n", "-T4", "--max-retries", "1", "-PE", "-PP", "-PS21,22,25,80,443,445,3389,8080,8443",
+           "-PA80,443", "-oX", "-"]
+    if exclude and exclude.tool_list(ranges=False):
+        cmd += ["--exclude", exclude.tool_list(ranges=False)]
+    cmd += str(value).split()
+    try:
+        proc = _run_cancellable(cmd, 600, cancel_event)
+    except ScanCancelled:
+        raise
+    except Exception:  # noqa: BLE001 - liveness is an optimisation; on any failure the caller sweeps everything
+        return set()
+    up = set()
+    try:
+        root = ET.fromstring(proc.stdout or "<x/>")
+        for h in root.findall("host"):
+            st = h.find("status")
+            addr = h.find("address[@addrtype='ipv4']")
+            if st is not None and st.get("state") == "up" and addr is not None:
+                up.add(addr.get("addr"))
+    except ET.ParseError:
+        return set()
+    return up
+
+
+def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
     """Run every installed fast discovery engine concurrently and merge per-port provenance.
 
     A large single range is sliced into shards (`discovery_shard_ips`, via mapcidr when installed) and the shards
@@ -734,6 +774,13 @@ def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, erro
     lanes = len(engines) * len(shards)
     workers = max(1, min(lanes, int(s.get("scan_target_workers") or 4) * len(engines)))
     per_engine_rate = str(max(100, rate // max(1, workers)))
+    if status is not None:
+        # a real duration for the progress bar: probes = addresses x ports, sent at the lane rate (the fixed phase
+        # weights used to claim ~16 min for a /24 full sweep that actually needed hours at 1,000 pps)
+        nports = 65535 if full else max(1, len(plist.split(",")))
+        par = max(1, min(len(shards), workers // max(1, len(engines))))
+        secs = _count_addrs(value) * nports / (int(per_engine_rate) * par) + 12
+        status["disc_eta_end"] = max(status.get("disc_eta_end") or 0, time.time() + secs)
 
     def run_one(engine, shard):
         last = None
@@ -1642,8 +1689,8 @@ def parse_cdncheck(text):
 def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False, policy=None):
     """Start a scan in its own background thread. Several scans can run at once (up to `max_concurrent_scans`).
     mode: full (passive → fast ports → active), fast (passive → fast ports), passive (internet databases only).
-    `policy` (a cadence: daily / weekly / monthly / first, see easm/policy.py) narrows a scheduled full scan to that
-    cadence's steps; None (every manual scan) runs every step Settings switches on.
+    `policy` (an easm/policy.py name: "ondemand" for a scan started by hand or a new seed, "weekly" for the
+    recurring one) narrows a full scan to that policy's steps; None leaves every step Settings switches on.
     Returns the job_id, or None when the concurrency cap is reached (the caller shows 'queue is full')."""
     cap = int(db.get_settings().get("max_concurrent_scans") or 3)
     target_id = int(target_id) if target_id else None
@@ -1731,7 +1778,7 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
     c.execute("PRAGMA busy_timeout=20000")  # several scans may write at once; wait rather than fail on a locked DB
     s = db.get_settings()
     if policy:
-        # a scheduled scan runs its cadence's steps: the step toggles are narrowed, so every rule below (which
+        # the run's policy names the steps it may take: the toggles are narrowed here, so every rule below (which
         # engines ran and may close their findings, sweep stamps, deep fingerprints) follows the policy
         from . import policy as _policy
         s = _policy.effective_settings(s, _policy.get(policy))
@@ -2101,20 +2148,39 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                         tgt_ports = found.setdefault(ip, {})
                         for p, srcs in ps.items():
                             tgt_ports.setdefault(p, set()).update(srcs)
+                def _full_sweep(scope_str):
+                    """All 65,535 ports — on a multi-address scope, two-stage: a top-port sweep plus a ping sweep
+                    across every address finds what is alive, and only those hosts get the full sweep. A /24 with 20
+                    live hosts is ~1.6M probes instead of ~16.8M. `full_sweep_live_only` = "0" sweeps every address."""
+                    n_addr = _count_addrs(scope_str)
+                    if s.get("full_sweep_live_only", "1") != "1" or n_addr <= 1:
+                        _merge_found(_fast_discover(scope_str, profile, s, phase_fn, cancel_event=cancel, ports=None,
+                                                    errors=disc_errors, exclude=excl, status=STATUS)[0])
+                        return
+                    top_found = _fast_discover(scope_str, profile, s, phase_fn, cancel_event=cancel, ports=top,
+                                               errors=disc_errors, exclude=excl, status=STATUS)[0]
+                    _merge_found(top_found)
+                    live = set(top_found) | _ping_sweep(scope_str, s, phase_fn, cancel, excl)
+                    live = sorted(ip for ip in live if ip not in cdn_ips and tgt_of(ip) is not None and not excl.excluded(ip))
+                    with _apply_lock:
+                        notes.append(f"full sweep: {len(live)} live host(s) of {n_addr} address(es) (top ports + ping)")
+                    if live:
+                        phase_fn(f"fast ports · full 65,535 sweep of {len(live)} live host(s)")
+                        _merge_found(_fast_discover(" ".join(live), profile, s, phase_fn, cancel_event=cancel, ports=None,
+                                                    errors=disc_errors, exclude=excl, status=STATUS)[0])
+
                 if full_due:
                     rest = [ip for ip in (ips or []) if ip not in cdn_ips]
                     if cdn_here:
                         if rest:
-                            _merge_found(_fast_discover(" ".join(rest), profile, s, phase_fn, cancel_event=cancel, ports=None,
-                                                        errors=disc_errors, exclude=excl)[0])
+                            _full_sweep(" ".join(rest))
                         _merge_found(_fast_discover(" ".join(cdn_here), profile, s, phase_fn, cancel_event=cancel, ports=top,
-                                                    errors=disc_errors, exclude=excl)[0])
+                                                    errors=disc_errors, exclude=excl, status=STATUS)[0])
                     else:
-                        _merge_found(_fast_discover(value, profile, s, phase_fn, cancel_event=cancel, ports=None,
-                                                    errors=disc_errors, exclude=excl)[0])
+                        _full_sweep(value)
                 else:
                     _merge_found(_fast_discover(value, profile, s, phase_fn, cancel_event=cancel, ports=top,
-                                                errors=disc_errors, exclude=excl)[0])
+                                                errors=disc_errors, exclude=excl, status=STATUS)[0])
                     # a host that answers but has never had a full sweep gets one now, on just those addresses —
                     # unless it is a CDN / shared edge (classified now if it came from an unexpanded range)
                     newcomers = [ip for ip in found if not _host_full_swept(ip, s) and ip not in cdn_ips]
@@ -2990,11 +3056,14 @@ def due_targets(now=None):
     last_scan_at used to make the seed "due" again on the very next 60 s tick — a failing seed was relaunched every
     minute, forever."""
     now = now or db.now()
+    weekly = db.get_settings().get("weekly_scan_enabled") == "1"
     out = []
     for t in db.rows("""SELECT t.*, (SELECT MAX(s.started_at) FROM scans s WHERE s.target_id=t.id) last_attempt
-                        FROM targets t WHERE t.enabled=1 AND t.schedule_minutes>0 ORDER BY t.id"""):
+                        FROM targets t WHERE t.enabled=1 AND (t.schedule_minutes>0 OR ?) ORDER BY t.id""", (1 if weekly else 0,)):
+        # a seed's own repeat interval wins; with the weekly schedule on, every other seed repeats every 7 days
+        minutes = int(t["schedule_minutes"] or 0) or 7 * 1440
         last = max([x for x in (t.get("last_scan_at"), t.get("last_attempt")) if x] or [""])
-        if not last or last < db.iso(now - timedelta(minutes=int(t["schedule_minutes"] or 0))):
+        if not last or last < db.iso(now - timedelta(minutes=minutes)):
             out.append(t)
     return out
 
@@ -3005,15 +3074,16 @@ def scheduler_tick(now=None):
     pass stops only when the concurrency cap is reached."""
     s = db.get_settings()
     try:
-        if int(s.get("auto_scan_minutes") or 0) <= 0:
-            return []
+        on = int(s.get("auto_scan_minutes") or 0) > 0 or s.get("weekly_scan_enabled") == "1"
     except (TypeError, ValueError):
+        on = s.get("weekly_scan_enabled") == "1"
+    if not on:
         return []
     cap = int(s.get("max_concurrent_scans") or 3)
     started = []
     from . import policy   # lazy: policy imports scanner for the full-sweep freshness rule
     for t in due_targets(now):
-        # the seed's tier picks the scan policy: first / monthly (full sweep due) / weekly / daily
+        # every recurring run gets the weekly policy
         jid = run_scan(t["id"], trigger="scheduled", policy=policy.cadence_for(t, s, now))
         if jid is not None:
             started.append(jid)
@@ -3034,14 +3104,34 @@ def start_scheduler():
             return
         _SCHED["started"] = True
 
+    def refresh_nuclei_templates():
+        """nuclei's detection content is baked into the image at build time and goes stale: new CVE templates land
+        every week. Refresh it once at start-up (after a delay) and then every `nuclei_template_days` (default 7)."""
+        if not have("nuclei") or db.get_settings().get("nuclei_template_update", "1") != "1":
+            return
+        try:
+            p = subprocess.run(["nuclei", "-update-templates", "-silent"], capture_output=True, text=True, timeout=900,
+                               stdin=subprocess.DEVNULL)
+            logging.getLogger("easm.scheduler").info("nuclei templates refreshed rc=%s", p.returncode)
+        except Exception:  # noqa: BLE001 - offline scanners keep the templates they have
+            logging.getLogger("easm.scheduler").exception("nuclei template refresh failed")
+
     def loop():
         last_backup = 0.0
+        last_templates = time.time() - 6.9 * 86400   # first refresh ~2 hours after start-up, not on every restart
         while True:
             time.sleep(60)
             try:
                 scheduler_tick()
             except Exception:  # noqa: BLE001 - the loop must survive, but a failure is logged, not hidden
                 logging.getLogger("easm.scheduler").exception("scheduler tick failed")
+            try:
+                days = max(1, int(db.get_settings().get("nuclei_template_days") or 7))
+            except (TypeError, ValueError):
+                days = 7
+            if time.time() - last_templates >= days * 86400 and not any_running():
+                last_templates = time.time()
+                threading.Thread(target=refresh_nuclei_templates, daemon=True, name="nuclei-template-refresh").start()
             # one consistent database backup a day; a failed backup is logged and retried on the next tick
             if time.time() - last_backup >= 86400:
                 try:

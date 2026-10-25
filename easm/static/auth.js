@@ -358,93 +358,215 @@ async function usersView(v) {
   });
 }
 
-/* Single sign-on (Microsoft Entra ID / any OIDC) has its own admin page: setup state, the redirect URI to register,
-   the configuration, a connection test, and the console accounts bound to directory identities. */
-const SSO_FIELDS = [
-  ["sso_label", "Button label", "text", "Entra ID", "Shown on the sign-in page: “Sign in with …”."],
-  ["sso_issuer", "Issuer (tenant) URL", "text", "https://login.microsoftonline.com/<tenant-id>/v2.0", "Entra ID: Overview → Endpoints → the v2.0 issuer for your tenant."],
-  ["sso_client_id", "Application (client) ID", "text", "", "From the app registration's Overview page."],
-  ["sso_client_secret", "Client secret", "password", "", "Certificates & secrets → New client secret. Stored encrypted; shown here as a mask."],
-  ["sso_scopes", "Scopes", "text", "openid profile email", ""],
-  ["sso_allowed_domains", "Allowed e-mail domains", "text", "contoso.com, partner.example", "Empty allows any domain the directory vouches for."],
-  ["sso_allowed_groups", "Groups allowed to sign in", "text", "group object IDs, comma-separated", "Empty means no group gate."],
-  ["sso_analyst_groups", "Groups that get the analyst role", "text", "", ""],
-  ["sso_admin_groups", "Groups that get the admin role", "text", "", ""],
-];
+/* Single sign-on has its own admin page: pick the directory (Entra ID, AD FS, Okta, Keycloak, any OIDC), fill in only
+   what that directory needs, follow its setup steps, test, and see the accounts bound to directory identities.
+   Every provider rides the same OpenID Connect flow (authorization code + PKCE, signature-checked ID tokens) in sso.py;
+   the provider only changes the form, the help text and two derived defaults (AD FS: /adfs issuer, allatclaims scope). */
+const SSO_PROVIDERS = {
+  entra: { name: "Microsoft Entra ID", short: "Entra ID", icon: "microsoft-outlook-logo",
+    issuer: ["Directory address", "contoso.onmicrosoft.com · 4b1cae92-… · https://login.microsoftonline.com/<tenant-id>/v2.0",
+      "Any one of those three works — the verified domain from Entra → Properties, the Directory (tenant) ID, or the issuer URL from Endpoints. The https issuer and its discovery URL are derived for you."],
+    client: ["Application (client) ID", "App registrations → your app → Overview."],
+    secret: "Certificates & secrets → New client secret.",
+    groups: "Group object IDs. Add the “groups” optional claim (Token configuration) so the ID token carries them.",
+    steps: ["App registrations → New registration (single tenant).", "Authentication → Add a platform → Web → paste the redirect URI below.",
+      "Certificates & secrets → New client secret → copy the value.", "Token configuration → Add groups claim (Security groups) if you gate by group.",
+      "Copy the tenant domain, the Directory (tenant) ID or the Endpoints URL into Directory address below, and the Application (client) ID with the secret."] },
+  adfs: { name: "AD FS (Active Directory)", short: "AD FS", icon: "buildings",
+    issuer: ["AD FS server URL", "https://adfs.corp.example.com", "The address users sign in at. The /adfs issuer path and discovery URL are derived for you."],
+    client: ["Client identifier", "AD FS → Application Groups → your group → Server application → Client Identifier."],
+    secret: "Server application → Configure application credentials → Generate a shared secret.",
+    groups: "AD group names as AD FS sends them (Token-Groups – Unqualified Names), e.g. EASM-Admins.",
+    ca: true,
+    steps: ["AD FS Management → Application Groups → Add Application Group → “Server application accessing a web API”.",
+      "Server application: copy the Client Identifier, add the redirect URI below, then generate a shared secret.",
+      "Web API: use the same Client Identifier as its identifier and pick an access control policy (e.g. permit one AD group).",
+      "Application permissions: openid, profile, email and allatclaims.",
+      "Web API → Issuance Transform Rules → Send LDAP Attributes as Claims: User-Principal-Name → UPN, E-Mail-Addresses → E-Mail Address, Token-Groups – Unqualified Names → Group.",
+      "If the AD FS TLS certificate comes from your internal CA, upload that CA certificate below."] },
+  okta: { name: "Okta", short: "Okta", icon: "circle-half",
+    issuer: ["Authorization server issuer", "https://<org>.okta.com/oauth2/default", "Security → API → Authorization Servers → Issuer URI."],
+    client: ["Client ID", "Applications → your OIDC web app → General → Client ID."], secret: "Same page → Client secret.",
+    groups: "Okta group names (add a “groups” claim to the authorization server).",
+    steps: ["Applications → Create App Integration → OIDC → Web Application.", "Sign-in redirect URI: paste the redirect URI below.",
+      "Assign the people or groups who may use the console.", "Copy the Client ID and Client secret below."] },
+  keycloak: { name: "Keycloak", short: "Keycloak", icon: "key",
+    issuer: ["Realm issuer URL", "https://keycloak.example.com/realms/<realm>", "Realm settings → OpenID Endpoint Configuration, without /.well-known/…"],
+    client: ["Client ID", "Clients → your client → Settings."], secret: "Clients → your client → Credentials → Client secret.",
+    groups: "Group names (add a “groups” mapper to the client's dedicated scope).",
+    steps: ["Clients → Create client → OpenID Connect, Client authentication on.", "Valid redirect URIs: paste the redirect URI below.",
+      "Credentials → copy the client secret.", "Client scopes → dedicated → Add mapper → Group Membership (claim name “groups”)."] },
+  oidc: { name: "Other OpenID Connect", short: "SSO", icon: "identification-card",
+    issuer: ["Issuer URL", "https://idp.example.com", "The issuer; its /.well-known/openid-configuration must be reachable from this server."],
+    client: ["Client ID", ""], secret: "The client secret for a confidential web client.",
+    groups: "Values of the groups / group / roles claim.", steps: ["Register a confidential web client with the authorization-code flow.", "Add the redirect URI below.", "Copy the client ID and secret below."] },
+};
+/** Mirror of sso.normalise_issuer(): the preview the form shows must be the issuer the server will actually use.
+ *  Short forms are what an AD admin has to hand — a tenant domain, a tenant GUID, a bare farm host. */
+function deriveIssuer(provider, raw) {
+  let u = String(raw || "").trim().replace(/\/+$/, "");
+  if (!u) return "";
+  if (/\/\.well-known\/openid-configuration$/i.test(u)) u = u.replace(/\/\.well-known\/openid-configuration$/i, "").replace(/\/+$/, "");
+  if (provider === "adfs") {
+    u = u.replace(/\/federationmetadata\/2007-06\/federationmetadata\.xml$/i, "").replace(/\/+$/, "");
+    return /\/adfs$/i.test(u) ? u : u + "/adfs";
+  }
+  if (/:\/\//.test(u)) return u;
+  if (provider === "entra") return "https://login.microsoftonline.com/" + encodeURIComponent(u) + "/v2.0";
+  return "https://" + u;
+}
 async function ssoView(v) {
   const [s, st, users] = await Promise.all([api("/settings").catch(() => ({})), authCall("/sso/status").then((r) => r.data || {}).catch(() => ({})),
     api("/auth/users").catch(() => ({ users: [] }))]);
   if (typeof viewStale === "function" && viewStale(v)) return;
   const redirect = location.origin + "/api/easm/auth/sso/callback";
   const linked = (users.users || users.rows || users || []).filter?.((u) => u.sso_subject || u.source === "sso") || [];
-  const state = !st.enabled ? ["Switched off", "text-muted", "bg-[#a3aab5]", "The sign-in page shows only the password form."]
-    : (st.problems || []).length ? ["Needs setup", "text-warn", "bg-warn", st.problems.join(" ")]
-    : ["Ready", "text-good", "bg-good", `Users see “Sign in with ${esc(st.label || "Entra ID")}” on the sign-in page.`];
+  // the working copy of the form: switching provider keeps what was typed
+  const f = { sso_provider: SSO_PROVIDERS[s.sso_provider] ? s.sso_provider : "entra" };
+  ["sso_label", "sso_issuer", "sso_client_id", "sso_client_secret", "sso_scopes", "sso_allowed_domains", "sso_allowed_groups",
+    "sso_analyst_groups", "sso_admin_groups", "sso_default_role", "sso_auto_provision", "sso_verify_tls", "sso_ca_pem"].forEach((k) => { f[k] = s[k] ?? ""; });
+  if (!f.sso_default_role) f.sso_default_role = "viewer";
   const inp = "w-full h-10 rounded-lg border border-border bg-white px-3 text-[13.5px] outline-none placeholder:text-muted focus:border-[#2f6bed] mt-1.5";
-  const field = ([k, label, type, ph_, hint]) => `<label class="block"><span class="text-[12.5px] font-medium text-fg2">${esc(label)}</span>
-      <input name="${k}" type="${type}" value="${esc(s[k] || "")}" placeholder="${esc(ph_)}" autocomplete="off" class="${inp}"/>
-      ${hint ? `<span class="block text-[11.5px] text-muted mt-1">${esc(hint)}</span>` : ""}</label>`;
-  const role = s.sso_default_role || "viewer";
-  v.innerHTML = `<div class="max-w-[980px] space-y-5">
-    <section class="card p-5 flex flex-wrap items-start gap-4">
-      <div class="size-11 rounded-xl grid place-items-center shrink-0" style="background:#e8f1ff;color:#1e50c9">${ph("identification-card", "text-[22px]")}</div>
-      <div class="flex-1 min-w-[260px]"><div class="flex items-center gap-2"><h2 class="text-[15px] font-semibold">Sign in with ${esc(st.label || s.sso_label || "Microsoft Entra ID")}</h2>
-        <span class="inline-flex items-center gap-1.5 text-[12.5px] ${state[1]}"><span class="size-2 rounded-full ${state[2]}"></span>${state[0]}</span></div>
-        <p class="text-[13px] text-fg2 mt-1 leading-relaxed">${state[3]}</p>
-        <p class="text-[12px] text-muted mt-1">OpenID Connect, authorization code with PKCE. Local passwords keep working beside it.</p></div>
-      <label class="flex items-center gap-2 text-[13px] font-medium cursor-pointer select-none"><input type="checkbox" id="sso-on" ${st.enabled ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Single sign-on on</label>
-    </section>
-    <section class="card p-5">
-      <h3 class="text-[13.5px] font-semibold">Register this redirect URI in Entra ID</h3>
-      <p class="text-[12.5px] text-fg2 mt-1">App registrations → your app → Authentication → Add a platform → Web → Redirect URI. Behind a reverse proxy, set <span class="font-mono">EASM_PUBLIC_URL</span> to the address users open.</p>
-      <div class="flex items-center gap-2 mt-3"><input readonly value="${esc(redirect)}" class="${inp} font-mono mt-0" id="sso-redirect"/>
-        <button type="button" id="sso-copy" class="btn btn-ghost h-10 px-3 shrink-0 inline-flex items-center gap-1.5">${ph("copy", "text-[14px]")}Copy</button></div>
-      <p class="text-[12px] text-muted mt-2">Group gates need the <span class="font-mono">groups</span> optional claim on the ID token; without it a group-gated sign-in is refused.</p>
-    </section>
-    <form id="sso-form" class="card p-5 space-y-4">
-      <h3 class="text-[13.5px] font-semibold">Configuration</h3>
-      <div class="grid md:grid-cols-2 gap-4">${SSO_FIELDS.map(field).join("")}
-        <label class="block"><span class="text-[12.5px] font-medium text-fg2">Role for an account created on its first sign-in</span>
-          <select name="sso_default_role" class="${inp}">${["viewer", "analyst", "admin"].map((r) => `<option value="${r}" ${r === role ? "selected" : ""}>${(ROLE_INFO[r] || [r])[0]}</option>`).join("")}</select></label></div>
-      <div class="flex flex-col gap-2 pt-1">
-        <label class="flex items-center gap-2 text-[13px]"><input type="checkbox" name="sso_auto_provision" ${s.sso_auto_provision === "1" ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Create an account the first time an allowed person signs in</label>
-        <label class="flex items-center gap-2 text-[13px]"><input type="checkbox" name="sso_verify_tls" ${s.sso_verify_tls !== "0" ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Verify the identity provider's TLS certificate</label></div>
-      <div class="flex items-center gap-2 pt-2 border-t border-border">
-        <button type="submit" class="btn btn-accent h-9 px-4">Save changes</button>
-        <button type="button" id="sso-test" class="btn btn-ghost h-9 px-4 inline-flex items-center gap-1.5">${ph("plugs-connected", "text-[14px]")}Test connection</button>
-        <span id="sso-msg" class="text-[12.5px] text-muted ml-1"></span></div>
-      <div id="sso-checks" class="hidden"></div>
-    </form>
-    <section class="card p-5">
-      <div class="flex items-center justify-between"><h3 class="text-[13.5px] font-semibold">Directory accounts</h3><a href="#users" class="text-[12.5px] text-[#1e50c9] hover:underline">Manage users</a></div>
-      ${linked.length ? `<ul class="mt-3 divide-y divide-border">${linked.map((u) => `<li class="py-2.5 flex items-center gap-3 text-[13px]">
-          <span class="font-medium">${esc(u.username)}</span>${rolePill(u.role)}<span class="text-muted truncate">${esc(u.email || u.sso_subject || "")}</span>
-          ${u.disabled ? `<span class="ml-auto text-[12px] text-muted">Disabled</span>` : ""}</li>`).join("")}</ul>`
-        : `<p class="text-[13px] text-fg2 mt-2">No account signs in through the directory yet. With automatic accounts on, the first allowed sign-in creates one; otherwise link an identity on the Users page.</p>`}
-    </section></div>`;
-  const form = $("#sso-form", v), msg = $("#sso-msg", v);
-  const values = () => { const b = {}; SSO_FIELDS.forEach(([k]) => { b[k] = form.elements[k].value.trim(); });
-    b.sso_default_role = form.elements.sso_default_role.value;
-    b.sso_auto_provision = form.elements.sso_auto_provision.checked ? "1" : "0";
-    b.sso_verify_tls = form.elements.sso_verify_tls.checked ? "1" : "0";
+  const lab = (t) => `<span class="text-[12.5px] font-medium text-fg2">${esc(t)}</span>`;
+  const hint = (t) => t ? `<span class="block text-[11.5px] text-muted mt-1 leading-snug">${esc(t)}</span>` : "";
+  const text = (k, label, ph_, h, type = "text") => `<label class="block">${lab(label)}<input name="${k}" type="${type}" value="${esc(f[k] || "")}" placeholder="${esc(ph_)}" autocomplete="off" class="${inp}"/>${hint(h)}</label>`;
+  const certInfo = (pem) => { const n = (String(pem).match(/-----BEGIN CERTIFICATE-----/g) || []).length; return n ? `${n} certificate${n > 1 ? "s" : ""} loaded` : ""; };
+
+  function paint() {
+    const P = SSO_PROVIDERS[f.sso_provider];
+    const state = !st.enabled ? ["Switched off", "text-muted", "bg-[#a3aab5]", "The sign-in page shows only the password form."]
+      : (st.problems || []).length ? ["Needs setup", "text-warn", "bg-warn", st.problems.join(" ")]
+      : ["Ready", "text-good", "bg-good", `Users see “Sign in with ${esc(st.label || P.short)}” on the sign-in page.`];
+    const typed = (f.sso_issuer || "").trim().replace(/\/+$/, "");
+    const used = deriveIssuer(f.sso_provider, f.sso_issuer);
+    const derived = used && used !== typed ? used : "";
+    const who = [
+      [f.sso_allowed_domains && `only accounts at ${f.sso_allowed_domains}`, f.sso_allowed_groups && `only members of ${String(f.sso_allowed_groups).split(/[,\s]+/).filter(Boolean).length} group(s)`].filter(Boolean).join(" and ")
+        || "anyone your directory authenticates",
+      f.sso_auto_provision === "1"
+        ? `a first sign-in creates the account as ${(ROLE_INFO[f.sso_default_role] || ["viewer"])[0]}`
+        : "an administrator must add each account before it can sign in",
+      f.sso_verify_tls === "0" ? "the provider's TLS certificate is not checked" : null,
+    ].filter(Boolean);
+    const filled = who.length > 2 || !!(f.sso_allowed_groups || f.sso_allowed_domains || f.sso_admin_groups || f.sso_analyst_groups
+      || f.sso_verify_tls === "0" || (f.sso_scopes && f.sso_scopes !== "openid profile email"));
+    v.innerHTML = `<div class="max-w-[1040px] space-y-5">
+      <section class="card p-5 flex flex-wrap items-start gap-4">
+        <div class="size-11 rounded-xl grid place-items-center shrink-0" style="background:#e8f1ff;color:#1e50c9">${ph(P.icon, "text-[22px]")}</div>
+        <div class="flex-1 min-w-[260px]"><div class="flex items-center gap-2 flex-wrap"><h2 class="text-[15px] font-semibold">Single sign-on · ${esc(P.name)}</h2>
+          <span class="inline-flex items-center gap-1.5 text-[12.5px] ${state[1]}"><span class="size-2 rounded-full ${state[2]}"></span>${state[0]}</span></div>
+          <p class="text-[13px] text-fg2 mt-1 leading-relaxed">${state[3]}</p>
+          <p class="text-[12px] text-muted mt-1">OpenID Connect · authorization code + PKCE · signed ID tokens checked against the directory's keys. Local passwords keep working beside it.</p></div>
+        <label class="flex items-center gap-2 text-[13px] font-medium cursor-pointer select-none"><input type="checkbox" id="sso-on" ${st.enabled ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Single sign-on on</label>
+      </section>
+      <section class="card p-5">
+        <div class="text-[12.5px] font-medium text-fg2 mb-2">Your directory</div>
+        <div class="grid gap-2 sm:grid-cols-3 lg:grid-cols-5">${Object.entries(SSO_PROVIDERS).map(([k, p]) => `<button type="button" data-prov="${k}" class="flex items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-[13px] transition-colors ${k === f.sso_provider ? "border-[#2f6bed] bg-[#eef3fb] text-[#1e50c9] font-medium" : "border-border hover:border-borderStrong text-fg2"}">${ph(p.icon, "text-[16px] shrink-0")}<span class="leading-tight">${esc(p.name)}</span></button>`).join("")}</div>
+      </section>
+      <div class="grid gap-5 lg:grid-cols-[1fr_1.15fr] items-start">
+        <section class="card p-5">
+          <h3 class="text-[13.5px] font-semibold">Set up ${esc(P.short)}</h3>
+          <ol class="mt-3 space-y-2.5 text-[12.5px] text-fg2 leading-snug">${P.steps.map((t, i) => `<li class="flex gap-2.5"><span class="size-5 shrink-0 grid place-items-center rounded-full bg-[#eef3fb] text-[#2f6bed] text-[11px] font-bold">${i + 1}</span><span>${esc(t)}</span></li>`).join("")}</ol>
+          <div class="mt-4 text-[12px] font-medium text-fg2">Redirect URI to register</div>
+          <div class="flex items-center gap-2 mt-1.5"><input readonly value="${esc(redirect)}" class="${inp} font-mono text-[12.5px] mt-0" id="sso-redirect"/>
+            <button type="button" id="sso-copy" class="btn btn-ghost h-10 px-3 shrink-0 inline-flex items-center gap-1.5">${ph("copy", "text-[14px]")}Copy</button></div>
+          <p class="text-[11.5px] text-muted mt-2">Behind a reverse proxy, set <span class="font-mono">EASM_PUBLIC_URL</span> to the address users open, so this URI matches.</p>
+        </section>
+        <form id="sso-form" class="card p-5 space-y-4">
+          <h3 class="text-[13.5px] font-semibold">Connection</h3>
+          ${text("sso_issuer", P.issuer[0], P.issuer[1], P.issuer[2])}
+          ${derived ? `<div class="-mt-2 text-[11.5px] text-muted">Issuer used: <span class="font-mono text-fg2">${esc(derived)}</span>${f.sso_provider === "adfs" ? " · scope <span class=\"font-mono\">allatclaims</span> added automatically" : ""}</div>` : ""}
+          <div class="grid sm:grid-cols-2 gap-4">${text("sso_client_id", P.client[0], "", P.client[1])}${text("sso_client_secret", "Client secret", "", P.secret + " Stored encrypted; shown as a mask.", "password")}</div>
+          <div class="rounded-xl border ${P.ca ? "border-[#cfe0fb] bg-[#f7faff]" : "border-border"} p-3.5">
+            <div class="flex items-center justify-between gap-2"><div>${lab(P.ca ? "Internal CA certificate" : "Custom CA certificate (optional)")}
+              <span class="block text-[11.5px] text-muted mt-0.5">${P.ca ? "Needed when the AD FS TLS certificate is issued by your own CA. Paste the Base-64 (PEM) root / issuing CA, or upload the .cer / .pem." : "Only if the identity provider's TLS certificate is issued by a private CA."}</span></div>
+              <label class="btn btn-ghost h-9 px-3 shrink-0 inline-flex items-center gap-1.5 cursor-pointer">${ph("upload-simple", "text-[14px]")}Upload<input type="file" id="sso-ca-file" accept=".cer,.crt,.pem" class="hidden"/></label></div>
+            <textarea name="sso_ca_pem" rows="${f.sso_ca_pem ? 5 : 3}" placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----" class="w-full mt-2 rounded-lg border border-border bg-white px-3 py-2 font-mono text-[11.5px] outline-none focus:border-[#2f6bed]">${esc(f.sso_ca_pem || "")}</textarea>
+            <div class="flex items-center justify-between mt-1"><span id="sso-ca-info" class="text-[11.5px] text-good">${certInfo(f.sso_ca_pem)}</span>${f.sso_ca_pem ? `<button type="button" id="sso-ca-clear" class="text-[11.5px] text-muted hover:text-crit">Remove</button>` : ""}</div>
+          </div>
+          <p class="text-[11.5px] text-muted leading-snug">${esc(who.map((w, i) => (i === 0 ? "Who may sign in: " + w : w)).join(" · "))}${filled ? " — set on the Advanced controls below." : " — all defaults; group and role rules are under Advanced."}</p>
+          <details class="rounded-lg border border-border/70 px-3 py-2"${filled ? " open" : ""}><summary class="cursor-pointer text-[12.5px] font-medium text-fg2">Advanced · who may sign in, roles, scopes, TLS</summary>
+            <div class="grid sm:grid-cols-2 gap-4 mt-3 pb-1">
+              ${text("sso_allowed_groups", "Groups allowed to sign in", "", P.groups + " Empty = no group gate.")}
+              ${text("sso_allowed_domains", "Allowed e-mail domains", "corp.example.com", "Empty allows any domain the directory vouches for.")}
+              ${text("sso_admin_groups", "Groups that get the admin role", "", "")}
+              ${text("sso_analyst_groups", "Groups that get the analyst role", "", "")}
+              <label class="block">${lab("Role for a new account")}<select name="sso_default_role" class="${inp}">${["viewer", "analyst", "admin"].map((r) => `<option value="${r}" ${r === f.sso_default_role ? "selected" : ""}>${(ROLE_INFO[r] || [r])[0]}</option>`).join("")}</select></label>
+              <label class="flex items-center gap-2 text-[13px] self-end pb-2.5"><input type="checkbox" name="sso_auto_provision" ${f.sso_auto_provision === "1" ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Create the account on first sign-in</label>
+            </div>
+            <div class="grid sm:grid-cols-2 gap-4 mt-4 pb-1">
+              ${text("sso_label", "Sign-in button label", P.short, "Shown as “Sign in with …”.")}
+              ${text("sso_scopes", "Scopes", "openid profile email", f.sso_provider === "adfs" ? "allatclaims is always added for AD FS." : "")}
+              <label class="flex items-center gap-2 text-[13px] sm:col-span-2"><input type="checkbox" name="sso_verify_tls" ${f.sso_verify_tls !== "0" ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Verify the identity provider's TLS certificate (turn off only for a lab)</label>
+            </div></details>
+          <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-border">
+            <button type="submit" class="btn btn-accent h-9 px-4">Save changes</button>
+            <button type="button" id="sso-test" class="btn btn-ghost h-9 px-4 inline-flex items-center gap-1.5">${ph("plugs-connected", "text-[14px]")}Test connection</button>
+            <span id="sso-msg" class="text-[12.5px] text-muted ml-1"></span></div>
+          <div id="sso-checks" class="hidden"></div>
+        </form>
+      </div>
+      <section class="card p-5">
+        <div class="flex items-center justify-between"><h3 class="text-[13.5px] font-semibold">Directory accounts</h3><a href="#users" class="text-[12.5px] text-[#1e50c9] hover:underline">Manage users</a></div>
+        ${linked.length ? `<ul class="mt-3 divide-y divide-border">${linked.map((u) => `<li class="py-2.5 flex items-center gap-3 text-[13px]">
+            <span class="font-medium">${esc(u.username)}</span>${rolePill(u.role)}<span class="text-muted truncate">${esc(u.email || u.sso_subject || "")}</span>
+            ${u.disabled ? `<span class="ml-auto text-[12px] text-muted">Disabled</span>` : ""}</li>`).join("")}</ul>`
+          : `<p class="text-[13px] text-fg2 mt-2">No account signs in through the directory yet. With “create the account on first sign-in” on, the first allowed sign-in creates one; otherwise link an identity on the Users page.</p>`}
+      </section></div>`;
+    bind();
+  }
+
+  const form = () => $("#sso-form", v);
+  const collect = () => { const el = form().elements;
+    ["sso_issuer", "sso_client_id", "sso_client_secret", "sso_allowed_groups", "sso_allowed_domains", "sso_admin_groups", "sso_analyst_groups", "sso_label", "sso_scopes"].forEach((k) => { if (el[k]) f[k] = el[k].value.trim(); });
+    f.sso_ca_pem = el.sso_ca_pem.value.trim();
+    f.sso_default_role = el.sso_default_role.value;
+    f.sso_auto_provision = el.sso_auto_provision.checked ? "1" : "0";
+    f.sso_verify_tls = el.sso_verify_tls.checked ? "1" : "0"; };
+  const body = () => { collect(); const b = { ...f };
+    if (!b.sso_label) b.sso_label = SSO_PROVIDERS[f.sso_provider].short;
+    if (!b.sso_scopes) b.sso_scopes = "openid profile email";
     return b; };
-  $("#sso-copy", v).onclick = async () => { try { await navigator.clipboard.writeText(redirect); toast("Redirect URI copied"); } catch (e) { $("#sso-redirect", v).select(); } };
-  $("#sso-on", v).onchange = async (e) => {
-    try { await api("/settings", { method: "PUT", body: { sso_enabled: e.target.checked ? "1" : "0" } }); toast(e.target.checked ? "Single sign-on switched on" : "Single sign-on switched off"); render(); }
-    catch (err) { e.target.checked = !e.target.checked; toast(`Could not change single sign-on: ${err.message}`, true); } };
-  form.onsubmit = async (e) => { e.preventDefault(); const btn = form.querySelector("[type=submit]"); btn.disabled = true;
-    try { await api("/settings", { method: "PUT", body: values() }); toast("Single sign-on settings saved"); render(); }
-    catch (err) { msg.textContent = `Not saved: ${err.message}`; msg.className = "text-[12.5px] text-crit ml-1"; btn.disabled = false; } };
-  $("#sso-test", v).onclick = async (e) => { const b = e.currentTarget; b.disabled = true; msg.textContent = "Testing…"; msg.className = "text-[12.5px] text-muted ml-1";
-    try {
-      const r = await api("/auth/sso/test", { method: "POST", body: values() });
-      msg.textContent = r.ok ? "The identity provider answered and the setup is complete." : "Not ready — see the checks below.";
-      msg.className = `text-[12.5px] ml-1 ${r.ok ? "text-good" : "text-warn"}`;
-      const box = $("#sso-checks", v); box.className = "mt-2 rounded-lg border border-border p-3 space-y-1.5";
-      box.innerHTML = (r.checks || []).map((c) => `<div class="flex items-start gap-2 text-[12.5px]">${ph(c.ok ? "check-circle" : "warning-circle", `text-[15px] shrink-0 ${c.ok ? "text-good" : "text-warn"}`)}<span class="text-fg2">${esc(c.detail)}</span></div>`).join("")
-        || `<div class="text-[12.5px] text-fg2">${esc(r.detail || "No details returned.")}</div>`;
-    } catch (err) { msg.textContent = `Test failed: ${err.message}`; msg.className = "text-[12.5px] text-crit ml-1"; }
-    b.disabled = false; };
+
+  function bind() {
+    v.querySelectorAll("[data-prov]").forEach((b) => b.onclick = () => {
+      collect();
+      const prev = SSO_PROVIDERS[f.sso_provider].short;
+      f.sso_provider = b.dataset.prov;
+      if (!f.sso_label || f.sso_label === prev || Object.values(SSO_PROVIDERS).some((p) => p.short === f.sso_label)) f.sso_label = SSO_PROVIDERS[f.sso_provider].short;
+      paint();
+    });
+    $("#sso-copy", v).onclick = async () => { try { await navigator.clipboard.writeText(redirect); toast("Redirect URI copied"); } catch (e) { $("#sso-redirect", v).select(); } };
+    $("#sso-ca-file", v).onchange = async (e) => {
+      const file = e.target.files[0]; if (!file) return;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let txt = new TextDecoder().decode(buf);
+      if (!txt.includes("-----BEGIN CERTIFICATE-----")) {   // DER-encoded .cer: wrap it as PEM
+        let bin = ""; buf.forEach((x) => { bin += String.fromCharCode(x); });
+        txt = "-----BEGIN CERTIFICATE-----\n" + btoa(bin).match(/.{1,64}/g).join("\n") + "\n-----END CERTIFICATE-----";
+      }
+      collect(); f.sso_ca_pem = (f.sso_ca_pem ? f.sso_ca_pem.trim() + "\n" : "") + txt.trim(); paint(); toast(`${file.name} added — save to apply`);
+    };
+    const clr = $("#sso-ca-clear", v); if (clr) clr.onclick = () => { collect(); f.sso_ca_pem = ""; paint(); };
+    $("#sso-on", v).onchange = async (e) => {
+      try { await api("/settings", { method: "PUT", body: { sso_enabled: e.target.checked ? "1" : "0" } }); toast(e.target.checked ? "Single sign-on switched on" : "Single sign-on switched off"); render(); }
+      catch (err) { e.target.checked = !e.target.checked; toast(`Could not change single sign-on: ${err.message}`, true); } };
+    const msg = $("#sso-msg", v);
+    form().onsubmit = async (e) => { e.preventDefault(); const btn = form().querySelector("[type=submit]"); btn.disabled = true;
+      try { await api("/settings", { method: "PUT", body: body() }); toast("Single sign-on settings saved"); render(); }
+      catch (err) { msg.textContent = `Not saved: ${err.message}`; msg.className = "text-[12.5px] text-crit ml-1"; btn.disabled = false; } };
+    $("#sso-test", v).onclick = async (e) => { const b = e.currentTarget; b.disabled = true; msg.textContent = "Testing…"; msg.className = "text-[12.5px] text-muted ml-1";
+      try {
+        const r = await api("/auth/sso/test", { method: "POST", body: body() });
+        msg.textContent = r.ok ? "The identity provider answered and the setup is complete." : "Not ready — see the checks below.";
+        msg.className = `text-[12.5px] ml-1 ${r.ok ? "text-good" : "text-warn"}`;
+        const box = $("#sso-checks", v); box.className = "mt-2 rounded-lg border border-border p-3 space-y-1.5";
+        box.innerHTML = (r.checks || []).map((c) => `<div class="flex items-start gap-2 text-[12.5px]">${ph(c.ok ? "check-circle" : "warning-circle", `text-[15px] shrink-0 ${c.ok ? "text-good" : "text-warn"}`)}<span class="text-fg2">${esc(c.detail)}</span></div>`).join("")
+          || `<div class="text-[12.5px] text-fg2">${esc(r.detail || "No details returned.")}</div>`;
+      } catch (err) { msg.textContent = `Test failed: ${err.message}`; msg.className = "text-[12.5px] text-crit ml-1"; }
+      b.disabled = false; };
+  }
+  paint();
 }
 
 async function auditView(v) {

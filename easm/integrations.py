@@ -99,7 +99,10 @@ def _http(method, url, body=None, headers=None, auth=None, verify=True, timeout=
         hdrs["Authorization"] = "Basic " + base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     ctx = None
-    if url.lower().startswith("https") and not verify:
+    if url.lower().startswith("https") and isinstance(verify, str) and verify:
+        import ssl   # verify against a private CA bundle (e.g. AD FS behind an internal PKI), hostname still checked
+        ctx = ssl.create_default_context(cafile=verify)
+    elif url.lower().startswith("https") and not verify:
         import ssl
         ctx = ssl.create_default_context()
         ctx.check_hostname = False

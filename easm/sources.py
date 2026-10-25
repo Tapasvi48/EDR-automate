@@ -75,7 +75,12 @@ def _version_banner(path):
     token = ""
     for flag in ("-version", "--version", "-V", "-v", "-Version"):
         try:
-            p = subprocess.run([path, flag], capture_output=True, text=True, timeout=8)
+            # stdin=DEVNULL: several scanners (naabu -v, httpx, dnsx) read targets from stdin when given no target, so an
+            # inherited stdin made the probe sit until its timeout — five flags x 8s per tool, under the global tool lock,
+            # which is what left Settings blank for minutes after a restart while a scan was running.
+            p = subprocess.run([path, flag], capture_output=True, text=True, timeout=4, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            continue
         except (OSError, subprocess.SubprocessError):
             return ""
         raw = re.sub(r"\x1b?\[[0-9;]*m", "", (p.stdout or "") + "\n" + (p.stderr or ""))

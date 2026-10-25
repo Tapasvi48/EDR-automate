@@ -295,7 +295,7 @@ const NAV = [
   ["overview", "Overview", "", "compass", "Your attack surface at a glance — the ASM overview."],
   ["dashboards", "Dashboards", "", "chart-pie-left", "External attack-surface insights — summary, vulnerabilities, risky services, applications."],
   ["dashboard", "Scan Console", "", "radar", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
-  ["policies", "Scan Policies", "", "sliders-horizontal", "What each scheduled scan runs — every day, every week, every month and a seed's first scan."],
+  ["policies", "Scan Policies", "", "sliders-horizontal", "Which tools run in a Scan now and in the weekly scan — per stage, per tool."],
   ["assets", "Assets", "Inventory", "monitor", "Every asset with its owner and running services."],
   ["qips", "IP Addresses", "Inventory", "wifi-high", "Every external IP address — the unified query view."],
   ["qservices", "Network Services", "Inventory", "plugs-connected", "Every service endpoint exposed on the surface."],
@@ -467,6 +467,14 @@ function shell() {
   document.querySelector(".skip-link")?.addEventListener("click", (e) => { e.preventDefault(); const vw = $("#view"); if (vw) { vw.tabIndex = -1; vw.focus(); } });
   $("#scan-ind-hide").onclick = (e) => { e.preventDefault(); e.stopPropagation(); state.hideScanInd = true; store.set("aether.hideScanInd", true); renderProgress(state.scan || {}); toast("Scan indicator hidden — click the pulsing icon in the top bar to show it again"); };
   $("#scan-ind-mini").onclick = () => { state.hideScanInd = false; store.set("aether.hideScanInd", false); renderProgress(state.scan || {}); };
+  // The running-scan pill always opens the Scan Console — even if a child element is clicked or we are already on
+  // #dashboard (where changing the hash to the same value fires no hashchange, so we re-render explicitly).
+  $("#scan-ind").onclick = (e) => {
+    if (e.target.closest("#scan-ind-hide")) return;   // the hide button has its own handler
+    e.preventDefault();
+    if (location.hash !== "#dashboard") location.hash = "#dashboard";
+    else { parseHash(); render(); }
+  };
   document.addEventListener("click", (e) => {
     const act = e.target.closest("[data-act]");
     if (act) { e.preventDefault(); if (act.dataset.act === "cmd") openCmd(); else toast("The previous portal is not available in this build."); return; }
@@ -3361,13 +3369,18 @@ const VIEWS = {
   },
 
   async settings(v) {
-    const [s, ig] = await Promise.all([api('/settings'), api('/integrations')]);
+    // /integrations probes every installed scanner; right after a restart, with a scan running, that can take a while.
+    // Never let it blank the page: render with what is known after 6s and repaint once tool detection lands.
+    const igP = api('/integrations').catch(() => ({ tools: {} }));
+    let igLate = false;
+    const [s, ig] = await Promise.all([api('/settings'), Promise.race([igP, new Promise((r) => setTimeout(() => { igLate = true; r({ tools: {}, sources: {} }); }, 6000))])]);
     if (viewStale(v)) return;
+    if (igLate) igP.then(() => { if (state.route === 'settings' && !viewStale(v)) render(); });
     const tools = ig.tools || {};
     const f = (k) => !!(tools[k] || {}).found;
     const src = new Proxy(ig.sources || {}, { get: (o, k) => o[k] || {} });   // a source missing from /integrations reads as off, never a crash
     const inp = 'w-full bg-white border border-border rounded-lg px-3 py-2 text-[13px] focus:border-[#2f6bed] focus:outline-none transition-colors';
-    const sw = (k, on) => `<label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-set="${k}" ${on ? 'checked' : ''} class="sr-only peer" aria-label="${k}"/><span class="block w-9 h-5 rounded-full bg-[#d7dde6] peer-checked:bg-[#2f6bed] transition-colors relative"><span class="absolute top-0.5 left-0.5 block size-4 rounded-full bg-white transition-transform peer-checked:translate-x-4"></span></span></label>`;
+    const sw = (k, on) => `<label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-set="${k}" ${on ? 'checked' : ''} class="sr-only peer" aria-label="${k}"/><span class="block w-9 h-5 rounded-full bg-[#d7dde6] peer-checked:bg-[#2f6bed] transition-colors"></span><span class="pointer-events-none absolute top-0.5 left-0.5 block size-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"></span></label>`;
     const head = (icon, title, sub) => `<div class="flex items-start gap-3 mb-4"><span class="size-9 rounded-xl grid place-items-center shrink-0 bg-[#eef3fb] text-[#2f6bed]">${ph(icon, 'text-[18px]')}</span><div><div class="text-[15px] font-semibold text-[#17181c]">${title}</div><div class="text-[12px] text-muted mt-0.5 leading-snug">${sub}</div></div></div>`;
     const sect = (icon, title, sub, inner) => `<section class="card p-5">${head(icon, title, sub)}${inner}</section>`;
     const num = (k, lbl, hint, unit, min, max) => `<div class="rounded-xl border border-border/70 px-4 py-3.5">
@@ -3404,7 +3417,7 @@ const VIEWS = {
     };
     const swFlag = (k) => sw(k, s[k] === '1');
     // passive source toggle (list membership, not a flag) — recomputed into a hidden passive_sources input
-    const swPsrc = (tok) => `<label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-psrc="${tok}" ${psSet.has(tok) ? 'checked' : ''} class="sr-only peer"/><span class="block w-9 h-5 rounded-full bg-[#d7dde6] peer-checked:bg-[#2f6bed] transition-colors relative"><span class="absolute top-0.5 left-0.5 block size-4 rounded-full bg-white transition-transform peer-checked:translate-x-4"></span></span></label>`;
+    const swPsrc = (tok) => `<label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-psrc="${tok}" ${psSet.has(tok) ? 'checked' : ''} class="sr-only peer"/><span class="block w-9 h-5 rounded-full bg-[#d7dde6] peer-checked:bg-[#2f6bed] transition-colors"></span><span class="pointer-events-none absolute top-0.5 left-0.5 block size-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"></span></label>`;
     const selRow = (k, label, opts) => `<div class="flex items-center gap-3 py-2.5 border-b border-border/40"><div class="text-[13px] font-medium flex-1">${label}</div><select data-set="${k}" class="${inp} w-auto min-w-[160px]">${opts.map(([val, l]) => `<option value="${val}" ${String(s[k]) === String(val) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
     const stageBox = (title, phaseKey, rows) => `<div class="rounded-xl border border-border/70 overflow-hidden">
         <div class="flex items-center justify-between gap-2 px-4 py-2.5 bg-surface2/50 border-b border-border/60">

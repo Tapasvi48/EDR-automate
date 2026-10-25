@@ -63,8 +63,15 @@ def get_conn():
     c = getattr(_local, "conn", None)
     if c is None:
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        c = _local.conn = sqlite3.connect(DB_PATH, timeout=30)
+        # isolation_level=None -> autocommit: every statement commits immediately, so a write holds SQLite's single
+        # write lock only for that one statement (milliseconds), never across the slow network I/O of a scan's OSINT
+        # phase. Without this, Python's implicit deferred transaction stayed open from the first write until the next
+        # .commit(), so a long passive phase held the lock for minutes and every web request's session-heartbeat
+        # write hit "database is locked" past the busy timeout. The explicit .commit() calls elsewhere are harmless
+        # no-ops in this mode. No code uses `with conn:` or rollback(), so there is nothing relying on deferred txns.
+        c = _local.conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
+        c.execute("PRAGMA busy_timeout=30000")  # wait up to 30s for the lock instead of erroring immediately
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
         c.execute("PRAGMA foreign_keys=ON")
@@ -205,6 +212,10 @@ DEFAULT_SETTINGS = {
     "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
     "fast_enabled": "1",                   # phase 2: fast SYN/top-port discovery (naabu, masscan or nmap without -sV)
     "full_sweep_days": "30",               # every seed/host gets a full 1-65535 TCP sweep this often; other scans sweep the top ports
+    "full_sweep_live_only": "1",           # on a range, give the 65,535-port sweep only to hosts that answer a ping or a top port
+    "weekly_scan_enabled": "0",            # the Weekly scan policy: re-scan every enabled seed 7 days after its last scan
+    "nuclei_template_update": "1",         # refresh nuclei's detection templates on a schedule (they are baked into the image at build)
+    "nuclei_template_days": "7",           # how often the nuclei templates are refreshed
     "deep_recheck_hours": "12",            # a host whose measured service set is unchanged gets its slow engines
                                            # (nuclei / web+TLS / crawl / screenshots) this often, not every scan; 0 = every scan
     "warm_top_ports": "1000",              # ports in the top-port sweep (nmap's frequency ranking) plus the major/telecom set
@@ -366,6 +377,8 @@ DEFAULT_SETTINGS = {
     "sso_admin_groups": "",                  # members of any of these get the admin role on every sign-in
     "sso_allowed_domains": "",               # comma-separated e-mail domains allowed to sign in (empty = any domain the IdP vouches for)
     "sso_verify_tls": "1",                   # verify the IdP's TLS certificate on the token and JWKS endpoints
+    "sso_provider": "entra",                 # entra | adfs | okta | keycloak | oidc — picks the setup form and the defaults below
+    "sso_ca_pem": "",                        # PEM CA certificate(s) the IdP's TLS chains to (AD FS on an internal PKI); empty = system CAs
     # ---- asset context from the main console (read-only) ----
     "console_db": "",                      # optional read-only path to the main console DB for asset context
     "ctx_inventory": "1",                  # LOB / MSP / node type / OS from the inventory
@@ -470,7 +483,7 @@ def init_db():
         c.execute("ALTER TABLE hosts ADD COLUMN owner TEXT")
     if "lob" not in hcols:
         c.execute("ALTER TABLE hosts ADD COLUMN lob TEXT")
-    if "full_sweep_at" not in hcols:  # last all-port (1-65535) sweep that covered this host; drives the monthly full sweep
+    if "full_sweep_at" not in hcols:  # last all-port (1-65,535) sweep that covered this host; a newcomer gets one
         c.execute("ALTER TABLE hosts ADD COLUMN full_sweep_at TEXT")
     if "attribution" not in hcols:  # discovery attribution review: unverified | owned | third-party | out-of-scope
         c.execute("ALTER TABLE hosts ADD COLUMN attribution TEXT DEFAULT 'unverified'")

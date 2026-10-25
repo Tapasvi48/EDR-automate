@@ -201,7 +201,9 @@ Operational flags: honor a global **rate-limit** (`-rl`) and concurrency caps
 
 ## 4. Scheduling model
 
-Three cadences, each with a distinct job:
+Three cadences, each with a distinct job (Aether ships this as **two named policies** — `ondemand` for a
+hand-started scan and `weekly` for the recurring one, each naming its tools step by step; see
+`scanning.md` §"Scan policies" and `gap-analysis.md` §6.6):
 
 | Scan | Typical cadence | What it does |
 |---|---|---|
@@ -329,7 +331,9 @@ optional/on-demand. Good. Gaps to close:
 4. **Split scheduling into three explicit cadences.** You have baseline diff; make
    the **initial / daily-delta / weekly-or-monthly-full** distinction a
    first-class scheduler concept (delta = fast, known-ports + new-asset sweep;
-   full = wide ports + refreshed nuclei templates + re-baseline).
+   full = wide ports + refreshed nuclei templates + re-baseline). *(Shipped, as two
+   operator-named policies rather than three derived tiers: `ondemand` is the light
+   pass and `weekly` the re-baseline, each listing its tools.)*
 5. **Pin nuclei tag policy + auto-update templates.** Make include/exclude explicit
    (`-tags exposures,misconfiguration,default-logins,cve,tech,exposed-panels,ssl,takeovers`;
    `-exclude-tags dos,intrusive,fuzz,brute`) and schedule `-update-templates` so

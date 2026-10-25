@@ -41,10 +41,10 @@ def _names_from(text_or_list, domain):
 
 # ------------------------------------------------------------------ keyless sources
 def hackertarget(domain):
-    data, err = sources._get(f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout=15, retries=2)
+    data, err = sources._get(f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout=8, retries=1)
     # hackertarget returns CSV "host,ip" as text/plain, not JSON — _get gives non-JSON error; fetch raw instead
     try:
-        r = sources._session().get(f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout=15)
+        r = sources._session().get(f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout=8)
         if r.status_code == 200 and "API count exceeded" not in r.text:
             return _names_from([ln.split(",")[0] for ln in r.text.splitlines()], domain)
     except Exception:  # noqa: BLE001
@@ -95,7 +95,7 @@ def certspotter(domain):
     """SSL certificate transparency search API (keyless for a modest rate)."""
     data, err = sources._get(
         f"https://api.certspotter.com/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names",
-        timeout=20, retries=2)
+        timeout=10, retries=1)
     out = set()
     for cert in data or []:
         out |= _names_from(cert.get("dns_names") or [], domain)
@@ -103,7 +103,7 @@ def certspotter(domain):
 
 
 def anubis(domain):
-    data, _ = sources._get(f"https://anubisdb.com/anubis/subdomains/{domain}", timeout=15, retries=2)
+    data, _ = sources._get(f"https://anubisdb.com/anubis/subdomains/{domain}", timeout=8, retries=1)
     return _names_from(data or [], domain)
 
 
@@ -111,7 +111,7 @@ def alienvault(domain, key=""):
     if not key:
         return set()  # OTX answers anonymous requests with HTTP 429 — the call can only fail, so don't make it
     data, _ = sources._get(f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns",
-                           timeout=20, retries=2, headers={"X-OTX-API-KEY": key})
+                           timeout=10, retries=1, headers={"X-OTX-API-KEY": key})
     return _names_from([r.get("hostname") for r in (data or {}).get("passive_dns", [])], domain)
 
 
@@ -120,7 +120,7 @@ def securitytrails(domain, key):
     if not key:
         return set()
     data, _ = sources._get(f"https://api.securitytrails.com/v1/domain/{domain}/subdomains?children_only=false",
-                           timeout=20, retries=2, headers={"APIKEY": key})
+                           timeout=10, retries=1, headers={"APIKEY": key})
     return _names_from([f"{sub}.{domain}" for sub in (data or {}).get("subdomains", [])], domain)
 
 
@@ -128,14 +128,14 @@ def chaos(domain, key):
     if not key:
         return set()
     data, _ = sources._get(f"https://dns.projectdiscovery.io/dns/{domain}/subdomains",
-                           timeout=20, retries=2, headers={"Authorization": key})
+                           timeout=10, retries=1, headers={"Authorization": key})
     return _names_from([f"{sub}.{domain}" for sub in (data or {}).get("subdomains", [])], domain)
 
 
 def urlscan(domain, key=""):
     headers = {"API-Key": key} if key else None
     data, _ = sources._get(f"https://urlscan.io/api/v1/search/?q=domain:{domain}&size=1000",
-                           timeout=20, retries=2, headers=headers)
+                           timeout=10, retries=1, headers=headers)
     out = set()
     for r in (data or {}).get("results", []):
         out |= _names_from([(r.get("page") or {}).get("domain")], domain)

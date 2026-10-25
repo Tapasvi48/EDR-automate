@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
 CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor);
 CREATE TABLE IF NOT EXISTS sso_state (
-  state TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, created_at REAL NOT NULL, ip TEXT, next TEXT);
+  state TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, created_at REAL NOT NULL, ip TEXT, next TEXT,
+  user_id INTEGER);
 CREATE INDEX IF NOT EXISTS idx_sso_state_at ON sso_state(created_at);
 """
 
@@ -84,6 +85,9 @@ def init_schema(conn):
         if col not in cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_sso ON users(sso_issuer, sso_subject) WHERE sso_subject IS NOT NULL")
+    # a sign-in started from a session we already issued must end as that same person, so remember who started it
+    if "user_id" not in {r[1] for r in conn.execute("PRAGMA table_info(sso_state)")}:
+        conn.execute("ALTER TABLE sso_state ADD COLUMN user_id INTEGER")
 
 
 def _env_float(name, default):
@@ -256,6 +260,12 @@ def api_token():
 def principal(request):
     """The authenticated caller attached by the middleware, or None."""
     return getattr(request.state, "principal", None)
+
+
+def current_principal(request):
+    """The caller of a route the middleware leaves public (the single sign-on round trip): the browser still sends its
+    session cookie, so such a route can record and re-check who it started with. None when there is no valid session."""
+    return authenticate(request)[0]
 
 
 def actor_name(request, default="aether.admin"):

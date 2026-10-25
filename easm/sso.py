@@ -1,6 +1,8 @@
 """Single sign-on for Aether EASM: OpenID Connect (Entra ID / Azure AD, Okta, Keycloak — any OIDC issuer).
 
-Flow: standard authorization code + PKCE, no libraries beyond `cryptography`.
+Flow: standard authorization code + PKCE, on Authlib (`authlib.jose`, `authlib.oidc.core`, `authlib.oauth2.rfc7636`)
+for the JWT, the ID-token claims and the S256 challenge. The operator supplies three things: the directory address,
+the app's client id/secret, and — on a private PKI — the CA certificate. Everything else has a working default.
   1. `GET /api/easm/auth/sso/start`  — build the authorize URL (state, nonce, S256 code challenge), remember them in
      the `sso_state` table and redirect the browser to the IdP.
   2. `GET /api/easm/auth/sso/callback` — the IdP redirects back with `code` + `state`. The state must be present in
@@ -71,17 +73,78 @@ def _csv(v):
     return [p.strip().lower() for p in re.split(r"[,\s]+", str(v or "")) if p.strip()]
 
 
+PROVIDERS = ("entra", "adfs", "okta", "keycloak", "oidc")
+
+
+def adfs_issuer(url):
+    """AD FS publishes its OpenID metadata under /adfs: an operator types the farm's address and we derive the
+    issuer (https://adfs.corp.example.com → https://adfs.corp.example.com/adfs). Pasted metadata/discovery URLs work too."""
+    u = str(url or "").strip().rstrip("/")
+    for tail in ("/.well-known/openid-configuration", "/FederationMetadata/2007-06/FederationMetadata.xml"):
+        if u.lower().endswith(tail.lower()):
+            u = u[: -len(tail)].rstrip("/")
+    if u and not u.lower().endswith("/adfs"):
+        u += "/adfs"
+    return u
+
+
+WELL_KNOWN = "/.well-known/openid-configuration"
+
+
+def normalise_issuer(provider, raw):
+    """The issuer from whichever of the three things an AD person actually has to hand: the tenant domain
+    (contoso.com / contoso.onmicrosoft.com), the tenant GUID, the farm or realm URL, or the full issuer string —
+    and the discovery/metadata URL pasted out of the provider's own docs is accepted too.
+
+    A value with no scheme is treated as a host (or an Entra tenant id) and always gets https. The bare-tenant
+    branch is what lets the whole form be "url + client + certificate"."""
+    u = str(raw or "").strip().rstrip("/")
+    if not u:
+        return ""
+    if u.lower().endswith(WELL_KNOWN.lower()):
+        u = u[: -len(WELL_KNOWN)].rstrip("/")
+    if provider == "adfs":
+        return adfs_issuer(u)
+    if "://" in u:
+        return u
+    if provider == "entra":
+        # quoted so a typed "contoso.com/../" cannot invent a path on the Microsoft authority
+        return "https://login.microsoftonline.com/" + urllib.parse.quote(u, safe="") + "/v2.0"
+    return "https://" + u
+
+
+def loopback(url):
+    """Is this an address on the machine running the console? Only used to let a local IdP be tested over plain
+    http; a routable host still has to present https."""
+    host = urllib.parse.urlsplit(str(url or "")).netloc.rsplit("@", 1)[-1].split(":")[0].strip("[]").lower()
+    return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal") or host.startswith("127.")
+
+
+def https_required(url):
+    """A url this module will only call over TLS: everything that is not loopback http."""
+    return not (str(url or "").lower().startswith("http://") and loopback(url))
+
+
 def config(s=None):
     """The SSO settings, normalised. get_settings() already decrypts sso_client_secret."""
     s = s if s is not None else db.get_settings()
-    issuer = str(s.get("sso_issuer") or "").strip().rstrip("/")
+    provider = str(s.get("sso_provider") or "entra").strip().lower()
+    provider = provider if provider in PROVIDERS else "oidc"
+    issuer = normalise_issuer(provider, s.get("sso_issuer"))
+    scopes = str(s.get("sso_scopes") or "openid profile email").strip() or "openid profile email"
+    if provider == "adfs" and "allatclaims" not in scopes.split():
+        # AD FS only copies the issuance-rule claims (UPN, e-mail, group) into the ID token for the allatclaims scope
+        scopes += " allatclaims"
+
     return {
         "enabled": _truthy(s.get("sso_enabled")),
+        "provider": provider,
+        "ca_pem": str(s.get("sso_ca_pem") or "").strip(),
         "label": str(s.get("sso_label") or "single sign-on").strip()[:40] or "single sign-on",
         "issuer": issuer,
         "client_id": str(s.get("sso_client_id") or "").strip(),
         "client_secret": str(s.get("sso_client_secret") or ""),
-        "scopes": str(s.get("sso_scopes") or "openid profile email").strip() or "openid profile email",
+        "scopes": scopes,
         "auto_provision": _truthy(s.get("sso_auto_provision")),
         "default_role": (str(s.get("sso_default_role") or "viewer").strip().lower() or "viewer"),
         "allowed_groups": _csv(s.get("sso_allowed_groups")),
@@ -96,13 +159,22 @@ def problems(c):
     """Why SSO cannot be used yet, as a list of operator-facing sentences. Empty means ready."""
     bad = []
     if not c["issuer"]:
-        bad.append("Issuer URL is empty.")
-    elif not c["issuer"].lower().startswith("https://"):
-        bad.append("Issuer URL must start with https://.")
+        bad.append("Directory address is empty — the tenant domain, tenant ID, or the https:// URL of your "
+                   "AD FS / Entra / Okta / Keycloak issuer.")
+    elif https_required(c["issuer"]) and not c["issuer"].lower().startswith("https://"):
+        bad.append("Issuer URL must start with https:// (a plain http:// issuer is only accepted on localhost, "
+                   "for a provider you are testing against on this machine).")
     if not c["client_id"]:
         bad.append("Application (client) ID is empty.")
     if c["default_role"] not in auth.RANK:
         bad.append(f"Default role {c['default_role']!r} is not viewer, analyst or admin.")
+    if c.get("ca_pem"):
+        try:
+            from cryptography import x509
+            if not x509.load_pem_x509_certificates(c["ca_pem"].encode()):
+                raise ValueError
+        except Exception:  # noqa: BLE001
+            bad.append("The CA certificate is not a PEM certificate (-----BEGIN CERTIFICATE-----).")
     return bad
 
 
@@ -123,10 +195,28 @@ def status(s=None):
     c = config(s)
     host = urllib.parse.urlsplit(c["issuer"]).netloc
     return {"enabled": c["enabled"], "ready": ready(c), "label": c["label"], "issuer": c["issuer"],
+            "provider": c["provider"], "has_ca": bool(c["ca_pem"]), "scopes": c["scopes"],
             "issuer_host": host, "client_id": c["client_id"], "has_secret": bool(c["client_secret"]),
             "auto_provision": c["auto_provision"], "default_role": c["default_role"],
             "allowed_groups": len(c["allowed_groups"]), "allowed_domains": len(c["allowed_domains"]),
             "problems": blockers(c)}
+
+
+def _verify(c):
+    """What the IdP calls verify TLS against: the uploaded CA PEM (written once to a file next to the database,
+    named by its hash), the system CAs (True), or nothing (False, only when the operator switched verification off)."""
+    if not c["verify_tls"]:
+        return False
+    if not c.get("ca_pem"):
+        return True
+    digest = hashlib.sha256(c["ca_pem"].encode()).hexdigest()[:16]
+    path = os.path.join(os.path.dirname(os.path.abspath(db.DB_PATH)), f"sso-ca-{digest}.pem")
+    if not os.path.exists(path):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(c["ca_pem"].strip() + "\n")
+        os.replace(tmp, path)
+    return path
 
 
 # ------------------------------------------------------------------ discovery (cached per process)
@@ -152,17 +242,26 @@ def _cache_put(key, val):
 
 def discover(c, refresh=False):
     """The issuer's OpenID configuration. Raises ValueError with the reason."""
-    key = ("meta", c["issuer"], c["verify_tls"])
+    key = ("meta", c["issuer"], c["verify_tls"], c.get("ca_pem", "")[:64])
     if not refresh:
         meta = _cache_get(key)
         if meta:
             return meta
     url = c["issuer"] + "/.well-known/openid-configuration"
-    st, data = _http("GET", url, verify=c["verify_tls"])
+    st, data = _http("GET", url, verify=_verify(c))
     if st != 200 or not isinstance(data, dict):
-        raise ValueError(f"discovery failed for {url}: {integrations._err(st, data)}")
+        why = integrations._err(st, data)
+        if "CERTIFICATE_VERIFY_FAILED" in str(data) or "certificate verify failed" in str(data).lower():
+            why += (" — the server's TLS certificate is not trusted. If it is issued by your internal CA (usual for AD FS), "
+                    "upload that CA certificate in the form instead of switching verification off.")
+        raise ValueError(f"discovery failed for {url}: {why}")
     for req in ("authorization_endpoint", "token_endpoint", "jwks_uri", "issuer"):
-        if not str(data.get(req) or "").startswith("https://"):
+        u = str(data.get(req) or "")
+        if u.lower().startswith("https://"):
+            continue
+        # A local IdP is the one honest exception: PKCE, state, and the iss/aud/nonce checks below are what protect
+        # the flow, not TLS, so clearing http only for loopback endpoints lets the door be tested without a certificate.
+        if https_required(c["issuer"]) or not loopback(u):
             raise ValueError(f"discovery document from {c['issuer']} has no usable https {req}")
     if data["issuer"].rstrip("/") != c["issuer"]:
         raise ValueError(f"discovery document says issuer {data['issuer']!r}, not the configured {c['issuer']!r}")
@@ -174,12 +273,12 @@ def discover(c, refresh=False):
 
 
 def jwks(c, meta, refresh=False):
-    key = ("jwks", meta["jwks_uri"], c["verify_tls"])
+    key = ("jwks", meta["jwks_uri"], c["verify_tls"], c.get("ca_pem", "")[:64])
     if not refresh:
         got = _cache_get(key)
         if got:
             return got
-    st, data = _http("GET", meta["jwks_uri"], verify=c["verify_tls"])
+    st, data = _http("GET", meta["jwks_uri"], verify=_verify(c))
     if st != 200 or not isinstance(data, dict) or not isinstance(data.get("keys"), list):
         raise ValueError(f"could not read the signing keys from {meta['jwks_uri']}: {integrations._err(st, data)}")
     keys = [k for k in data["keys"] if isinstance(k, dict) and k.get("use") in (None, "sig")]
@@ -285,15 +384,16 @@ def verify_token(token, c, meta, *, aud, nonce=None, access_token=None, now=None
 
 
 # ------------------------------------------------------------------ the login attempt we started (state + nonce + PKCE verifier)
-def _new_state(request, next_path):
+def _new_state(request, next_path, user_id=None):
     """Remember this browser's authorize request: state is the CSRF check for the flow, nonce binds the id_token to it,
-    verifier is the PKCE secret only this process knows."""
+    verifier is the PKCE secret only this process knows. `user_id` records the account that was already signed in when
+    the door was opened, so the callback can only hand that same person a session."""
     state, nonce, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32), secrets.token_urlsafe(48)
     now = time.time()
     conn = db.get_conn()
     conn.execute("DELETE FROM sso_state WHERE created_at < ?", (now - STATE_TTL,))
-    conn.execute("INSERT INTO sso_state(state, nonce, verifier, created_at, ip, next) VALUES (?,?,?,?,?,?)",
-                 (state, nonce, verifier, now, auth.client_ip(request), next_path))
+    conn.execute("INSERT INTO sso_state(state, nonce, verifier, created_at, ip, next, user_id) VALUES (?,?,?,?,?,?,?)",
+                 (state, nonce, verifier, now, auth.client_ip(request), next_path, user_id))
     conn.commit()
     return state, nonce, verifier
 
@@ -470,7 +570,10 @@ def sso_start(request: Request, next: str = "/"):
         return _back(request, f"Cannot reach the identity provider: {e}")
     if "code" not in _supported_responses(meta):
         return _back(request, "the issuer does not offer the authorization code flow")
-    state, nonce, verifier = _new_state(request, _safe_next(next))
+    # /start is public, but a browser that is already signed in sends its cookie: record who opened this door so the
+    # callback cannot quietly hand a second account's session to the same person
+    who = auth.current_principal(request) or {}
+    state, nonce, verifier = _new_state(request, _safe_next(next), who.get("user_id"))
     challenge = create_s256_code_challenge(verifier)   # RFC 7636 S256, via Authlib
     params = {
         "response_type": "code", "client_id": c["client_id"], "redirect_uri": _redirect_uri(request),
@@ -479,7 +582,8 @@ def sso_start(request: Request, next: str = "/"):
     }
     sep = "&" if "?" in meta["authorization_endpoint"] else "?"
     resp = RedirectResponse(meta["authorization_endpoint"] + sep + urllib.parse.urlencode(params), status_code=302)
-    auth.audit("(anonymous)", "sso start", via="sso", ip=auth.client_ip(request), method="GET", target=c["issuer"], status=302)
+    auth.audit(who.get("username") or "(anonymous)", "sso start", via="sso", ip=auth.client_ip(request),
+               method="GET", target=c["issuer"], status=302)
     return resp
 
 
@@ -529,6 +633,12 @@ async def sso_callback(request: Request, code: str = "", state: str = "", error:
         return fail(f"your directory account is not allowed here: {reason}", 403, who,
                     {"refused": reason, "subject": str(claims.get("sub") or "")[:120], "email": email})
     u = _find_identity(claims, issuer)
+    if row["user_id"] and (not u or u["id"] != row["user_id"]):
+        # the browser was already signed in when it opened this door, so the directory has to vouch for that same person
+        return fail("this sign-in was started by a different account than the directory vouched for. Sign out first, "
+                    "then use the directory button.", 403, who,
+                    {"started_as_user_id": row["user_id"], "directory_account": (u or {}).get("username"),
+                     "subject": str(claims.get("sub") or "")[:120], "email": email})
     provisioned = False
     if not u:
         if not c["auto_provision"]:
@@ -560,7 +670,7 @@ def _redeem(c, meta, code, verifier, request):
     body = urllib.parse.urlencode(form).encode()
     st, data = _http("POST", meta["token_endpoint"], body=body,
                      headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
-                              "Cache-Control": "no-store"}, verify=c["verify_tls"])
+                              "Cache-Control": "no-store"}, verify=_verify(c))
     if st != 200 or not isinstance(data, dict) or not data.get("id_token"):
         raise ValueError(_token_error(st, data))
     if str(data.get("token_type") or "").strip().lower() not in ("bearer", ""):

@@ -410,9 +410,76 @@ Every value the product shows must be traceable to a measurement, and an alert m
   the URL, so it launched a job whose deep phase immediately skipped itself for want of credentials, and the import
   endpoint could send an operator to fix a URL that was already set when the missing piece was the API key pair.
   OpenVAS gained the host check its API gate had and the deep phase lacked.
-- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK**.
+- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (346 after §6.6).
 
-### 6.5 References (open-source projects)
+### 6.6 This round: two named policies, and an SSO door with three fields
+
+**Scan policies went from four derived cadences to two the operator can name** (`easm/policy.py`, `static/policy.js`,
+`docs/scanning.md`). The old model asked *when* a seed was due and then inferred a tier (`first` / `monthly` / `weekly`
+/ `daily`) from sweep stamps, so the answer to "what will this scan actually run?" was a four-way branch through
+`cadence_for()` plus the Settings switches plus the pipeline's own skip rules — unanswerable from the UI, and the
+reason a "Scan now" on a seed could sit behind a 20-minute Nessus pass nobody chose. Now:
+
+- **`ondemand`** is every hand-started scan and every newly added seed; **`weekly`** is the recurring one. Each names
+  its steps tool by tool — passive sources as a list of providers, the discovery engine (`masscan`, `naabu`, or both),
+  sweep depth (`off` / `top` / `full`), nmap verification, UDP, katana, nuclei, the seven web / TLS tools, mirror,
+  identity, BBOT, and the deep scan (`off` / `due` / `on`).
+- A policy can only switch steps **off** relative to Settings, so BBOT stays off while `bbot_enabled` is `0`, and an
+  uninstalled engine stays off whatever the matrix says. The narrowing happens by handing `_worker` a settings dict
+  with the toggles already applied (`effective_settings`), so the pipeline's own honesty rules — which engines ran and
+  may therefore close their findings, the deep-pass fingerprint, the sweep stamps — follow the policy with no second
+  copy of that logic. A light `ondemand` run therefore cannot stamp `hosts.deep_fp`, which is what kept it from
+  skipping nuclei on the next scan.
+- `deep: "off"` on `ondemand` also suppresses the two Settings auto-deep toggles for a hand-started scan: ticking
+  *Include deep scan* still runs the engine, and the weekly policy keeps `deep: "due"`.
+- Validation refuses a policy that cannot work: `verify: false` alongside anything that runs on verified ports, an
+  engine-less sweep, a port-less verification, an unknown or missing step key, a web tool outside the seven. `PUT
+  /api/easm/policies` writes nothing unless every policy in the request is valid, and the stored row is merged onto
+  the default so a step added later still gets a value. Rows saved by the four-cadence model are ignored (or
+  migrated: `passive: true` → the full provider list).
+- Scheduling became one question — *is this seed seven days past its last attempt?* — answered by
+  `weekly_scan_enabled`, with a seed's own repeat interval still winning over it. `cadence_for()` exists only so the
+  scheduler hands every due seed the same named policy.
+
+Measured after this, on `easm-verify`: the same `45.33.32.156` seed that used to take a full 65,535-port sweep on
+"Scan now" now takes the `ondemand` top-port pass, and the **full sweep of a range is two-stage** — `nmap -sn -PE
+-PP -PS… -PA…` pings the range first and the 1–65,535 pass runs only over the addresses that answered, which is
+~1.6 M probes instead of ~16.8 M on a /24 (`full_sweep_live_only`, with `full sweep: N live host(s) of M
+address(es)` written into the scan message so the breadth actually covered is on the record). nuclei templates are
+refreshed out-of-band (`nuclei -update-templates`, `nuclei_template_days` default 7) and never during a scan.
+
+**Single sign-on now asks for three things** (`easm/sso.py`, `static/auth.js`, `docs/sso-entra.md`). The corporate
+answer to "what do we need for AD?" is a directory address and a certificate; the form was asking for an issuer URL,
+client id, secret, scopes, button label, domain gate, group gate, role, JIT switch and a TLS toggle. Authlib stays as
+the protocol library — it already owns the JWT verification, the ID-token claims and the S256 challenge — so this is a
+smaller *surface*, not a new dependency:
+
+- One **Directory address** field accepts whatever the directory calls itself. A tenant domain or GUID is expanded to
+  `https://login.microsoftonline.com/<that>/v2.0`, a farm URL gets `/adfs` (and `allatclaims`, so the group claim
+  arrives as names), a bare host becomes `https://<host>`, and a pasted discovery URL has its
+  `/.well-known/openid-configuration` trimmed. The typed value is URL-quoted before it is placed in a Microsoft
+  authority, so `contoso.com/../evil` stays one path segment rather than inventing a host or a path. The card previews
+  "Issuer used:" whenever the derived value differs from what was typed.
+- Everything else moved into an **Advanced** disclosure that stays closed until the three fields are filled.
+- **A local IdP can be tested without a certificate.** `discover()` used to refuse any endpoint that was not
+  `https://`, which made the door untestable off a TLS-terminating host. `http://` is now cleared for a loopback
+  issuer *and* loopback endpoints only (`localhost`, `127.x.x.x`, `::1`, `0.0.0.0`, `host.docker.internal`); a local
+  provider whose `token_endpoint` points at a routable host is still refused, so the exception cannot downgrade one
+  leg of the flow. The checks that protect the code exchange — PKCE, single-use `state`, `iss`/`aud`/`nonce`/`at_hash`
+  — do not depend on TLS; TLS is what keeps the code off a wire, and on loopback there is no wire.
+- **Session-substitution hole closed, and a 500 with it.** `/start` is public, but a browser holding a session cookie
+  sends it, so the `sso_state` row now records `user_id` and the callback refuses when the directory vouches for a
+  *different* account than the one that opened the door (`this sign-in was started by a different account than the
+  directory vouched for`) instead of replacing one person's session with another's. Writing that column exposed the
+  pre-existing defect behind it: the INSERT named an `ip` column that `sso_state` never had, so **any signed-in
+  browser clicking the directory button got a 500**. Both columns are now in `auth.SCHEMA`, with an `ALTER TABLE`
+  migration for existing databases.
+
+Tests: `easm/tests/test_policy.py` rewritten for the two-policy model (validation, storage, the effective-settings
+gates, the scheduler handing out `weekly`, `_worker` narrowing a real run, the API), plus `DirectoryAddressTests`,
+`TransportRulesTests` and `StartedByWhomTests` in `easm/tests/test_sso.py`. Suite: **346 tests, OK**.
+
+### 6.7 References (open-source projects)
 
 - BBOT: https://github.com/blacklanternsecurity/bbot ; docs https://www.blacklanternsecurity.com/bbot/ (presets, modules, event types, output modules)
 - reNgine: https://github.com/yogeshojha/rengine (YAML scan engines, subscans, projects, roles, GPT reports, PDF reports)

@@ -716,7 +716,7 @@ class WorkerIntegrationTests(DBTestCase):
             p.stop()
         super().tearDown()
 
-    def _disc(self, value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None):
+    def _disc(self, value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
         if self.disc_fail:
             errors.append("masscan: boom")
             return {}, "masscan"

@@ -607,6 +607,106 @@ class SettingsTests(SsoBase):
         self.assertEqual(tested["proves"], "incomplete")
 
 
+class DirectoryAddressTests(SsoBase):
+    """What an operator may type as the directory address. An AD person has a tenant domain, a tenant GUID or the
+    farm URL to hand — not the issuer string out of a metadata document — and the form must take what they have."""
+
+    def test_a_tenant_domain_or_guid_becomes_the_entra_issuer(self):
+        for typed in ("contoso.onmicrosoft.com", "contoso.com", "4b1cae92-2f1c-4b0e-9b3f-6b7a9d0c1111"):
+            db.set_settings({"sso_issuer": typed})
+            self.assertEqual(sso.config()["issuer"], "https://login.microsoftonline.com/" + typed + "/v2.0", typed)
+            self.assertEqual(sso.problems(sso.config()), [])
+
+    def test_a_pasted_discovery_url_is_cut_back_to_the_issuer(self):
+        db.set_settings({"sso_issuer": ISSUER + "/.well-known/openid-configuration"})
+        self.assertEqual(sso.config()["issuer"], ISSUER)
+
+    def test_a_full_issuer_url_is_left_exactly_as_typed(self):
+        db.set_settings({"sso_issuer": ISSUER + "/"})
+        self.assertEqual(sso.config()["issuer"], ISSUER)
+
+    def test_a_tenant_that_is_not_a_tenant_cannot_escape_the_authority(self):
+        db.set_settings({"sso_issuer": "contoso.com/../evil.test/"})
+        got = sso.config()["issuer"]
+        self.assertTrue(got.startswith("https://login.microsoftonline.com/"), got)
+        self.assertEqual(urllib.parse.urlsplit(got).netloc, "login.microsoftonline.com")
+
+    def test_an_adfs_farm_address_gets_its_issuer_path_and_its_claims_scope(self):
+        db.set_settings({"sso_provider": "adfs", "sso_issuer": "https://adfs.corp.example.com"})
+        c = sso.config()
+        self.assertEqual(c["issuer"], "https://adfs.corp.example.com/adfs")
+        self.assertIn("allatclaims", c["scopes"].split())
+
+    def test_a_bare_host_is_always_https(self):
+        db.set_settings({"sso_provider": "keycloak", "sso_issuer": "sso.corp.example.com"})
+        self.assertEqual(sso.config()["issuer"], "https://sso.corp.example.com")
+
+
+class TransportRulesTests(SsoBase):
+    """https is required of a real provider and excused only for a provider on this machine, so the door can be
+    tested before it has a certificate. PKCE, state, and the iss/aud/nonce checks are what secure the flow."""
+
+    LOCAL = {"issuer": "http://localhost:8080/realms/aether",
+             "authorization_endpoint": "http://localhost:8080/realms/aether/auth",
+             "token_endpoint": "http://localhost:8080/realms/aether/token",
+             "jwks_uri": "http://localhost:8080/realms/aether/certs",
+             "response_types_supported": ["code"]}
+
+    def conf(self, issuer):
+        return sso.config({**db.get_settings(), "sso_provider": "keycloak", "sso_issuer": issuer})
+
+    def test_a_loopback_issuer_is_discovered_over_http(self):
+        with mock.patch.object(sso, "_http", lambda *a, **k: (200, dict(self.LOCAL))):
+            self.assertEqual(sso.discover(self.conf("http://localhost:8080/realms/aether"))["issuer"],
+                             "http://localhost:8080/realms/aether")
+
+    def test_a_loopback_issuer_cannot_send_us_to_a_routable_host_over_http(self):
+        meta = {**self.LOCAL, "token_endpoint": "http://elsewhere.test/token"}
+        with mock.patch.object(sso, "_http", lambda *a, **k: (200, meta)):
+            with self.assertRaises(ValueError) as e:
+                sso.discover(self.conf("http://127.0.0.1:8080/realms/aether"))
+        self.assertIn("token_endpoint", str(e.exception))
+
+    def test_a_routable_http_issuer_is_refused(self):
+        routable = {**self.LOCAL, "issuer": "http://idp.example.com/realms/aether",
+                    "authorization_endpoint": "http://idp.example.com/realms/aether/auth",
+                    "token_endpoint": "http://idp.example.com/realms/aether/token",
+                    "jwks_uri": "http://idp.example.com/realms/aether/certs"}
+        c = self.conf("http://idp.example.com/realms/aether")
+        self.assertIn("https://", " ".join(sso.problems(c)))
+        with mock.patch.object(sso, "_http", lambda *a, **k: (200, dict(routable))):
+            with self.assertRaises(ValueError) as e:
+                sso.discover(c)
+        self.assertIn("authorization_endpoint", str(e.exception))
+
+
+class StartedByWhomTests(SsoBase):
+    def test_a_door_opened_by_a_signed_in_browser_cannot_end_as_someone_else(self):
+        """The directory button on a page already signed in as alice must come back as alice. Otherwise one admin
+        could hand another account's session to a directory identity by pasting a link."""
+        c = self.login("alice")
+        self.start(c)
+        self.idp.claims = {"email": "mallory@contoso.com", "name": "Mallory K"}
+        self.assertIn("started by a different account", self.refused(self.callback(c)))
+        self.assertIsNone(db.one("SELECT id FROM users WHERE email=?", ("mallory@contoso.com",)))
+        self.assertEqual(db.one("SELECT role FROM users WHERE username=?", ("alice",))["role"], "admin")
+
+    def test_the_account_that_opened_the_door_still_gets_its_session(self):
+        """Same-browser sign-in through the directory works once the console account is bound to that identity."""
+        c = self.login("alice")
+        self.login("alice").post("/api/easm/auth/sso/link", json={"username": "alice", "subject": "user-object-id-1"})
+        self.start(c)
+        r = self.callback(c)
+        self.assertNotIn("sso_error", urllib.parse.urlsplit(r.headers["location"]).query, r.headers["location"])
+
+    def test_an_anonymous_door_still_provisions(self):
+        """The guard applies only to a browser that opened the door already signed in."""
+        c = self.client()
+        self.start(c)
+        self.assertEqual(self.callback(c).status_code, 302)
+        self.assertTrue(db.one("SELECT id FROM users WHERE username=?", (USERNAME,)))
+
+
 class CoexistenceTests(SsoBase):
     def test_local_password_sign_in_is_untouched(self):
         self.assertEqual(self.login("alice").get("/api/easm/auth/me").json()["username"], "alice")

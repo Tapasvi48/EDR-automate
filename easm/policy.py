@@ -1,14 +1,12 @@
-"""Scan policies: which pipeline steps a SCHEDULED scan of a seed runs, per cadence.
+"""Scan policies: exactly which tools a scan runs. Two policies:
 
-A seed's own repeat interval (`targets.schedule_minutes`) still decides WHEN it is scanned. The policy decides WHAT
-that scan runs, picked by the tier the seed is in at that moment — the same tiers the pipeline already keeps:
+  ondemand  every scan started with "Scan now" (a seed, all seeds, or the Scan Console) and a newly added seed
+  weekly    the recurring scan: every enabled seed is scanned again 7 days after its last scan, when the weekly
+            schedule is switched on (`weekly_scan_enabled`); a seed with its own repeat interval keeps that interval
 
-  first    the seed has no completed full scan yet
-  monthly  its full 1-65535 sweep is due (`targets.last_full_sweep_at` older than Settings → full_sweep_days)
-  weekly   no weekly-or-heavier scan of it in WEEK_DAYS (a manual full scan counts: it ran every step)
-  daily    anything else — the light pass
-
-Manual scans do not use a policy: they keep running every step Settings switches on.
+Each policy names its tools step by step (passive sources, discovery engine and sweep depth, nmap verification, UDP,
+katana, nuclei, the web / TLS tools, mirror, identity, BBOT, deep scan), so an operator can make a fast on-demand
+pass and a thorough weekly one.
 
 A policy can only switch steps OFF relative to Settings: a tool that Settings turns off (or that is not installed)
 stays off whatever the policy says, so BBOT stays off while `bbot_enabled` is "0". The policy is applied by handing
@@ -17,26 +15,33 @@ which engines "ran" and may therefore close their findings, the deep-pass finger
 the policy without a second copy of that logic.
 """
 import json
-from datetime import timedelta
 
 from . import db
 
-CADENCES = ("daily", "weekly", "monthly", "first")
-CADENCE_LABEL = {"daily": "Every day (light)", "weekly": "Every week", "monthly": "Every month (full)",
-                 "first": "A seed's first scan"}
-CADENCE_LEAD = {"daily": "Every day", "weekly": "Every week", "monthly": "Every month", "first": "On a seed's first scan"}
+CADENCES = ("ondemand", "weekly")
+CADENCE_LABEL = {"ondemand": "On-demand scan", "weekly": "Weekly scan"}
+CADENCE_LEAD = {"ondemand": "Scan now", "weekly": "Every week"}
 WEEK_DAYS = 7
 
+PASSIVE_TOOLS = ("internetdb", "crtsh", "reputation", "subfinder", "dnsx", "takeover", "osint")
+PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "Reputation feeds", "subfinder": "subfinder",
+                 "dnsx": "dnsx", "takeover": "Takeover check", "osint": "OSINT sources"}
+REPUTATION_TOKENS = ("alienvault", "virustotal", "abuseipdb", "leakix", "urlhaus")
+ENGINES = ("masscan", "naabu")
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f")
 PORT_CHOICES = ("off", "top", "full")
 DEEP_CHOICES = ("off", "due", "on")
 
 # step key → how the UI shows it. `type`: bool | ports | tools | deep
 STEPS = [
-    {"key": "passive", "label": "Passive sources", "type": "bool",
-     "what": "Internet databases (InternetDB, crt.sh, …), sub-domain and DNS recon, takeover check. No packets to the target."},
-    {"key": "ports", "label": "Fast port discovery", "type": "ports",
-     "what": "naabu / masscan sweep: the top ports (plus every port already known open) or all 65,535."},
+    {"key": "passive", "label": "Passive recon", "type": "tools", "tools": list(PASSIVE_TOOLS), "tool_labels": PASSIVE_LABEL,
+     "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, subfinder + dnsx sub-domains, "
+             "takeover check and the keyless OSINT sources."},
+    {"key": "ports", "label": "Port sweep", "type": "ports",
+     "what": "Top ports (plus every port already known open), or all 65,535 — on a range, only on hosts that answer "
+             "a ping or a top port."},
+    {"key": "engines", "label": "Discovery engine", "type": "tools", "tools": list(ENGINES),
+     "what": "masscan is the fastest raw SYN sweep; adding naabu double-checks it but halves each engine's packet rate."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
      "what": "nmap -sV on the ports the sweep found and the ports already known open — confirms, versions and closes."},
     {"key": "udp", "label": "UDP", "type": "bool", "what": "nmap UDP probe of the major UDP services (DNS, SNMP, IKE, SIP, …)."},
@@ -48,33 +53,31 @@ STEPS = [
      "what": "Landing-page snapshot, HTML mirror of each site and page screenshots."},
     {"key": "identity", "label": "Identity", "type": "bool", "what": "ASN / whois owner for hosts that lack it (cached a day)."},
     {"key": "bbot", "label": "BBOT", "type": "bool",
-     "what": "Optional BBOT recon pass. Also needs Settings → BBOT on; active modules follow Settings."},
+     "what": "Optional BBOT recon pass (slow). Also needs Settings → BBOT on; active modules follow Settings."},
     {"key": "deep", "label": "Deep scan (Nessus / OpenVAS)", "type": "deep",
-     "what": "off · when due (Settings: first-scan / every-14-days deep toggles) · on every run of this cadence."},
+     "what": "off · when due (Settings: first-scan / every-14-days deep toggles) · on every run of this policy."},
 ]
 STEP_KEYS = tuple(st["key"] for st in STEPS)
 BOOL_STEPS = tuple(st["key"] for st in STEPS if st["type"] == "bool")
+TOOL_STEPS = {"passive": PASSIVE_TOOLS, "engines": ENGINES, "web": WEB_TOOLS}
 # steps that work on what nmap verified: without verification there is nothing for them to run on
 NEEDS_VERIFY = ("udp", "katana", "nuclei", "web", "mirror")
 
-_ALL = {"passive": True, "ports": "top", "verify": True, "udp": True, "katana": True, "nuclei": True,
-        "web": list(WEB_TOOLS), "mirror": True, "identity": True, "bbot": False, "deep": "off"}
 DEFAULTS = {
-    # light: what changed on the known surface — new ports in the top set, known ports re-verified, web fingerprints
-    "daily": {**_ALL, "udp": False, "katana": False, "nuclei": False, "web": ["httpx", "tlsx"], "mirror": False},
-    "weekly": {**_ALL, "deep": "due"},
-    "monthly": {**_ALL, "ports": "full", "deep": "due"},
-    # everything except BBOT and the deep scan
-    "first": {**_ALL, "ports": "full"},
+    # fast and useful: what is exposed now, verified, with web fingerprints and nuclei — no full sweep, no crawl
+    "ondemand": {"passive": ["internetdb", "crtsh", "subfinder", "dnsx", "takeover"], "ports": "top", "engines": ["masscan"],
+                 "verify": True, "udp": False, "katana": False, "nuclei": True, "web": ["httpx", "tlsx"],
+                 "mirror": False, "identity": True, "bbot": False, "deep": "off"},
+    # thorough: full sweep of the live hosts, every web / TLS tool, crawl, mirror, deep scan when due
+    "weekly": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
+               "katana": True, "nuclei": True, "web": list(WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
+               "deep": "due"},
 }
 DEFAULT_NOTES = {
-    "daily": "Light: passive sources, a top-port sweep (plus every port already known open), nmap re-verification "
-             "and httpx / tlsx on the known web services. New and closed ports show up within a day.",
-    "weekly": "Adds UDP, the katana crawl, nuclei, the full web / TLS set and the site mirror with screenshots. "
-              "A deep scan runs when Settings says one is due.",
-    "monthly": "The full 65,535-port sweep plus everything weekly. Picked when the seed's last full sweep is older "
-               "than Settings → full sweep days.",
-    "first": "Everything except BBOT and the deep scan, with a full 65,535-port sweep, so the baseline is complete.",
+    "ondemand": "Fast: passive recon, a top-port sweep (plus every port already known open), nmap verification, "
+                "nuclei and httpx / tlsx. A /24 typically finishes in minutes.",
+    "weekly": "Thorough: a full 65,535-port sweep of every live host, UDP, katana, nuclei, the full web / TLS set, "
+              "site mirror and screenshots, and a deep scan when Settings says one is due.",
 }
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
@@ -82,7 +85,7 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
 
 
 def init_schema(c):
-    """Create the policy table and the scans.policy column (which cadence a scheduled scan ran)."""
+    """Create the policy table and the scans.policy column (which policy a scan ran)."""
     c.executescript(SCHEMA)
     if "policy" not in {r[1] for r in c.execute("PRAGMA table_info(scans)")}:
         c.execute("ALTER TABLE scans ADD COLUMN policy TEXT")
@@ -92,20 +95,19 @@ def _copy(p):
     return json.loads(json.dumps(p))
 
 
+def _label(key):
+    return next((st["label"] for st in STEPS if st["key"] == key), key)
+
+
 def validate(pol):
     """(clean policy, [errors]). Every step key must be present with the right type; unknown keys are refused."""
-    errs = []
     if not isinstance(pol, dict):
         return None, ["policy must be an object"]
     unknown = sorted(set(pol) - set(STEP_KEYS))
-    if unknown:
-        errs.append(f"unknown step: {unknown[0]}")
     missing = [k for k in STEP_KEYS if k not in pol]
-    if missing:
-        errs.append(f"missing step: {missing[0]}")
-    if errs:
-        return None, errs
-    out = {}
+    if unknown or missing:
+        return None, [f"unknown step: {unknown[0]}" if unknown else f"missing step: {missing[0]}"]
+    errs, out = [], {}
     for k in BOOL_STEPS:
         if not isinstance(pol[k], bool):
             errs.append(f"{k} must be true or false")
@@ -116,58 +118,65 @@ def validate(pol):
     if pol["deep"] not in DEEP_CHOICES:
         errs.append("deep must be one of " + ", ".join(DEEP_CHOICES))
     out["deep"] = pol["deep"]
-    web = pol["web"]
-    if not isinstance(web, list) or any(not isinstance(t, str) or t not in WEB_TOOLS for t in web):
-        errs.append("web must be a list of: " + ", ".join(WEB_TOOLS))
-        web = []
-    out["web"] = [t for t in WEB_TOOLS if t in web]   # canonical order, no duplicates
+    for k, allowed in TOOL_STEPS.items():
+        v = pol[k]
+        if not isinstance(v, list) or any(not isinstance(t, str) or t not in allowed for t in v):
+            errs.append(f"{k} must be a list of: " + ", ".join(allowed))
+            v = []
+        out[k] = [t for t in allowed if t in v]   # canonical order, no duplicates
     if errs:
         return None, errs
+    if out["ports"] != "off" and not out["engines"]:
+        errs.append("a port sweep needs a discovery engine (masscan or naabu)")
     if out["verify"] and out["ports"] == "off":
         errs.append("nmap verification needs a port sweep (top or full) to verify")
     if not out["verify"]:
-        on = [k for k in NEEDS_VERIFY if (out[k] if k != "web" else out["web"])]
+        on = [k for k in NEEDS_VERIFY if out[k]]
         if on:
             errs.append(f"{_label(on[0])} needs nmap verification switched on")
-    if not (out["passive"] or out["ports"] != "off" or out["verify"]):
-        errs.append("a policy must run at least passive sources or a port sweep")
+    if not (out["passive"] or out["ports"] != "off"):
+        errs.append("a policy must run passive recon or a port sweep")
     return (None, errs) if errs else (out, [])
 
 
-def _label(key):
-    return next((st["label"] for st in STEPS if st["key"] == key), key)
+def _migrate(stored):
+    """Policies saved by the older 4-cadence model kept `passive` as a bool and had no `engines` step."""
+    st = {k: v for k, v in stored.items() if k in STEP_KEYS}
+    if isinstance(st.get("passive"), bool):
+        st["passive"] = list(PASSIVE_TOOLS) if st["passive"] else []
+    return st
 
 
 def get_all():
-    """{cadence: policy}: the stored policy over the default (a step added later gets its default)."""
+    """{policy: steps}: the stored policy over the default (a step added later gets its default)."""
     out = {k: _copy(v) for k, v in DEFAULTS.items()}
     for r in db.rows("SELECT cadence, steps FROM scan_policies"):
         if r["cadence"] not in out:
-            continue
+            continue   # daily / monthly / first from the older model are no longer used
         try:
             stored = json.loads(r["steps"] or "{}")
         except ValueError:
             continue
-        merged, errs = validate({**out[r["cadence"]], **{k: v for k, v in stored.items() if k in STEP_KEYS}})
+        merged, errs = validate({**out[r["cadence"]], **_migrate(stored)})
         if not errs:
             out[r["cadence"]] = merged
     return out
 
 
 def get(cadence):
-    return get_all().get(cadence) or _copy(DEFAULTS["daily"])
+    return get_all().get(cadence) or _copy(DEFAULTS["ondemand"])
 
 
 def save(updates, who=""):
-    """Validate and store {cadence: partial-or-whole policy}. Returns (all policies, {cadence: [errors]}).
-    Nothing is written unless every cadence in the request is valid."""
+    """Validate and store {policy: partial-or-whole steps}. Returns (all policies, {policy: [errors]}).
+    Nothing is written unless every policy in the request is valid."""
     if not isinstance(updates, dict) or not updates:
-        return None, {"_": ["send {cadence: {step: value}} for at least one cadence"]}
+        return None, {"_": ["send {policy: {step: value}} for at least one policy"]}
     current = get_all()
     clean, errors = {}, {}
     for cad, pol in updates.items():
         if cad not in CADENCES:
-            errors[str(cad)[:40]] = [f"unknown cadence (use {', '.join(CADENCES)})"]
+            errors[str(cad)[:40]] = [f"unknown policy (use {', '.join(CADENCES)})"]
             continue
         if not isinstance(pol, dict):
             errors[cad] = ["policy must be an object"]
@@ -193,30 +202,14 @@ def save(updates, who=""):
 
 
 def meta():
-    """{cadence: {updated_at, updated_by}} for the cadences an operator has edited."""
+    """{policy: {updated_at, updated_by}} for the policies an operator has edited."""
     return {r["cadence"]: {"updated_at": r["updated_at"], "updated_by": r["updated_by"]}
-            for r in db.rows("SELECT cadence, updated_at, updated_by FROM scan_policies")}
+            for r in db.rows("SELECT cadence, updated_at, updated_by FROM scan_policies") if r["cadence"] in CADENCES}
 
 
-# ------------------------------------------------------------------ which cadence a due seed runs
 def cadence_for(target, s=None, now=None):
-    """The cadence a scheduled scan of this seed runs now (see the module docstring)."""
-    from . import scanner   # lazy: scanner imports this module inside the worker
-    s = s or db.get_settings()
-    now = now or db.now()
-    tid = target["id"]
-    if not db.one("SELECT 1 FROM scans WHERE target_id=? AND kind='full' AND status='ok' LIMIT 1", (tid,)):
-        return "first"
-    row = db.one("SELECT last_full_sweep_at FROM targets WHERE id=?", (tid,)) or {}
-    if not scanner._fresh(row.get("last_full_sweep_at"), s):
-        return "monthly"
-    # an hour of slack: a seed on a 7-day repeat starts a little under 7 days after the last run's start time
-    since = db.iso(now - timedelta(days=WEEK_DAYS) + timedelta(hours=1))
-    heavy = db.one("""SELECT 1 FROM scans WHERE target_id=? AND status='ok' AND started_at>=?
-                      AND (COALESCE(policy,'') IN ('weekly','monthly','first')
-                           OR (COALESCE(policy,'')='' AND kind='full' AND COALESCE(asset_ips,'[]') IN ('','[]')))
-                      LIMIT 1""", (tid, since))
-    return "daily" if heavy else "weekly"
+    """Every scheduled scan runs the weekly policy."""
+    return "weekly"
 
 
 # ------------------------------------------------------------------ applying a policy to one scan
@@ -226,8 +219,23 @@ def effective_settings(s, pol):
 
     def gate(flag, key, default="1"):
         e[key] = "1" if flag and str(s.get(key, default)) == "1" else "0"
-    gate(pol["passive"], "passive_enabled")
+    passive = set(pol["passive"])
+    gate(bool(passive), "passive_enabled")
+    keep = []
+    for tok in [t.strip() for t in str(s.get("passive_sources") or "").split(",") if t.strip()]:
+        group = "reputation" if tok in REPUTATION_TOKENS else tok
+        if group in passive or group not in ("internetdb", "crtsh", "reputation"):
+            keep.append(tok)
+    e["passive_sources"] = ",".join(keep)
+    gate("subfinder" in passive, "subfinder_enabled")
+    gate("subfinder" in passive, "amass_enabled", default="0")
+    gate("dnsx" in passive, "dnsx_enabled")
+    gate("takeover" in passive, "takeover_enabled")
+    for k in [k for k in s if k.startswith("osint_")]:
+        gate("osint" in passive, k)
     gate(pol["ports"] != "off", "fast_enabled")
+    eng = pol["engines"]
+    e["tcp_discovery_engine"] = "both" if len(eng) == 2 else (eng[0] if eng else "masscan")
     gate(pol["verify"], "active_enabled")
     gate(pol["udp"], "udp_enabled")
     gate(pol["katana"], "katana_enabled")
@@ -246,24 +254,24 @@ def effective_settings(s, pol):
 
 
 def summary(cadence, pol, s=None):
-    """One plain-language sentence: "Every day: passive sources, a top-1000 port sweep, …"."""
+    """One plain-language sentence: "Scan now: passive recon (…), a top-1000 port sweep, …"."""
     s = s or {}
     top = s.get("warm_top_ports") or "1000"
     parts = []
     if pol["passive"]:
-        parts.append("passive sources")
+        parts.append("passive recon (" + ", ".join(PASSIVE_LABEL[t] for t in pol["passive"]) + ")")
+    eng = " + ".join(pol["engines"]) or "no engine"
     if pol["ports"] == "top":
-        parts.append(f"a top-{top} port sweep (plus known ports)")
+        parts.append(f"a top-{top} port sweep with {eng}")
     elif pol["ports"] == "full":
-        parts.append("a full 65,535-port sweep")
+        parts.append(f"a full 65,535-port sweep of the live hosts with {eng}")
     if pol["verify"]:
-        parts.append("nmap verification of known and new ports")
+        parts.append("nmap verification")
     for k, name in (("udp", "UDP"), ("katana", "katana crawl"), ("nuclei", "nuclei")):
         if pol[k]:
             parts.append(name)
     if pol["web"]:
-        parts.append("the full web / TLS set" if len(pol["web"]) == len(WEB_TOOLS)
-                     else "web / TLS (" + ", ".join(pol["web"]) + ")")
+        parts.append("web / TLS (" + ", ".join(pol["web"]) + ")")
     if pol["mirror"]:
         parts.append("site mirror and screenshots")
     if pol["identity"]:
@@ -282,15 +290,17 @@ def overview(s=None):
     """What GET /api/easm/policies returns."""
     s = s or db.get_settings()
     pols = get_all()
-    seeds = []
-    for t in db.rows("SELECT id, value, label, schedule_minutes FROM targets WHERE enabled=1 AND schedule_minutes>0 ORDER BY id LIMIT 200"):
-        seeds.append({"id": t["id"], "value": t["value"], "label": t["label"], "schedule_minutes": t["schedule_minutes"],
-                      "next_cadence": cadence_for(t, s)})
+    seeds = [{"id": t["id"], "value": t["value"], "label": t["label"], "schedule_minutes": t["schedule_minutes"],
+              "last_scan_at": t["last_scan_at"], "last_attempt": t["last_attempt"]}
+             for t in db.rows("""SELECT id, value, label, schedule_minutes, last_scan_at,
+                                        (SELECT MAX(started_at) FROM scans s WHERE s.target_id=t.id) last_attempt
+                                 FROM targets t WHERE enabled=1 ORDER BY id LIMIT 200""")]
     return {
         "cadences": [{"key": k, "label": CADENCE_LABEL[k], "note": DEFAULT_NOTES[k]} for k in CADENCES],
         "steps": STEPS, "policies": pols, "defaults": {k: _copy(v) for k, v in DEFAULTS.items()},
         "summaries": {k: summary(k, pols[k], s) for k in CADENCES},
         "meta": meta(), "seeds": seeds, "week_days": WEEK_DAYS,
-        "settings": {k: s.get(k) for k in ("full_sweep_days", "warm_top_ports", "bbot_enabled", "bbot_active",
+        "weekly_enabled": s.get("weekly_scan_enabled") == "1",
+        "settings": {k: s.get(k) for k in ("full_sweep_days", "warm_top_ports", "bbot_enabled", "bbot_active", "fast_rate",
                                            "auto_scan_minutes", "first_scan_deep", "deep_scan_biweekly", "deep_scan_engine")},
     }
