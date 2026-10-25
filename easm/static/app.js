@@ -2505,7 +2505,7 @@ const VIEWS = {
           ${r.ip ? `<span class="font-mono text-[11px] text-muted shrink-0">${esc(r.ip)}</span>` : ""}
           ${r.phase ? `<span class="text-[11px] text-muted shrink-0">${esc(String(r.phase).split(" · ")[0])}</span>` : ""}
           <span class="text-[11px] text-muted tnum shrink-0">${fmtDur(Math.round((r.duration_ms || 0) / 1000))}</span>${exit(r)}</summary>
-        <div class="px-4 pb-4"><div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted mb-2"><span>${r.bytes_out ? fmt(r.bytes_out) + " bytes" : "no output"}</span>${r.truncated ? `<span class="text-warn">output truncated</span>` : ""}<span>${r.created_at ? rel(r.created_at) : ""}</span></div>
+        <div class="px-4 pb-4"><div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted mb-2"><span>${r.bytes_out ? fmt(r.bytes_out) + " bytes" : "no output"}</span>${r.truncated ? `<span class="text-warn">output truncated</span>` : ""}${r.output_clipped ? `<span class="text-warn">shortened for this response</span>` : ""}<span>${r.created_at ? rel(r.created_at) : ""}</span></div>
           <pre class="rounded-lg bg-[#101418] text-[#d7e2ee] p-3 text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-[420px] overflow-auto">${esc(r.output || "(no output)")}</pre></div></details>`).join("")
         : emptyRow(1, cache.rows.length ? "No command matches these filters." : (cache.sel ? "No commands were recorded for this run. Passive-only scans make API calls, not subprocess calls." : "Pick a scan above to inspect its commands."));
       const count = $("#art-count", v); if (count) count.textContent = `${fmt(shown.length)} of ${fmt(cache.rows.length)} commands`;

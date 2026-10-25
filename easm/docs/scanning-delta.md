@@ -59,7 +59,9 @@ asset/IP it concerned. Artifacts are:
 Durable limits are operator-controlled, on Settings: `artifact_max_kb` per command, `artifact_max_rows` and
 `artifact_max_mb` per scan, and `artifact_retention_days` (30 by default; old rows are pruned as later scans record
 theirs). Output is tail-preserved so a crash or failure keeps the end of the tool's message rather than the first few
-lines.
+lines. The API cap is separate and fixed: one response carries at most 16 KB of output per command inside an 8 MB
+budget, and a row shortened that way is labelled *shortened for this response* — command, exit code, duration and
+stored byte count are always returned in full.
 
 The **Scan Artifacts** page exposes run selection, per-tool filters, text search and expandable command output.
 Only a running scan is offered as a live job — once it finishes, its commands carry the scan id and the run is the

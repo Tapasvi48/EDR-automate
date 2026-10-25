@@ -410,7 +410,7 @@ Every value the product shows must be traceable to a measurement, and an alert m
   the URL, so it launched a job whose deep phase immediately skipped itself for want of credentials, and the import
   endpoint could send an operator to fix a URL that was already set when the missing piece was the API key pair.
   OpenVAS gained the host check its API gate had and the deep phase lacked.
-- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (372 after §6.6–§6.9).
+- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (373 after §6.6–§6.9).
 
 ### 6.6 This round: two named policies, and an SSO door with three fields
 
@@ -578,7 +578,9 @@ no stylesheet. The watchlist star was invisible exactly when it was on, the one 
 Tests: `test_host_watchlist_and_asset_aggregates`, `test_scan_artifacts_are_recorded_and_filterable` and
 `test_a_command_becomes_a_live_and_durable_artifact` (a real `echo` through `_run_cancellable` lands in both the live
 job and `scan_artifacts`) in `easm/tests/test_scan_pipeline.py`, and the four settings-contract tests in
-`test_settings_bounds.py`. Suite: **372 tests, OK**.
+`test_settings_bounds.py`. The artifacts endpoint also caps one response at 16 KB of output per command inside an
+8 MB budget, flagged as `output_clipped` and labelled in the UI — `test_the_artifact_response_carries_a_bounded_output`.
+Suite: **373 tests, OK**.
 
 ### 6.10 References (open-source projects)
 

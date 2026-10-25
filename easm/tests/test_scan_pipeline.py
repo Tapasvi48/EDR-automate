@@ -733,6 +733,29 @@ class ApiValidationTests(DBTestCase):
         self.assertEqual([x["tool"] for x in r.json()["rows"]], ["nuclei"])
         self.assertEqual(self.client.get("/api/easm/scan/artifacts").status_code, 400)
 
+    def test_the_artifact_response_carries_a_bounded_output(self):
+        """A command may hold artifact_max_kb of stored tail; the API must not hand a whole scan's worth of it over in
+        one body. The row keeps its exit code, duration and byte count, and says the text was shortened."""
+        self.c.execute("""INSERT INTO scans(target_id,scope,kind,profile,status,started_at,finished_at)
+                          VALUES (1,'10.0.0.0/24','full','standard','ok',?,?)""", (db.iso(), db.iso()))
+        sid = self.c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        big = ("x" * 40000) + "\nEND OF LOG"
+        for i in range(4):
+            self.c.execute("""INSERT INTO scan_artifacts(scan_id,job_id,target_id,ip,phase,tool,command,exit_code,
+                              duration_ms,bytes_out,truncated,timed_out,cancelled,output,created_at)
+                              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (sid, 9, 1, "10.0.0.%d" % i, "active", "nmap", "nmap 10.0.0.%d" % i, 0, 500,
+                            len(big), 1, 0, 0, big, db.iso()))
+        self.c.commit()
+        rows = self.client.get("/api/easm/scan/artifacts", params={"scan_id": sid}).json()["rows"]
+        self.assertEqual(len(rows), 4)
+        for r in rows:
+            self.assertLessEqual(len(r["output"]), 16 * 1024)
+            self.assertTrue(r["output_clipped"])
+            self.assertEqual(r["bytes_out"], len(big))          # the stored size is still reported
+            self.assertEqual(r["exit_code"], 0)
+        self.assertTrue(rows[0]["output"].endswith("END OF LOG"), "the tail, not the head, survives")
+
     def test_a_command_becomes_a_live_and_durable_artifact(self):
         with scanner._JOBS_LOCK:
             job = scanner._new_job("artifact test", "full", None)

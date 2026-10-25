@@ -974,11 +974,34 @@ def scan_artifacts(job_id: int = None, scan_id: int = None, tool: str = "", phas
                               bytes_out, truncated, timed_out, cancelled, output, created_at
                        FROM scan_artifacts WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?""",
                    tuple(args) + (limit,))
+    # Stored output is capped per command, not per response. A 1,000-command run at 64 KB each would otherwise return
+    # 64 MB in one JSON body. Keep a useful tail of each command and stop spending the response budget once it is gone.
+    _clip_artifact_output(rows)
     live = []
     if job_id:
         job = next((j for j in scanner.jobs_snapshot() if j.get("job_id") == int(job_id)), None)
-        live = (job or {}).get("artifacts") or []
+        live = _clip_artifact_output([dict(r) for r in ((job or {}).get("artifacts") or [])])
     return {"rows": rows, "live": live[-limit:]}
+
+
+def _clip_artifact_output(rows):
+    """Trim each artifact's carried output to a response-sized tail, then stop paying for output once the whole
+    response has spent its budget. The command, exit code, duration and byte count stay on every row either way —
+    the ledger is not lost, only the pasted text."""
+    budget = 8 * 1024 * 1024
+    for r in rows:
+        out = r.get("output") or ""
+        if len(out) > 16 * 1024:
+            r["output_clipped"] = True
+            out = out[-(16 * 1024):]
+        if len(out) > budget:
+            r["output_clipped"] = True
+            out = "(response budget reached — filter by tool or narrow the run)"
+            budget = 0
+        else:
+            budget -= len(out)
+        r["output"] = out
+    return rows
 
 
 @app.get("/api/easm/scan/status")
@@ -1070,7 +1093,8 @@ def ports(request: Request):
     out = _paged(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.http, p.risk, p.baselined, p.tls, p.source, p.state, p.first_seen, p.last_seen, p.last_scan_id,
                      h.hostname, h.os_guess, h.asn, h.asn_holder, h.country, h.org, (SELECT COUNT(*) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') findings,
                      (SELECT GROUP_CONCAT(DISTINCT v.source) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') finding_sources
-                     FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, f"{sort} {d}, p.port")
+                     FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, f"{sort} {d}, p.port",
+                 count=f"SELECT COUNT(*) FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}", count_params=prm)
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
