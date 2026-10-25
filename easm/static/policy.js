@@ -51,7 +51,7 @@
       const p = work[cad], dis = !canEdit;
       const data = `data-cad="${cad}" data-step="${step.key}"`;
       if (step.type === "bool") return sw(!!p[step.key], `${data} aria-label="${esc(step.label)} · ${cad}"`, dis);
-      if (step.type === "ports") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="Port sweep · ${cad}">${[["off", "Off"], ["top", `Top ${st.warm_top_ports || 1000} ports`], ["full", "Full 65,535 (live hosts)"]].map(([k, l]) => `<option value="${k}" ${p.ports === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+      if (step.type === "ports") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="Port sweep · ${cad}">${[["off", "Off"], ["top", `Top ${st.warm_top_ports || 1000} ports`], ["auto", "Auto · top, full when due"], ["full", "Full 65,535 (live hosts)"]].map(([k, l]) => `<option value="${k}" ${p.ports === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
       if (step.type === "deep") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="Deep scan · ${cad}">${[["off", "Off"], ["due", "When due"], ["on", "Every run"]].map(([k, l]) => `<option value="${k}" ${p.deep === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
       // a tool step: one switch for the group, a chip per tool
       const list = p[step.key];
@@ -70,7 +70,7 @@
       const cd = d.cadences.find((x) => x.key === c), m = (d.meta || {})[c], p = work[c];
       const on = stepKeys.filter((k) => isOn(p, k));
       const edited = stepKeys.some((k) => changed(c, k));
-      const sweep = p.ports === "full" ? "Full 65,535 (live hosts)" : p.ports === "top" ? `Top ${st.warm_top_ports || 1000}` : "None";
+      const sweep = p.ports === "full" ? "Full 65,535 (live hosts)" : p.ports === "auto" ? `Auto · top ${st.warm_top_ports || 1000}, full when due` : p.ports === "top" ? `Top ${st.warm_top_ports || 1000}` : "None";
       const deep = { off: "Off", due: "When due", on: "Every run" }[p.deep] || p.deep;
       const sched = c === "weekly"
         ? `<div class="flex items-center justify-between gap-3 rounded-lg border ${d.weekly_enabled ? "border-[#cfe0fb] bg-[#f5f9ff]" : "border-border bg-surface2/60"} px-3 py-2.5">

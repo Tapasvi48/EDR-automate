@@ -41,6 +41,10 @@ from starlette.concurrency import run_in_threadpool
 from authlib.common.encoding import json_loads, to_bytes, urlsafe_b64decode
 from authlib.jose import JsonWebKey, JsonWebToken
 from authlib.jose import errors as jose_errors
+try:  # Authlib 1.6 delegates claim validation to joserfc; its exceptions are NOT authlib.jose ones
+    from joserfc import errors as jrfc_errors
+except ImportError:  # pragma: no cover - old Authlib without joserfc
+    jrfc_errors = None
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from authlib.oidc.core import CodeIDToken
 
@@ -306,9 +310,20 @@ def _jws_header(token):
 _CLAIM_WORDS = {"sub": "subject", "exp": "expiry", "iat": "issue time", "iss": "issuer", "aud": "audience"}
 
 
+# Authlib <=1.5 raises its own claim errors; 1.6+ raises joserfc's. Accept both, and fall back to the class name
+# so a future Authlib bump cannot turn "the token expired" into an opaque "sign-in could not be completed".
+_JOSE_CLAIM_ERRORS = tuple(x for x in (
+    getattr(jose_errors, "ExpiredTokenError", None), getattr(jose_errors, "InvalidTokenError", None),
+    getattr(jose_errors, "InvalidClaimError", None), getattr(jose_errors, "MissingClaimError", None),
+    getattr(jrfc_errors, "ExpiredTokenError", None) if jrfc_errors else None,
+    getattr(jrfc_errors, "InvalidTokenError", None) if jrfc_errors else None,
+    getattr(jrfc_errors, "ClaimError", None) if jrfc_errors else None,
+) if x)
+
+
 def _claim_of(err):
     m = re.search(r"'([^']+)'", str(getattr(err, "description", "") or ""))
-    return getattr(err, "claim_name", None) or (m.group(1) if m else "")
+    return getattr(err, "claim_name", None) or getattr(err, "claim", None) or (m.group(1) if m else "")
 
 
 def verify_token(token, c, meta, *, aud, nonce=None, access_token=None, now=None):
@@ -348,17 +363,18 @@ def verify_token(token, c, meta, *, aud, nonce=None, access_token=None, now=None
         raise ValueError("the id_token signature does not verify against any key in the issuer's JWKS")
     try:
         claims.validate(now=int(now), leeway=CLOCK_SKEW)
-    except jose_errors.ExpiredTokenError:
-        raise ValueError("the id_token has expired")
-    except jose_errors.InvalidTokenError:
-        raise ValueError("the id_token is not valid yet")
-    except jose_errors.MissingClaimError as e:
+    except _JOSE_CLAIM_ERRORS as e:
         name = _claim_of(e)
-        if name == "nonce":
-            raise ValueError("the id_token nonce does not match the one this browser asked for")
-        raise ValueError(f"the id_token has no {_CLAIM_WORDS.get(name, name or 'required claim')}")
-    except jose_errors.InvalidClaimError as e:
-        name = _claim_of(e)
+        kind = type(e).__name__
+        desc = str(getattr(e, "description", "") or e).lower()
+        if "expired" in kind.lower() or (name == "exp" and "expired" in desc):
+            raise ValueError("the id_token has expired")
+        if "notvalid" in kind.lower() or "not valid yet" in desc or "not_yet" in desc or name == "nbf":
+            raise ValueError("the id_token is not valid yet")
+        if "missing" in kind.lower():
+            if name == "nonce":
+                raise ValueError("the id_token nonce does not match the one this browser asked for")
+            raise ValueError(f"the id_token has no {_CLAIM_WORDS.get(name, name or 'required claim')}")
         if name == "iss":
             raise ValueError(f"id_token issuer {claims.get('iss')!r} is not the configured issuer")
         if name == "aud":
@@ -373,8 +389,8 @@ def verify_token(token, c, meta, *, aud, nonce=None, access_token=None, now=None
         if name in ("sub", "exp", "iat"):   # present but empty / of the wrong type is as good as absent
             raise ValueError(f"the id_token has no {_CLAIM_WORDS[name]}")
         raise ValueError(f"the id_token claim {name or '(unknown)'} is not valid")
-    except jose_errors.JoseError as e:
-        raise ValueError(f"the id_token is not valid: {getattr(e, 'description', None) or e.error}")
+    except (jose_errors.JoseError, *( (jrfc_errors.JoseError,) if jrfc_errors else () )) as e:
+        raise ValueError(f"the id_token is not valid: {getattr(e, 'description', None) or str(e)[:160]}")
     if not str(claims.get("sub") or ""):
         raise ValueError("the id_token has no subject")
     auds = claims.get("aud") if isinstance(claims.get("aud"), list) else [claims.get("aud")]

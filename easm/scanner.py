@@ -217,7 +217,22 @@ def _sandbox_cmd(cmd):
     img = os.environ.get("EASM_SANDBOX_IMAGE")
     if not img or not shutil.which("docker"):
         return cmd
-    return ["docker", "run", "--rm", "--network=host", "--cap-add=NET_RAW", "--cap-add=NET_ADMIN", img, *cmd]
+    # Tools read/write host paths (nuclei's URL list, nmap -oX, masscan -oJ, screenshots). A container without those
+    # directories sees missing files and writes results nowhere. Mount each directory a command argument points into,
+    # read-write, at the identical path so the tool sees the same argv.
+    mounts = set()
+    for arg in [str(x) for x in cmd[1:] if isinstance(x, str)]:
+        if not arg.startswith("/"):
+            continue
+        base = arg if os.path.isdir(arg) else os.path.dirname(arg)
+        if base and base != "/" and os.path.isdir(base):
+            mounts.add(base)
+    flags = ["--rm", "--network=host", "--cap-add=NET_RAW", "--cap-add=NET_ADMIN"]
+    for base in sorted(mounts):
+        flags += ["-v", f"{base}:{base}"]
+    if os.environ.get("EASM_SANDBOX_USER"):
+        flags += ["--user", os.environ["EASM_SANDBOX_USER"]]
+    return ["docker", "run", *flags, img, *cmd]
 
 
 _ENRICH_ENGINES = {"httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f", "cdncheck", "screenshot"}
@@ -241,21 +256,168 @@ def _tool_semaphore():
         return _TOOL_SEM["sem"]
 
 
+def _job_for_event(cancel_event):
+    """The live job that owns this cancel_event, so a subprocess can be attributed to a scan. Called on every
+    command (a few per host), never per packet; JOBS holds at most a handful of entries."""
+    if cancel_event is None:
+        return None
+    with _JOBS_LOCK:
+        for job in JOBS.values():
+            if job.get("cancel_event") is cancel_event:
+                return job
+    return None
+
+
+def _artifact_tool(cmd):
+    """The actual executable, also when the command is wrapped in `docker run ... <image> <tool>`."""
+    parts = [str(x) for x in cmd]
+    if parts and os.path.basename(parts[0]) == "docker":
+        for i, part in enumerate(parts[1:], 1):
+            if part in ("--rm", "--network=host", "--cap-add=NET_RAW", "--cap-add=NET_ADMIN") or part.startswith("--"):
+                continue
+            # first non-flag after docker is the image; the next token is the tool
+            return os.path.basename(parts[i + 1]) if i + 1 < len(parts) else "docker"
+    return os.path.basename(parts[0]) if parts else ""
+
+
+def _artifact_ip(cmd):
+    """Best-effort destination of a command: the last argument that is an IP or CIDR."""
+    for tok in reversed([str(x) for x in cmd]):
+        if tok.startswith("-"):
+            continue
+        base = tok.split("/")[0].strip("[]")
+        try:
+            _ipa.ip_address(base)
+            return tok
+        except ValueError:
+            continue
+    return ""
+
+
+def _artifact_text(out, err, cap):
+    """A single, labelled output tail. Keeping the tail (not the head) is deliberate: nmap prints its result table
+    last, nuclei prints its findings on the way out, and the useful error line of a failed tool is usually last."""
+    parts = []
+    if out:
+        parts.append("stdout:\n" + str(out))
+    if err:
+        parts.append("stderr:\n" + str(err))
+    text = "\n".join(parts)
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= cap:
+        return text, len(raw), 0
+    head = b"[... " + str(len(raw) - cap).encode() + b" bytes truncated ...]\n"
+    tail = raw[-max(0, cap - len(head)):]
+    return (head + tail).decode("utf-8", "ignore"), len(raw), 1
+
+
+def _record_artifact(cmd, started, exit_code=None, out="", err="", timed_out=False, cancelled=False, error=None):
+    """Store one command's argv, status, duration and a bounded output tail. Writes the live job's list first (the
+    status API shows it immediately) and then the durable row when the scan has an id. Never raises: artifact
+    capture must not be able to fail a scan."""
+    job = _job_for_event(_CURRENT_CANCEL[0])
+    try:
+        settings = db.get_settings()
+        cap = max(0, int(settings.get("artifact_max_kb") or 64) * 1024)
+        text, nbytes, truncated = _artifact_text(out, err, cap)
+        if error and not text:
+            text, nbytes = str(error)[:cap], len(str(error))
+        row = {"tool": _artifact_tool(cmd), "command": " ".join(str(x) for x in cmd)[:4000],
+               "exit_code": exit_code, "duration_ms": int((time.time() - started) * 1000),
+               "bytes_out": nbytes, "truncated": truncated, "timed_out": int(bool(timed_out)),
+               "cancelled": int(bool(cancelled)), "output": text, "created_at": db.iso(),
+               "phase": (job or {}).get("phase") or "", "ip": _artifact_ip(cmd)}
+        if job is not None:
+            live = job.setdefault("artifacts", [])
+            live.append({**row, "at": row["created_at"]})
+            if len(live) > 200:
+                del live[:len(live) - 200]
+            job["artifact_count"] = int(job.get("artifact_count") or 0) + 1
+        # live capture above is always on; durable rows obey the per-scan row/byte ceilings so a /8 cannot grow a
+        # multi-gigabyte database from command output alone.
+        if cap == 0:
+            return
+        sid = (job or {}).get("scan_id")
+        rows_now = int((job or {}).get("_artifact_rows") or 0)
+        bytes_now = int((job or {}).get("_artifact_bytes") or 0)
+        max_rows = int(settings.get("artifact_max_rows") or 2000)
+        max_bytes = int(settings.get("artifact_max_mb") or 16) * 1024 * 1024
+        if rows_now >= max_rows or bytes_now >= max_bytes:
+            if job is not None and not job.get("_artifact_capped"):
+                job["_artifact_capped"] = True
+                job["message"] = (job.get("message") or "") + " · command artifacts capped for this scan"
+            return
+        conn = db.get_conn()
+        cur = conn.execute("""INSERT INTO scan_artifacts(scan_id,job_id,target_id,ip,phase,tool,command,exit_code,
+                              duration_ms,bytes_out,truncated,timed_out,cancelled,output,created_at)
+                              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (sid, job.get("job_id") if job else None,
+                            job.get("scope_target_id") if job else None, row["ip"], row["phase"], row["tool"],
+                            row["command"], exit_code, row["duration_ms"], nbytes, truncated,
+                            int(bool(timed_out)), int(bool(cancelled)), text, row["created_at"]))
+        if job is not None:
+            job["_artifact_rows"] = rows_now + 1
+            job["_artifact_bytes"] = bytes_now + len(text.encode("utf-8", "replace"))
+            if sid is None:
+                job["_artifact_pending_ids"] = job.get("_artifact_pending_ids") or []
+                job["_artifact_pending_ids"].append(cur.lastrowid)
+        # keep the table bounded even when nobody opens the UI
+        if int((job or {}).get("artifact_count") or 0) % 200 == 1:
+            days = max(1, int(settings.get("artifact_retention_days") or 30))
+            conn.execute("DELETE FROM scan_artifacts WHERE created_at < ?", (db.iso(db.now() - timedelta(days=days)),))
+    except Exception:  # noqa: BLE001
+        return
+
+
+_CURRENT_CANCEL = [None]
+
+
 def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
     """subprocess.run(capture_output, text) that is actually killable: if cancel_event fires mid-run the whole
     process group is terminated and ScanCancelled is raised, so Cancel stops a long nmap/masscan without waiting
     for it to finish. Falls back to a plain run when no cancel_event is supplied. Heavy scan tools first take a slot
-    from the process-wide tool semaphore (waiting for one stays cancellable)."""
-    if os.path.basename(str(cmd[0])) not in _HEAVY_TOOLS:
-        return _run_cancellable_inner(cmd, timeout, cancel_event, **kw)
-    sem = _tool_semaphore()
-    while not sem.acquire(timeout=0.5):
-        if cancel_event is not None and cancel_event.is_set():
-            raise ScanCancelled("Cancelled by user while waiting for a scanner slot")
+    from the process-wide tool semaphore (waiting for one stays cancellable). Every invocation is also captured as
+    a scan artifact."""
+    started = time.time()
+    prev = _CURRENT_CANCEL[0]
+    _CURRENT_CANCEL[0] = cancel_event
     try:
-        return _run_cancellable_inner(cmd, timeout, cancel_event, **kw)
+        if os.path.basename(str(cmd[0])) not in _HEAVY_TOOLS:
+            try:
+                proc = _run_cancellable_inner(cmd, timeout, cancel_event, **kw)
+            except subprocess.TimeoutExpired as e:
+                _record_artifact(cmd, started, getattr(e, "returncode", None), getattr(e, "output", "") or "", timed_out=True)
+                raise
+            except ScanCancelled:
+                _record_artifact(cmd, started, None, cancelled=True)
+                raise
+            except (OSError, ValueError) as e:
+                _record_artifact(cmd, started, None, error=e)
+                raise
+            _record_artifact(cmd, started, proc.returncode, proc.stdout or "", proc.stderr or "")
+            return proc
+        sem = _tool_semaphore()
+        while not sem.acquire(timeout=0.5):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ScanCancelled("Cancelled by user while waiting for a scanner slot")
+        try:
+            try:
+                proc = _run_cancellable_inner(cmd, timeout, cancel_event, **kw)
+            except subprocess.TimeoutExpired as e:
+                _record_artifact(cmd, started, getattr(e, "returncode", None), getattr(e, "output", "") or "", timed_out=True)
+                raise
+            except ScanCancelled:
+                _record_artifact(cmd, started, None, cancelled=True)
+                raise
+            except (OSError, ValueError) as e:
+                _record_artifact(cmd, started, None, error=e)
+                raise
+            _record_artifact(cmd, started, proc.returncode, proc.stdout or "", proc.stderr or "")
+            return proc
+        finally:
+            sem.release()
     finally:
-        sem.release()
+        _CURRENT_CANCEL[0] = prev
 
 
 def _run_cancellable_inner(cmd, timeout, cancel_event=None, **kw):
@@ -1800,6 +1962,11 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
         c.execute("UPDATE scans SET policy=? WHERE id=?", (policy, sid))
     c.commit()
     STATUS.update(scan_id=sid, target=scope_label, mode=mode)
+    pending = STATUS.pop("_artifact_pending_ids", None) or []
+    if pending:
+        for aid in pending[:2000]:
+            c.execute("UPDATE scan_artifacts SET scan_id=? WHERE id=? AND scan_id IS NULL", (sid, aid))
+        c.commit()
     # phase selection: an explicit mode always runs its phases; "full" obeys the Settings toggles
     if mode == "passive":
         phases = ["passive"]
@@ -2128,6 +2295,8 @@ def _worker(job, target_id, profile, trigger, mode="full", asset_ips=None, deep=
                 full_due = not _fresh(tgt_row.get("last_full_sweep_at"), s)
                 if s.get("policy_sweep") in ("top", "full"):   # a scheduled scan's policy names its sweep
                     full_due = s["policy_sweep"] == "full"
+                # "auto" leaves full_due exactly as the seed's last_full_sweep_at / full_sweep_days decided: top ports
+                # this week, the full 65,535 only when due. This is the mode a million-address seed has to use.
                 phase_fn = lambda m: STATUS.update(phase=m)
                 cancel = STATUS.get("cancel_event")
                 if ips is not None and not ips:
