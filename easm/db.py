@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS ports (
   tls TEXT, http TEXT, risk INTEGER DEFAULT 0, baselined INTEGER DEFAULT 0, first_seen TEXT, last_seen TEXT,
   last_scan_id INTEGER, PRIMARY KEY (ip, port, proto));
 CREATE INDEX IF NOT EXISTS ix_ports_ip ON ports(ip);
+CREATE INDEX IF NOT EXISTS ix_ports_ip_state_risk ON ports(ip, state, risk);
 CREATE INDEX IF NOT EXISTS ix_ports_state ON ports(state);
 CREATE INDEX IF NOT EXISTS ix_ports_risk ON ports(state, risk);
 
@@ -137,6 +138,7 @@ CREATE INDEX IF NOT EXISTS ix_vulns_status ON vulns(status);
 CREATE INDEX IF NOT EXISTS ix_ports_scan ON ports(last_scan_id, state);
 CREATE INDEX IF NOT EXISTS ix_vulns_scan ON vulns(last_scan_id);
 CREATE INDEX IF NOT EXISTS ix_vulns_ip_status ON vulns(ip, status);
+CREATE INDEX IF NOT EXISTS ix_vulns_ip_status_sev ON vulns(ip, status, severity);
 
 -- fingerprinted web services (one row per http/https endpoint): tech stack, security headers, TLS grade, screenshot
 CREATE TABLE IF NOT EXISTS web (
@@ -150,6 +152,7 @@ CREATE TABLE IF NOT EXISTS changes (
   scan_id INTEGER, acknowledged INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_changes_at ON changes(at);
 CREATE INDEX IF NOT EXISTS ix_changes_ip ON changes(ip);
+CREATE INDEX IF NOT EXISTS ix_changes_ip_at ON changes(ip, at);
 CREATE INDEX IF NOT EXISTS ix_changes_scan ON changes(scan_id);
 CREATE INDEX IF NOT EXISTS ix_scans_target ON scans(target_id, id);
 
