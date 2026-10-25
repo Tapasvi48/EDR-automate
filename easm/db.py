@@ -178,6 +178,7 @@ CREATE INDEX IF NOT EXISTS ix_leaked_domain ON leaked_creds(domain);
 
 -- AI/ML autonomous assessment campaigns (playbooks/campaigns style): a technique, a target and an
 -- attack-flow of steps. Discovery/assessment only — steps never exploit, they chain what scans already proved.
+-- access_key is retired and kept empty: no engine reads it, and a plaintext credential would come back on every list.
 CREATE TABLE IF NOT EXISTS pentest_campaigns (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, technique TEXT, target TEXT, mode TEXT DEFAULT 'Fully Automated',
   region TEXT DEFAULT 'auto', access_key TEXT DEFAULT '', timeout_minutes INTEGER DEFAULT 120,
@@ -410,6 +411,9 @@ def init_db():
     for dead in ("shodan_key", "censys_id", "censys_secret", "sn1per_enabled", "sn1per_path", "sn1per_mode",
                  "reconng_enabled", "osint_urlscan", "osint_virustotal"):
         c.execute("DELETE FROM settings WHERE key=?", (dead,))
+    # the campaign access key was never read by any engine, so a pasted credential sat in a plaintext column and came
+    # back on every list call; the form no longer asks, and values saved before that are dropped
+    c.execute("UPDATE pentest_campaigns SET access_key='' WHERE COALESCE(access_key,'')<>''")
     c.execute("UPDATE targets SET profile='standard' WHERE lower(COALESCE(profile,''))='telco'")
     c.execute("UPDATE settings SET value='standard' WHERE key='scan_profile' AND lower(value)='telco'")
     passive = c.execute("SELECT value FROM settings WHERE key='passive_sources'").fetchone()

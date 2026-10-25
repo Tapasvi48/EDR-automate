@@ -410,7 +410,7 @@ Every value the product shows must be traceable to a measurement, and an alert m
   the URL, so it launched a job whose deep phase immediately skipped itself for want of credentials, and the import
   endpoint could send an operator to fix a URL that was already set when the missing piece was the API key pair.
   OpenVAS gained the host check its API gate had and the deep phase lacked.
-- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (360 after §6.6 and §6.8).
+- Tests: `EngineFailureAccountingTests`, `TestsslParsingTests`, `LeakIXParsingTests` in `easm/tests/test_core.py`, `test_half_finished_sweep_is_a_failure_not_a_short_list`, `test_passive_claim_alert_does_not_read_as_a_measurement`, `WebFingerprintClosureTests`, `test_a_target_nuclei_gave_up_on_is_never_called_fixed`, `DeepScanCadenceTests`, the two worker-level cadence tests, `test_the_blocker_says_what_to_fix`, `test_an_on_demand_deep_scan_is_refused_before_it_wastes_a_run` and `AlertDeliveryLedgerTests` in `test_scan_pipeline.py`, `test_skipped_ports_read_from_bare_targets_urls_and_ipv6`, `test_skipped_run_is_reported_and_closes_nothing` and `test_a_partial_run_still_sets_the_deep_baseline` in `test_nuclei_and_claimed_ports.py`, `AlertDeliveryTests` in `test_integrations.py`, and the reworked `test_shodan_cve_listing_becves_stay_unrated` in `test_bbot_engine.py`. Suite: **306 tests, OK** at the time of writing (364 after §6.6 and §6.8).
 
 ### 6.6 This round: two named policies, and an SSO door with three fields
 
@@ -513,7 +513,21 @@ host-by-host result walk stops after one host; `openvas_run` calls `stop_task` a
 against a recording stub, no Nessus, no GMP) and `easm/tests/test_seed_deletion.py` (the seed plus its identities,
 BBOT events and queue rows go; the surviving seed's surface is untouched; an unscanned seed deletes cleanly). Two
 worker-level tests in `test_scan_pipeline.py`: a deep engine returning `CANCELLED` yields `status='cancelled'` and a
-`NULL` cadence stamp, and both engines are handed a real `threading.Event`. Suite: **360 tests, OK**.
+`NULL` cadence stamp, and both engines are handed a real `threading.Event`.
+
+**A campaign form that asked for a credential nothing reads** (`easm/server.py::pentest_*`, `static/app.js`,
+`easm/db.py`). FireCompass's Vector Command launches credentialed depth checks, so the replicated Configure & Launch
+form carried its **Access Key** field — but Aether's campaign steps read stored scan evidence and send no traffic at
+all (§2, `docs/feature-parity.md`). The value was written to `pentest_campaigns.access_key` in plaintext (outside the
+Fernet-encrypted settings store, and not on the masked-secret list), returned in full by `GET /api/easm/pentest`, and
+never read by anything. The field is gone: the form no longer asks, the insert writes `''`, the list endpoint drops
+the column, and start-up blanks any value a previous build stored. The same sweep found the run endpoint indexing
+`steps[-1]` and dividing by `len(steps)` on an empty flow (a 500 on a row no create path produces today, but a
+hand-edited or legacy one) — it now refuses with a 400 that says what to do.
+
+Tests: `easm/tests/test_pentest_api.py` — the POST cannot persist a credential and the GET cannot echo one, a
+key saved by the older build is blanked by `init_db`, a stepless campaign is refused rather than crashing, and a
+normal campaign still walks its flow to `completed`. Suite: **364 tests, OK**.
 
 ### 6.9 References (open-source projects)
 
