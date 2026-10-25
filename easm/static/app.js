@@ -1270,7 +1270,6 @@ function ptModal(d, tg) {
       <div>${lbl("Execution mode")}<select id="pt-mode" class="${selCls}"><option>Run to completion</option><option>One Time</option></select></div>
       <div>${lbl("Launch region")}<select id="pt-region" class="${selCls}"><option value="auto">Auto — closest</option><option value="us">United States</option><option value="eu">Europe</option><option value="apac">Asia Pacific</option><option value="me">Middle East</option></select></div>
       <div>${lbl("Timeout (minutes)")}<input id="pt-timeout" type="number" min="10" max="720" value="120" class="${selCls}"/></div>
-      <div>${lbl("Access key (optional)")}<input id="pt-key" placeholder="for credentialed depth checks" class="${selCls}"/></div>
       <div class="sm:col-span-2 rounded-xl bg-surface2 border border-border p-3.5 flex items-start gap-2.5 text-[12px] text-muted leading-relaxed">
         ${ph("shield-check", "text-[16px] text-good shrink-0 mt-0.5")}<span id="pt-steps">The flow chains evidence your scans already proved — reachable ports, disclosed banners, observed findings — and grades exploitability. No exploits, no credentials guessed, no service disrupted.</span></div>
       <div class="sm:col-span-2 flex items-center justify-end gap-2 pt-1">
@@ -1288,7 +1287,7 @@ function ptModal(d, tg) {
     e.preventDefault();
     const sb = e.currentTarget.querySelector("[type=submit]"); if (sb) sb.disabled = true;   // one click, one campaign
     try {
-      const r = await api("/pentest", { method: "POST", body: { name: $("#pt-name", panel).value.trim(), technique: techSel.value, target: $("#pt-target", panel).value.trim(), mode: $("#pt-mode", panel).value, region: $("#pt-region", panel).value, timeout_minutes: +$("#pt-timeout", panel).value || 120, access_key: $("#pt-key", panel).value.trim() } });
+      const r = await api("/pentest", { method: "POST", body: { name: $("#pt-name", panel).value.trim(), technique: techSel.value, target: $("#pt-target", panel).value.trim(), mode: $("#pt-mode", panel).value, region: $("#pt-region", panel).value, timeout_minutes: +$("#pt-timeout", panel).value || 120 } });
       toast("Campaign created — ready to launch"); state.ptSel = r.id; close(); render();
     } catch (err) { toast(`Could not create the campaign: ${err.message}`, true); if (sb) sb.disabled = false; }
   };
@@ -3246,7 +3245,7 @@ const VIEWS = {
           <div class="grid sm:grid-cols-2 gap-4">
             <div class="card p-5"><div class="text-[13.5px] font-medium mb-3">Findings by this campaign</div>
               <div class="flex items-end gap-2"><span class="text-[34px] leading-none font-semibold tnum ${sel.findings ? "text-crit" : "text-good"}">${fmt(sel.findings || 0)}</span><span class="text-[12px] text-muted mb-1">graded findings</span></div>
-              <div class="text-[12px] text-muted mt-3">Mode: <span class="text-fg2">${esc(sel.mode)}</span> · Timeout: <span class="text-fg2">${sel.timeout_minutes} min</span>${sel.access_key ? " · key configured" : ""}</div></div>
+              <div class="text-[12px] text-muted mt-3">Mode: <span class="text-fg2">${esc(sel.mode)}</span> · Timeout: <span class="text-fg2">${sel.timeout_minutes} min</span></div></div>
             <div class="card p-5"><div class="text-[13.5px] font-medium mb-3">Technique library</div>
               <div class="space-y-1.5">${d.techniques.map((t) => `<a href="#" data-tech="${esc(t.key)}" class="flex items-center gap-2 text-[12.5px] text-fg2 hover:text-accent transition-colors">${ph("lightning", "text-[14px] text-muted")}${esc(t.label)}<span class="ml-auto text-[11px] text-muted tnum">${t.steps.length} steps</span></a>`).join("")}</div></div></div>`
           : `<div class="card p-10 text-center text-muted text-[13.5px]">${ph("rocket-launch", "text-[28px] text-border block mb-3")}Select or create a campaign to see its attack flow.</div>`}</div>

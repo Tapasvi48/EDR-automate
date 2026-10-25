@@ -3105,6 +3105,7 @@ def pentest_list():
     rows = db.rows("SELECT * FROM pentest_campaigns ORDER BY id DESC")
     for r in rows:
         r["steps"] = json.loads(r.get("steps") or "[]")
+        r.pop("access_key", None)   # never echoed to a browser; the column is retired and blanked at start-up
     return {"rows": rows, "techniques": [{"key": k, "label": k.replace("-", " ").title(), "steps": v} for k, v in PENTEST_TECHNIQUES.items()]}
 
 
@@ -3120,9 +3121,9 @@ def pentest_add(data: dict = Body(...)):
     steps = [{"label": s, "status": "pending"} for s in PENTEST_TECHNIQUES[tech]]
     c = db.get_conn()
     c.execute("""INSERT INTO pentest_campaigns(name, technique, target, mode, region, access_key, timeout_minutes, status, steps, created_at, updated_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                 VALUES (?,?,?,?,?,?,?,'ready',?,?,?)""",
               (name, tech, str(data.get("target") or ""), str(data.get("mode") or "Fully Automated"), str(data.get("region") or "auto"),
-               str(data.get("access_key") or ""), int(data.get("timeout_minutes") or 120), "ready", json.dumps(steps), now_, now_))
+               "", int(data.get("timeout_minutes") or 120), json.dumps(steps), now_, now_))
     c.commit()
     return {"ok": True, "id": c.execute("SELECT last_insert_rowid()").fetchone()[0]}
 
@@ -3162,6 +3163,8 @@ def pentest_run(cid: int):
     if not r:
         raise HTTPException(404, "Campaign not found.")
     steps = json.loads(r["steps"] or "[]")
+    if not steps:   # a row with no steps would index steps[-1] and divide by len(steps)
+        raise HTTPException(400, "This campaign has no attack-flow steps. Recreate it from the technique library.")
     status, idx = r["status"], int(r["step_index"] or -1)
     if status != "running":
         idx, status = 0, "running"
