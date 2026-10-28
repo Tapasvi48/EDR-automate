@@ -145,7 +145,8 @@ def urlscan(domain, key=""):
 # ------------------------------------------------------------------ aggregator
 def gather_subdomains(domain, s, phase=lambda m: None):
     """Run every enabled free passive source concurrently; return {host: 'source'}. Cached per domain for a day."""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import as_completed
+    from .jobctx import JobPool as ThreadPoolExecutor
     jobs = []
     if s.get("osint_hackertarget", "1") == "1":
         jobs.append(("hackertarget", lambda: hackertarget(domain)))

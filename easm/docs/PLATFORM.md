@@ -115,8 +115,8 @@ Attribution (Unverified, Owned, Third-party, Out of scope) is separate from owne
 ## 8. Security
 
 - **Authentication.** Every `/api/` call needs a session cookie or, for automation, a bearer token
-  (`EASM_API_TOKEN`), and each one is checked against the caller's role: viewer (read), analyst (read + triage +
-  scanning), admin (everything). Writes additionally require the CSRF token the login response hands back and a
+  (`EASM_API_TOKEN`), and each one is checked against the caller's role: viewer (read-only) or admin
+  (everything: scans, triage, settings, users). Writes additionally require the CSRF token the login response hands back and a
   matching `Origin`. On first run an `admin` is created from `EASM_ADMIN_USER` / `EASM_ADMIN_PASSWORD`, or with a
   random password printed once to the container log and a forced change at first sign-in; nothing is hard-coded.
   Sign-in attempts are rate-limited per user name and per address. Bind the app to localhost (the default) unless

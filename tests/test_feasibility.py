@@ -226,6 +226,50 @@ class CombosTest(unittest.TestCase):
         F.feasibility_mark(None, {"dim": "domain", "key": r["domain"], "feasible": None})
         self.assertTrue(all(g["decision"] is None for g in self.combos(domain=F._k(r["domain"]))))
 
+    def snapshot(self, c):
+        reg = {r[0]: tuple(r[1:]) for r in c.execute("SELECT asset_key, edr_applicable, feasibility, feasibility_reason FROM asset_registry")}
+        inv = {k: (v["feasible"], v["feasible_state"], v["feasible_source"], v["feasible_reason"]) for k, v in nodes(c).items()}
+        cov = {(r[0], r[1]): (r[2], r[3]) for r in c.execute("SELECT lob_id, item_key, applicable, coverage_status FROM inventory_current")}
+        return inv, cov, reg
+
+    def test_incremental_marking_equals_full_redecide(self):
+        """Marking re-decides only the affected nodes; the result must equal a full re-decide (nodes and All inventory)."""
+        gs = [g for g in self.combos() if g["nodes"] > 1][:3]
+        self.run_({"action": "mark", "feasible": "No", "remark": "x", "keys": [list(g["key"]) for g in gs]})
+        self.run_({"action": "accept", "rows": [list(gs[0]["key"][:4])]})
+        with db.get_conn() as c:
+            n = F.nodes_of(c, {gs[1]["key"]})
+            c.execute("INSERT INTO feasibility_overrides(lob_id, item_key, feasible, set_at) VALUES (?,?,'Yes','t')", (n[0]["lob_id"], n[0]["item_key"]))
+            F.refresh_nodes(c, F.nodes_of(c, items=[n[0]]))
+            fast = self.snapshot(c)
+            F._refresh(c)
+            full = self.snapshot(c)
+        self.assertEqual(fast[0], full[0])
+        self.assertEqual(fast[1], full[1])
+        self.assertEqual(fast[2], full[2])
+
+    def test_dry_run_matches_real_run(self):
+        g = next(g for g in self.combos() if g["installed"] < g["nodes"])
+        body = {"action": "mark", "feasible": "No", "rows": [list(g["key"][:4])]}
+        dry = self.run_({**body, "dry_run": True})
+        real = self.run_(body)
+        self.assertEqual((dry["combos_changed"], dry["nodes_changed"]), (real["combos_changed"], real["nodes_changed"]))
+        self.assertGreater(real["nodes_changed"], 0)
+
+    def test_gaps_and_blank_rows(self):
+        out = F.feasibility_gaps()
+        ids = {x["id"] for x in out["gaps"]}
+        self.assertIn("claimed_missing", ids)
+        with db.get_conn() as c:
+            F._fns(c)
+            for gid in ids:
+                where, params, _ = F._query({"gap": gid})
+                n = c.execute(f"SELECT COUNT(*) FROM inventory_current ic JOIN lobs l ON l.id=ic.lob_id {where}", params).fetchone()[0]
+                self.assertEqual(n, next(x["nodes"] for x in out["gaps"] if x["id"] == gid), gid)
+        for r in self.rows(missing="node_type"):
+            self.assertIn("node_type", r["blank"])
+            self.assertEqual(r["node_type"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

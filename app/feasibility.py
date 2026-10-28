@@ -213,36 +213,64 @@ def suggest(g, ldn):
     return TO_DECIDE, f"OS not in the sensor support catalog: {g['os']}"
 
 
+# Nodes grouped by their raw columns: a few thousand groups instead of every node, so the page and every decision read the
+# combinations in milliseconds at lakhs of nodes (the normalisation to combination keys happens in Python on the groups).
+AGG_SQL = """SELECT ic.lob_id, ic.msp, ic.domain, ic.node_type, ic.os_resolved, COUNT(*) n,
+    SUM(ic.edr_state IN ('Online','Offline')) inst, SUM(o.item_key IS NOT NULL) ovr,
+    SUM(COALESCE(ic.edr_installed,'')='Yes') inv_inst, SUM(COALESCE(ic.edr_feasible,'')='Yes') inv_yes,
+    SUM(COALESCE(ic.edr_feasible,'')='No') inv_no
+    FROM inventory_current ic LEFT JOIN feasibility_overrides o ON o.lob_id=ic.lob_id AND o.item_key=ic.item_key
+    GROUP BY ic.lob_id, ic.msp, ic.domain, ic.node_type, ic.os_resolved"""
+
+
+class _Keyer:
+    """Combination key of a node: (lob_id, msp, domain, node_type, os group), normalised; OS groups cached per OS text."""
+
+    def __init__(self, c):
+        from .sensor_support import classifier
+        self.cls, self.osg = classifier(c), {}
+
+    def __call__(self, r):
+        os_ = r["os_resolved"]
+        if os_ not in self.osg:
+            self.osg[os_] = os_group(self.cls, os_)
+        ok, label, e = self.osg[os_]
+        return (r["lob_id"], _k(r["msp"]), _k(r["domain"]), _k(r["node_type"]), ok), label, e
+
+
 def build(c, rows=None):
     """(rows annotated with their combination key, {key: combination}). Each combination carries its node counts,
-    suggestion and decision. Keys: (lob_id, msp, domain, node_type, os group), normalised."""
-    from .sensor_support import classifier
-    cls = classifier(c)
-    rows = rows if rows is not None else db.rows(c, NODE_SQL)
+    suggestion and decision. Keys: (lob_id, msp, domain, node_type, os group), normalised.
+    rows=None: every node, read as groups (no per-node rows are returned then: use combos() / nodes_of())."""
+    keyer = _Keyer(c)
+    if rows is None:
+        groups = [(None, r, r["n"], r["inst"], r["ovr"], r["inv_inst"], r["inv_yes"], r["inv_no"]) for r in db.rows(c, AGG_SQL)]
+    else:
+        ovr = {(r["lob_id"], r["item_key"]) for r in c.execute("SELECT lob_id, item_key FROM feasibility_overrides")}
+        groups = [(r, r, 1, r["edr_state"] in INSTALLED, (r["lob_id"], r["item_key"]) in ovr,
+                   r.get("edr_installed") == "Yes", r.get("edr_feasible") == "Yes", r.get("edr_feasible") == "No") for r in rows]
     lobs = {r["id"]: r["name"] for r in c.execute("SELECT id, name FROM lobs")}
     dec = {(r["lob_id"], r["msp"], r["domain"], r["node_type"], r["os_key"]): r for r in db.rows(c, "SELECT * FROM feasibility_combos")}
-    ovr = {(r["lob_id"], r["item_key"]) for r in c.execute("SELECT lob_id, item_key FROM feasibility_overrides")}
-    osg, combos, ldn = {}, {}, {}
-    for r in rows:
-        os_ = r["os_resolved"]
-        if os_ not in osg:
-            osg[os_] = os_group(cls, os_)
-        ok, label, e = osg[os_]
-        key = (r["lob_id"], _k(r["msp"]), _k(r["domain"]), _k(r["node_type"]), ok)
-        r["_key"], r["_e"] = key, e
+    combos, ldn = {}, {}
+    for row, r, n, inst, nov, inv_inst, inv_yes, inv_no in groups:
+        key, label, e = keyer(r)
+        if row is not None:
+            row["_key"], row["_e"] = key, e
         g = combos.get(key)
         if g is None:
             g = combos[key] = {"key": key, "lob_id": r["lob_id"], "lob": lobs.get(r["lob_id"], str(r["lob_id"])), "msp": _clean(r["msp"]),
                                "domain": _clean(r["domain"]), "domain_key": key[2], "node_type": _clean(r["node_type"]), "nt_key": key[3],
-                               "os": label, "os_key": ok, "os_status": (e or {}).get("status"), "last_sensor": (e or {}).get("last_sensor"),
-                               "nodes": 0, "installed": 0, "overrides": 0}
-        g["nodes"] += 1
-        inst = r["edr_state"] in INSTALLED
-        g["installed"] += inst
-        g["overrides"] += (r["lob_id"], r["item_key"]) in ovr
+                               "os": label, "os_key": key[4], "os_status": (e or {}).get("status"), "last_sensor": (e or {}).get("last_sensor"),
+                               "nodes": 0, "installed": 0, "overrides": 0, "inv_installed": 0, "inv_feasible": 0, "inv_not_feasible": 0}
+        g["nodes"] += n
+        g["installed"] += inst or 0
+        g["overrides"] += nov or 0
+        g["inv_installed"] += inv_inst or 0
+        g["inv_feasible"] += inv_yes or 0
+        g["inv_not_feasible"] += inv_no or 0
         if inst and key[3]:
             k3 = (r["lob_id"], key[2], key[3])
-            ldn[k3] = ldn.get(k3, 0) + 1
+            ldn[k3] = ldn.get(k3, 0) + (inst or 0)
     for key, g in combos.items():
         g["suggested"], g["suggested_remark"] = suggest(g, ldn)
         d = dec.get(key)
@@ -253,27 +281,131 @@ def build(c, rows=None):
     return rows, combos
 
 
+def _decide(r, g, o):
+    """Decision of one node (annotated by build / nodes_of) in its combination g, with its override o (or None)."""
+    e, ok = r["_e"], r["_key"][4]
+    status = (e or {}).get("status")
+    if o:
+        return Decision(o["feasible"], "Set manually" + (f": {o['note']}" if o.get("note") else ""), status, DECIDED, "node",
+                        o.get("set_by"), o.get("set_at"), ok)
+    if g["decision"]:
+        return Decision(g["decision"], f"Decided {_fw(g['decision'])}" + (f": {g['remark']}" if g["remark"] else ""), status, DECIDED,
+                        "combo", g["set_by"], g["set_at"], ok)
+    if r["edr_state"] in INSTALLED:
+        return Decision("Yes", "EDR installed", status, DECIDED, "edr", None, None, ok)
+    return Decision(g["suggested"], f"Suggested: {g['suggested_remark']}", status, PENDING, "suggestion", None, None, ok)
+
+
 def decide_all(c, rows=None):
     """[(row, Decision)] for the given inventory rows (default: every node)."""
-    rows, combos = build(c, rows)
+    rows, combos = build(c, rows if rows is not None else db.rows(c, NODE_SQL))
     ovr = {(r["lob_id"], r["item_key"]): r for r in db.rows(c, "SELECT * FROM feasibility_overrides")}
+    return [(r, _decide(r, combos[r["_key"]], ovr.get((r["lob_id"], r["item_key"])))) for r in rows]
+
+
+NODE_COLS = "lob_id, item_key, node_type, domain, msp, os_resolved, edr_state, edr_feasible, ip, node_name, feasible, feasible_state"
+
+
+def nodes_of(c, keys=None, items=None):
+    """Inventory rows annotated with _key / _e: the nodes of the given combination keys, or the given {lob_id, item_key}."""
+    keyer = _Keyer(c)
+    if items is not None:
+        want = {(int(i["lob_id"]), i["item_key"]) for i in items}
+        lobs = sorted({w[0] for w in want})
+    else:
+        want = None
+        keys = set(keys or ())
+        lobs = sorted({k[0] for k in keys})
+    if not lobs:
+        return []
+    rows = db.rows(c, f"SELECT {NODE_COLS} FROM inventory_current WHERE lob_id IN ({','.join('?' * len(lobs))})", lobs)
     out = []
     for r in rows:
-        g, e, ok = combos[r["_key"]], r["_e"], r["_key"][4]
-        status = (e or {}).get("status")
-        o = ovr.get((r["lob_id"], r["item_key"]))
-        if o:
-            dd = Decision(o["feasible"], "Set manually" + (f": {o['note']}" if o.get("note") else ""), status, DECIDED, "node",
-                          o.get("set_by"), o.get("set_at"), ok)
-        elif g["decision"]:
-            dd = Decision(g["decision"], f"Decided {_fw(g['decision'])}" + (f": {g['remark']}" if g["remark"] else ""), status, DECIDED,
-                          "combo", g["set_by"], g["set_at"], ok)
-        elif r["edr_state"] in INSTALLED:
-            dd = Decision("Yes", "EDR installed", status, DECIDED, "edr", None, None, ok)
-        else:
-            dd = Decision(g["suggested"], f"Suggested: {g['suggested_remark']}", status, PENDING, "suggestion", None, None, ok)
-        out.append((r, dd))
+        if want is not None and (r["lob_id"], r["item_key"]) not in want:
+            continue
+        key, _, e = keyer(r)
+        if want is None and key not in keys:
+            continue
+        r["_key"], r["_e"] = key, e
+        out.append(r)
     return out
+
+
+def _overrides_of(c, rows):
+    if not rows:
+        return {}
+    ovr = {}
+    for lob in {r["lob_id"] for r in rows}:
+        for o in db.rows(c, "SELECT * FROM feasibility_overrides WHERE lob_id=?", (lob,)):
+            ovr[(o["lob_id"], o["item_key"])] = o
+    return ovr
+
+
+def refresh_nodes(c, rows, combos=None):
+    """Re-decide only these nodes (from nodes_of) and carry the change to All inventory: a decision on one combination
+    changes nothing outside its own nodes (suggestions depend on where EDR runs, not on decisions), so marking costs
+    milliseconds instead of a re-decide of every node and a rebuild of the asset registry. -> nodes whose verdict changed."""
+    if not rows:
+        return 0
+    from .inventory import INSTALLED_STATES, coverage_status
+    combos = combos if combos is not None else build(c)[1]
+    ovr = _overrides_of(c, rows)
+    upd, changed = [], []
+    for r in rows:
+        g = combos.get(r["_key"])
+        if g is None:
+            continue
+        dd = _decide(r, g, ovr.get((r["lob_id"], r["item_key"])))
+        if (dd.feasible, dd.state) != (r["feasible"], r["feasible_state"] or PENDING):
+            changed.append(r)
+        installed = r["edr_state"] in INSTALLED_STATES
+        upd.append((1 if is_applicable(dd.feasible, installed) else 0, coverage_status(dd.feasible, r["edr_state"]),
+                    dd.feasible, dd.reason, dd.os_status, dd.state, dd.source, dd.by, dd.at, dd.os_key, r["lob_id"], r["item_key"]))
+    c.executemany("""UPDATE inventory_current SET applicable=?, coverage_status=?, feasible=?, feasible_reason=?, os_support=?,
+                     feasible_state=?, feasible_source=?, feasible_by=?, feasible_at=?, os_group_key=?
+                     WHERE lob_id=? AND item_key=?""", upd)
+    _sync_registry(c, rows)
+    return len(changed)
+
+
+def _sync_registry(c, rows):
+    """All inventory (asset_registry) for the assets of these nodes: applicability and feasibility, as registry.refresh()
+    computes them for an inventory asset (applicable on any of its inventory rows; a feasible row's verdict first)."""
+    ips = sorted({r["ip"] for r in rows if r.get("ip")})
+    named = any(not r.get("ip") for r in rows)
+    agg = {}
+    for i in range(0, len(ips), 500):
+        ch = ips[i:i + 500]
+        for r in db.rows(c, f"""SELECT ip, node_name, item_key, applicable, feasible, feasible_reason FROM inventory_current
+                                WHERE ip IN ({','.join('?' * len(ch))})""", ch):
+            agg.setdefault(r["ip"], []).append(r)
+    if named:  # assets without an IP are keyed by node name
+        want = {"name:" + (db.norm_hostname(r["node_name"]) or r["item_key"]) for r in rows if not r.get("ip")}
+        for r in db.rows(c, """SELECT ip, node_name, item_key, applicable, feasible, feasible_reason FROM inventory_current
+                               WHERE COALESCE(ip,'')=''"""):
+            k = "name:" + (db.norm_hostname(r["node_name"]) or r["item_key"])
+            if k in want:
+                agg.setdefault(k, []).append(r)
+    upd = []
+    for key, rs in agg.items():
+        rs.sort(key=lambda r: r["feasible"] != "Yes")
+        upd.append((max(r["applicable"] or 0 for r in rs), rs[0]["feasible"], rs[0]["feasible_reason"], key))
+    c.executemany("UPDATE asset_registry SET edr_applicable=?, feasibility=?, feasibility_reason=? WHERE asset_key=? AND in_inventory=1", upd)
+    from . import registry
+    registry.VERSION[0] += 1
+
+
+def preview_nodes(rows, combos, new_decision, ovr):
+    """How many of these nodes would change verdict if their combinations took new_decision {key: Yes | No | None}."""
+    n = 0
+    for r in rows:
+        g = combos.get(r["_key"])
+        if g is None:
+            continue
+        g2 = {**g, "decision": new_decision.get(r["_key"], g["decision"]), "remark": None, "set_by": None, "set_at": None}
+        dd = _decide(r, g2, ovr.get((r["lob_id"], r["item_key"])))
+        n += (dd.feasible, dd.state) != (r["feasible"], r["feasible_state"] or PENDING)
+    return n
 
 
 def _refresh(c):
@@ -379,7 +511,10 @@ def group_rows(combos):
             "decision_remark": (next(iter(remarks)) if len(remarks) == 1 else f"{len(remarks)} different remarks" if remarks else None),
             "set_at": max((g["set_at"] for g in decided if g["set_at"]), default=None),
             "set_by": (lambda b: next(iter(b)) if len(b) == 1 else None)({g["set_by"] for g in decided if g["set_by"]}),
-            "overrides": sum(g["overrides"] for g in subs), "subs": subs}
+            "overrides": sum(g["overrides"] for g in subs), "subs": subs,
+            "inv_installed": sum(g["inv_installed"] for g in subs), "inv_feasible": sum(g["inv_feasible"] for g in subs),
+            "inv_not_feasible": sum(g["inv_not_feasible"] for g in subs),
+            "blank": [d for d, v in (("msp", g0["msp"]), ("domain", g0["domain"]), ("node_type", g0["node_type"])) if not v]}
         out[k4]["not_installed"] = out[k4]["nodes"] - out[k4]["installed"]
     return out
 
@@ -396,8 +531,11 @@ def _filter_rows(rows, p):
     status = p.get("status") if p.get("status") in ROW_STATUS else None
     sugg = set(_multi(p, "suggested")) & set(VALID)
     q = (p.get("q") or "").strip().lower()
+    missing = set(_multi(p, "missing")) & {"msp", "domain", "node_type"}
     out = []
     for k4, r in rows.items():
+        if missing and not missing & set(r["blank"]):
+            continue
         if 0 in want and k4[0] not in want[0] and r["lob"].lower() not in want[0]:
             continue
         if any(k4[i] not in want[i] for i in (1, 2, 3) if i in want):
@@ -464,9 +602,26 @@ def feasibility_combos(request: Request):
     vals = list(allrows.values())
     totals = {"rows": len(vals), "combos": len(combos), "pending_rows": sum(r["status"] == PENDING for r in vals),
               "partly_rows": sum(r["status"] == "partly" for r in vals), "decided_rows": sum(r["status"] == DECIDED for r in vals),
+              "missing_rows": sum(bool({"domain", "node_type"} & set(r["blank"])) for r in vals),
               "matching_nodes": sum(r["nodes"] for r in rows)}
     return {"total": len(rows), "rows": [_row_view(r) for r in rows[(page - 1) * size: page * size]], "facets": facets,
             "totals": totals, "summary": summary}
+
+
+@router.get("/api/feasibility/combos/row")
+def feasibility_combo_row(id: str):
+    """One page row (id = JSON [lob_id, msp, domain, node_type]) with its OS sub-rows, for the decide screen."""
+    try:
+        k4 = tuple(json.loads(id))
+        k4 = (int(k4[0]), *k4[1:4])
+    except (ValueError, TypeError, IndexError):
+        raise HTTPException(400, "id must be [lob_id, msp, domain, node_type]")
+    with db.get_conn() as c:
+        _, combos = build(c)
+    r = group_rows({k: g for k, g in combos.items() if k[:4] == k4}).get(k4)
+    if not r:
+        raise HTTPException(404, "No nodes in this row any more")
+    return _row_view(r)
 
 
 def _node_state(c):
@@ -515,22 +670,25 @@ def apply_combos(c, data, by=None):
     else:
         raise HTTPException(400, "Give rows, keys or filter")
     scope = {"rows": len({g["key"][:4] for g in targets}), "combos": len(targets), "nodes": sum(g["nodes"] for g in targets)}
-    before = _node_state(c)
-
-    def changes(after):
-        return sum(1 for k, v in after.items() if before.get(k) != v)
+    if action not in ("mark", "accept", "reset"):
+        raise HTTPException(400, "action must be mark, accept or reset")
+    # only the nodes of the target combinations can change
+    rows = nodes_of(c, {g["key"] for g in targets})
     if data.get("dry_run"):
-        c.execute("SAVEPOINT feas_dry")
-        try:
-            changed = _combo_ops(c, combos, targets, action, feasible, remark, by)
-            after = {(r["lob_id"], r["item_key"]): (dd.feasible, dd.state) for r, dd in decide_all(c)}
-        finally:
-            c.execute("ROLLBACK TO feas_dry")
-            c.execute("RELEASE feas_dry")
-        return {"dry_run": True, **scope, "combos_changed": changed, "rows_changed": changed, "nodes_changed": changes(after)}
+        new = {}
+        for g in targets:
+            if action == "mark":
+                new[g["key"]] = feasible
+            elif action == "accept" and g["status"] == PENDING and g["suggested"] in ("Yes", "No"):
+                new[g["key"]] = g["suggested"]
+            elif action == "reset":
+                new[g["key"]] = None
+        changed = sum(1 for g in targets if g["key"] in new and new[g["key"]] != g["decision"])
+        return {"dry_run": True, **scope, "combos_changed": changed, "rows_changed": changed,
+                "nodes_changed": preview_nodes(rows, combos, new, _overrides_of(c, rows))}
     changed = _combo_ops(c, combos, targets, action, feasible, remark, by)
-    _refresh(c)
-    return {"ok": True, **scope, "combos_changed": changed, "rows_changed": changed, "nodes_changed": changes(_node_state(c)),
+    nodes_changed = refresh_nodes(c, rows)  # also when no verdict changes: a new remark changes the nodes' reason
+    return {"ok": True, **scope, "combos_changed": changed, "rows_changed": changed, "nodes_changed": nodes_changed,
             "summary": _summary(c)}
 
 
@@ -805,8 +963,43 @@ def feasibility_override(request: Request, data: dict = Body(...)):
                            for i in items])
         else:
             c.executemany("DELETE FROM feasibility_overrides WHERE lob_id=? AND item_key=?", [(int(i["lob_id"]), i["item_key"]) for i in items])
-        _refresh(c)
-        return {"ok": True, "updated": len(items), "summary": _summary(c)}
+        changed = refresh_nodes(c, nodes_of(c, items=items)) if items else 0
+        return {"ok": True, "updated": len(items), "nodes_changed": changed, "summary": _summary(c)}
+
+
+# Inventory sheet vs reality: what the LOB's inventory says (EDR Installed / EDR Feasible columns) against CrowdStrike and
+# the feasibility decided here. id -> (label, SQL condition on inventory_current ic, tone, what to do)
+NOT_INST = "COALESCE(ic.edr_state,'Not Installed') NOT IN ('Online','Offline')"
+GAPS = {
+    "claimed_missing": ("Inventory: installed · CrowdStrike: not installed", f"ic.edr_installed='Yes' AND {NOT_INST}", "crit",
+                        "The inventory claims an agent CrowdStrike does not have: install it, or correct the inventory"),
+    "claimed_offline": ("Inventory: installed · CrowdStrike: offline", "ic.edr_installed='Yes' AND ic.edr_state='Offline'", "serious",
+                        "The agent exists but has not checked in: check the host / network"),
+    "feasible_missing": ("Inventory: feasible · not installed", f"ic.edr_feasible='Yes' AND {NOT_INST}", "warn",
+                         "Feasible per the inventory but no agent: install backlog"),
+    "not_feasible_installed": ("Inventory: not feasible · EDR installed", "ic.edr_feasible='No' AND ic.edr_state IN ('Online','Offline')", "info",
+                               "The inventory says not feasible but an agent runs: correct the inventory"),
+    "unclaimed_installed": ("Inventory: not installed · EDR installed", "ic.edr_installed='No' AND ic.edr_state IN ('Online','Offline')", "info",
+                            "An agent runs but the inventory says not installed: correct the inventory"),
+    "decision_differs": ("Inventory feasibility ≠ decision here",
+                         "ic.edr_feasible IN ('Yes','No') AND ic.feasible_state='decided' AND ic.edr_feasible<>ic.feasible", "violet",
+                         "The inventory's EDR Feasible column disagrees with the decision on this page"),
+}
+
+
+@router.get("/api/feasibility/gaps")
+def feasibility_gaps(lob: str = ""):
+    """Counts of every inventory-vs-reality gap, in total and per LOB (lob = id, '|' = any of)."""
+    lobs = [int(x) for x in lob.split("|") if x.isdigit()]
+    where, params = (db.in_clause("ic.lob_id", lobs) if lobs else ("1=1", []))
+    sums = ", ".join(f"SUM(CASE WHEN {sql} THEN 1 ELSE 0 END) {gid}" for gid, (_, sql, _, _) in GAPS.items())
+    with db.get_conn() as c:
+        per = db.rows(c, f"""SELECT ic.lob_id, l.name lob, COUNT(*) nodes, SUM(COALESCE(ic.edr_installed,'') IN ('Yes','No')) has_installed,
+            SUM(COALESCE(ic.edr_feasible,'') IN ('Yes','No')) has_feasible, {sums}
+            FROM inventory_current ic JOIN lobs l ON l.id=ic.lob_id WHERE {where} GROUP BY ic.lob_id ORDER BY l.name COLLATE NOCASE""", params)
+    tot = {k: sum((r[k] or 0) for r in per) for k in ("nodes", "has_installed", "has_feasible", *GAPS)}
+    return {"gaps": [{"id": gid, "label": lab, "tone": tone, "hint": hint, "nodes": tot[gid]} for gid, (lab, _, tone, hint) in GAPS.items()],
+            "by_lob": [{k: (v or 0) if k not in ("lob",) else v for k, v in r.items()} for r in per], "totals": tot}
 
 
 SORTS = {"ip": "ic.ip", "node_name": "ic.node_name COLLATE NOCASE", "lob": "l.name", "node_type": "ic.node_type",
@@ -842,6 +1035,26 @@ def _query(p):
             raise HTTPException(400, "combo must be [lob_id, msp, domain, node_type, os_key]")
         w.append("ic.lob_id=? AND fkey(ic.msp)=? AND fkey(ic.domain)=? AND fkey(ic.node_type)=? AND COALESCE(ic.os_group_key,'')=?")
         params += [int(lob), msp, dom, nt, ok]
+    if p.get("row"):  # one page row: LOB + MSP + domain + node type (every OS)
+        try:
+            lob, msp, dom, nt = json.loads(p["row"])
+        except (ValueError, TypeError):
+            raise HTTPException(400, "row must be [lob_id, msp, domain, node_type]")
+        w.append("ic.lob_id=? AND fkey(ic.msp)=? AND fkey(ic.domain)=? AND fkey(ic.node_type)=?")
+        params += [int(lob), msp, dom, nt]
+    oks = db.multi(p, "os_key")  # OS groups of the row ("(blank)" = OS unknown)
+    if oks:
+        s, v = db.in_clause("COALESCE(ic.os_group_key,'')", ["" if x == BLANK else x for x in oks])
+        w.append(s)
+        params += v
+    edr = [x for x in db.multi(p, "edr") if x in ("Online", "Offline", "Not Installed")]
+    if edr:
+        s, v = db.in_clause("COALESCE(ic.edr_state,'Not Installed')", edr)
+        w.append(s)
+        params += v
+    gaps = [GAPS[g][1] for g in db.multi(p, "gap") if g in GAPS]
+    if gaps:
+        w.append("(" + " OR ".join(gaps) + ")")
     rconds = []
     for reason in db.multi(p, "reason"):
         if reason in ("OS not supported", "Suggested", "Decided", "Set manually", "EDR installed"):
@@ -870,8 +1083,8 @@ def _query(p):
     for f in ("node_type", "domain", "msp"):
         if db.multi(p, f):
             vals = db.multi(p, f)
-            w.append("(" + " OR ".join(f"ic.{f}=? COLLATE NOCASE" for _ in vals) + ")")
-            params += vals
+            w.append("(" + " OR ".join(f"COALESCE(TRIM(ic.{f}),'')=''" if v == BLANK else f"ic.{f}=? COLLATE NOCASE" for v in vals) + ")")
+            params += [v for v in vals if v != BLANK]
     if db.multi(p, "os"):
         s, v = db.or_like("ic.os_resolved", db.multi(p, "os"))
         w.append(s)
@@ -891,7 +1104,7 @@ def _query(p):
 
 
 COLS = """ic.lob_id, l.name lob, ic.item_key, ic.ip, ic.node_name, ic.msp, ic.node_type, ic.domain, ic.live, ic.os os_inventory,
-    ic.cs_os, ic.os_resolved, ic.os_source, ic.os_support, ic.edr_feasible, ic.feasible, ic.feasible_reason, ic.applicable,
+    ic.cs_os, ic.os_resolved, ic.os_source, ic.os_support, ic.edr_feasible, ic.edr_installed, ic.feasible, ic.feasible_reason, ic.applicable,
     ic.feasible_state, ic.feasible_source, ic.feasible_by, ic.feasible_at,
     ic.edr_state, ic.cs_agent_version,
     (SELECT s.lvl FROM _sensor_rel s JOIN hosts h ON h.aid=ic.matched_aid
@@ -928,7 +1141,8 @@ def feasibility_export(request: Request):
             ("live", "Live / Non Live"), ("os_resolved", "OS"), ("os_source", "OS Source"),
             ("feasible", "EDR Feasible"), ("feasible_state", "Decided / Pending"), ("feasible_source", "Decided by step"),
             ("feasible_by", "Decided by"), ("feasible_at", "Decided at"), ("cs_agent_version", "Sensor Version"), ("sensor_level", "Sensor Level"),
-            ("feasible_reason", "Reason"), ("edr_feasible", "EDR Feasible (inventory sheet)"), ("edr_state", "EDR Status")]
+            ("feasible_reason", "Reason"), ("edr_feasible", "EDR Feasible (inventory sheet)"),
+            ("edr_installed", "EDR Installed (inventory sheet)"), ("edr_state", "EDR Status")]
     return xlsx_response([("EDR feasibility", cols, rows)], "edr_feasibility")
 
 

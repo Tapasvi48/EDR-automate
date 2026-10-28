@@ -1,0 +1,10 @@
+# Python packages Aether EASM itself imports (the repository-root requirements.txt is the EDR automation app's:
+# Falcon SDKs, Excel readers … — none of it is used here, so the images install this list instead).
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9   # form bodies (Starlette's request.form)
+requests>=2.31            # connectors, RDAP / BGP / OSINT lookups
+cryptography>=42          # API keys sealed at rest (db.py)
+Authlib==1.6.5            # single sign-on: ID-token validation and PKCE (sso.py)
+redis>=5.0                # optional shared cache (cache.py falls back to SQLite without a server)
+python-gvm>=24.0          # OpenVAS / Greenbone deep-scan connector

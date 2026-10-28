@@ -111,7 +111,10 @@ Every source maps to a setting the pipeline actually reads. Two places to contro
 
 ## Making scans faster
 
-Settings → **Speed & scale**:
+These tuning settings are not on the Settings page (it keeps only the switches an operator changes day to day).
+Change them through the settings API as an admin, e.g.
+`curl -X PUT -H 'Content-Type: application/json' -d '{"scan_target_workers":"6"}' https://<console>/api/easm/settings`
+(with your session cookie or `Authorization: Bearer $EASM_API_TOKEN`):
 
 - **Seeds in parallel** (`scan_target_workers`, default 4) — targets discovered and assessed concurrently.
 - **Passive lookup workers** (`passive_workers`, default 8).
@@ -230,7 +233,7 @@ reported as `imported · 6 finding(s) imported from a Nessus scan result` rather
   container with `--shm-size=1g` (the compose file sets `shm_size: "1gb"`). Also note screenshots use the host's
   real DNS name when known, so TLS/vhost sites render instead of an IP cert error.
 - **Scan feels heavy on a small machine** — lower `scan_target_workers`, `deep_workers`, `enrich_workers` and
-  `fast_rate` in Settings → Speed & scale, and leave `amass` off (it is the heaviest sub-domain tool).
+  `fast_rate` through the settings API (see *Making scans faster*), and leave `amass` off (it is the heaviest sub-domain tool).
 - **nuclei reports 0 findings on an obvious web host** — the nuclei *binary* ships without its template content;
   with no templates it exits rc=1 having sent nothing. The pipeline says so in the live phase log
   (`nuclei skipped · no templates on this scanner`) and the nuclei connector Test reports the template count.

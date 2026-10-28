@@ -17,11 +17,10 @@ async function authCall(path, method = "GET", body) {
 }
 
 const ROLE_INFO = {
-  viewer: ["Viewer", "eye", "Read-only: every inventory, finding, event and report. Cannot change anything."],
-  analyst: ["Analyst", "magnifying-glass", "Viewer, plus triage (status, owners, tags, remarks) and scanning (seeds, scans, imports)."],
-  admin: ["Admin", "shield-check", "Analyst, plus settings, connectors, users, seed deletion and the audit log."],
+  viewer: ["Viewer", "eye", "Read-only: every inventory, finding, event and report. Cannot scan or change anything."],
+  admin: ["Admin", "shield-check", "Full access: scans, triage, seeds, settings, connectors, users and the audit log."],
 };
-const rolePill = (r) => { const c = { admin: "background:#e8f1ff;color:#1e50c9;border-color:#c9dcff", analyst: "background:#e9f7f0;color:#0d7a4d;border-color:#bfe6d2", viewer: "background:#f1f4f9;color:#3f4b5a;border-color:#dfe4ec" }[r] || "";
+const rolePill = (r) => { const c = { admin: "background:#e8f1ff;color:#1e50c9;border-color:#c9dcff", viewer: "background:#f1f4f9;color:#3f4b5a;border-color:#dfe4ec" }[r] || "";
   return `<span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11.5px] font-medium leading-none" style="${c}">${esc((ROLE_INFO[r] || [r])[0])}</span>`; };
 
 /* ------------------------------------------------------------------ boot */
@@ -33,6 +32,7 @@ async function authBoot(start) {
   AUTH.user = r.data;
   if (AUTH.user.must_change) return renderPasswordScreen(true);
   document.body.dataset.role = AUTH.user.role || "";
+  if (typeof hideModules === "function") hideModules(AUTH.user.hidden_modules);
   addAdminPages();
   start();
   paintUserMenu();
@@ -213,7 +213,6 @@ function applyRoleGuard() {
   const role = AUTH.user?.role; if (!role || role === "admin") return;
   const why = `Read-only for the ${role} role`;
   const label = (b) => ((b.textContent || "").trim() || b.getAttribute("aria-label") || b.title || "").replace(/\s+/g, " ");
-  // admin-only actions are off for analysts and viewers alike
   document.querySelectorAll("[data-seed-del]").forEach((b) => roDisable(b, "Only an admin can delete a seed"));
   const view = document.getElementById("view");
   if (view && ADMIN_ROUTES.has(state.route)) {
@@ -261,6 +260,7 @@ async function usersView(v) {
   const data = await api("/auth/users");
   if (typeof viewStale === "function" && viewStale(v)) return;
   const sso = (await authCall("/sso/status").catch(() => ({}))).data || {};
+  if (typeof viewStale === "function" && viewStale(v)) return;
   const ssoOn = !!sso.enabled;
   const meName = AUTH.user.username;
   const sel = "h-9 rounded-lg border border-border bg-white px-2.5 text-[13px] outline-none focus:border-[#2f6bed]";
@@ -274,35 +274,62 @@ async function usersView(v) {
     ? pill(`${ph("identification-card", "text-[12.5px]")}Directory`, "#e8f1ff", "#1e50c9", "#c9dcff")
       + (u.has_password ? ` <span class="text-[11.5px] text-muted whitespace-nowrap">+ password</span>` : "")
     : pill(`${ph("key", "text-[12.5px]")}Password`, "#f1f4f9", "#3f4b5a", "#dfe4ec");
-  const row = (u) => { const me = u.username.toLowerCase() === String(meName).toLowerCase(); return `<tr class="border-b border-border/50 last:border-0">
-      <td class="pl-5 pr-2 py-3"><div class="flex items-center gap-2.5"><span class="size-8 rounded-full grid place-items-center text-[12.5px] font-semibold uppercase shrink-0" style="background:#eef3fb;color:#2f6bed">${esc(u.username.slice(0, 1))}</span>
-        <div class="min-w-0"><div class="font-medium text-fg">${esc(u.username)}${me ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</div>
-          <div class="text-[11.5px] text-muted truncate">${u.display_name || u.email ? `${esc(u.display_name || "")}${u.email ? ` · ${esc(u.email)}` : ""}`
-            : u.created_by === "sso" ? `provisioned by the directory on first sign-in` : `added ${dform(u.created_at)} by ${esc(u.created_by || "—")}`}</div></div></div></td>
-      <td class="px-2 py-3">${me ? rolePill(u.role) : `<select data-role="${u.id}" class="${sel}" aria-label="Role of ${esc(u.username)}">${data.roles.map((r) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select>`}</td>
-      <td class="px-2 py-3">${door(u)}</td>
-      <td class="px-2 py-3">${status(u)}</td>
-      <td class="px-2 py-3 tnum">${u.sessions || 0}</td>
-      <td class="px-2 py-3 text-fg2">${u.last_login_at ? `<span title="${esc(u.last_login_at)}">${rel(u.last_login_at)}</span>` : "never"}</td>
-      <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">${me ? `<span class="text-[12px] text-muted">Use the menu in the top bar</span>` : `
-        ${ssoOn ? `<button data-link="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5" title="${u.sso_subject ? "The directory identity this account is bound to" : "Bind a directory identity so this account can sign in through " + esc(sso.label || "the directory")}">${ph("identification-card", "text-[13px]")}${u.sso_subject ? "Identity" : "Link identity"}</button>` : ""}
-        <button data-reset="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5">${ph("key", "text-[13px]")}${u.sso_subject && !u.has_password ? "Set local password" : "Reset password"}</button>
-        <button data-toggle="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5">${ph(u.disabled ? "check-circle" : "prohibit", "text-[13px]")}${u.disabled ? "Enable" : "Disable"}</button>
-        <button data-del="${u.id}" class="btn btn-ghost h-8 px-2.5 text-[12px] inline-flex items-center gap-1.5 text-crit">${ph("trash", "text-[13px]")}Delete</button>`}</td></tr>`; };
+  const iconBtn = (attr, icon, tip, extra = "") => `<button ${attr} title="${esc(tip)}" aria-label="${esc(tip)}" class="btn btn-ghost h-8 w-8 p-0 inline-grid place-items-center ${extra}">${ph(icon, "text-[14px]")}</button>`;
+  const row = (u) => { const me = u.username.toLowerCase() === String(meName).toLowerCase();
+    const sub = u.display_name || u.email ? `${esc(u.display_name || "")}${u.email ? ` · ${esc(u.email)}` : ""}`
+      : u.created_by === "sso" ? "Provisioned by the directory" : `Added ${dform(u.created_at)} by ${esc(u.created_by || "—")}`;
+    return `<tr data-usearch="${esc([u.username, u.display_name, u.email, u.role, u.sso_subject ? "directory" : "password", u.disabled ? "disabled" : "active"].filter(Boolean).join(" ").toLowerCase())}" class="border-b border-border/50 last:border-0 hover:bg-surface2/30 transition-colors">
+      <td class="pl-5 pr-3 py-3.5 min-w-0"><div class="flex items-center gap-3"><span class="size-9 rounded-full grid place-items-center text-[13px] font-semibold uppercase shrink-0" style="background:#eef3fb;color:#2f6bed">${esc(u.username.slice(0, 1))}</span>
+        <div class="min-w-0"><div class="font-medium text-fg truncate">${esc(u.username)}${me ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</div>
+          <div class="text-[11.5px] text-muted truncate" title="${sub}">${sub}</div></div></div></td>
+      <td class="px-2 py-3.5">${me ? rolePill(u.role) : `<select data-role="${u.id}" class="${sel} w-full max-w-[130px]" aria-label="Role of ${esc(u.username)}">${data.roles.map((r) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select>`}</td>
+      <td class="px-2 py-3.5">${door(u)}</td>
+      <td class="px-2 py-3.5">${status(u)}</td>
+      <td class="px-2 py-3.5 tnum text-fg2 text-center">${u.sessions || 0}</td>
+      <td class="px-2 py-3.5 text-fg2 truncate">${u.last_login_at ? `<span title="${esc(u.last_login_at)}">${rel(u.last_login_at)}</span>` : `<span class="text-muted">Never</span>`}</td>
+      <td class="pl-2 pr-5 py-3.5 text-right whitespace-nowrap">${me ? `<span class="text-[12px] text-muted">Top-bar menu</span>` : `<div class="inline-flex items-center gap-1">
+        ${ssoOn ? iconBtn(`data-link="${u.id}"`, "identification-card", u.sso_subject ? "View directory identity" : "Link a directory identity") : ""}
+        ${iconBtn(`data-reset="${u.id}"`, "key", u.sso_subject && !u.has_password ? "Set a local password" : "Reset password")}
+        ${iconBtn(`data-toggle="${u.id}"`, u.disabled ? "check-circle" : "prohibit", u.disabled ? "Enable account" : "Disable account")}
+        ${iconBtn(`data-del="${u.id}"`, "trash", "Delete user", "text-crit hover:bg-crit/5")}</div>`}</td></tr>`; };
   v.innerHTML = `<div class="space-y-4 anim">
-    <div class="grid gap-3 md:grid-cols-3">${Object.entries(ROLE_INFO).map(([k, [l, icon, d]]) => `<div class="card p-4 flex items-start gap-3">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="text-[13px] text-fg2">Two roles: <b>Admin</b> runs and changes everything, <b>Viewer</b> reads only.</div>
+      <div class="flex items-center gap-2">
+        <span class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#eefaf3] text-good text-[12px] font-medium"><span class="size-1.5 rounded-full bg-good"></span>${data.rows.filter((u) => !u.disabled).length} active</span>
+        <span class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-surface2 text-muted text-[12px] font-medium"><span class="size-1.5 rounded-full bg-[#a3aab5]"></span>${data.rows.filter((u) => u.disabled).length} disabled</span>
+        <a href="#audit" class="btn btn-ghost h-8 px-3 text-[12px] inline-flex items-center gap-1.5">${ph("scroll", "text-[13px]")}Audit log</a></div></div>
+    <div class="grid gap-3 md:grid-cols-2">${Object.entries(ROLE_INFO).map(([k, [l, icon, d]]) => `<div class="card p-4 flex items-start gap-3">
       <span class="size-9 rounded-xl grid place-items-center shrink-0 bg-[#eef3fb] text-[#2f6bed]">${ph(icon, "text-[18px]")}</span>
       <div><div class="text-[13.5px] font-semibold">${l} <span class="text-muted font-normal text-[12px]">· ${data.rows.filter((u) => u.role === k && !u.disabled).length} active</span></div><div class="text-[12.5px] text-muted mt-0.5 leading-snug">${esc(d)}</div></div></div>`).join("")}</div>
-    <form id="u-add" class="card p-4 flex flex-wrap items-end gap-3" novalidate>
-      <label class="block"><span class="text-[12px] font-medium text-fg2">User name</span><input name="username" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. j.doe" class="${authInput} w-[220px]"/></label>
-      <label class="block"><span class="text-[12px] font-medium text-fg2">Role</span><select name="role" class="${sel} mt-1.5 h-10 block">${data.roles.map((r) => `<option value="${r}" ${r === "viewer" ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select></label>
-      <label class="block"><span class="text-[12px] font-medium text-fg2">Temporary password <span class="text-muted font-normal">(blank = generate)</span></span><input name="password" type="password" autocomplete="new-password" maxlength="256" class="${authInput} w-[240px]"/></label>
-      <button type="submit" class="btn btn-accent h-10 px-4 inline-flex items-center gap-2">${ph("user-plus", "text-[15px]")}Add user</button>
-      <p class="basis-full text-[12px] text-muted">New users must choose their own password at first sign-in.</p>
+    <form id="u-add" class="card p-5" novalidate>
+      <div class="flex items-start gap-3 mb-4"><span class="size-9 rounded-xl grid place-items-center shrink-0 bg-[#eef3fb] text-[#2f6bed]">${ph("user-plus", "text-[18px]")}</span>
+        <div><div class="text-[14px] font-semibold">Add a user</div><div class="text-[12px] text-muted mt-0.5">They choose their own password at first sign-in. Leave the password blank to generate a temporary one.</div></div></div>
+      <div class="grid sm:grid-cols-[minmax(0,1fr)_150px_minmax(0,1fr)_auto] gap-3 items-end">
+        <label class="block min-w-0"><span class="text-[12px] font-medium text-fg2">User name</span><input name="username" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. j.doe" class="${authInput} w-full"/></label>
+        <label class="block"><span class="text-[12px] font-medium text-fg2">Role</span><select name="role" class="${sel} mt-1.5 h-10 w-full block">${data.roles.map((r) => `<option value="${r}" ${r === "viewer" ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select></label>
+        <label class="block min-w-0"><span class="text-[12px] font-medium text-fg2">Temporary password <span class="text-muted font-normal">(optional)</span></span><input name="password" type="password" autocomplete="new-password" maxlength="256" class="${authInput} w-full"/></label>
+        <button type="submit" class="btn btn-accent h-10 px-4 inline-flex items-center gap-2">${ph("user-plus", "text-[15px]")}Add user</button></div>
     </form>
-    <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[980px]"><thead><tr class="border-b border-border">
-      <th class="pl-5 pr-2 py-3">User</th><th class="px-2 py-3">Role</th><th class="px-2 py-3">Signs in with</th><th class="px-2 py-3">Status</th><th class="px-2 py-3">Sessions</th><th class="px-2 py-3">Last sign-in</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead>
-      <tbody>${data.rows.map(row).join("")}</tbody></table></div></div></div>`;
+    <div class="card overflow-hidden">
+      <div class="flex flex-wrap items-center gap-2 px-4 py-3 border-b border-border">
+        <div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="u-q" placeholder="Search users, e-mail or role" class="h-9 w-[280px] rounded-lg border border-border bg-white pl-8 pr-3 text-[13px] outline-none focus:border-[#2f6bed]"/></div>
+        <span class="text-[12px] text-muted" id="u-count"></span>
+        <span class="ml-auto inline-flex items-center gap-1.5 text-[12px] text-muted"><span class="size-2 rounded-full bg-good"></span>${data.rows.filter((u) => !u.disabled).length} active</span>
+        <span class="inline-flex items-center gap-1.5 text-[12px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>${data.rows.filter((u) => u.disabled).length} disabled</span>
+        ${ssoOn ? `<span class="inline-flex items-center gap-1.5 text-[12px] text-muted">${ph("identification-card", "text-[13px]")}${data.rows.filter((u) => u.sso_subject).length} directory-linked</span>` : ""}</div>
+      <div class="overflow-x-auto"><table class="w-full table-fixed text-[13px]"><colgroup><col style="width:auto"/><col style="width:136px"/><col style="width:156px"/><col style="width:150px"/><col style="width:74px"/><col style="width:112px"/><col style="width:168px"/></colgroup><thead><tr class="border-b border-border bg-surface2/30">
+      <th class="pl-5 pr-2 py-3 text-left">User</th><th class="px-2 py-3 text-left">Role</th><th class="px-2 py-3 text-left">Signs in with</th><th class="px-2 py-3 text-left">Status</th><th class="px-2 py-3 text-center">Sessions</th><th class="px-2 py-3 text-left">Last sign-in</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead>
+      <tbody id="u-body">${data.rows.map(row).join("")}</tbody></table></div></div></div>`;
+  const uq = $("#u-q", v), ub = $("#u-body", v), uc = $("#u-count", v);
+  const paintUsers = () => {
+    const t = (uq.value || "").trim().toLowerCase();
+    const rows = [...ub.querySelectorAll("tr[data-usearch]")];
+    let shown = 0;
+    rows.forEach((tr) => { const hit = !t || tr.dataset.usearch.includes(t); tr.hidden = !hit; if (hit) shown++; });
+    uc.textContent = t ? `${shown} of ${rows.length} shown` : `${rows.length} user${rows.length === 1 ? "" : "s"}`;
+  };
+  uq.oninput = paintUsers; paintUsers();
   const find = (id) => data.rows.find((u) => String(u.id) === String(id));
   const f = $("#u-add", v);
   f.onsubmit = async (e) => {
@@ -424,7 +451,7 @@ async function ssoView(v) {
   // the working copy of the form: switching provider keeps what was typed
   const f = { sso_provider: SSO_PROVIDERS[s.sso_provider] ? s.sso_provider : "entra" };
   ["sso_label", "sso_issuer", "sso_client_id", "sso_client_secret", "sso_scopes", "sso_allowed_domains", "sso_allowed_groups",
-    "sso_analyst_groups", "sso_admin_groups", "sso_default_role", "sso_auto_provision", "sso_verify_tls", "sso_ca_pem"].forEach((k) => { f[k] = s[k] ?? ""; });
+    "sso_admin_groups", "sso_default_role", "sso_auto_provision", "sso_verify_tls", "sso_ca_pem"].forEach((k) => { f[k] = s[k] ?? ""; });
   if (!f.sso_default_role) f.sso_default_role = "viewer";
   const inp = "w-full h-10 rounded-lg border border-border bg-white px-3 text-[13.5px] outline-none placeholder:text-muted focus:border-[#2f6bed] mt-1.5";
   const lab = (t) => `<span class="text-[12.5px] font-medium text-fg2">${esc(t)}</span>`;
@@ -448,7 +475,7 @@ async function ssoView(v) {
         : "an administrator must add each account before it can sign in",
       f.sso_verify_tls === "0" ? "the provider's TLS certificate is not checked" : null,
     ].filter(Boolean);
-    const filled = who.length > 2 || !!(f.sso_allowed_groups || f.sso_allowed_domains || f.sso_admin_groups || f.sso_analyst_groups
+    const filled = who.length > 2 || !!(f.sso_allowed_groups || f.sso_allowed_domains || f.sso_admin_groups 
       || f.sso_verify_tls === "0" || (f.sso_scopes && f.sso_scopes !== "openid profile email"));
     v.innerHTML = `<div class="max-w-[1040px] space-y-5">
       <section class="card p-5 flex flex-wrap items-start gap-4">
@@ -490,8 +517,7 @@ async function ssoView(v) {
               ${text("sso_allowed_groups", "Groups allowed to sign in", "", P.groups + " Empty = no group gate.")}
               ${text("sso_allowed_domains", "Allowed e-mail domains", "corp.example.com", "Empty allows any domain the directory vouches for.")}
               ${text("sso_admin_groups", "Groups that get the admin role", "", "")}
-              ${text("sso_analyst_groups", "Groups that get the analyst role", "", "")}
-              <label class="block">${lab("Role for a new account")}<select name="sso_default_role" class="${inp}">${["viewer", "analyst", "admin"].map((r) => `<option value="${r}" ${r === f.sso_default_role ? "selected" : ""}>${(ROLE_INFO[r] || [r])[0]}</option>`).join("")}</select></label>
+              <label class="block">${lab("Role for a new account")}<select name="sso_default_role" class="${inp}">${["viewer", "admin"].map((r) => `<option value="${r}" ${r === f.sso_default_role ? "selected" : ""}>${(ROLE_INFO[r] || [r])[0]}</option>`).join("")}</select></label>
               <label class="flex items-center gap-2 text-[13px] self-end pb-2.5"><input type="checkbox" name="sso_auto_provision" ${f.sso_auto_provision === "1" ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Create the account on first sign-in</label>
             </div>
             <div class="grid sm:grid-cols-2 gap-4 mt-4 pb-1">
@@ -518,7 +544,7 @@ async function ssoView(v) {
 
   const form = () => $("#sso-form", v);
   const collect = () => { const el = form().elements;
-    ["sso_issuer", "sso_client_id", "sso_client_secret", "sso_allowed_groups", "sso_allowed_domains", "sso_admin_groups", "sso_analyst_groups", "sso_label", "sso_scopes"].forEach((k) => { if (el[k]) f[k] = el[k].value.trim(); });
+    ["sso_issuer", "sso_client_id", "sso_client_secret", "sso_allowed_groups", "sso_allowed_domains", "sso_admin_groups", "sso_label", "sso_scopes"].forEach((k) => { if (el[k]) f[k] = el[k].value.trim(); });
     f.sso_ca_pem = el.sso_ca_pem.value.trim();
     f.sso_default_role = el.sso_default_role.value;
     f.sso_auto_provision = el.sso_auto_provision.checked ? "1" : "0";

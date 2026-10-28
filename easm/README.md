@@ -1,5 +1,8 @@
 # External ASM — attack-surface monitor
 
+> Production deployment (console + remote scanners from Docker images): [docs/deployment.md](docs/deployment.md).
+> Only want this folder? See "Get only the code you need" in the [repository README](../README.md).
+
 A **standalone website** (its own backend, SQLite database and port — default **8770**) that scans the external IP space you
 add, keeps a baseline of it, and raises alerts when the surface drifts: a **new open port**, a **new vulnerability**, or a
 **certificate nearing expiry**. It is deliberately separate from the main EDR console but can read that console's database
@@ -126,7 +129,11 @@ scanner's source IP so the traffic is expected.
 
 ## Documentation
 
-- [`docs/scanning.md`](docs/scanning.md) — the pipeline stage by stage, every source toggle, the Speed & scale knobs,
+- [`docs/deployment.md`](docs/deployment.md) — **start here for production**: run the console and scanners from the
+  registry images (`aether-console`, `aether-scanner`), first scan, health checks, troubleshooting.
+- [`docs/remote-scanners.md`](docs/remote-scanners.md) — deploying remote scanner workers: env file, TLS, token rotation, failure handling.
+- [`docs/scan-pipeline.md`](docs/scan-pipeline.md) — every tool's exact command and real output, and how results are verified, merged and compared.
+- [`docs/scanning.md`](docs/scanning.md) — the pipeline stage by stage, every source toggle, the tuning settings (set through the settings API),
   OpenVAS/Nessus setup, troubleshooting.
 - [`docs/scan-tool-audit.md`](docs/scan-tool-audit.md) — measured from live instrumented scans: the exact command each tool
   runs, what it returned, how long it took, what each could do better and what the scan misses.

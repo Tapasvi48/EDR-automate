@@ -72,12 +72,14 @@ const ENGINE_LOGO = { nmap: "nmap.png", internetdb: "shodan.png", shodan: "shoda
   subfinder: "projectdiscovery.png", tlsx: "projectdiscovery.png", cdncheck: "projectdiscovery.png", alienvault: "otx.ico",
   otx: "otx.ico", virustotal: "virustotal.png", urlscan: "urlscan.png", securitytrails: "securitytrails.png",
   hackertarget: "hackertarget.ico", wayback: "archive.png", certspotter: "sslmate.png", urlhaus: "abusech.png",
-  abuseipdb: "abuseipdb.png", leakix: "leakix.png", gau: "archive.png" };
+  abuseipdb: "abuseipdb.png", leakix: "leakix.png", gau: "archive.png", reputation: "virustotal.png", osint: "archive.png",
+  rdap: "ripe.png", dnsx: "projectdiscovery.png" };
 const ENGINE_ICON = { masscan: "lightning", naabu: "radar", discovery: "magnifying-glass", active: "crosshair", sslscan: "lock-key",
   tlsx: "lock-simple", katana: "spider", whatweb: "fingerprint", telecom: "cell-signal-high", "crt.sh": "certificate", crtsh: "certificate",
   anubis: "globe", rapiddns: "globe", riddler: "globe", threatcrowd: "globe", dnsdumpster: "globe", chaos: "shuffle",
   amass: "tree-structure", passive: "binoculars", censys: "globe", simulated: "flask", simulator: "flask", demo: "flask",
-  scanner: "question", unknown: "question", cloud: "cloud", snapshot: "camera" };
+  scanner: "question", unknown: "question", cloud: "cloud", snapshot: "camera", takeover: "flag", bbot: "robot", "nmap-vulners": "bug-beetle",
+  "nmap-nse": "bug-beetle" };
 const engIcon = (t, size = "16px") => {
   const raw = String(t || "").toLowerCase(), k = engKey(raw), base = raw.split("-")[0];
   const logo = ENGINE_LOGO[k] || ENGINE_LOGO[base];
@@ -124,10 +126,55 @@ const portStatePill = (st) => {
    an internal record this address correlates to. The table shows the name; the tooltip says how it was learned. */
 const OS_HOW = { nmap: "Nmap OS fingerprint", banner: "Inferred from a service banner — not a fingerprint" };
 const osNote = (r) => (r.os_guess ? (OS_HOW[r.os_source] || "Reported by a scan") : r.os ? "From the correlated internal asset record" : "");
+/* Brand marks for operating systems and web technologies: Phosphor for Microsoft / Apple / generic Linux, otherwise a
+   coloured Simple Icons (CC0) mark vendored under /static/logos/tech, so no asset name ever leaves for a third-party CDN.
+   First match wins: specific distributions and products before the generic family. */
+const BRAND_ICONS = [
+  [/windows|microsoft|\biis\b|asp\.net|exchange|sharepoint/i, "ph:windows-logo:#0078d4"],
+  [/ubuntu/i, "ubuntu"], [/debian/i, "debian"], [/centos/i, "centos"], [/red ?hat|rhel/i, "redhat"], [/fedora/i, "fedora"],
+  [/alma ?linux/i, "almalinux"], [/rocky/i, "rockylinux"], [/opensuse/i, "opensuse"], [/\bsuse|sles/i, "suse"], [/alpine/i, "alpinelinux"],
+  [/freebsd/i, "freebsd"], [/openbsd/i, "openbsd"], [/android/i, "android"], [/mac ?os|darwin|ios\b|apple/i, "ph:apple-logo:#3c4048"],
+  [/cisco|ios[- ]?xe|nx-?os|asa\b/i, "cisco"], [/fortinet|fortigate|fortios|fortiweb/i, "fortinet"], [/palo ?alto|pan-?os|globalprotect/i, "paloaltonetworks"],
+  [/juniper|junos/i, "ph:router:#84b135"], [/mikrotik|routeros/i, "mikrotik"], [/vmware|esxi|vcenter|vsphere/i, "vmware"], [/synology/i, "synology"],
+  [/huawei/i, "huawei"], [/\bf5\b|big-?ip/i, "f5"], [/ubiquiti|unifi|edgeos/i, "ubiquiti"], [/netgear/i, "netgear"], [/tp-?link/i, "tplink"],
+  [/tomcat|coyote/i, "apachetomcat"], [/nginx|openresty/i, "nginx"], [/apache|httpd/i, "apache"], [/litespeed/i, "ph:lightning:#00a7e1"], [/caddy/i, "caddy"],
+  [/envoy/i, "envoyproxy"], [/traefik/i, "traefikproxy"], [/cloudflare/i, "cloudflare"], [/akamai/i, "akamai"], [/fastly/i, "fastly"],
+  [/amazon|aws|cloudfront|elb\b/i, "amazonwebservices"], [/google|gws|gfe/i, "googlecloud"], [/azure/i, "ph:cloud:#0078d4"],
+  [/wordpress/i, "wordpress"], [/drupal/i, "drupal"], [/joomla/i, "joomla"], [/magento/i, "magento"], [/shopify/i, "shopify"], [/wix/i, "wix"],
+  [/squarespace/i, "squarespace"], [/php/i, "php"], [/jquery/i, "jquery"], [/bootstrap/i, "bootstrap"], [/react|next\.?js/i, "react"], [/angular/i, "angular"],
+  [/vue/i, "vuedotjs"], [/node\.?js/i, "nodedotjs"], [/express/i, "express"], [/spring/i, "spring"], [/laravel/i, "laravel"], [/django/i, "django"],
+  [/flask|werkzeug/i, "flask"], [/rails|ruby/i, "rubyonrails"], [/\.net|dotnet/i, "dotnet"], [/jenkins/i, "jenkins"], [/grafana/i, "grafana"], [/kibana/i, "kibana"],
+  [/elastic/i, "elasticsearch"], [/gitlab/i, "gitlab"], [/jira/i, "jira"], [/confluence/i, "confluence"], [/atlassian/i, "atlassian"], [/docker/i, "docker"],
+  [/kubernetes|k8s/i, "kubernetes"], [/prometheus/i, "prometheus"], [/oracle|weblogic/i, "oracle"], [/mysql|mariadb/i, "mysql"], [/postgres/i, "postgresql"],
+  [/mongo/i, "mongodb"], [/redis/i, "redis"], [/rabbitmq/i, "rabbitmq"], [/kafka/i, "apachekafka"], [/keycloak/i, "keycloak"], [/okta/i, "okta"], [/auth0/i, "auth0"],
+  [/nextcloud/i, "nextcloud"], [/owncloud/i, "owncloud"], [/webmin/i, "webmin"], [/cpanel/i, "cpanel"], [/plesk/i, "plesk"], [/roundcube/i, "roundcube"],
+  [/openssl/i, "openssl"], [/vercel/i, "vercel"], [/netlify/i, "netlify"], [/heroku/i, "heroku"], [/digitalocean/i, "digitalocean"], [/hetzner/i, "hetzner"], [/\bovh/i, "ovh"],
+  [/linux|unix|embedded/i, "ph:linux-logo:#3c4048"],
+];
+function brandIcon(name, px = 14) {
+  const hit = name && BRAND_ICONS.find(([re]) => re.test(name));
+  if (!hit) return "";
+  const v = hit[1];
+  if (v.startsWith("ph:")) { const [, icon, color] = v.split(":"); return `<i class="ph ph-${icon} shrink-0" style="font-size:${px + 1}px;color:${color}" aria-hidden="true"></i>`; }
+  return `<img src="/static/logos/tech/${v}.svg" alt="" aria-hidden="true" class="shrink-0 inline-block" style="width:${px}px;height:${px}px" loading="lazy">`;
+}
+/* the kind of service on a port, as a Phosphor glyph (service name first, then the well-known port) */
+const SVC_GLYPH = [[/^(ssh|sftp)/, "terminal-window"], [/https|ssl|tls/, "lock-simple"], [/http|www|web/, "globe"], [/smtp|imap|pop3|submission|mail/, "envelope-simple"],
+  [/domain|dns/, "tree-structure"], [/ntp/, "clock"], [/ms-wbt|rdp|vnc|x11/, "desktop"], [/ftp|tftp/, "folder-simple"], [/telnet/, "terminal"],
+  [/mysql|postgres|mssql|ms-sql|oracle|mongo|redis|memcache|elastic|cassandra|db2/, "database"], [/snmp/, "chart-line"], [/sip|rtp|h323/, "phone"],
+  [/ldap|kerberos|msrpc|netbios|microsoft-ds|smb/, "users-three"], [/vpn|ipsec|isakmp|openvpn|pptp|l2tp|wireguard/, "shield"], [/bgp|diameter|sctp|gtp|ss7/, "cell-signal-high"]];
+const PORT_GLYPH = { 22: "terminal-window", 80: "globe", 443: "lock-simple", 8080: "globe", 8443: "lock-simple", 25: "envelope-simple", 53: "tree-structure",
+  123: "clock", 3389: "desktop", 21: "folder-simple", 23: "terminal", 3306: "database", 5432: "database", 1433: "database", 6379: "database", 27017: "database",
+  161: "chart-line", 5060: "phone", 445: "users-three", 389: "users-three", 500: "shield", 1194: "shield", 179: "cell-signal-high" };
+const svcGlyph = (service, port) => { const sv = String(service || "").toLowerCase(); const hit = sv && SVC_GLYPH.find(([re]) => re.test(sv));
+  return ph(hit ? hit[1] : PORT_GLYPH[port] || "plugs", "text-[14px] text-[#6b7280] shrink-0"); };
+/* a technology / server chip with its brand mark */
+const techChip = (name, extra = "") => `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-white px-2 py-0.5 text-[11px] text-fg2 ${extra}">${brandIcon(name, 12)}${esc(name)}</span>`;
+const techLine = (list, n = 3) => (list || []).length ? `<span class="inline-flex flex-wrap items-center gap-1" data-fvm="${esc(list.join("|"))}">${list.slice(0, n).map((t) => techChip(t)).join("")}${list.length > n ? `<span class="text-[11px] text-muted">+${list.length - n}</span>` : ""}</span>` : "—";
 const osCell = (r) => {
   const v = r.os_guess || r.os || "";
   if (!v) return `<span class="text-muted" title="No operating system identified — nmap -O runs on the next scan">—</span>`;
-  return `<span title="${esc(osNote(r))}">${esc(v)}${r.os_source === "banner" ? `<span class="ml-1 text-[10.5px] uppercase tracking-wide text-muted align-middle">inferred</span>` : ""}</span>`;
+  return `<span class="inline-flex items-center gap-1.5 max-w-full" title="${esc(osNote(r))}">${brandIcon(v, 15) || ph("desktop-tower", "text-[15px] text-muted")}<span class="truncate">${esc(v)}</span>${r.os_source === "banner" ? `<span class="ml-1 text-[10.5px] uppercase tracking-wide text-muted align-middle">inferred</span>` : ""}</span>`;
 };
 
 /* Chart.js follows the console palette: Inter, cool greys, one blue accent, light tooltip */
@@ -209,9 +256,11 @@ function dialogShell(o) {
         <button type="submit" class="btn h-10 px-4 ${o.danger ? "text-white bg-crit hover:brightness-110" : "btn-accent"}">${esc(o.verb || "OK")}</button></div></form></div>`);
   document.body.append(back, panel);
   const close = () => { back.remove(); panel.remove(); if (prevFocus && prevFocus.isConnected) prevFocus.focus(); };
-  escClose(panel, () => { close(); o.onCancel(); });
-  back.onclick = () => { close(); o.onCancel(); };
-  panel.querySelectorAll("[data-x],[data-cancel]").forEach((b) => b.onclick = () => { close(); o.onCancel(); });
+  // an informational dialog (e.g. "Scanner created") has no onCancel: Escape / ✕ / Cancel used to throw on it
+  const cancel = () => { close(); if (typeof o.onCancel === "function") o.onCancel(); };
+  escClose(panel, cancel);
+  back.onclick = cancel;
+  panel.querySelectorAll("[data-x],[data-cancel]").forEach((b) => b.onclick = cancel);
   return { panel, close, form: panel.querySelector("[data-form]") };
 }
 function askConfirm({ title, body = "", verb = "Confirm", danger = false, icon }) {
@@ -309,6 +358,7 @@ const NAV = [
   ["recon", "Recon intelligence", "Inventory", "robot", "What BBOT found beyond hosts and ports: code, cloud storage, sister domains, people and apps."],
   ["certificates", "Certificates", "Inventory", "certificate", "SSL certificates observed on external hosts."],
   ["screenshots", "Screenshots", "Inventory", "camera", "Site mirror of every web service — each page with its screenshot and the HTML it served."],
+  ["technologies", "Technologies", "Inventory", "stack", "Web servers, frameworks, CMS and libraries across the surface — with the assets that expose them."],
   ["identities", "Identities", "Inventory", "users-three", "E-mail identities from OSINT recon and accounts from imported breach data — no directory source."],
   ["vulns", "Vulnerabilities", "Risk", "warning", "Findings from passive and active scans, ranked by risk."],
   ["takeover", "Takeover Risk", "Risk", "link-break", "Dangling sub-domains that point at claimable third-party services."],
@@ -319,6 +369,7 @@ const NAV = [
   ["workflows", "Workflows", "Queries & Automation", "flow-arrow", "Automations that act on query results."],
   ["importfeeds", "Import Feeds", "Administration", "download-simple", "Scheduled imports that enrich the surface."],
   ["connectors", "Connectors", "Administration", "plug", "Scan engines, data sources and alert delivery."],
+  ["scanners", "Scanners", "Administration", "hard-drives", "Scanner workers that run scans from a machine you control."],
   ["settings", "Settings", "Administration", "gear-six", "Scan pipeline depth, throughput limits and deviation alerts."],
   ["ai", "AI Center", "FireCompass", "sparkle", "ML risk scoring, prioritisation and anomaly signal for the whole surface."],
   ["vector", "Vector Command", "FireCompass", "brain", "Continuous validation of reachable attack paths."],
@@ -329,7 +380,7 @@ const ic = Object.fromEntries(NAV.map((n) => [n[0], n[3]]));
 // routes still reachable from the overview / drawers but kept out of the rail
 Object.assign(ic, { findings: "clipboard-text", changes: "git-diff", map: "graph", ports: "plugs-connected", web: "globe-hemisphere-west", telecom: "cell-signal-high", qips: "wifi-high", qservices: "plugs-connected" });
 /* one full scan every time — the only choice is whether to add the deep scan (Connectors / Scan Console) */
-const state = { route: "dashboard", scan: null, charts: {}, deepScan: store.get("aether.deepScan", false), collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false) };
+const state = { route: "dashboard", scan: null, charts: {}, deepScan: store.get("aether.deepScan", false), scanNode: store.get("aether.scanNode", ""), nodes: [], collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false) };
 // Brand mark: a radar sweeping concentric rings (the external surface) with one orange "detected asset" blip —
 // brand-blue with a single accent, scales crisply at 24–32px. `s` sizes the square in px.
 const AETHER_LOGO = (s = 28) => `<svg width="${s}" height="${s}" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0" aria-hidden="true">
@@ -532,17 +583,19 @@ async function pollStatus() {
   _pollTimer = setTimeout(pollStatus, state.scan?.running ? 1200 : 6000);
 }
 function seedRunHtml(job) { return `<span class="inline-flex items-center gap-1 text-[11px] text-accent ml-2 align-middle">${ph("circle-notch", "spin text-[11px]")}${esc((job.phase || "scanning").split(" · ")[0])}</span>`; }
-/* Live-results pill: a fixed, dismissible chip shown during a scan on an inventory view. It updates its counts
-   in place every poll (no view re-render → no flicker). Clicking it refreshes the current view once, on demand. */
+/* Live-results pill: a fixed chip shown during a scan on an inventory view. It updates its counts in place every poll
+   (no view re-render → no flicker). The chip opens the scan console; its Refresh button reloads this view once. */
 function liveRefreshPill(show, ov) {
   let pill = document.getElementById("live-pill");
-  if (!show) { pill?.remove(); return; }
+  if (!show || state.livePillOff) { pill?.remove(); return; }
   const n = ov ? `${plural(ov.hosts_up || 0, "host")} · ${plural(ov.open_ports || 0, "port")} · ${plural(ov.vulns?.total || 0, "finding")}` : "updating…";
   if (!pill) {
-    pill = el(`<button id="live-pill" class="fixed bottom-14 right-5 z-[55] inline-flex items-center gap-2.5 h-10 pl-3.5 pr-2 rounded-full bg-[#17181c] text-white shadow-lg text-[12.5px] hover:bg-black transition-colors" title="New scan results are available — click to refresh this view">
-      ${ph("circle-notch", "spin text-accent text-[14px]")}<span>Scan running · <b id="live-pill-n" class="tnum font-medium"></b></span>
-      <span class="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-white/15 font-medium">${ph("arrows-clockwise", "text-[13px]")}Refresh</span></button>`);
-    pill.onclick = () => { if (VIEWS[state.route]) render(); };
+    pill = el(`<div id="live-pill" class="fixed bottom-14 right-5 z-[55] inline-flex items-center gap-1 h-10 pl-1 pr-1 rounded-full bg-[#17181c] text-white shadow-lg text-[12.5px]">
+      <a href="#dashboard" class="inline-flex items-center gap-2 h-8 pl-2.5 pr-2 rounded-full hover:bg-white/10 transition-colors" title="Open the scan console">${ph("circle-notch", "spin text-accent text-[14px]")}<span>Scan running · <b id="live-pill-n" class="tnum font-medium"></b></span>${ph("arrow-up-right", "text-[12px] text-white/60")}</a>
+      <button type="button" data-live-refresh class="inline-flex items-center gap-1 h-8 px-2.5 rounded-full bg-white/15 hover:bg-white/25 font-medium transition-colors" title="Load the newest results into this page">${ph("arrows-clockwise", "text-[13px]")}Refresh</button>
+      <button type="button" data-live-close class="size-8 grid place-items-center rounded-full text-white/60 hover:text-white hover:bg-white/10 transition-colors" title="Hide until the next scan" aria-label="Hide">${ph("x", "text-[12px]")}</button></div>`);
+    pill.querySelector("[data-live-refresh]").onclick = () => { if (VIEWS[state.route]) render(); };
+    pill.querySelector("[data-live-close]").onclick = () => { state.livePillOff = true; pill.remove(); };
     document.body.appendChild(pill);
   }
   const nb = document.getElementById("live-pill-n"); if (nb) nb.textContent = n;
@@ -570,11 +623,21 @@ function renderProgress(s) {
     }
   }
   if (!jobs.length && state._wasRunning && Date.now() - (state._navAt || 0) > 2000 && VIEWS[state.route]) render();
+  if (!jobs.length) state.livePillOff = false;
   state._wasRunning = jobs.length > 0;
 }
 async function startScan(targetId) {
-  try { const body = { mode: "full", deep: !!state.deepScan }; if (targetId) body.target_id = targetId; const r = await api("/scan", { method: "POST", body }); toast(r.ok ? `Full scan started${state.deepScan ? " + deep scan" : ""}` : r.message, !r.ok); state._etaHist = null; pollStatus(); if (state.route !== "dashboard") location.hash = "#dashboard"; }
-  catch (e) { toast(e.message, true); }
+  try {
+    const node = state.scanNode ? +state.scanNode : null;
+    if (node && !targetId) { toast("Choose a seed to scan on a chosen scanner — an all-seed scan goes to the default scanner", true); return; }
+    const body = { mode: "full", deep: !!state.deepScan };
+    if (targetId) body.target_id = targetId;
+    if (node) body.node_id = node;
+    const r = await api("/scan", { method: "POST", body });
+    const label = r.message || (node ? "Scan queued on the remote scanner" : `Full scan started${state.deepScan ? " + deep scan" : ""}`);
+    toast(r.ok ? label : r.message, !r.ok);
+    state._etaHist = null; pollStatus(); if (state.route !== "dashboard") location.hash = "#dashboard";
+  } catch (e) { toast(e.message, true); }
 }
 
 /* ---------- live scan panels (one per running job, patched in place so nothing blinks) ---------- */
@@ -612,7 +675,7 @@ function jobShell(job) {
 }
 function patchJob(panel, job) {
   const live = job.live || {}, pct = Math.round((job.overall || 0) * 100), set = (f, html, isText) => { const e = panel.querySelector(`[data-f="${f}"]`); if (!e) return; if (isText) e.textContent = html; else e.innerHTML = html; };
-  set("title", "Scanning · " + esc(job.target || ""));
+  set("title", "Scanning · " + esc(job.target || "") + (job.node ? ` <span class="text-[12px] font-normal text-muted">on ${esc(job.node)}</span>` : ""));
   set("phase", esc(job.phase || "working"), true);
   set("elapsed", fmtDur(job.elapsed), true);
   set("eta", job.eta == null ? "estimating…" : "~" + fmtDur(job.eta), true);
@@ -718,10 +781,51 @@ function intelHtml(d) {
     ${errs.length ? `<div class="md:col-span-2 text-[11.5px] text-muted">${errs.map(([k, msg]) => `${esc(k)}: ${esc(String(msg))}`).join(" · ")}</div>` : ""}
     <div class="md:col-span-2 text-[11px] text-muted">Passive only — no packets were sent to ${esc(d.ip || d.query || "the target")}. Sources: RDAP (RIR), RIPEstat, Shodan InternetDB.</div></div>`;
 }
+/* ---------- VirusTotal: the reputation verdict of an address (stored by every passive lookup) ---------- */
+function vtPill(vt) {
+  if (!vt) return `<span class="text-muted text-[11.5px]" title="Not checked with VirusTotal yet">—</span>`;
+  const bad = (vt.malicious || 0) + (vt.suspicious || 0), total = bad + (vt.harmless || 0) + (vt.undetected || 0);
+  const cls = vt.malicious ? "bg-crit/10 text-crit border-crit/30" : vt.suspicious ? "bg-warn/10 text-warn border-warn/30" : "bg-good/10 text-good border-good/30";
+  return `<a href="${esc(vt.link || "#")}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold tnum whitespace-nowrap ${cls}" title="VirusTotal: ${bad} of ${total} vendors flag this address · checked ${esc(rel(vt.fetched_at))}">${ph(bad ? "warning-octagon" : "shield-check", "text-[12px]")}${bad}/${total}</a>`;
+}
+function vtCard(ip, vt) {
+  const head = `<div class="flex items-center gap-2 mb-3"><span class="text-[13.5px] font-semibold flex items-center gap-2">${ph("virus", "text-[16px] text-accent")}VirusTotal</span>
+    <span class="text-muted text-[11.5px]">· reputation, passive</span>
+    <button data-vt-refresh="${esc(ip)}" class="ml-auto btn btn-ghost h-7 px-2 text-[11.5px] inline-flex items-center gap-1">${ph("arrows-clockwise", "text-[12px]")}${vt ? "Re-check" : "Check now"}</button></div>`;
+  if (!vt) return `<div class="card p-5">${head}<div class="text-[12.5px] text-muted">Not checked yet. Scans with the VirusTotal source on (and an API key in Settings) record it automatically.</div></div>`;
+  const bad = (vt.malicious || 0) + (vt.suspicious || 0), total = bad + (vt.harmless || 0) + (vt.undetected || 0);
+  const tone = vt.malicious ? "text-crit" : vt.suspicious ? "text-warn" : "text-good";
+  const bar = (n, c) => total ? `<span style="width:${(100 * n) / total}%;background:${c}" class="h-full"></span>` : "";
+  const row = (k, v) => v ? `<div class="flex gap-3 py-1.5 text-[12.5px]"><span class="w-28 shrink-0 text-muted">${k}</span><span class="min-w-0 flex-1 break-words">${v}</span></div>` : "";
+  const votes = vt.total_votes || {};
+  return `<div class="card p-5">${head}
+    <div class="flex items-baseline gap-2"><span class="text-[30px] leading-none font-bold tnum ${tone}">${bad}</span><span class="text-[13px] text-muted">/ ${total} security vendors flag this address</span></div>
+    <div class="flex h-1.5 rounded-full overflow-hidden bg-surface2 mt-3">${bar(vt.malicious || 0, "#dc2626")}${bar(vt.suspicious || 0, "#c77700")}${bar(vt.harmless || 0, "#0f9d63")}${bar(vt.undetected || 0, "#d4d7de")}</div>
+    <div class="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted mt-1.5 tnum"><span>${vt.malicious || 0} malicious</span><span>${vt.suspicious || 0} suspicious</span><span>${vt.harmless || 0} harmless</span><span>${vt.undetected || 0} undetected</span></div>
+    ${(vt.flagged || []).length ? `<div class="mt-3 flex flex-wrap gap-1">${vt.flagged.map((f) => `<span class="rounded-md border border-crit/30 bg-crit/5 px-1.5 py-0.5 text-[11px]"><b>${esc(f.engine)}</b> ${esc(f.result || f.category || "")}</span>`).join("")}</div>` : ""}
+    <div class="mt-3 divide-y divide-border/40">
+      ${row("Reputation", `<span class="tnum ${vt.reputation < 0 ? "text-crit" : ""}">${vt.reputation ?? 0}</span> <span class="text-muted text-[11px]">community score · ${votes.harmless || 0} harmless / ${votes.malicious || 0} malicious votes</span>`)}
+      ${row("Network", esc([vt.network, vt.rir].filter(Boolean).join(" · ")))}
+      ${row("Owner", esc([vt.asn ? "AS" + vt.asn : "", vt.as_owner].filter(Boolean).join(" ")))}
+      ${row("Country", esc(vt.country || ""))}
+      ${row("TLS certificate", esc([vt.cert_subject, vt.cert_issuer].filter(Boolean).join(" · issued by ")))}
+      ${row("Tags", (vt.tags || []).map((t) => chip(t)).join(" "))}
+      ${row("Last analysed", vt.last_analysis_date ? esc(dshort(new Date(vt.last_analysis_date * 1000).toISOString())) : "")}
+      ${row("Checked by us", esc(rel(vt.fetched_at)))}
+    </div>
+    <a href="${esc(vt.link)}" target="_blank" rel="noopener" class="mt-3 inline-flex items-center gap-1 text-accent text-[12px] font-medium hover:underline">Open in VirusTotal ${ph("arrow-square-out", "text-[12px]")}</a></div>`;
+}
+async function vtRefresh(btn, after) {
+  const ip = btn.dataset.vtRefresh, prev = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = `${ph("circle-notch", "spin text-[12px]")}Checking…`;
+  try { const r = await api(`/host/${encodeURIComponent(ip)}/intel`, { method: "POST" }); toast("VirusTotal verdict updated"); after(r.virustotal); }
+  catch (e) { toast(e.message, true); btn.disabled = false; btn.innerHTML = prev; }
+}
+
 async function loadIntel(box, ip) {
   box.innerHTML = `<div class="skel h-40 rounded-xl"></div>`;
-  try { box.innerHTML = intelHtml(await api("/intel/" + encodeURIComponent(ip))); }
-  catch (e) { box.innerHTML = `<div class="text-[12.5px] text-crit">${esc(e.message)}</div>`; }
+  try { const html = intelHtml(await api("/intel/" + encodeURIComponent(ip))); if (box.isConnected) box.innerHTML = html; }
+  catch (e) { if (box.isConnected) box.innerHTML = `<div class="text-[12.5px] text-crit">${esc(e.message)}</div>`; }
 }
 
 /* ---------- full-screen asset page (ASM): every asset opens here — hero, KPIs, tabs ---------- */
@@ -757,6 +861,7 @@ async function openHost(ip) {
     state.assetTab = "overview";
     state.assetSev = "";   // a severity or engine chosen on one asset means nothing on the next
     state.assetEng = "";
+    state.assetEvidence = "active";   // confirmed evidence first, passive claims one click away
     // Every identity fact carries the system that produced it. The backend classifies the authority
     // (registry / measured / claimed / operator) so the UI can say whether we saw it or take it on trust.
     const ID_TONE = {
@@ -869,18 +974,27 @@ async function openHost(ip) {
             <div class="card p-5"><div class="flex items-center gap-2 text-[13.5px] font-semibold mb-3">${ph("lightbulb", "text-[16px] text-accent")}Intelligence <span class="text-muted font-normal">· passive, no packets sent</span></div><div id="host-intel"></div></div>
           </div>
           <div class="space-y-4">
-            <div class="card p-5"><div class="flex items-center justify-between mb-3"><span class="text-[13.5px] font-semibold">Top findings</span>
-              ${openV.length ? `<button data-goto="vulns" class="text-accent text-[12.5px] font-medium hover:underline">View all</button>` : ""}</div>
-              <div class="space-y-2">${openV.sort(sevSort).slice(0, 5).map((v) => `<button data-vuln-open="${v.id}" class="w-full text-left asset-row rounded-xl border border-border bg-bg/40 px-3.5 py-2.5">
-                <div class="flex items-start gap-2">${badge(v.severity)}<span class="text-[12.5px] font-medium min-w-0 flex-1">${v.kev ? kev() : ""}${esc(v.name)}</span></div>
-                <div class="text-[11px] text-muted font-mono mt-1">${esc(v.vuln_id)}${v.cvss ? " · CVSS " + v.cvss : ""}${v.port ? " · :" + v.port : ""}</div></button>`).join("") || `<div class="text-[13px] text-muted">No open findings.</div>`}</div>
+            <div id="vt-slot">${vtCard(ip, (h.intel || {}).virustotal)}</div>
+            <div class="card overflow-hidden"><div class="px-4 py-2.5 border-b border-border flex items-center justify-between"><span class="text-[13px] font-semibold">Top findings <span class="text-muted font-normal tnum">${openV.length}</span></span>
+              ${openV.length ? `<button data-goto="vulns" class="text-accent text-[12px] font-medium hover:underline">View all</button>` : ""}</div>
+              <div class="divide-y divide-border/50">${openV.sort(sevSort).slice(0, 4).map((v) => { const cve = /^CVE-/i.test(v.vuln_id || "");
+                return `<button data-vuln-open="${v.id}" class="w-full text-left asset-row px-4 py-2 flex items-center gap-2 min-w-0" title="${esc(v.name)}">
+                  <span class="size-2 rounded-full shrink-0" style="background:${SEVC[v.severity] || SEVC.info}"></span>
+                  <span class="min-w-0 flex-1 truncate text-[12.5px]">${v.kev ? kev() : ""}<span class="font-medium ${cve ? "font-mono" : ""}">${esc(cve ? v.vuln_id.toUpperCase() : shortText(v.name, 48))}</span>${cve ? ` <span class="text-muted whitespace-nowrap">${esc(shortText(v.name, 40))}</span>` : ""}</span>
+                  <span class="shrink-0 text-[11px] text-muted tnum">${v.cvss ? v.cvss : ""}${v.port ? ` · :${v.port}` : ""}</span></button>`; }).join("") || `<div class="px-4 py-5 text-center text-[12.5px] text-muted">No open findings.</div>`}</div>
             </div>
-            <div class="card p-5"><div class="text-[13.5px] font-semibold mb-3">Recent changes</div>
-              <div class="space-y-2">${h.changes.slice(0, 5).map((c) => { const m = devStyle(c.kind); return `<div class="flex items-start gap-2.5 text-[12.5px]"><span class="shrink-0 mt-0.5"><span class="inline-block rounded-md px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${m.cls}">${m.tag}</span></span>
-                <span class="min-w-0 flex-1"><span class="block text-fg2">${esc(c.detail || "")}</span><span class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">${rel(c.at)}${c.port ? " · :" + c.port : ""}${evPill(c)}</span></span></div>`; }).join("") || `<div class="text-[13px] text-muted">Nothing has changed since the baseline.</div>`}</div>
-              ${h.changes.length ? `<button data-goto="changes" class="mt-3 text-accent text-[12.5px] font-medium hover:underline">All changes</button>` : ""}</div>
+            <div class="card overflow-hidden"><div class="px-4 py-2.5 border-b border-border flex items-center justify-between"><span class="text-[13px] font-semibold">Recent changes</span>
+              ${h.changes.length ? `<button data-goto="changes" class="text-accent text-[12px] font-medium hover:underline">All changes</button>` : ""}</div>
+              <div class="divide-y divide-border/50">${h.changes.slice(0, 4).map((c) => { const m = devStyle(c.kind);
+                return `<button type="button" data-open-event="C${esc(c.id)}" class="w-full text-left asset-row px-4 py-2 flex items-center gap-2 min-w-0" title="${esc(eventLine(c))}">
+                  <span class="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold leading-none ${m.cls}">${esc(m.tag)}</span>
+                  <span class="min-w-0 flex-1 truncate text-[12.5px]"><span class="font-medium whitespace-nowrap">${esc(eventTitle(c))}</span> <span class="text-muted whitespace-nowrap">${esc(eventLine(c))}</span></span>
+                  <span class="shrink-0 text-[11px] text-muted">${rel(c.at)}</span></button>`; }).join("") || `<div class="px-4 py-5 text-center text-[12.5px] text-muted">Nothing changed since the baseline.</div>`}</div>
+            </div>
           </div></div>`;
         const ib = $("#host-intel", body); if (ib) loadIntel(ib, ip);
+        const wireVt = () => { const b = $("[data-vt-refresh]", body); if (b) b.onclick = () => vtRefresh(b, (vt) => { h.intel = { ...(h.intel || {}), virustotal: vt }; if (!body.isConnected) return; $("#vt-slot", body).innerHTML = vtCard(ip, vt); wireVt(); }); };
+        wireVt();
       } else if (t === "ports") {
         const COLS = `<th class="pl-5 pr-2 py-3">State</th><th class="px-2 py-3">Port</th><th class="px-2 py-3">Service</th><th class="px-2 py-3">Product / version</th><th class="px-2 py-3">TLS</th><th class="px-2 py-3">Risk</th><th class="px-2 py-3">Observed by</th><th class="px-2 py-3">Seen</th>`;
         const prows = (list) => list.map((p) => `<tr class="border-b border-border/50 last:border-0 asset-row ${p.state === "open" ? "" : "opacity-60"}">
@@ -910,20 +1024,19 @@ async function openHost(ip) {
             ${w.screenshot ? shotThumb(ip, w) : `<div class="w-40 h-28 shrink-0 rounded-xl border border-border bg-surface2 grid place-items-center text-muted">${ph("image", "text-[22px]")}</div>`}
             <div class="min-w-0 flex-1"><div class="flex items-center flex-wrap gap-2 text-[14px]"><a href="${esc(w.scheme)}://${esc(ip)}:${w.port}" target="_blank" rel="noopener" class="font-mono hover:text-accent">${esc(w.scheme)}://${esc(ip)}:${w.port}</a>
               <span class="${w.status < 400 ? "text-good" : "text-warn"} tnum">${w.status || ""}</span><span class="text-muted truncate">${esc(w.title || "")}</span></div>
-              <div class="flex items-center flex-wrap gap-1.5 mt-2">${w.login_form ? `<span class="inline-flex items-center gap-1 rounded-full border border-warn/30 bg-warn/5 px-2 py-0.5 text-[11px] text-warn">${ph("lock-key", "text-[12px]")}Login form</span>` : ""}${w.favicon_hash != null ? `<span class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-mono text-fg2" title="Favicon hash (Shodan-compatible)">favicon ${esc(String(w.favicon_hash))}</span>` : ""}${w.snapshot_path ? `<a href="/api/easm/web/snapshot?ip=${encodeURIComponent(ip)}&port=${w.port}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11px] text-accent hover:underline">${ph("file-code", "text-[12px]")}View HTML snapshot</a>` : ""}${w.tls_grade ? gradePill(w.tls_grade) : ""}${w.waf ? chip(w.waf, "text-info") : ""}${w.cdn && w.cdn !== w.waf ? chip(w.cdn) : ""}${(jparse(w.tech, []) || []).map((x) => chip(x)).join("")}</div>
+              <div class="flex items-center flex-wrap gap-1.5 mt-2">${w.login_form ? `<span class="inline-flex items-center gap-1 rounded-full border border-warn/30 bg-warn/5 px-2 py-0.5 text-[11px] text-warn">${ph("lock-key", "text-[12px]")}Login form</span>` : ""}${w.favicon_hash != null ? `<span class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-mono text-fg2" title="Favicon hash (Shodan-compatible)">favicon ${esc(String(w.favicon_hash))}</span>` : ""}${w.snapshot_path ? `<a href="/api/easm/web/snapshot?ip=${encodeURIComponent(ip)}&port=${w.port}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11px] text-accent hover:underline">${ph("file-code", "text-[12px]")}View HTML snapshot</a>` : ""}${w.tls_grade ? gradePill(w.tls_grade) : ""}${w.waf ? chip(w.waf, "text-info") : ""}${w.cdn && w.cdn !== w.waf ? chip(w.cdn) : ""}${(jparse(w.tech, []) || []).map((x) => techChip(x)).join("")}</div>
               <div class="flex flex-wrap items-center gap-1.5 mt-2 text-[11.5px] text-muted">${srcCell(w, "max-w-[320px]")}</div>
               ${w.server ? `<div class="text-[12px] text-muted mt-2">${ph("server", "text-[13px] mr-1")} ${esc(w.server)}</div>` : ""}
               <div class="mt-2 text-[11.5px]">${mh.length ? `<span class="text-warn inline-flex items-start gap-1">${ph("warning", "text-[13px] mt-px")}Missing headers: ${esc(mh.join(", "))}</span>` : `<span class="text-good inline-flex items-center gap-1">${ph("check-circle", "text-[13px]")}Security headers present</span>`}</div>
               ${tls ? `<div class="mt-3">${certHtml(tls)}</div>` : ""}</div></div></div>`; }).join("")}</div>`
           : `<div class="card p-10 text-center anim"><span class="inline-grid place-items-center size-11 rounded-2xl bg-surface2 border border-border text-muted mb-3">${ph("globe-hemisphere-west", "text-[22px]")}</span><div class="text-[14px] font-medium">No web services fingerprinted</div><div class="text-[12.5px] text-muted mt-1">Run a full scan to probe HTTP(S) on the open ports.</div></div>`;
       } else if (t === "vulns") {
-
         const sevN = (s) => h.vulns.filter((v) => v.severity === s && v.status === "open").length;
         const fixedN = h.vulns.filter((v) => v.status !== "open").length;
-        // source filter: the evidence class (Active = we measured it, Passive = third-party intel) is primary;
-        // the individual engines are a secondary detail so a finding seen by several tools isn't a chip wall.
+        // Active evidence is the default here too: the tab leads with what our scanners proved. Passive claims are a
+        // separate filter, so a third-party database can never inflate this asset's confirmed finding count.
         state.assetEng = state.assetEng || "";
-        state.assetEvidence = state.assetEvidence || "";
+        if (state.assetEvidence === undefined || state.assetEvidence === null) state.assetEvidence = "active";
         const vev = (v) => v.evidence || engClass(v.source);
         const activeN = h.vulns.filter((v) => vev(v) === "active").length;
         const passiveN = h.vulns.filter((v) => vev(v) === "passive").length;
@@ -941,22 +1054,27 @@ async function openHost(ip) {
           ${(activeN || passiveN) ? `<div class="flex flex-wrap items-center gap-1.5">
             <span class="text-[11.5px] uppercase tracking-wide text-muted font-semibold mr-1">Source</span>
             ${srcBtn("All", "", !state.assetEvidence, h.vulns.length)}${activeN ? srcBtn("Active", "active", state.assetEvidence === "active", activeN, "text-good") : ""}${passiveN ? srcBtn("Passive", "passive", state.assetEvidence === "passive", passiveN, "text-info") : ""}
-            <span class="text-[11px] text-muted ml-1">Active = our scanners measured it · Passive = third-party intel</span></div>` : ""}
-
-          <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
-              <span class="text-[13.5px] font-medium">${state.assetSev ? state.assetSev[0].toUpperCase() + state.assetSev.slice(1) + " findings" : "Open findings"}</span>
-              <span class="text-[12px] text-muted tnum">${list.length} shown</span></div>
-              <div class="divide-y divide-border/60">${list.map((v) => `<button data-vuln-open="${v.id}" class="w-full text-left px-5 py-4 asset-row flex items-start gap-3">
-              <span class="shrink-0 mt-0.5">${badge(v.severity)}</span>
-              <span class="min-w-0 flex-1"><span class="flex items-center flex-wrap gap-x-2 gap-y-1 text-[13.5px] font-medium">${v.kev ? kev() : ""}${esc(v.name)}
-                <span class="font-mono text-[11px] rounded-md border border-border bg-surface2 px-1.5 py-0.5 text-fg2">${esc(v.vuln_id)}</span>
-                ${v.status !== "open" ? `<span class="text-[11px] capitalize text-muted">· ${esc(v.status)}</span>` : ""}</span>
-                <span class="flex flex-wrap items-center gap-1.5 mt-1.5">${v.port ? chip(":" + v.port) : ""}${v.category ? chip(v.category) : ""}${v.cvss ? chip("CVSS " + v.cvss) : ""}${v.epss ? chip("EPSS " + Math.round(v.epss * 100) + "%") : ""}${srcCell(v)}</span>
-                ${v.remediation ? `<span class="block text-[12px] text-fg2 mt-1.5">↳ ${esc(v.remediation)}</span>` : ""}</span>
-              <span class="shrink-0 text-muted pt-1">${ph("caret-right", "text-[14px]")}</span></button>`).join("") || `<div class="px-5 py-12 text-center text-[13.5px] text-muted">No findings${state.assetSev ? " at this severity" : ""}.</div>`}</div></div>
+            <span class="text-[11px] text-muted ml-1">Active = confirmed by our scans · Passive = third-party intel, not confirmed</span></div>` : ""}
+          <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[13.5px] font-medium">${state.assetSev ? state.assetSev[0].toUpperCase() + state.assetSev.slice(1) + " findings" : "Open findings"} <span class="text-muted font-normal">· ${list.length} shown</span></span>
+              ${state.assetEvidence === "active" && passiveN ? `<button data-aev="passive" class="text-[12px] font-medium text-info hover:underline">Review ${passiveN} passive claim${passiveN === 1 ? "" : "s"}</button>` : ""}</div>
+            <div class="overflow-x-auto"><table data-colkey="asset-vulns" class="w-full min-w-[1060px] table-fixed text-[12.5px]"><thead><tr class="border-b border-border text-left text-muted">
+              <th class="pl-5 pr-2 py-2.5 w-[96px]">Severity</th><th class="px-2 py-2.5 w-[125px]">CVE / Check</th><th class="px-2 py-2.5 w-[320px]">Finding</th><th class="px-2 py-2.5 w-[70px]">Port</th><th class="px-2 py-2.5 w-[85px]">Exploit?</th><th class="px-2 py-2.5 w-[150px]">Source</th><th class="px-2 py-2.5 w-[105px]">Status</th><th class="pl-2 pr-5 py-2.5 w-[40px]"></th></tr></thead>
+              <tbody>${list.map((v) => { const cve = /^CVE-/i.test(v.vuln_id || ""); const exploited = v.kev || (v.epss && v.epss >= 0.5);
+                return `<tr data-vuln-open="${v.id}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
+                  <td class="pl-5 pr-2 py-3">${badge(v.severity)}</td>
+                  <td class="px-2 py-3 whitespace-nowrap">${cve ? `<span class="font-mono text-[12px] font-medium">${esc(v.vuln_id.toUpperCase())}</span>${v.cvss ? `<div class="text-[11px] text-muted tnum mt-0.5">CVSS ${v.cvss}</div>` : ""}` : `<span class="text-muted">Configuration check</span>`}</td>
+                  <td class="px-2 py-3"><div class="flex items-start gap-1.5 min-w-0">${v.kev ? `<span class="shrink-0 mt-0.5">${kev()}</span>` : ""}<span class="text-[13px] font-medium leading-snug whitespace-normal break-words line-clamp-2" title="${esc(v.name)}">${esc(v.name)}</span></div>${v.remediation ? `<div class="text-[11.5px] text-muted mt-0.5 leading-snug whitespace-normal break-words line-clamp-1" title="${esc(v.remediation)}">${esc(v.remediation)}</div>` : ""}${String(v.name || "").length > 110 || String(v.remediation || "").length > 90 ? `<span class="text-[11.5px] font-medium text-accent">See more</span>` : ""}</td>
+                  <td class="px-2 py-3">${v.port ? chip(":" + v.port) : `<span class="text-muted">—</span>`}</td>
+                  <td class="px-2 py-3 whitespace-nowrap">${exploited ? `<span class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium" style="color:#b3261e;background:#fbe9e1">${ph("warning-octagon", "text-[11px]")}${v.kev ? "KEV" : "Likely"}</span>` : `<span class="text-muted">No</span>`}</td>
+                  <td class="px-2 py-3"><span class="inline-flex flex-wrap items-center gap-1">${srcCell(v)}</span></td>
+                  <td class="px-2 py-3"><span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium ${v.status === "open" ? "bg-good/10 text-good" : v.status === "fixed" ? "bg-surface2 text-muted" : "bg-warn/10 text-warn"}">${esc((v.status || "open").replace("-", " "))}</span></td>
+                  <td class="pl-2 pr-5 py-3 text-right text-muted">${ph("caret-right", "text-[13px]")}</td></tr>`; }).join("")
+                || `<tr><td colspan="8" class="px-5 py-10 text-center text-[13px] text-muted">No findings${state.assetSev ? " at this severity" : ""}${state.assetEvidence === "active" ? " confirmed by our scans" : ""}.</td></tr>`}</tbody></table></div></div>
         </div>`;
         body.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { state.assetSev = b.dataset.sev; draw(); });
         body.querySelectorAll("[data-aev]").forEach((b) => b.onclick = () => { state.assetEvidence = b.dataset.aev === state.assetEvidence ? "" : b.dataset.aev; draw(); });
+        body.querySelectorAll("[data-vuln-open]").forEach((tr) => tr.onclick = () => { const v = h.vulns.find((x) => String(x.id) === tr.dataset.vulnOpen); if (v) openVuln(v); });
       } else if (t === "triage") {
         body.innerHTML = `<div id="asset-triage" class="card p-6 text-muted flex items-center gap-2 anim">${ph("circle-notch", "spin text-accent text-[16px]")}Loading triage history…</div>`;
         const box = $("#asset-triage", body);
@@ -994,7 +1112,7 @@ async function openHost(ip) {
         body.innerHTML = `<div class="card overflow-hidden anim"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Changes <span class="text-muted font-normal">· since the baseline</span></span><span class="text-[12px] text-muted tnum">${h.changes.length}</span></div>
           <div class="divide-y divide-border/60">${h.changes.map((c) => { const m = devStyle(c.kind); return `<div class="px-5 py-3.5 flex items-start gap-3 asset-row">
             <span class="shrink-0 mt-0.5"><span class="inline-block rounded-md px-1.5 py-1 text-[11px] font-medium leading-none ${m.cls}">${m.tag}</span></span>
-            <span class="min-w-0 flex-1"><span class="text-[13px] text-fg2">${esc(c.detail || "")}</span><span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-0.5">${rel(c.at)}${c.port ? " · port " + c.port : ""} · ${c.acknowledged ? "closed" : "open"}${evPill(c)}</span>${c.remark ? `<span class="block text-[11.5px] text-muted italic mt-1">“${esc(c.remark)}”</span>` : ""}</span>
+            <span class="min-w-0 flex-1"><span class="text-[13px] font-medium text-fg">${esc(eventTitle(c))}</span> <span class="text-[12.5px] text-fg2">${esc(eventLine(c))}</span><span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-0.5">${eventCve(c) ? `<span class="font-mono">${esc(eventCve(c))}</span>` : ""}${rel(c.at)}${c.port ? " · port " + c.port : ""} · ${c.acknowledged ? "closed" : "open"}${evPill(c)}<button type="button" data-open-event="C${esc(c.id)}" class="text-accent font-medium hover:underline">See more</button></span>${c.remark ? `<span class="block text-[11.5px] text-muted italic mt-1">“${esc(c.remark)}”</span>` : ""}</span>
             <span class="shrink-0">${c.severity ? badge(c.severity) : ""}</span></div>`; }).join("") || `<div class="px-5 py-12 text-center text-[13.5px] text-muted">Nothing has changed since the baseline.</div>`}</div></div>`;
       }
       body.querySelectorAll("[data-vuln-open]").forEach((b) => b.onclick = () => { const v = h.vulns.find((x) => String(x.id) === b.dataset.vulnOpen); if (v) openVuln(v); });
@@ -1027,18 +1145,81 @@ function shotThumb(ip, w, big) {
 /* ---------- event detail drawer: the asset diff behind an event, plus closure remarks ---------- */
 const PORTN = { 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP", 110: "POP3", 143: "IMAP", 161: "SNMP", 179: "BGP", 389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 587: "SMTP", 636: "LDAPS", 993: "IMAPS", 995: "POP3S", 1433: "MSSQL", 1521: "Oracle", 2049: "NFS", 3306: "MySQL", 3389: "RDP", 5060: "SIP", 5432: "PostgreSQL", 5900: "VNC", 6379: "Redis", 8080: "HTTP-alt", 8443: "HTTPS-alt", 9200: "Elasticsearch", 11211: "Memcached", 27017: "MongoDB" };
 const FAMILY_LABEL = { port_open: "New exposure", port_closed: "Exposure removed", vuln: "Vulnerability", host_up: "Host reachability", host_down: "Host reachability", subdomain: "New asset", cert: "Certificate", takeover: "Subdomain takeover", change: "Configuration change" };
+/* A CVE id is metadata, not a headline: keep it in a small label and out of the event title. */
+function eventCve(r) {
+  const m = /CVE-\d{4}-\d{4,}/i.exec(`${r.vuln_id || ""} ${r.title || ""} ${r.detail || ""}`);
+  return m ? m[0].toUpperCase() : "";
+}
+function shortText(s, n = 120) {
+  const t = String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  return t.length > n ? t.slice(0, Math.max(1, n - 1)).trimEnd() + "…" : t;
+}
+/* "See more" on a truncated event change opens the full event drawer instead of dumping the whole CVE text into
+   a table cell or a dashboard card. */
+if (!window.__evMore) {
+  window.__evMore = true;
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-open-event]"); if (!b) return;
+    e.preventDefault(); e.stopPropagation();
+    openEvent(b.dataset.openEvent);
+  });
+}
 function eventTitle(r) {
-  const k = (r.kind || "").toLowerCase(), svc = r.port ? (PORTN[r.port] || "") : "", host = r.ip || "";
-  if (k.includes("new_port") || k === "new-port") return `New service exposed — ${svc ? svc + " " : ""}port ${r.port}/tcp${host ? ` on ${host}` : ""}`;
-  if (k.includes("port") && (k.includes("clos") || k.includes("gone") || k.includes("remov"))) return `Service no longer exposed — port ${r.port}/tcp${host ? ` on ${host}` : ""}`;
-  if (k.includes("new_vuln")) return r.title || `New ${r.severity} vulnerability${host ? ` on ${host}` : ""}`;
-  if (k.includes("host_down") || k.includes("offline") || k.includes("unreachable")) return `Host offline${host ? ` — ${host}` : ""}`;
-  if (k.includes("back_up") || k.includes("online")) return `Host back online${host ? ` — ${host}` : ""}`;
-  return r.title || r.kind || "Event";
+  const k = (r.kind || "").toLowerCase(), svc = r.port ? (PORTN[r.port] || "") : "", cve = eventCve(r);
+  // Specific kinds first: the old order nested confirmed/fixed/reopened inside `new_vuln`, so those exact kinds
+  // never matched and fell through to the raw CVE prose title. A finding event leads with its CVE and the one thing
+  // that happened to it — the prose stays in the detail line instead of becoming the headline.
+  if (k.includes("confirm")) return cve ? `New vulnerability ${cve} found` : "New vulnerability found";
+  if (k.includes("reopen")) return cve ? `Vulnerability ${cve} is back` : "Vulnerability is back";
+  if (k.includes("fixed") || k.includes("resolved")) return cve ? `Vulnerability ${cve} fixed` : "Vulnerability fixed";
+  if (k.includes("new_vuln") || k === "vuln") return cve ? `New vulnerability ${cve} found` : "New vulnerability found";
+  if (k.includes("new_port") || k === "new-port") return `Port ${r.port} opened${svc ? ` (${svc})` : ""}`;
+  if (k.includes("port") && (k.includes("clos") || k.includes("gone") || k.includes("remov"))) return `Port ${r.port} closed${svc ? ` (${svc})` : ""}`;
+  if (k.includes("host_down") || k.includes("offline") || k.includes("unreachable")) return "Host went offline";
+  if (k.includes("back_up") || k.includes("host_up") || k.includes("online")) return "Host back online";
+  if (k.includes("takeover")) return "Sub-domain takeover detected";
+  if (k.includes("subdomain")) return "New sub-domain discovered";
+  if (k.includes("cert") && (k.includes("expir") || k.includes("days"))) return "Certificate expiring";
+  if (k.includes("cert")) return "Certificate changed";
+  if (k.includes("new_host")) return "New host discovered";
+  if (k.includes("service")) return "Service changed";
+  return shortText(r.title || r.kind || "Event", 90);
+}
+/* One short line under an event title, in plain words. The stored detail is the scanner's full sentence
+   ("CVE-x confirmed by internetdb+nmap-vulners (was a passive claim): <NVD prose> (critical)"); this reads it back
+   as "nmap verified it · before: InternetDB claim". */
+const ENG_NAME = { internetdb: "InternetDB", "nmap-vulners": "nmap", "nmap-nse": "nmap", "nmap-udp": "nmap", nmap: "nmap", nuclei: "nuclei",
+  nessus: "Nessus", openvas: "OpenVAS", nikto: "nikto", httpx: "httpx", testssl: "testssl", sslscan: "sslscan", virustotal: "VirusTotal", masscan: "masscan" };
+const engNames = (txt) => [...new Set(String(txt || "").split("+").map((t) => ENG_NAME[t.trim().toLowerCase()] || t.trim()).filter(Boolean))];
+function eventLine(r) {
+  const k = String(r.kind || "").toLowerCase(), d = String(r.detail || "");
+  const after = (t) => { const i = t.indexOf("): "); const j = t.indexOf(": "); return i >= 0 ? t.slice(i + 3) : j >= 0 ? t.slice(j + 2) : t; };
+  const name = (t) => shortText(after(t).replace(/\s*\((critical|high|medium|low|info|unknown)\)(\s*\[KEV\])?\s*$/i, ""), 70);
+  if (k.includes("confirm")) return name(d);   // the vulnerability itself, in a few words — not which engine saw it
+  if (k.includes("fixed")) return name(d);
+
+  if (k.includes("reopen")) return name(d);
+  if (k.includes("vuln")) return name(d);
+  return shortText(d, 90);
 }
 const evProp = (label, html) => html == null || html === "" ? "" : `<div class="flex items-start justify-between gap-4 py-2 border-b border-[#edeff2] last:border-0">
   <span class="text-[12.5px] text-[#6b7280] shrink-0">${esc(label)}</span><span class="text-[13px] text-[#17181c] text-right min-w-0 break-words">${html}</span></div>`;
 const evTxt = (v) => v == null || v === "" ? "" : esc(String(v));
+/* Long CVE prose is clamped to three lines; "See more" expands it in place (the drawer itself is already wide). */
+const CLAMP = "display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden";
+const evLong = (text) => {
+  const t = String(text == null ? "" : text).replace(/\r/g, "").trim();
+  if (!t) return "";
+  if (t.length <= 260) return `<div class="text-[13px] text-[#6b7280] leading-relaxed whitespace-pre-wrap">${esc(t)}</div>`;
+  return `<div data-clamp style="${CLAMP}" class="text-[13px] text-[#6b7280] leading-relaxed whitespace-pre-wrap">${esc(t)}</div>
+    <button type="button" data-clamp-toggle class="mt-1 text-[12px] font-medium text-accent hover:underline">See more</button>`;
+};
+const wireClamp = (root) => { root.querySelectorAll("[data-clamp-toggle]").forEach((b) => b.onclick = (e) => {
+  e.preventDefault(); const box = b.previousElementSibling; if (!box) return;
+  const open = box.style.webkitLineClamp !== "unset";
+  box.style.webkitLineClamp = open ? "unset" : "3"; box.style.display = open ? "block" : "-webkit-box";
+  b.textContent = open ? "See less" : "See more";
+}); };
 const evBlock = (title, rows, tone) => `<div class="r7card p-4 ${tone === "before" ? "bg-[#f7f8fa]" : ""}">
   <div class="flex items-center gap-2 mb-1.5"><span class="text-[11px] font-semibold uppercase tracking-wide ${tone === "before" ? "text-[#8d95a1]" : "text-[#2f6bed]"}">${esc(title)}</span></div>
   ${rows.filter(Boolean).join("") || `<div class="text-[13px] text-[#6b7280]">No record retained.</div>`}</div>`;
@@ -1057,7 +1238,7 @@ const deliveryRows = (list) => [
 async function openEvent(eid, tab) {
   document.querySelectorAll(".evdrawer").forEach((e) => e.remove());
   const back = el(`<div class="evdrawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.35)"></div>`);
-  const panel = el(`<div class="evdrawer fixed z-[85] top-0 right-0 bottom-0 flex flex-col bg-white" style="width:min(700px,100vw);box-shadow:-24px 0 48px -24px rgba(16,24,40,.3)">
+  const panel = el(`<div class="evdrawer fixed z-[85] top-0 right-0 bottom-0 flex flex-col bg-white" style="width:min(980px,100vw);box-shadow:-24px 0 48px -24px rgba(16,24,40,.3)">
     <div data-eh class="px-5 pt-4 border-b border-[#e4e6eb] shrink-0"></div>
     <div data-eb class="flex-1 overflow-y-auto px-5 py-4 text-[13.5px] text-[#3c4048]">
       <div class="flex items-center gap-2 text-muted">${ph("circle-notch", "spin text-[16px]")}Loading event…</div></div></div>`);
@@ -1066,7 +1247,11 @@ async function openEvent(eid, tab) {
   back.onclick = close; escClose(panel, close);
   let D;
   try { D = await api("/events/" + encodeURIComponent(eid)); }
-  catch (e) { $("[data-eb]", panel).innerHTML = `<div class="r7card p-4 text-crit">${esc(e.message)}</div>`; return; }
+  catch (e) {
+    if (panel.isConnected) $("[data-eb]", panel).innerHTML = `<div class="r7card p-4 text-crit">${esc(e.message)}</div>`;
+    return;
+  }
+  if (!panel.isConnected) return;   // the drawer was closed while the event was loading
   const ev = D.event, df = D.diff || {}, as = D.asset || {}, pr = D.provenance;
 
   const TABS = [["change", "The change"], ["asset", "Asset"], ["triage", "Triage & remarks"]];
@@ -1100,19 +1285,20 @@ async function openEvent(eid, tab) {
       ${w.screenshot ? shotThumb(as.ip, w) : ""}
       <div class="min-w-0 flex-1"><a href="${esc(w.scheme)}://${esc(as.ip)}:${w.port}" target="_blank" rel="noopener" class="font-mono text-[13px] text-[#2f6bed] hover:underline">${esc(w.scheme)}://${esc(as.ip)}:${w.port}</a>
         <div class="text-[12.5px] text-[#6b7280] mt-1 truncate">${esc(w.title || "")} ${w.server ? "· " + esc(w.server) : ""}</div>
-        <div class="mt-1.5">${(jparse(w.tech, []) || []).map((x) => chip(x)).join("")}${w.waf ? chip("WAF " + w.waf) : ""}</div></div></div></div>`);
+        <div class="mt-1.5 flex flex-wrap gap-1">${(jparse(w.tech, []) || []).map((x) => techChip(x)).join("")}${w.waf ? chip("WAF " + w.waf) : ""}</div></div></div></div>`);
     if (df.tls && Object.keys(df.tls).length) bits.push(`<div class="mt-4">${certHtml(df.tls)}</div>`);
     return bits.join("");
   };
 
   const render = () => {
+    if (!panel.isConnected) return;
     $("[data-eh]", panel).innerHTML = `
       <div class="flex items-start gap-3">
         <span class="size-10 rounded-lg grid place-items-center shrink-0 text-white" style="background:${SEVC[ev.severity] || SEVC.info}">${ph(df.family === "vuln" ? "bug" : df.family === "host_down" || df.family === "host_up" ? "pulse" : df.family === "cert" ? "certificate" : "lightning", "text-[18px]")}</span>
         <div class="min-w-0 flex-1">
           <div class="text-[11px] font-semibold uppercase tracking-wide text-accent">${esc(ev.event_type || "Event")}</div>
           <div class="text-[18px] font-semibold text-[#17181c] leading-[1.25] mt-0.5 break-words">${esc(eventTitle(ev))}</div>
-          <div class="flex flex-wrap items-center gap-2 mt-2">${badge(ev.severity)}
+          <div class="flex flex-wrap items-center gap-2 mt-2">${eventCve(ev) && !eventTitle(ev).includes(eventCve(ev)) ? `<span class="rounded border border-[#e4e6eb] bg-[#f7f8fa] px-1.5 py-0.5 font-mono text-[11px] text-[#6b7280]">${esc(eventCve(ev))}</span>` : ""}${badge(ev.severity)}
             ${ev.status === "closed" ? `<span class="state-pill" style="background:#e6f6ee;color:#0f9d63;border-color:#bfe6cf">Closed</span>` : `<span class="state-pill">Open</span>`}
             <span class="text-[12.5px] text-[#6b7280]">${esc(ev.src === "alert" ? "Deviation alert" : "Baseline change")} · occurred ${dshort(ev.at)} (${rel(ev.at)}) · updated ${dshort(ev.updated_at)}</span>${evPill(ev)}</div></div>
         <button data-ex class="btn btn-ghost size-9 grid place-items-center shrink-0" aria-label="Close">${ph("x", "text-[16px]")}</button></div>
@@ -1122,7 +1308,7 @@ async function openEvent(eid, tab) {
     const b = $("[data-eb]", panel);
     if (cur === "change") {
       b.innerHTML = `<div class="text-[14px] font-semibold text-[#17181c] mb-1">${esc(FAMILY_LABEL[df.family] || "Change")} on <span class="font-mono">${esc(df.subject || "")}</span></div>
-        <div class="text-[13px] text-[#6b7280] mb-3 leading-relaxed">${esc(ev.detail || ev.title || "")}</div>
+        <div class="mb-3">${evLong(ev.detail || ev.title || "")}</div>
         <div class="grid sm:grid-cols-2 gap-3">${evBlock("Before", drows(df.before), "before")}${evBlock("After · now observed", drows(df.after))}</div>
         ${recordHtml()}
         <div class="mt-4"><div class="text-[14px] font-semibold text-[#17181c] mb-1.5">Detected by</div><div class="r7card p-4">
@@ -1180,6 +1366,7 @@ async function openEvent(eid, tab) {
             <span class="text-[11.5px] text-[#6b7280] shrink-0">${dshort(r.at)}</span></div>
           <div class="text-[13px] text-[#3c4048] mt-1.5 leading-relaxed whitespace-pre-wrap">“${esc(r.remark)}”</div></div>`).join("")}`;
     }
+    wireClamp(b);
     const goto = (id) => { panel.remove(); back.remove(); openEvent(id); };
     panel.querySelectorAll("[data-ev-goto]").forEach((x) => x.onclick = () => goto(x.dataset.evGoto));
     const oip = $("[data-ev-openip]", panel); if (oip) oip.onclick = () => { close(); openHost(as.ip); };
@@ -1224,6 +1411,20 @@ function openVuln(r) {
   if (info.found_by) ev.push(["Found by", engChips(r)]);
   const meta = (k, val) => val || val === 0 ? `<div><div class="text-[11px] text-muted">${k}</div><div class="text-[13px] mt-0.5">${val}</div></div>` : "";
   const nvd = NVD(r.vuln_id);
+  // Detection provenance: which check found this on which asset, and which engine(s) reported it. Nessus calls
+  // the check a plugin (187315 = "OpenSSH Terrapin Attack - Detection"); nmap-vulners matches the CVE from the
+  // service version. Both are shown here instead of being buried in the Finding-details table.
+  const cveIds = [...new Set([...(info.cves || []), /^CVE-/i.test(r.vuln_id || "") ? r.vuln_id : ""].filter(Boolean))];
+  const detChips = [
+    ...cveIds.map((c) => `<a href="${NVD(c)}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 h-6 font-mono text-[11.5px] text-accent hover:underline">${esc(c)}</a>`),
+    info.plugin_id ? chip(`Nessus plugin ${info.plugin_id}`) : "",
+    info.engine ? chip(`Detection engine: ${info.engine}`) : "",
+  ].filter(Boolean).join("");
+  const detectedBy = `<div><div class="text-[13px] font-semibold mb-2">Detected by</div><div class="card p-3.5">
+      <div class="text-[13.5px] font-medium text-fg">${esc(r.name)}</div>
+      <div class="flex flex-wrap items-center gap-1.5 mt-2">${detChips || `<span class="text-[12px] text-muted">No detection id recorded</span>`}</div>
+      <div class="mt-2.5">${engChips(r)}</div>
+      <div class="text-[11.5px] text-muted mt-2 leading-snug">The engine(s) above reported this check on ${esc(r.ip || "the asset")}${r.port ? " port " + esc(r.port) : ""}. A version-based match (nmap-vulners) is inferred from the service banner; a plugin result (Nessus/Nuclei) is a direct check.</div></div></div>`;
   // FireCompass-style "Evidences" — each finding renders numbered Figure blocks
   // (Burp-style Request/Response panels + dark console captures) from info.evidence.
   const codeBlock = (title, text, tone) => {
@@ -1247,6 +1448,7 @@ function openVuln(r) {
     <div class="p-6 space-y-5">
       <div class="card p-4 grid grid-cols-2 md:grid-cols-4 gap-4">${meta("CVSS", r.cvss ? `<span class="tnum font-semibold">${r.cvss}</span>` : "—")}${meta("EPSS", r.epss ? `<span class="tnum">${Math.round(r.epss * 100)}%</span>` : "—")}${meta("Category", esc(r.category || "—"))}${meta("Source", `${srcCell(r, "max-w-[320px]")}`)}${meta("Exploited", r.kev ? `<span class="text-crit font-medium">CISA KEV</span>` : "not in KEV")}${meta("Status", `<span class="capitalize">${esc(r.status)}</span>`)}${meta("First seen", dshort(r.first_seen))}${meta("Last seen", dshort(r.last_seen))}</div>
       <div><div class="text-[13px] font-semibold mb-2">Affected asset</div><div class="card p-3.5 flex items-center justify-between"><div>${ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")}<div class="text-[11.5px] text-muted mt-0.5">${esc(r.hostname || "")}</div></div><button id="v-host" class="btn btn-ghost h-8 px-3 text-[12px]">Open host</button></div></div>
+      ${detectedBy}
       ${r.remediation ? `<div><div class="text-[13px] font-semibold mb-2">Remediation</div><div class="card p-3.5 text-[13px] text-fg2">${esc(r.remediation)}</div></div>` : ""}
       ${evidenceHtml}
       ${ev.length ? `<div><div class="text-[13px] font-semibold mb-2">Finding details</div><div class="card p-3.5 text-[12.5px] divide-y divide-border/40">${ev.map(([k, val]) => `<div class="flex gap-3 py-1.5"><span class="w-32 shrink-0 text-muted">${k}</span><span class="min-w-0 flex-1 break-words">${val}</span></div>`).join("")}</div></div>` : ""}
@@ -1267,7 +1469,7 @@ function openVuln(r) {
 }
 
 /* ---------- Configure & Launch — AI pentest campaign creation (attack technique + target + region) ---------- */
-function ptModal(d, tg) {
+function ptModal(d, tg, presetTech) {
   const back = el(`<div class="easm-drawer fixed inset-0 z-[70] bg-black/40 backdrop-blur-[2px]"></div>`);
   const selCls = "h-10 w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none focus:border-borderStrong transition-colors";
   const lbl = (t) => `<label class="block text-[12.5px] font-medium text-fg2 mb-1.5">${t}</label>`;
@@ -1295,6 +1497,7 @@ function ptModal(d, tg) {
   setTimeout(() => $("#pt-name", panel)?.focus(), 0);
   const techSel = $("#pt-tech", panel);
   const preview = () => { const t = d.techniques.find((x) => x.key === techSel.value); $("#pt-steps", panel).textContent = t ? `Flow: ${t.steps.join(" → ")}. The engine chains scan evidence only — nothing is exploited.` : ""; };
+  if (presetTech && d.techniques.some((t) => t.key === presetTech)) techSel.value = presetTech;
   techSel.onchange = preview; preview();
   $("#pt-form", panel).onsubmit = async (e) => {
     e.preventDefault();
@@ -1431,13 +1634,9 @@ async function asIpPanel(ip) {
       b.querySelectorAll("[data-vf]").forEach((x) => x.onclick = () => { vf.eng = x.dataset.vf === vf.eng ? "" : x.dataset.vf; draw(); });
       b.querySelectorAll("[data-vuln-open]").forEach((x) => x.onclick = () => { const v = (h.vulns || []).find((y) => String(y.id) === x.dataset.vulnOpen); if (v) openVuln(v); });
     } else if (mode === "vt") {
-      const open = (h.ports || []).filter((p) => p.state === "open").length;
-      const vulnCt = (h.vulns || []).filter((x) => !x.status || x.status === "open").length;
-      b.innerHTML = `<div class="rounded-xl border p-4 mb-4" style="border-color:#e4e6eb;background:#f9fafb">
-          <div class="flex items-start gap-2.5 text-[12.5px]" style="color:#3c4048">${ph("info", "text-[15px] shrink-0 mt-0.5")}<span>VirusTotal cross-checks this address against community detection engines. It is an optional third-party lookup; results open on virustotal.com in a new tab.</span></div></div>
-        ${dprop("Address", `<span class="font-mono">${esc(ip)}</span>`)}
-        ${dprop("Detection signals", `<span class="tnum">${plural(vulnCt, "open finding")}</span> · <span class="tnum">${plural(open, "open port")}</span> observed by Aether`)}
-        <div class="mt-4"><a href="https://www.virustotal.com/gui/ip-address/${encodeURIComponent(ip)}" target="_blank" rel="noopener" class="btn btn-accent inline-flex items-center gap-2 h-10 px-4">${ph("arrow-square-out", "text-[14px]")}Open in VirusTotal</a></div>`;
+      b.innerHTML = `<div id="asd-vt">${vtCard(ip, (h.intel || {}).virustotal)}</div>`;
+      const wire = () => { const btn = $("[data-vt-refresh]", b); if (btn) btn.onclick = () => vtRefresh(btn, (vt) => { h.intel = { ...(h.intel || {}), virustotal: vt }; draw(); }); };
+      wire();
     } else if (mode === "dns") {
       if (!intel) { b.innerHTML = `<div class="skel h-40 rounded-xl"></div><div class="text-[12px] text-muted mt-2">Refreshing whois / RDAP and routing intelligence…</div>`; return; }
       // stored identity (written by the scan pipeline) so the tab is never blank when the live lookup is slow or blocked
@@ -1545,8 +1744,9 @@ function openIdentityPanel(r) {
   slideOver({ eyebrow: "Identity", icon: "identification-card", title: r.name || "Identity", body });
 }
 async function openDomainPanel(r) {
-  // the list cell abbreviates to "a, b +3"; only real addresses are looked up
-  const ips = ((r.ips && r.ips !== "—") ? String(r.ips).split(",").map((x) => x.trim().replace(/\s*\+\d+$/, "")) : (r.ip ? [r.ip] : [])).filter(Boolean);
+  // the list cell abbreviates to "a, b +3"; ipsFull carries every resolved address, so the panel counts are complete
+  const raw = r.ipsFull || r.ips;
+  const ips = ((raw && raw !== "—") ? String(raw).split(",").map((x) => x.trim().replace(/\s*\+\d+$/, "")) : (r.ip ? [r.ip] : [])).filter(Boolean);
   // open the drawer at once: the per-address lookups below can take a few seconds on a large domain
   const d = slideOver({ eyebrow: "Domain", icon: "globe-hemisphere-west", title: r.name || "Domain",
     body: `<div class="flex items-center gap-2 text-[13px] text-muted py-6">${ph("circle-notch", "spin text-accent text-[16px]")}Loading ${esc(r.name || "domain")}…</div>` });
@@ -1683,10 +1883,25 @@ function spark(id, data, color) {
 const trendChip = (t) => { const m = { improving: ["trend-up", "text-good", "Improving"], degrading: ["trend-down", "text-crit", "Degrading"], flat: ["equals", "text-muted", "Steady"] }[t] || ["equals", "text-muted", "Steady"]; return `<span class="inline-flex items-center gap-1 text-[12px] ${m[1]}">${ph(m[0], "text-[14px]")}${m[2]}</span>`; };
 
 function devStyle(kind) {
-  const m = { new_port: ["Port deviation", "bg-warn/12 text-warn"], closed_port: ["Port closed", "bg-surface2 text-fg2"],
-    new_vuln: ["New finding", "bg-crit/12 text-crit"], service_change: ["Service change", "bg-info/12 text-info"],
-    cert_expiring: ["Certificate", "bg-serious/12 text-serious"], new_host: ["New host", "bg-accent/12 text-accent"] };
-  return { tag: (m[kind] || [kind])[0], cls: (m[kind] || ["", "bg-surface2 text-fg2"])[1] };
+  const raw = String(kind || "").toLowerCase();
+  // one or two words: the title beside the tag already names the CVE / port, so the tag only says what happened
+  const m = {
+    new_port: ["New port", "bg-warn/12 text-warn"], port_open: ["New port", "bg-warn/12 text-warn"],
+    closed_port: ["Port closed", "bg-surface2 text-fg2"], port_closed: ["Port closed", "bg-surface2 text-fg2"],
+    new_vuln: ["New vulnerability", "bg-crit/12 text-crit"], vuln: ["New vulnerability", "bg-crit/12 text-crit"],
+    vuln_confirmed: ["New vulnerability", "bg-crit/12 text-crit"], confirmed: ["New vulnerability", "bg-crit/12 text-crit"],
+    vuln_fixed: ["Fixed", "bg-good/12 text-good"], fixed: ["Fixed", "bg-good/12 text-good"],
+    vuln_reopened: ["Back", "bg-crit/12 text-crit"], reopened: ["Back", "bg-crit/12 text-crit"],
+    service_change: ["Service", "bg-info/12 text-info"],
+    cert_expiring: ["Certificate", "bg-serious/12 text-serious"],
+    new_host: ["New host", "bg-accent/12 text-accent"],
+    host_down: ["Offline", "bg-surface2 text-fg2"], host_back_up: ["Online", "bg-info/12 text-info"],
+    new_subdomain: ["Sub-domain", "bg-info/12 text-info"],
+    subdomain_takeover: ["Takeover", "bg-crit/12 text-crit"],  };
+  // Kinds have arrived with both underscores and hyphens over time; normalize the lookup so a label never
+  // degrades to the raw database token.
+  const hit = m[raw] || m[raw.replace(/-/g, "_")] || m[raw.replace(/_/g, "-")];
+  return { tag: (hit || [kind || "Change"])[0], cls: (hit || ["", "bg-surface2 text-fg2"])[1] };
 }
 function integrationCard(ig, o) {
   if (!ig) return `<div class="card p-5"><span class="text-[13.5px] font-medium">Integration health</span><div class="text-muted text-[13px] mt-3">Unavailable right now.</div></div>`;
@@ -1760,6 +1975,24 @@ function wfMenu(type, ip, noHost) {
   ${WF_ITEMS.map((t) => `<button data-qm="${esc(t)}" class="w-full text-left px-3 py-2 rounded-lg hover:bg-surface2 flex items-center gap-2"><span class="flex-1 truncate">${esc(t)}</span>${ph("arrow-square-out", "text-[13px] text-muted shrink-0")}</button>`).join("")}</div>`;
 }
 document.addEventListener("click", () => document.querySelectorAll("[data-qmpop]").forEach((p) => p.classList.add("hidden")));
+/* A row's workflow menu lives inside a scrolling table, which clipped it (the last rows' menus were cut off or hidden).
+   Opened, it floats above the page beside its button — and flips upward when there is no room below. */
+function placeQmPop(btn, pop) {
+  pop.style.position = "fixed"; pop.style.zIndex = "90"; pop.style.left = "auto"; pop.style.top = "0px";
+  const r = btn.getBoundingClientRect(), h = pop.offsetHeight || 320, w = pop.offsetWidth || 320;
+  const below = r.bottom + 4 + h <= window.innerHeight - 8;
+  pop.style.top = `${Math.max(8, below ? r.bottom + 4 : r.top - h - 4)}px`;
+  pop.style.right = `${Math.max(8, window.innerWidth - r.right)}px`;
+  if (r.right - w < 8) { pop.style.right = "auto"; pop.style.left = "8px"; }
+}
+function toggleQmPop(root, btn) {
+  const p = btn.parentElement.querySelector("[data-qmpop]");
+  root.querySelectorAll("[data-qmpop]").forEach((x) => { if (x !== p) x.classList.add("hidden"); });
+  if (!p) return;
+  p.classList.toggle("hidden");
+  if (!p.classList.contains("hidden")) placeQmPop(btn, p);
+}
+window.addEventListener("scroll", () => document.querySelectorAll("[data-qmpop]:not(.hidden)").forEach((p) => p.classList.add("hidden")), true);
 /* functional workflow runner — each action opens a real modal, records the action against the target and proves it landed. */
 function wfLog(entry) { const l = store.get("aether.wflog", []); l.unshift(Object.assign({ at: new Date().toISOString() }, entry)); store.set("aether.wflog", l.slice(0, 200)); }
 /* Full view of one captured page: its screenshot, the HTML it served (as text, never rendered), or the live page.
@@ -2061,9 +2294,36 @@ const SVCNAME = { 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 49: "TACACS+",
 const APPPROTO = { 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 49: "TACACS+", 53: "DNS", 69: "TFTP", 80: "HTTP", 110: "POP3", 123: "NTP", 143: "IMAP", 161: "SNMP", 179: "BGP", 389: "LDAP", 443: "HTTPS", 445: "SMB", 514: "SYSLOG", 587: "SMTP", 646: "LDP", 993: "IMAPS", 995: "POP3S", 1723: "PPTP", 2000: "SCCP", 2049: "NFS", 3306: "MySQL", 3389: "RDP", 4500: "IPSEC", 5060: "SIP", 5061: "SIPS", 5432: "PostgreSQL", 5900: "RFB", 6379: "Redis", 8080: "HTTP", 8443: "HTTPS", 9200: "HTTP", 11211: "Memcached", 27017: "MongoDB" };
 
 /* ---- qpage shared helpers: cell parsing, CSV, transient menus, type-aware compare ---- */
-function qsCells(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map((td) => (td.textContent || "").replace(/\s+/g, " ").trim()); }
+/* Reads a cell the way a person reads it: a separator is kept between block-level children, so two stacked
+   values ("45.33.32.156" above "scanme.nmap.org", a count above "2 critical") never collapse into one run of
+   text like "45.33.32.156scanme.nmap.org". */
+function qsCellText(node) {
+  let out = "";
+  const BLOCK = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|BR|DD|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TBODY|TD|TFOOT|TH|THEAD|TR|UL)$/;
+  const walk = (n) => {
+    if (n.nodeType === 3) { out += n.nodeValue; return; }
+    if (n.nodeType !== 1) return;
+    const block = BLOCK.test(n.tagName);
+    if (block) out += " · ";
+    n.childNodes.forEach(walk);
+    if (block) out += " · ";
+  };
+  walk(node);
+  const txt = out.replace(/\s+/g, " ").trim().replace(/(?:\s*·\s*)+/g, " · ");
+  return txt.replace(/^·\s*|\s*·$/g, "").trim();
+}
+function qsCells(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map(qsCellText); }
+/* Facet values: a cell may carry data-fv="…" to expose one clean, delimited value for column filters
+   (IP only, comma-separated ports, "1,203 total · 2 critical · 76 high") instead of its stacked display text. */
+/* per-column filter values. A cell holding several values (tags, a tech stack) marks them with data-fvm="a|b|c" — on the
+   cell or any element inside it — so the column filter offers each value on its own and a row matches on any of them. */
+function qsFilterVals(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map((td) => {
+  const multi = td.getAttribute("data-fvm") ?? td.querySelector("[data-fvm]")?.getAttribute("data-fvm");
+  if (multi != null) return multi.split("|").map((x) => x.trim()).filter(Boolean);
+  const fv = td.getAttribute("data-fv"); return fv != null ? fv : qsCellText(td); }); }
+const qsVals = (x) => Array.isArray(x) ? x : (x == null || x === "" ? [] : [x]);
 /* per-column sort values: a cell may carry data-sv="<numeric>" to sort on the underlying value even when the label is non-numeric (e.g. "Expired") */
-function qsSortVals(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map((td) => { const sv = td.getAttribute("data-sv"); return sv != null ? sv : (td.textContent || "").replace(/\s+/g, " ").trim(); }); }
+function qsSortVals(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map((td) => { const sv = td.getAttribute("data-sv"); return sv != null ? sv : qsCellText(td); }); }
 function qsCsv(rows) { const q = (x) => { x = String(x == null ? "" : x); return /[",\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; }; return rows.map((r) => r.map(q).join(",")).join("\n"); }
 function qsDownload(name, text) { const blob = new Blob(["\ufeff" + text], { type: "text/csv;charset=utf-8" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1500); }
 function qsMenu(anchor, html) { document.querySelectorAll(".qs-menu-pop").forEach((m) => m.remove());
@@ -2076,7 +2336,7 @@ function qsMenu(anchor, html) { document.querySelectorAll(".qs-menu-pop").forEac
 const qsNum = (s) => { const x = String(s == null ? "" : s).replace(/[,%\s]/g, ""); return /^-?\d+(\.\d+)?$/.test(x) ? parseFloat(x) : NaN; };
 function qsCmp(a, b) { const na = qsNum(a), nb = qsNum(b); if (!isNaN(na) && !isNaN(nb)) return na - nb; return String(a == null ? "" : a).localeCompare(String(b == null ? "" : b), undefined, { numeric: true, sensitivity: "base" }); }
 /* scrape a rendered <table> into a CSV download — used by the r7 card tables (Assets/Vector/etc.) */
-function qsScrapeCsv(tableEl, name) { if (!tableEl) { toast("Nothing to export yet."); return; } const rows = [...tableEl.querySelectorAll("tr")].map((tr) => [...tr.querySelectorAll("th,td")].map((c) => (c.textContent || "").replace(/\s+/g, " ").trim())).filter((r) => r.some((x) => x)); qsDownload((name || "export").replace(/\s+/g, "_") + ".csv", qsCsv(rows)); toast(`Exported ${Math.max(0, rows.length - 1)} rows to CSV`); }
+function qsScrapeCsv(tableEl, name) { if (!tableEl) { toast("Nothing to export yet."); return; } const rows = [...tableEl.querySelectorAll("tr")].map((tr) => [...tr.querySelectorAll("th,td")].map(qsCellText)).filter((r) => r.some((x) => x)); qsDownload((name || "export").replace(/\s+/g, "_") + ".csv", qsCsv(rows)); toast(`Exported ${Math.max(0, rows.length - 1)} rows to CSV`); }
 
 /* Discovery attribution control: mark a discovered host owned / third-party / out-of-scope (Rapid7 parity). */
 const ATTRS = [["unverified", "Unverified"], ["owned", "Owned"], ["third-party", "Third-party"], ["out-of-scope", "Out of scope"]];
@@ -2100,7 +2360,7 @@ if (!window.__attrEvents) {
 /* Custom tags: typed on a seed or an asset, collected into a shared library, shown as an editable column cell. */
 function tagsCell(ip, tagsStr) {
   const tags = String(tagsStr || "").split(",").map((t) => t.trim()).filter(Boolean);
-  return `<span class="inline-flex flex-wrap items-center gap-1" data-tags-cell="${esc(ip)}" data-tags="${esc(tags.join(","))}">${tags.map((t) => `<span class="inline-flex items-center rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium bg-accent/10 text-accent">${esc(t)}</span>`).join("")}<button data-tags-ip="${esc(ip)}" class="inline-grid place-items-center size-5 rounded border border-dashed border-border text-muted hover:text-accent hover:border-accent" title="Edit tags">${ph("plus", "text-[11px]")}</button></span>`;
+  return `<span class="inline-flex flex-wrap items-center gap-1" data-tags-cell="${esc(ip)}" data-tags="${esc(tags.join(","))}" data-fvm="${esc(tags.join("|"))}">${tags.map((t) => `<span class="inline-flex items-center rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium bg-accent/10 text-accent">${esc(t)}</span>`).join("")}<button data-tags-ip="${esc(ip)}" class="inline-grid place-items-center size-5 rounded border border-dashed border-border text-muted hover:text-accent hover:border-accent" title="Edit tags">${ph("plus", "text-[11px]")}</button></span>`;
 }
 if (!window.__tagEvents) {
   window.__tagEvents = true;
@@ -2168,6 +2428,110 @@ if (!window.__tableColumnFilterEvents) {
   obs.observe(document.getElementById("app") || document.body, { childList: true, subtree: true });
 }
 
+/* Drag the right edge of any table header to resize that column. One delegated pointer handler serves every table
+   (including ones rendered later by qpage/tableView), so no page has to opt in. Double-click the edge to reset. */
+if (!window.__colResize) {
+  window.__colResize = true;
+  const css = el(`<style id="col-resize-css">
+    #view table th{position:relative}
+    #view table th::after{content:"";position:absolute;top:0;right:-4px;width:8px;height:100%;cursor:col-resize;z-index:3}
+    #view table td,#view table th{overflow-wrap:anywhere;word-break:break-word}
+    #view table td>*{min-width:0}
+    #view table td .flex,#view table td .inline-flex{max-width:100%}
+    body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:none!important}
+  </style>`);
+  document.head.append(css);
+  // Column widths are remembered per table shape, not per DOM node: a scan refresh replaces the <table>, and the
+  // old cache died with it. Re-applying the saved widths after every repaint keeps the layout from jumping.
+  const cwKey = (table) => table.dataset.colkey || [...table.querySelectorAll("thead th")].map((x) => (x.textContent || "").replace(/\s+/g, " ").trim()).join("|");
+  const cwStore = window.__cwStore = window.__cwStore || (() => {
+    try { const v = JSON.parse(localStorage.getItem("easm.colWidths") || "{}"); return v && typeof v === "object" ? v : {}; } catch (_e) { return {}; }
+  })();
+  const cwSave = () => { try { localStorage.setItem("easm.colWidths", JSON.stringify(cwStore)); } catch (_e) { /* private mode / quota */ } };
+  const cwApply = (table) => {
+    const widths = cwStore[cwKey(table)];
+    if (!widths || !widths.length) return;
+    const ths = [...table.querySelectorAll("thead th")];
+    if (ths.length !== widths.length) return;
+    let cg = table.querySelector("colgroup[data-resize]");
+    const sig = widths.join(",");
+    // Re-writing the colgroup would mutate the DOM again and re-trigger the observer forever; once the saved
+    // widths are on the table, there is nothing left to do.
+    if (cg && cg.dataset.cwSig === sig) return;
+    if (!cg) { cg = document.createElement("colgroup"); cg.dataset.resize = "1"; table.prepend(cg); }
+    cg.innerHTML = widths.map((w) => `<col style="width:${w}px"/>`).join("");
+    cg.dataset.cwSig = sig;
+    const total = widths.reduce((a, b) => a + (Number(b) || 0), 0);
+    table.style.tableLayout = "fixed"; table.style.width = total + "px"; table.style.minWidth = total + "px";
+  };
+  const cwAll = () => document.querySelectorAll("#view table").forEach(cwApply);
+  new MutationObserver(() => requestAnimationFrame(cwAll)).observe(document.getElementById("app") || document.body, { childList: true, subtree: true });
+  let drag = null, moved = false, suppressUntil = 0;
+  const edge = (e) => {
+    if (e.button !== 0 || !e.target.closest) return null;
+    const th = e.target.closest("#view table th"); if (!th) return null;
+    const r = th.getBoundingClientRect();
+    return (e.clientX >= r.right - 7 && e.clientX <= r.right + 2) ? th : null;
+  };
+  document.addEventListener("pointerdown", (e) => {
+    const th = edge(e); if (!th) return;
+    const table = th.closest("table"); if (!table) return;
+    e.preventDefault(); e.stopPropagation();
+    const ths = [...table.querySelectorAll("thead th")];
+    // A hidden <th> measures 0; writing 0 into its <col> collapsed the column permanently once shown again.
+    table._cw = table._cw || {};
+    const widths = ths.map((x, i) => {
+      if (x.style.display === "none") return table._cw[i] || 120;
+      const w = Math.round(x.getBoundingClientRect().width);
+      if (w > 0) table._cw[i] = w;
+      return w;
+    });
+    let cg = table.querySelector("colgroup[data-resize]");
+    if (!cg) { cg = document.createElement("colgroup"); cg.dataset.resize = "1"; table.prepend(cg); }
+    cg.innerHTML = widths.map((w) => `<col style="width:${w}px"/>`).join("");
+    table.style.tableLayout = "fixed";
+    table.style.width = widths.reduce((a, b) => a + b, 0) + "px";
+    table.style.minWidth = table.style.width;
+    drag = { table, cg, i: ths.indexOf(th), startX: e.clientX, startW: widths[ths.indexOf(th)] };
+    moved = false;
+    document.body.classList.add("col-resizing");
+    th.setPointerCapture?.(e.pointerId);
+  }, true);
+  document.addEventListener("pointermove", (e) => {
+    if (!drag) { return; }
+    const dx = e.clientX - drag.startX;
+    if (Math.abs(dx) > 1) moved = true;
+    const w = Math.max(52, drag.startW + dx);
+    const col = drag.cg.children[drag.i]; if (col) col.style.width = w + "px";
+    const total = [...drag.cg.children].reduce((a, c) => a + (parseFloat(c.style.width) || 0), 0);
+    drag.table.style.width = total + "px"; drag.table.style.minWidth = total + "px";
+  }, true);
+  const stop = (e) => {
+    if (!drag) return;
+    if (moved && drag.cg.children.length) {
+      window.__cwStore[cwKey(drag.table)] = [...drag.cg.children].map((c) => Math.round(parseFloat(c.style.width) || 120));
+      cwSave();
+      suppressUntil = Date.now() + 260;
+    }
+    drag = null; document.body.classList.remove("col-resizing");
+  };
+  document.addEventListener("pointerup", stop, true);
+  document.addEventListener("pointercancel", stop, true);
+  document.addEventListener("click", (e) => {
+    if (Date.now() < suppressUntil && edge(e)) { e.preventDefault(); e.stopPropagation(); }
+  }, true);
+  document.addEventListener("dblclick", (e) => {
+    const th = edge(e); if (!th) return;
+    const table = th.closest("table"); if (!table) return;
+    e.preventDefault(); e.stopPropagation();
+    // only the colgroup this feature created is ours to remove; some tables ship their own template colgroup
+    table.querySelector("colgroup[data-resize]")?.remove();
+    delete window.__cwStore[cwKey(table)];
+    cwSave();
+    table.style.tableLayout = ""; table.style.width = ""; table.style.minWidth = "";
+  }, true);
+}
+
 async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emptyMsg) {
   if (viewStale(v)) return;   // the caller awaited data; a newer route may already own #view
   const plainHeads = heads.map((h) => String(h).replace(/<[^>]*>/g, "").trim());
@@ -2178,7 +2542,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   const tid = "qt" + key;
   const now = new Date();
   const stamp = `Today ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  let seq = 0, allBuilt = []; const selRids = new Set();
+  let seq = 0, allBuilt = [], tableServerPaged = false; const selRids = new Set();
   const qh = (label, i) => { const active = st.sort && st.sort.i === i; const g = active ? ph(st.sort.dir > 0 ? "caret-up" : "caret-down", "text-[13px]") : ph("arrows-down-up", "text-[12px]"); const filtered = !!(st.colFilters[i] && st.colFilters[i].length); return `<th data-sort="${i}" title="Sort by ${esc(plainHeads[i])}" class="qth group px-2 py-3 font-medium text-fg2 whitespace-nowrap first:pl-5 last:pr-5 cursor-pointer select-none">${label}<span class="ml-1.5 inline-flex align-middle ${active ? "text-accent" : "text-muted opacity-0 group-hover:opacity-70 transition-opacity"}">${g}</span><button type="button" data-qfilter="${i}" title="Filter ${esc(plainHeads[i])}" class="ml-1 inline-grid place-items-center size-5 rounded align-middle transition-opacity ${filtered ? "text-accent bg-accent/10" : "text-muted opacity-0 group-hover:opacity-70 hover:bg-surface2"}">${ph("funnel-simple", "text-[12px]")}</button></th>`; };
   const headRow = () => `<tr class="border-b border-border bg-white text-left"><th class="pl-4 pr-1 py-3 w-9"><input id="q-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th>${heads.map(qh).join("")}<th class="py-3 pr-4 whitespace-nowrap text-right"><button id="q-cols" class="inline-flex items-center gap-1.5 text-muted hover:text-fg cursor-pointer" title="Show / hide columns">${ph("columns", "text-[14px]")}Columns</button></th></tr>`;
   v.innerHTML = `<div class="anim"><div class="card overflow-visible">
@@ -2214,17 +2578,17 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   const clearQ = () => { st.q = ""; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); st.page = 1; updateChip(); load(); };
   const wireRows = () => {
     v.querySelectorAll("[data-qrow]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openQRow(a); });
-    v.querySelectorAll("[data-qm-open]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); const p = b.parentElement.querySelector("[data-qmpop]"); v.querySelectorAll("[data-qmpop]").forEach((x) => { if (x !== p) x.classList.add("hidden"); }); if (p) p.classList.toggle("hidden"); });
+    v.querySelectorAll("[data-qm-open]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); toggleQmPop(v, b); });
     v.querySelectorAll("[data-qmpop] [data-qm]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); const pop = b.closest("[data-qmpop]"); pop.classList.add("hidden"); const who = pop.dataset.qmpop || ""; if (b.dataset.qm === "__fullhost") { if (who) openHost(who); else toast("No asset selected.", true); } else runWorkflow(b.dataset.qm, who); });
     v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => c.onchange = syncBulk);
   };
   const cellText = (b, i) => (b.cells[i] == null ? "" : String(b.cells[i])).replace(/\s+/g, " ").trim();
   const openColFilter = (anchor, i) => {
-    const values = [...new Set(allBuilt.map((b) => cellText(b, i)).filter(Boolean))].sort((a, c) => a.localeCompare(c, undefined, { numeric: true, sensitivity: "base" }));
+    const values = [...new Set([...allBuilt.flatMap((b) => qsVals(b.fv && b.fv[i] != null ? b.fv[i] : cellText(b, i))), ...(st.colFilters[i] || [])].filter(Boolean))].sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" }));
     const sel = st.colFilters[i] || [];
     const opts = values.map((val) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-cv value="${esc(val)}" ${sel.includes(val) ? "checked" : ""}/><span class="truncate">${esc(val)}</span></label>`).join("");
     const pop = qsMenu(anchor, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(plainHeads[i])}</div><div class="flex gap-3 px-2 py-1 text-[11px]"><button type="button" data-ca class="text-accent">Select all</button><button type="button" data-cn class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${opts || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-cd class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
-    const applyNow = () => { const checked = [...pop.querySelectorAll("[data-cv]:checked")].map((x) => x.value); if (!checked.length || checked.length === values.length) delete st.colFilters[i]; else st.colFilters[i] = checked; st.page = 1; paintHead(); load(); };
+    const applyNow = () => { if (tableServerPaged && !(fetch_.colParams || {})[plainHeads[i]]) { toast(`${plainHeads[i]} cannot be filtered on this table — use the search box.`, true); return; } const checked = [...pop.querySelectorAll("[data-cv]:checked")].map((x) => x.value); if (!checked.length || checked.length === values.length) delete st.colFilters[i]; else st.colFilters[i] = checked; st.page = 1; paintHead(); load(); };
     pop.querySelector("[data-ca]").onclick = () => pop.querySelectorAll("[data-cv]").forEach((x) => x.checked = true);
     pop.querySelector("[data-cn]").onclick = () => pop.querySelectorAll("[data-cv]").forEach((x) => x.checked = false);
     pop.querySelector("[data-cd]").onclick = () => { applyNow(); pop.remove(); };
@@ -2237,17 +2601,23 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
     const bodyEl = $("#q-body", v); if (!bodyEl) return;
     bodyEl.innerHTML = `<tr><td colspan="${heads.length + 2}" class="px-5 py-10 text-center text-muted text-[13px]"><span class="animate-pulse">Loading…</span></td></tr>`;
     let built, dispTotal, serverPaged;
-    const mk = (r) => { const html = rowHtml(r); const km = /data-qrow="([^"]*)"/.exec(html); const qm = /data-qkind="([^"]*)"/.exec(html); return { html, cells: qsCells(html), svals: qsSortVals(html), key: km ? km[1] : "", kind: qm ? qm[1] : "ip", rid: "x" + (++seq) }; };
+    const mk = (r) => { const html = rowHtml(r); const km = /data-qrow="([^"]*)"/.exec(html); const qm = /data-qkind="([^"]*)"/.exec(html); return { html, cells: qsCells(html), fv: qsFilterVals(html), svals: qsSortVals(html), key: km ? km[1] : "", kind: qm ? qm[1] : "ip", rid: "x" + (++seq) }; };
     try {
       if (fetch_.client) { let all = ((await fetch_(st)) || {}).all || []; const t = (st.q || "").trim().toLowerCase(); if (t) all = all.filter((r) => String(r._s || "").toLowerCase().includes(t)); built = all.map(mk); serverPaged = false; }
-      else { const d0 = await fetch_(st); built = (d0.rows || []).map(mk); dispTotal = d0.total != null ? d0.total : built.length; serverPaged = true; }
+      else {
+        // a server-paged table filters on the server: each mapped column's picked values travel as one "a|b" parameter
+        st.serverFilters = Object.fromEntries(Object.entries(st.colFilters || {}).filter(([ci, vals]) => vals && vals.length && (fetch_.colParams || {})[plainHeads[+ci]])
+          .map(([ci, vals]) => [fetch_.colParams[plainHeads[+ci]], vals.join("|")]));
+        const d0 = await fetch_(st); built = (d0.rows || []).map(mk); dispTotal = d0.total != null ? d0.total : built.length; serverPaged = true; }
     } catch (e) { if (bodyEl.isConnected) bodyEl.innerHTML = `<tr><td colspan="${heads.length + 2}" class="px-5 py-10 text-center text-crit text-[13px]">${esc(e.message)}</td></tr>`; return; }
     if (!bodyEl.isConnected || bodyEl.closest("#view") !== v.closest("#view")) return;   // stale-render guard: navigation replaced the view
     // native per-column value filters (multi-select) — applied before sort + pagination so counts stay correct
     const cf = Object.entries(st.colFilters || {}).filter(([, vals]) => vals && vals.length);
-    if (cf.length) { built = built.filter((b) => cf.every(([i, vals]) => vals.includes(cellText(b, +i)))); serverPaged = false; }
+    // A server-paged table has only the current page in `built`; filtering it client-side and then paginating it
+    // locally collapsed the result to one page and showed the wrong total. Those endpoints do their own filtering.
+    if (cf.length && !serverPaged) { built = built.filter((b) => cf.every(([i, vals]) => qsVals(b.fv && b.fv[+i] != null ? b.fv[+i] : cellText(b, +i)).some((x) => vals.includes(x)))); }
     if (st.sort) { const { i, dir } = st.sort; const sv = (b) => { const x = (b.svals && b.svals[i] != null) ? b.svals[i] : b.cells[i]; return x == null ? "" : x; }; built.sort((a, b) => qsCmp(sv(a), sv(b)) * dir); }
-    allBuilt = built; dispTotal = serverPaged ? dispTotal : built.length;
+    allBuilt = built; tableServerPaged = serverPaged; dispTotal = serverPaged ? dispTotal : built.length;
     const size = st.size, pages = Math.max(1, Math.ceil(dispTotal / size)); st.page = Math.min(Math.max(1, st.page), pages);
     const view = serverPaged ? built : built.slice((st.page - 1) * size, st.page * size);
     bodyEl.innerHTML = view.length ? view.map((b) => b.html.replace(/^(<tr[^>]*>)/, `$1<td class="pl-4 pr-1 py-3 align-middle w-9"><input type="checkbox" data-rid="${b.rid}" class="size-4 accent-[#2b4bf2]"/></td>`)).join("")
@@ -2434,6 +2804,7 @@ const VIEWS = {
           <div class="ml-auto flex items-center gap-2 pb-3">
             <label class="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-border bg-white text-[12.5px] text-fg2 cursor-pointer select-none" title="The full scan always runs. Turn this on to also run the deep vulnerability scan (Nessus / OpenVAS) with it.">
               <input id="sc-deep" type="checkbox" class="size-4 accent-[#2b4bf2]" ${state.deepScan ? "checked" : ""}/>Include deep scan</label>
+            <select id="sc-node" title="Run the selected scan on this server or on a remote scanner" class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
         <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1080px] w-full"><thead><tr class="border-b border-border text-left text-muted">
           <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
@@ -2451,6 +2822,15 @@ const VIEWS = {
       $("#sc-tabs", v).innerHTML = TABS.map(([k, l]) => `<button data-sc-tab="${k}" class="h-8 px-3 rounded-lg text-[12.5px] font-medium transition-colors ${state.scTab === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${l}<span class="ml-1.5 tnum ${state.scTab === k ? "text-accent/70" : "text-muted"}">${n(k)}</span></button>`).join("");
       const list = inTab(rows, state.scTab);
       $("#sc-rows", v).innerHTML = list.length ? list.map(rowHtml).join("") : emptyRow(6, state.scTab === "all" ? "No seeds yet — add one from External Attack Surface → Seeds." : `Nothing in ${state.scTab}.`, state.scTab === "all" ? ["Add seeds", "#attacksurface?tab=seeds"] : null);
+      const paintNodes = () => {
+        const sel = $("#sc-node", v); if (!sel) return;
+        const cur = String(state.scanNode || "");
+        const remoteOnly = (typeof AUTH !== "undefined") && AUTH.user && AUTH.user.scan_mode === "remote";
+        sel.innerHTML = `<option value="">${remoteOnly ? "Default scanner" : "This server"}</option>` + (state.nodes || []).map((n) => `<option value="${n.id}" ${String(n.id) === cur ? "selected" : ""}>${esc(n.name)}${n.online ? "" : " (offline)"}</option>`).join("");
+        sel.value = (state.nodes || []).some((n) => String(n.id) === cur) ? cur : "";
+        if (state.scanNode !== sel.value) { state.scanNode = sel.value; store.set("aether.scanNode", sel.value); }
+      };
+      paintNodes();
       const runs = (s.runs || []).slice(0, 12);
       $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
         const dur = r.started_at ? fmtDur(Math.round(((r.finished_at ? new Date(r.finished_at) : new Date()) - new Date(r.started_at)) / 1000)) : "—";
@@ -2464,13 +2844,17 @@ const VIEWS = {
       v.querySelectorAll("[data-sc-cad]").forEach((sel) => sel.onchange = async () => { try { await api(`/targets/${sel.dataset.scCad}`, { method: "PUT", body: { schedule_minutes: +sel.value, enabled: 1 } }); const lbl = sel.options[sel.selectedIndex]?.text || ""; toast(+sel.value ? `Recurring scan set — ${lbl.toLowerCase()}` : "Recurring scan turned off — this seed now scans only on demand"); load(); } catch (e) { toast(`Could not change the schedule: ${e.message}`, true); load(); } });
     };
     const load = async () => {
-      const [o2, s2] = await Promise.all([api("/overview").catch(() => null), api("/scan/status").catch(() => null)]);
+      const needNodes = !state.nodes.length || Date.now() - (state._nodesAt || 0) > 60000;
+      const [o2, s2, n2] = await Promise.all([api("/overview").catch(() => null), api("/scan/status").catch(() => null),
+        needNodes ? api("/nodes").catch(() => null) : Promise.resolve(null)]);
       if (!document.getElementById("sc-rows")) return;
       if (o2 && o2.scan_queue) SQ = o2.scan_queue;
+      if (n2) { state.nodes = n2.rows || []; state._nodesAt = Date.now(); }
       if (s2) { state.scan = s2; s = s2; }
       paint();
     };
     $("#sc-deep", v).onchange = (e) => { state.deepScan = e.target.checked; store.set("aether.deepScan", state.deepScan); };
+    $("#sc-node", v).onchange = (e) => { state.scanNode = e.target.value; store.set("aether.scanNode", state.scanNode); };
     $("#sc-run-all", v).onclick = () => startScan(null);
     await load();
     if (state._scTimer) clearInterval(state._scTimer);
@@ -2485,45 +2869,219 @@ const VIEWS = {
   /* Scan Artifacts — the command ledger for one run: argv, exit status, duration, output tail. This is the
      "why do you say that port is open" evidence trail, alongside the live feed in Scan Console. */
   async artifacts(v) {
+    /* Scan Artifacts: every external command a run executed, laid out as the pipeline ran it. One compact row per
+       command with what it produced (parsed from its output); a click opens the command, each argument explained,
+       the targets it was handed on stdin and its stdout / stderr. nmap verification rows say which of their ports the
+       discovery sweep found and which were added (major ports, passive claims, ports known from earlier scans). */
     const routeKey = state.routeQuery.job ? `job:${state.routeQuery.job}` : state.routeQuery.scan ? `scan:${state.routeQuery.scan}` : "";
     state.artKey = routeKey || state.artKey || "";
-    state.artQ = state.artQ || ""; state.artTool = state.artTool || "";
-    let timer = null, cache = { rows: [], sel: null };
-    const exit = (r) => r.cancelled ? `<span class="pill-grey">cancelled</span>` : r.timed_out ? `<span class="pill-amber">timeout</span>`
-      : (r.exit_code === 0 || r.exit_code === null || r.exit_code === undefined) ? `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11px] font-medium" style="color:#1e7f4f;background:#dcefe4">exit ${r.exit_code ?? "—"}</span>`
-      : `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11px] font-medium" style="color:#b3261e;background:#fbe9e1">exit ${r.exit_code}</span>`;
-    const visible = () => cache.rows.filter((r) => (!state.artTool || r.tool === state.artTool)
-      && (!state.artQ || `${r.command || ""} ${r.output || ""} ${r.ip || ""}`.toLowerCase().includes(state.artQ.toLowerCase())));
-    /* Typing in the filter must not refetch: the rows are already here, so only the list and its counter repaint. */
-    const repaintList = () => {
-      const box = $("#art-list", v), shown = visible();
-      if (!box) return;
-      box.innerHTML = shown.length ? shown.map((r, i) => `<details class="border-b border-border/60 last:border-0" ${i === 0 ? "open" : ""}>
-        <summary class="px-4 py-3 cursor-pointer list-none flex flex-wrap items-center gap-2.5 hover:bg-surface2/50">
-          <span class="inline-flex items-center rounded-md bg-surface2 border border-border px-2 py-0.5 text-[11.5px] font-medium shrink-0">${esc(r.tool || "tool")}</span>
-          <span class="font-mono text-[11.5px] text-fg2 truncate flex-1 min-w-[220px]" title="${esc(r.command)}">${esc(r.command || "—")}</span>
-          ${r.ip ? `<span class="font-mono text-[11px] text-muted shrink-0">${esc(r.ip)}</span>` : ""}
-          ${r.phase ? `<span class="text-[11px] text-muted shrink-0">${esc(String(r.phase).split(" · ")[0])}</span>` : ""}
-          <span class="text-[11px] text-muted tnum shrink-0">${fmtDur(Math.round((r.duration_ms || 0) / 1000))}</span>${exit(r)}</summary>
-        <div class="px-4 pb-4"><div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted mb-2"><span>${r.bytes_out ? fmt(r.bytes_out) + " bytes" : "no output"}</span>${r.truncated ? `<span class="text-warn">output truncated</span>` : ""}${r.output_clipped ? `<span class="text-warn">shortened for this response</span>` : ""}<span>${r.created_at ? rel(r.created_at) : ""}</span></div>
-          <pre class="rounded-lg bg-[#101418] text-[#d7e2ee] p-3 text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-[420px] overflow-auto">${esc(r.output || "(no output)")}</pre></div></details>`).join("")
-        : emptyRow(1, cache.rows.length ? "No command matches these filters." : (cache.sel ? "No commands were recorded for this run. Passive-only scans make API calls, not subprocess calls." : "Pick a scan above to inspect its commands."));
-      const count = $("#art-count", v); if (count) count.textContent = `${fmt(shown.length)} of ${fmt(cache.rows.length)} commands`;
+    state.artQ = state.artQ || ""; state.artStage = state.artStage || ""; state.artStatus = state.artStatus || "";
+    const isAdmin = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
+    const DOC = (window.TOOLDOC || { tools: {}, parse: () => ({ exe: "", what: "", items: [] }) });
+    let timer = null;
+    const cache = { rows: [], runs: [], sel: null, open: new Set(), liveJob: false, tab: {} };
+    v.innerHTML = `<div class="space-y-3"><div class="card h-12 animate-pulse bg-surface2/60"></div><div class="card h-[420px] animate-pulse bg-surface2/60"></div></div>`;
+
+    const bad = (r) => r.timed_out || r.cancelled || (r.exit_code !== null && r.exit_code !== undefined && r.exit_code !== 0);
+    const stateOf = (r) => r.cancelled ? ["cancelled", "#6b7280", "#eef0f3"] : r.timed_out ? ["timed out", "#9a6200", "#fff3dc"]
+      : bad(r) ? [`exit ${r.exit_code}`, "#b3261e", "#fbe9e1"] : r.exit_code === null || r.exit_code === undefined ? ["running", "#1e50c9", "#eef3fb"] : ["ok", "#1e7f4f", "#dcefe4"];
+    const pill = (r) => { const [t, c, b] = stateOf(r); return `<span class="inline-flex items-center rounded px-1.5 py-px text-[10.5px] font-medium shrink-0" style="color:${c};background:${b}">${t}</span>`; };
+    const secs = (ms) => { const s = (ms || 0) / 1000; return s < 1 ? `${Math.round(ms || 0)} ms` : s < 60 ? `${s.toFixed(1)} s` : fmtDur(Math.round(s)); };
+    /* stored output = optional "stdin (n lines):" block, then "stdout:" and "stderr:" blocks */
+    const sections = (text) => {
+      const out = []; const re = /^(stdin \([^)]*\)|stdout|stderr):$/gm; let m, last = null, lastIdx = 0;
+      const t = String(text || "");
+      while ((m = re.exec(t))) { if (last) out.push([last, t.slice(lastIdx, m.index).replace(/\n$/, "")]); last = m[1]; lastIdx = m.index + m[0].length + 1; }
+      if (last) out.push([last, t.slice(lastIdx)]); else if (t.trim()) out.push(["stdout", t]);
+      return out;
     };
-    const kpi = (n, label, tone) => `<div class="card p-4"><div class="text-[12px] text-muted">${label}</div><div class="text-[24px] font-semibold tnum mt-1 ${tone || ""}">${n}</div></div>`;
-    const statsHtml = () => {
-      const rows = cache.rows;
-      const bad = rows.filter((r) => r.timed_out || r.cancelled || (r.exit_code !== null && r.exit_code !== undefined && r.exit_code !== 0)).length;
-      const ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0);
+    const stdout = (r) => (sections(r.output).find(([l]) => l === "stdout") || ["", ""])[1];
+
+    /* the pipeline stage of a command, from the tool and its flags */
+    const STAGES = [
+      ["recon", "Passive & recon", "binoculars"], ["hosts", "Host discovery", "broadcast"], ["ports", "Port discovery", "radar"],
+      ["verify", "Service verification", "crosshair"], ["udp", "UDP services", "wave-sine"], ["web", "Web & TLS", "globe"],
+      ["vuln", "Vulnerability templates", "bug-beetle"], ["shots", "Screenshots", "camera"], ["deep", "Deep scan", "shield-check"], ["other", "Other", "terminal-window"],
+    ];
+    const stageOf = (r) => {
+      const t = String(r.tool || "").toLowerCase(), c = " " + String(r.command || "") + " ";
+      if (t === "nmap") return / -sn /.test(c) ? "hosts" : / -sU /.test(c) ? "udp" : "verify";
+      if (t === "masscan" || t === "naabu") return "ports";
+      if (t === "httpx" && / -ss /.test(c)) return "shots";
+      if (["httpx", "tlsx", "sslscan", "testssl", "testssl.sh", "nikto", "whatweb", "wafw00f", "cdncheck", "katana"].includes(t)) return "web";
+      if (t === "nuclei") return "vuln";
+      if (["subfinder", "dnsx", "gau", "amass", "bbot", "recon-ng"].includes(t)) return "recon";
+      if (["nessus", "openvas", "gvm"].includes(t)) return "deep";
+      return "other";
+    };
+    const portsArg = (cmd) => { const m = / -p\s+([\d,\-]+)/.exec(" " + (cmd || "")); if (!m) return null;
+      const out = new Set(); m[1].split(",").forEach((x) => { const [a, b] = x.split("-").map(Number); if (b && b - a < 70000) { if (b - a <= 2000) for (let i = a; i <= b; i++) out.add(i); else out.add(`${a}-${b}`); } else if (a) out.add(a); }); return out; };
+    const targetOf = (r) => { const p = DOC.parse(r.command); return p.items.filter((x) => !x.flag).map((x) => x.value).pop() || r.ip || ""; };
+
+    /* what a command produced, read from its captured output (the tail, so a long output may be counted short) */
+    const discovered = {};   // ip -> Set(ports) masscan / naabu reported in this run
+    const result = (r) => {
+      const t = String(r.tool || "").toLowerCase(), out = stdout(r), st = stageOf(r);
+      if (st === "hosts") { const n = (out.match(/<status state="up"/g) || []).length; return { text: `${plural(n, "live host")}`, n }; }
+      if (st === "ports") {
+        const hits = [...out.matchAll(/^open\s+(tcp|udp)\s+(\d+)\s+(\S+)/gm)].map((m) => [m[3], +m[2]])
+          .concat([...out.matchAll(/^([\d.]+):(\d+)$/gm)].map((m) => [m[1], +m[2]]));
+        const by = {}; hits.forEach(([ip, p]) => { (by[ip] = by[ip] || new Set()).add(p); (discovered[ip] = discovered[ip] || new Set()).add(p); });
+        const ports = [...new Set(hits.map((h) => h[1]))].sort((a, b) => a - b);
+        return { text: hits.length ? `${plural(ports.length, "open port")} on ${plural(Object.keys(by).length, "host")}: ${ports.slice(0, 12).join(", ")}${ports.length > 12 ? " …" : ""}` : "no open ports", n: hits.length };
+      }
+      if (st === "verify" || st === "udp") {
+        const ports = [...out.matchAll(/<port protocol="(\w+)" portid="(\d+)"><state state="open"[^>]*\/?>(?:<service name="([^"]*)"(?:[^>]*?product="([^"]*)")?(?:[^>]*?version="([^"]*)")?)?/g)]
+          .map((m) => `${m[2]}${m[3] ? " " + m[3] : ""}${m[4] ? " (" + m[4] + (m[5] ? " " + m[5] : "") + ")" : ""}`);
+        const cves = new Set((out.match(/CVE-\d{4}-\d{4,7}/g) || []));
+        const os = (/<osmatch name="([^"]+)"/.exec(out) || [])[1];
+        return { text: ports.length ? `${plural(ports.length, "service")} confirmed: ${ports.slice(0, 5).join(", ")}${ports.length > 5 ? " …" : ""}${os ? ` · OS ${os}` : ""}${cves.size ? ` · ${plural(cves.size, "CVE")} (vulners)` : ""}` : "nothing open on the probed ports", n: ports.length };
+      }
+      const lines = out.split("\n").filter((l) => l.trim());
+      if (t === "nuclei") { const sev = {}; lines.forEach((l) => { const m = /"severity":"(\w+)"/.exec(l); if (m) sev[m[1]] = (sev[m[1]] || 0) + 1; });
+        const n = Object.values(sev).reduce((a, b) => a + b, 0); return { text: n ? `${plural(n, "finding")}: ${Object.entries(sev).map(([k, x]) => `${x} ${k}`).join(", ")}` : "no findings", n }; }
+      if (t === "httpx") { const sc = lines.map((l) => (/"status_code":(\d+)/.exec(l) || [])[1]).filter(Boolean); return { text: sc.length ? `${plural(sc.length, "web service")} (${[...new Set(sc)].join(", ")})` : "no web service answered", n: sc.length }; }
+      if (t === "nikto") { const n = (out.match(/"id":/g) || []).length; return { text: n ? plural(n, "nikto item") : "no issues reported", n }; }
+      if (t === "katana") return { text: plural(lines.length, "URL") + " crawled", n: lines.length };
+      if (t === "subfinder") return { text: plural(lines.length, "sub-domain"), n: lines.length };
+      if (t === "dnsx") return { text: plural(lines.length, "name") + " resolved", n: lines.length };
+      if (t === "tlsx") { const v = (/"tls_version":"([^"]+)"/.exec(out) || [])[1]; return { text: v ? `TLS ${v}` : lines.length ? "certificate read" : "no TLS answer", n: lines.length }; }
+      if (t === "wafw00f") { const w = (/"firewall":\s*"([^"]+)"/.exec(out) || [])[1]; return { text: w && w !== "None" ? `WAF: ${w}` : "no WAF detected", n: 1 }; }
+      if (t === "whatweb") { const pl = [...new Set([...out.matchAll(/"([A-Z][\w .-]{1,30})":\{/g)].map((m) => m[1]))].filter((x) => !/^(HTTPServer|Country|IP|Title|RedirectLocation|UncommonHeaders)$/.test(x)); return { text: pl.length ? pl.slice(0, 5).join(", ") : "no technology identified", n: pl.length }; }
+      return { text: lines.length ? plural(lines.length, "line") + " of output" : "no output", n: lines.length };
+    };
+    /* nmap verification: which of its ports came from the discovery sweep */
+    const feedNote = (r) => {
+      if (stageOf(r) !== "verify") return "";
+      const want = portsArg(r.command); const ip = targetOf(r);
+      if (!want) return "";
+      const disc = discovered[ip] || new Set();
+      const fromDisc = [...want].filter((p) => disc.has(p));
+      return `<span class="text-muted">probed ${plural(want.size, "port")}:</span> ${fromDisc.length ? `<b class="text-fg">${fromDisc.join(", ")}</b> from the discovery sweep` : "none from the discovery sweep"}${want.size - fromDisc.length ? ` + ${want.size - fromDisc.length} major / passive / previously-open ports` : ""}`;
+    };
+
+    const visible = () => cache.rows.filter((r) => (!state.artStage || stageOf(r) === state.artStage)
+      && (!state.artStatus || (state.artStatus === "bad" ? bad(r) : !bad(r)))
+      && (!state.artQ || `${r.tool || ""} ${r.command || ""} ${r.output || ""} ${r.ip || ""}`.toLowerCase().includes(state.artQ.toLowerCase())));
+    const keyOf = (r) => String(r.id ?? cache.rows.indexOf(r));
+
+    const detail = (r) => {
+      const p = DOC.parse(r.command);
+      const secs_ = sections(r.output);
+      const tab = cache.tab[keyOf(r)] || (secs_.find(([l]) => l === "stdout") ? "stdout" : (secs_[0] || [""])[0]);
+      const body = (secs_.find(([l]) => l === tab) || ["", ""])[1];
+      return `<div class="px-5 py-4 space-y-4">
+        ${p.what ? `<div class="text-[11.5px] text-muted">${esc(p.what)}</div>` : ""}
+        <div class="relative"><pre class="rounded-lg bg-[#0f141a] text-[#d7e2ee] pl-3 pr-20 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-all m-0 max-h-[132px] overflow-auto"><span class="text-[#7dd3fc]">$</span> ${esc(r.command || "")}</pre>
+          <button type="button" data-copy-cmd="${keyOf(r)}" class="absolute top-1.5 right-1.5 h-6 px-2 rounded bg-white/10 text-[#d7e2ee] text-[11px] hover:bg-white/20">Copy</button></div>
+        ${p.items.length ? `<details><summary class="cursor-pointer text-[11.5px] font-medium text-fg2">Arguments explained (${p.items.length})</summary>
+          <table data-native-filters="1" class="w-full mt-1"><tbody>${p.items.map((x) => `<tr class="border-b border-border/40 last:border-0 align-top"><td class="py-1 pr-3 font-mono text-[11px] whitespace-nowrap ${x.flag ? "text-[#1e50c9]" : "text-muted"}">${x.flag ? esc(x.flag) : "target"}</td><td class="py-1 pr-3 font-mono text-[11px] break-all">${x.value != null ? esc(x.value) : ""}</td><td class="py-1 text-[11px] text-fg2">${esc(x.meaning === "target" ? "What the tool runs against" : x.meaning || "")}</td></tr>`).join("")}</tbody></table></details>` : ""}
+        <div>
+          <div class="flex items-center gap-1 mb-1">${secs_.map(([l]) => `<button type="button" data-otab="${keyOf(r)}" data-t="${esc(l)}" class="h-6 px-2 rounded text-[11px] font-mono ${l === tab ? "bg-[#0f141a] text-white" : "text-fg2 hover:bg-surface2"}">${esc(l.replace(/ \(.*/, ""))}${l.startsWith("stdin") ? ` <span class="opacity-60">${esc((/\((.*)\)/.exec(l) || [])[1] || "")}</span>` : ""}</button>`).join("")}
+            <span class="ml-auto text-[10.5px] text-muted">${r.bytes_out ? fmt(r.bytes_out) + " bytes" : ""}${r.truncated ? " · tail only" : ""}</span>
+            <button type="button" data-copy-out="${keyOf(r)}" class="text-[11px] text-[#1e50c9] hover:underline">Copy</button>
+            ${isAdmin && r.id ? `<button type="button" data-del="${r.id}" class="text-[11px] text-crit hover:underline ml-2">Delete</button>` : ""}</div>
+          ${secs_.length ? `<pre class="rounded-lg ${tab === "stderr" ? "bg-[#1c1214] text-[#f3c7c7]" : "bg-[#0f141a] text-[#d7e2ee]"} px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-[60vh] overflow-auto m-0">${esc(body.trim() || "(empty)")}</pre>`
+            : `<div class="rounded-lg border border-dashed border-border px-3 py-3 text-[11.5px] text-muted">The command printed nothing.</div>`}
+        </div></div>`;
+    };
+
+    const tableHtml = () => {
+      for (const k in discovered) delete discovered[k];
+      cache.rows.filter((r) => stageOf(r) === "ports").forEach(result);   // discovery first: verify rows read it
+      const shown = visible();
+      if (!shown.length) return `<tbody><tr><td colspan="5" class="px-4 py-10 text-center text-[12.5px] text-muted">${cache.rows.length ? "No command matches these filters." : cache.sel ? "This run recorded no commands. Passive-only runs call APIs, not tools." : "No run has recorded commands yet. Start a scan and its commands appear here live."}</td></tr></tbody>`;
+      const order = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
+      const groups = {};
+      shown.forEach((r) => (groups[stageOf(r)] = groups[stageOf(r)] || []).push(r));
+      return Object.keys(groups).sort((a, b) => order[a] - order[b]).map((g) => {
+        const [, label, icon] = STAGES.find(([k]) => k === g);
+        const rows = groups[g].sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+        const ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0), nb = rows.filter(bad).length;
+        return `<tbody><tr><td colspan="5" class="pl-4 pr-4 pt-3.5 pb-1.5 border-t border-border/60"><span class="inline-flex items-center gap-2 text-[12px] font-semibold text-fg">${ph(icon, "text-[14px] text-[#2f6bed]")}${label}
+            <span class="font-normal text-muted text-[11.5px]">${plural(rows.length, "command")} · ${secs(ms)}${nb ? ` · <span class="text-crit">${nb} failed</span>` : ""}</span></span></td></tr>
+          ${rows.map((r) => { const k = keyOf(r), on = cache.drawer === k, res = result(r), fn = feedNote(r);
+            return `<tr data-row="${k}" class="cursor-pointer transition-colors ${on ? "bg-[#f3f7fe]" : "hover:bg-[#f7f9fc]"}">
+              <td class="pl-4 pr-2 py-2.5 w-[150px]"><span class="inline-flex items-center gap-2">${engIcon(r.tool, "15px")}<span class="text-[12.5px] font-semibold">${esc(r.tool || "tool")}</span></span></td>
+              <td class="px-2 py-2.5 font-mono text-[11.5px] text-fg2 max-w-[200px] overflow-hidden"><span class="block truncate" title="${esc(targetOf(r))}">${esc(targetOf(r))}</span></td>
+              <td class="px-2 py-2.5 text-[12px] min-w-0 overflow-hidden"><span class="block truncate ${res.n ? "text-fg" : "text-muted"}" title="${esc(res.text)}">${esc(res.text)}</span>${fn ? `<span class="block truncate text-[11px] mt-0.5">${fn}</span>` : ""}</td>
+              <td class="px-2 py-2.5 text-[11.5px] text-muted tnum whitespace-nowrap text-right">${secs(r.duration_ms)}</td>
+              <td class="pl-2 pr-4 py-2.5 text-right whitespace-nowrap">${pill(r)} ${ph("caret-right", "text-[11px] text-muted ml-1")}</td></tr>`; }).join("")}</tbody>`;
+      }).join("");
+    };
+    const stageChips = () => {
+      const cnt = {}, failed = {}; cache.rows.forEach((r) => { const g = stageOf(r); cnt[g] = (cnt[g] || 0) + 1; if (bad(r)) failed[g] = (failed[g] || 0) + 1; });
+      const tab = (k, label, icon, n, nb) => `<button data-stage="${k}" class="relative h-10 px-3 inline-flex items-center gap-1.5 text-[12.5px] font-medium whitespace-nowrap transition-colors ${state.artStage === k ? "text-[#1e50c9]" : "text-fg2 hover:text-fg"}">${icon ? ph(icon, "text-[14px]") : ""}${label}<span class="tnum text-[11px] rounded-full px-1.5 py-px ${state.artStage === k ? "bg-[#e3ecfd]" : "bg-surface2 text-muted"}">${n}</span>${nb ? `<span class="size-1.5 rounded-full bg-crit" title="${nb} failed"></span>` : ""}${state.artStage === k ? `<span class="absolute left-2 right-2 bottom-0 h-0.5 rounded-full bg-[#2f6bed]"></span>` : ""}</button>`;
+      return tab("", "All", "", fmt(cache.rows.length), cache.rows.filter(bad).length)
+        + STAGES.filter(([k]) => cnt[k]).map(([k, l, i]) => tab(k, l, i, cnt[k], failed[k])).join("");
+    };
+    const summary = () => {
+      const rows = cache.rows, nbad = rows.filter(bad).length, ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0);
       const bytes = rows.reduce((a, r) => a + (r.bytes_out || 0), 0);
-      return `${kpi(fmt(rows.length), "Commands")}${kpi(fmt(bad), "Errors", bad ? "text-crit" : "text-good")}${kpi(fmtDur(Math.round(ms / 1000)), "Tool time")}${kpi(fmt(bytes) + " B", "Output captured")}`;
+      const kb = bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+      const tile = (icon, label, value, tone = "text-fg") => `<div class="card px-4 py-3 flex items-center gap-3"><span class="size-9 rounded-lg grid place-items-center bg-surface2 text-fg2 shrink-0">${ph(icon, "text-[17px]")}</span><div class="min-w-0"><div class="text-[11.5px] text-muted">${label}</div><div class="text-[18px] font-semibold tnum leading-tight ${tone}">${value}</div></div></div>`;
+      return tile("terminal-window", "Commands run", fmt(rows.length)) + tile(nbad ? "warning-circle" : "check-circle", "Failed", fmt(nbad), nbad ? "text-crit" : "text-good")
+        + tile("timer", "Tool time", secs(ms)) + tile("database", "Output captured", kb);
     };
-    const toolHtml = () => {
-      const tools = [...new Set(cache.rows.map((r) => r.tool).filter(Boolean))].sort();
-      if (state.artTool && !tools.includes(state.artTool)) state.artTool = "";
-      return `<option value="">All tools</option>${tools.map((t) => `<option value="${esc(t)}" ${state.artTool === t ? "selected" : ""}>${esc(t)}</option>`).join("")}`;
+    const paint = () => {
+      const t = $("#art-table", v); if (t) t.innerHTML = `<colgroup><col style="width:170px"><col style="width:190px"><col><col style="width:80px"><col style="width:110px"></colgroup>
+        <thead><tr class="border-b border-border text-left text-[11.5px] text-muted bg-[#fafbfc]"><th class="pl-4 py-2.5 font-medium">Tool</th><th class="px-2 py-2.5 font-medium">Target</th><th class="px-2 py-2.5 font-medium">What it found</th><th class="px-2 py-2.5 font-medium text-right">Time</th><th class="pl-2 pr-4 py-2.5 font-medium text-right">Status</th></tr></thead>${tableHtml()}`;
+      const c = $("#art-stages", v); if (c) c.innerHTML = stageChips();
+      const s = $("#art-sum", v); if (s) s.innerHTML = summary();
+      bindRows();
     };
-    /* Fetch only the command rows. The live poll uses this so an analyst's open output panels survive a refresh. */
+    const rowBy = (k) => cache.rows.find((x) => keyOf(x) === k);
+    /* one command in a side panel: what ran, every argument, what it was handed and what it printed */
+    const openDrawer = (k) => {
+      const r = rowBy(k); if (!r) return;
+      cache.drawer = k;
+      document.querySelectorAll(".art-drawer").forEach((e) => e.remove());
+      const dr = document.createElement("div");
+      dr.className = "art-drawer fixed inset-0 z-[80] flex justify-end";
+      const close = () => { dr.remove(); cache.drawer = null; paint(); };
+      const draw = () => {
+        const res = result(r), fn = feedNote(r);
+        dr.innerHTML = `<div data-x class="absolute inset-0 bg-black/25"></div>
+          <aside class="relative h-full w-full max-w-[880px] bg-white shadow-2xl flex flex-col">
+            <div class="px-5 py-3.5 border-b border-border flex items-center gap-3">
+              <span class="size-9 rounded-lg grid place-items-center bg-[#f4f6f9] border border-border/70">${engIcon(r.tool, "18px")}</span>
+              <div class="min-w-0 flex-1"><div class="flex items-center gap-2"><span class="text-[15px] font-semibold">${esc(r.tool || "command")}</span>${pill(r)}</div>
+                <div class="text-[12px] text-muted truncate">${esc(targetOf(r))} · ${secs(r.duration_ms)}${r.created_at ? " · " + rel(r.created_at) : ""}</div></div>
+              <button type="button" data-prev class="size-8 grid place-items-center rounded-lg hover:bg-surface2" title="Previous command">${ph("caret-up", "text-[14px]")}</button>
+              <button type="button" data-next class="size-8 grid place-items-center rounded-lg hover:bg-surface2" title="Next command">${ph("caret-down", "text-[14px]")}</button>
+              <button type="button" data-x class="size-8 grid place-items-center rounded-lg hover:bg-surface2" aria-label="Close">${ph("x", "text-[15px]")}</button></div>
+            <div class="px-5 py-2.5 border-b border-border/60 bg-[#fafbfd] text-[12.5px]"><span class="text-muted">Result</span> <b class="font-medium">${esc(res.text)}</b>${fn ? `<div class="text-[11.5px] mt-0.5">${fn}</div>` : ""}</div>
+            <div class="flex-1 overflow-y-auto">${detail(r)}</div></aside>`;
+        dr.querySelectorAll("[data-x]").forEach((x) => x.onclick = close);
+        const vis = visible(), idx = vis.findIndex((x) => keyOf(x) === k);
+        const go = (d) => { const n = vis[idx + d]; if (n) { close(); openDrawer(keyOf(n)); } };
+        dr.querySelector("[data-prev]").onclick = () => go(-1);
+        dr.querySelector("[data-next]").onclick = () => go(1);
+        dr.querySelectorAll("[data-otab]").forEach((b) => b.onclick = () => { cache.tab[b.dataset.otab] = b.dataset.t; draw(); });
+        dr.querySelectorAll("[data-copy-cmd]").forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText(r.command || ""); toast("Command copied"); } catch (e) { toast("Copy failed", true); } });
+        dr.querySelectorAll("[data-copy-out]").forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText(r.output || ""); toast("Output copied"); } catch (e) { toast("Copy failed", true); } });
+        dr.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+          if (!(await askConfirm({ title: "Delete this command?", body: `${r.tool}: the recorded command and its output are removed. Findings are not affected.`, verb: "Delete", danger: true, icon: "trash" }))) return;
+          try { await api(`/scan/artifacts/${r.id}`, { method: "DELETE" }); cache.rows = cache.rows.filter((x) => x !== r); toast("Command deleted"); close(); } catch (e) { toast(e.message, true); } });
+      };
+      draw();
+      document.body.appendChild(dr);
+      const onKey = (e) => { if (!dr.isConnected) { document.removeEventListener("keydown", onKey); return; } if (e.key === "Escape") { close(); document.removeEventListener("keydown", onKey); } };
+      document.addEventListener("keydown", onKey);
+      window.addEventListener("hashchange", () => dr.remove(), { once: true });
+      paint();
+    };
+    const bindRows = () => {
+      v.querySelectorAll("[data-row]").forEach((b) => b.onclick = () => openDrawer(b.dataset.row));
+      v.querySelectorAll("[data-stage]").forEach((b) => b.onclick = () => { state.artStage = b.dataset.stage; paint(); });
+      v.querySelectorAll("[data-otab]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); cache.tab[b.dataset.otab] = b.dataset.t; paint(); });
+      v.querySelectorAll("[data-copy-cmd]").forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText(rowBy(b.dataset.copyCmd)?.command || ""); toast("Command copied"); } catch (e) { toast("Copy failed", true); } });
+      v.querySelectorAll("[data-copy-out]").forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText(rowBy(b.dataset.copyOut)?.output || ""); toast("Output copied"); } catch (e) { toast("Copy failed", true); } });
+      v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+        const r = cache.rows.find((x) => String(x.id) === b.dataset.del); if (!r) return;
+        if (!(await askConfirm({ title: "Delete this command?", body: `${r.tool}: the recorded command and its output are removed. Findings are not affected.`, verb: "Delete", danger: true, icon: "trash" }))) return;
+        try { await api(`/scan/artifacts/${r.id}`, { method: "DELETE" }); cache.rows = cache.rows.filter((x) => x !== r); toast("Command deleted"); paint(); } catch (e) { toast(e.message, true); } });
+    };
     const pull = async () => {
       const sel = cache.sel;
       if (!sel) { cache.rows = []; return false; }
@@ -2533,50 +3091,50 @@ const VIEWS = {
       cache.rows = (data.live && data.live.length) ? data.live : (data.rows || []);
       return !!(sel.key.startsWith("job:") && (data.live || []).length);
     };
-    const paint = () => {
-      const box = $("#art-kpis", v); if (box) box.innerHTML = statsHtml();
-      const t = $("#art-tool", v); if (t) t.innerHTML = toolHtml();
-      repaintList();
-    };
     const load = async () => {
-      const st = await api("/scan/status");
+      const [st, runs] = await Promise.all([api("/scan/status").catch(() => ({ jobs: [] })), api("/scan/artifacts/runs").catch(() => ({ rows: [] }))]);
       if (viewStale(v)) return;
-      // only a running job is offered live: once it finishes its commands carry the scan id, so the run below is the
-      // same ledger with a permanent key. Listing both would show one scan twice, the job half of it labelled "Running".
       const jobs = (st.jobs || []).filter((j) => j.running);
-      const runs = st.runs || [];
+      cache.runs = runs.rows || [];
       const opts = [
-        ...jobs.map((j) => ({ key: `job:${j.job_id}`, label: `Running · ${j.target || "scan"} #${j.job_id}`, live: true })),
-        ...runs.map((r) => ({ key: `scan:${r.id}`, label: `Run #${r.id} · ${r.scope || "—"} · ${r.started_at ? rel(r.started_at) : ""}`, live: false })),
+        ...jobs.map((j) => ({ key: `job:${j.job_id}`, label: `● Running · ${j.target || "scan"} (job ${j.job_id})`, live: true })),
+        ...cache.runs.map((r) => ({ key: `scan:${r.scan_id}`, label: `Run #${r.scan_id} · ${r.scope || "scan"} · ${fmt(r.n)} command${r.n === 1 ? "" : "s"}${r.errors ? ` · ${r.errors} failed` : ""} · ${r.last_at ? rel(r.last_at) : ""}`, live: false })),
       ];
       if (!opts.some((o) => o.key === state.artKey)) state.artKey = opts[0]?.key || "";
       cache.sel = opts.find((o) => o.key === state.artKey);
-      const live = !!(await pull());
-      const options = toolHtml();
-      const shown = visible().length;
-      v.innerHTML = `<div class="space-y-4 anim">
-        <div class="flex flex-wrap items-center gap-2">
-          <div><div class="text-[20px] font-semibold">Scan artifacts</div><div class="text-[12.5px] text-muted mt-0.5">Every external command this run executed — arguments, exit status, timing and the tail of its output.${live ? " Updating live." : " Stored with the scan."}</div></div>
+      cache.liveJob = !!(await pull());
+      if (viewStale(v)) return;
+      const recOff = String(((state.settings || {}).artifacts_enabled) ?? "1") === "0";
+      v.innerHTML = `<div class="space-y-3 anim">
+        ${recOff ? `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px] border-[#f3d48a] bg-[#fffbeb]">${ph("pause-circle", "text-[15px] text-[#b7791f]")}<span>Command recording is <b>off</b> — new scans record nothing here. Commands already stored are shown below.</span><a href="#settings" class="ml-auto text-accent font-medium hover:underline">Turn on in Settings</a></div>` : ""}
+        <section class="card px-4 py-3 flex flex-wrap items-center gap-2.5">
+          <label class="relative inline-flex items-center min-w-0">${ph("clock-counter-clockwise", "absolute left-2.5 text-[15px] text-muted pointer-events-none")}
+            <select id="art-run" class="h-9 rounded-lg border border-border bg-white pl-8 pr-2 text-[12.5px] max-w-[420px] font-medium" aria-label="Scan run">${opts.length ? opts.map((o) => `<option value="${o.key}" ${o.key === state.artKey ? "selected" : ""}>${esc(o.label)}</option>`).join("") : `<option>No recorded runs yet</option>`}</select></label>
+          ${cache.liveJob ? `<span class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[#eef3fb] text-[12px] font-medium text-[#1e50c9]"><span class="size-2 rounded-full bg-[#2f6bed] animate-pulse"></span>Live</span>` : ""}
           <div class="ml-auto flex flex-wrap items-center gap-2">
-            <select id="art-run" class="h-9 rounded-lg border border-border bg-white px-2 text-[12.5px] max-w-[360px]">${opts.length ? opts.map((o) => `<option value="${o.key}" ${o.key === state.artKey ? "selected" : ""}>${esc(o.label)}</option>`).join("") : `<option>No scans yet</option>`}</select>
-            <button id="art-refresh" class="btn btn-ghost h-9 px-3">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
-          </div></div>
-        <div id="art-kpis" class="grid grid-cols-2 md:grid-cols-4 gap-3">${statsHtml()}</div>
-        <div class="card overflow-hidden">
-          <div class="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2">
-            <select id="art-tool" class="h-8 rounded-lg border border-border bg-white px-2 text-[12.5px]">${options}</select>
-            <input id="art-q" value="${esc(state.artQ)}" placeholder="Filter command or output…" class="h-8 w-[260px] rounded-lg border border-border bg-white px-2.5 text-[12.5px] outline-none focus:border-borderStrong"/>
-            <span id="art-count" class="text-[11.5px] text-muted ml-auto">${fmt(shown)} of ${fmt(cache.rows.length)} commands</span></div>
-          <div id="art-list"></div></div>
-        <div class="text-[11.5px] text-muted">Output is a bounded tail (Settings → artifact_max_kb) so a verbose tool cannot fill the database. A blank exit code means the command was cancelled or failed to start.</div></div>`;
-      repaintList();
-      const runSel = $("#art-run", v); if (runSel) runSel.onchange = (e) => { state.artKey = e.target.value; const [kind, id] = e.target.value.split(":"); location.hash = `artifacts?${kind}=${id}`; load(); };
-      const toolSel = $("#art-tool", v); if (toolSel) toolSel.onchange = (e) => { state.artTool = e.target.value; repaintList(); };
-      const q = $("#art-q", v); if (q) q.oninput = (e) => { state.artQ = e.target.value.trim(); repaintList(); };
-      const rf = $("#art-refresh", v); if (rf) rf.onclick = () => load();
+            <label class="relative">${ph("magnifying-glass", "absolute left-2.5 top-1/2 -translate-y-1/2 text-[14px] text-muted pointer-events-none")}<input id="art-q" value="${esc(state.artQ)}" placeholder="Search commands and output" class="h-9 w-[240px] rounded-lg border border-border bg-white pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></label>
+            <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Result">${[["", "All"], ["ok", "Succeeded"], ["bad", "Failed"]].map(([k, l]) => `<button type="button" data-astatus="${k}" class="px-3 rounded-md text-[12px] font-medium transition-colors ${state.artStatus === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
+            <button id="art-refresh" class="btn btn-ghost size-9 grid place-items-center" title="Refresh" aria-label="Refresh">${ph("arrows-clockwise", "text-[14px]")}</button>
+            ${isAdmin && cache.sel && !cache.sel.live && cache.rows.length ? `<button id="art-del-run" class="btn btn-ghost size-9 grid place-items-center text-crit" title="Delete this run's commands" aria-label="Delete run">${ph("trash", "text-[15px]")}</button>` : ""}
+          </div></section>
+        <div id="art-sum" class="grid grid-cols-2 lg:grid-cols-4 gap-3"></div>
+        <section class="card overflow-hidden">
+          <div id="art-stages" class="flex items-center gap-1 px-2 border-b border-border overflow-x-auto overflow-y-hidden"></div>
+          <div class="overflow-x-auto"><table id="art-table" data-native-filters="1" class="w-full min-w-[760px] table-fixed text-[12.5px]"></table></div></section>
+        <p class="flex items-start gap-1.5 text-[11.5px] text-muted leading-relaxed">${ph("info", "text-[13px] mt-px shrink-0")}<span>Kept ${esc(String((state.settings || {}).artifact_retention_days || 30))} days, output tail only. API lookups (InternetDB, VirusTotal …) are listed on each asset. Deleting a run removes its command trail; ports and findings stay.</span></p></div>`;
+      paint();
+      $("#art-run", v).onchange = (e) => { state.artKey = e.target.value; const [kind, id] = e.target.value.split(":"); history.replaceState(null, "", `#artifacts?${kind}=${id}`); state.routeQuery = { [kind]: id }; cache.open.clear(); load(); };
+      v.querySelectorAll("[data-astatus]").forEach((b) => b.onclick = () => { state.artStatus = b.dataset.astatus;
+        v.querySelectorAll("[data-astatus]").forEach((x) => { const on = x.dataset.astatus === state.artStatus; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
+        paint(); });
+      $("#art-q", v).oninput = (e) => { state.artQ = e.target.value.trim(); paint(); };
+      $("#art-refresh", v).onclick = () => load();
+      const dr = $("#art-del-run", v); if (dr) dr.onclick = async () => {
+        const sid = cache.sel.key.slice(5);
+        if (!(await askConfirm({ title: `Delete the commands of run #${sid}?`, body: `${fmt(cache.rows.length)} recorded command(s) and their output are removed. Ports, findings and the scan itself are not affected.`, verb: "Delete run", danger: true, icon: "trash" }))) return;
+        try { const r = await api(`/scan/artifacts?scan_id=${sid}`, { method: "DELETE" }); toast(`Deleted ${fmt(r.deleted)} command(s)`); state.artKey = ""; history.replaceState(null, "", "#artifacts"); state.routeQuery = {}; load(); } catch (e) { toast(e.message, true); } };
       if (timer) clearInterval(timer);
-      timer = cache.sel && jobs.some((j) => `job:${j.job_id}` === cache.sel.key)
-        ? setInterval(() => { if (state.route !== "artifacts" || !document.getElementById("art-list")) { clearInterval(timer); return; } pull().then(paint); }, 3000) : null;
+      timer = cache.sel && cache.sel.live ? setInterval(() => { if (state.route !== "artifacts" || !document.getElementById("art-table")) { clearInterval(timer); return; } pull().then(paint); }, 3000) : null;
     };
     await load();
   },
@@ -2786,8 +3344,8 @@ const VIEWS = {
     ["ip", "Service", (r) => `${ipLink(r.ip)}<span class="text-muted">:${r.port}</span> <span class="text-[11px] text-muted">${esc(r.scheme)}</span>`],
     ["asn", "ASN", (r) => `<span class="font-mono">${esc(r.asn || "—")}</span>`],
     ["status", "Status", (r) => `<span class="${r.status < 400 ? "text-good" : "text-warn"}">${r.status || "—"}</span> <span class="text-fg2">${esc(r.title || "")}</span>`],
-    ["server", "Server", (r) => esc(r.server || "—")],
-    ["tech", "Tech stack", (r) => (jparse(r.tech, []) || []).slice(0, 5).map((t) => chip(t)).join("") || "—"],
+    ["server", "Server", (r) => (r.server ? techChip(r.server) : "—")],
+    ["tech", "Tech stack", (r) => techLine(jparse(r.tech, []) || [], 5)],
     ["source", "Source", (r) => `<div class="flex flex-wrap items-start gap-1.5 max-w-[220px]">${srcCell(r)}</div>`],
     ["tls_grade", "TLS", (r) => r.tls_grade ? gradePill(r.tls_grade) : "—"],
     ["missing", "Headers", (r) => { const m = jparse(r.missing_headers, []) || []; return m.length ? `<span class="text-warn text-[11px]">${m.length} missing</span>` : '<span class="text-good text-[11px]">ok</span>'; }],
@@ -2795,7 +3353,9 @@ const VIEWS = {
   ], [], null, "No web services found yet — run a scan.", null, {}, EV_SEG); },
 
   async vulns(v) {
-    const F = state.f_vulns = Object.assign({ q: "", status: "open", severity: [], source: "", evidence: "", category: "", kev: false, group: "", page: 1 }, state.f_vulns || {});
+    // Findings are confirmed evidence by default: the table opens on what our own scanners measured. Third-party
+    // claims that we never confirmed stay one explicit filter away, instead of being mixed into the same count.
+    const F = state.f_vulns = Object.assign({ q: "", status: "open", severity: [], source: "", evidence: "active", category: "", kev: false, group: "", cve: "", cvss: "", cveid: "", page: 1 }, state.f_vulns || {});
     // honour deep-link filters, e.g. #vulns?kev=1 or #vulns?severity=critical|high, so redirects land pre-filtered
     const _rqv = state.routeQuery || {};
     if (_rqv.kev != null) { F.kev = _rqv.kev === "1" || _rqv.kev === "true"; F.page = 1; }
@@ -2804,6 +3364,8 @@ const VIEWS = {
     if (_rqv.source) { F.source = _rqv.source; F.page = 1; }
     if (_rqv.evidence) { F.evidence = _rqv.evidence; F.page = 1; }
     if (_rqv.category) { F.category = _rqv.category; F.page = 1; }
+    if (_rqv.cve) { F.cve = _rqv.cve; F.page = 1; }
+    if (_rqv.cve_id) { F.cveid = String(_rqv.cve_id).toUpperCase(); F.page = 1; }
     const SEVS = [["critical", "Critical", "text-crit"], ["high", "High", "text-serious"], ["medium", "Medium", "text-warn"], ["low", "Low", "text-info"], ["info", "Info", "text-fg2"]];
     const selCls = "h-9 rounded-xl border border-border bg-surface px-3 text-[13px] text-fg2 hover:border-borderStrong transition-colors outline-none cursor-pointer";
     const opts = (list, val) => list.map(([k, l]) => `<option value="${esc(k)}" ${String(k) === String(val) ? "selected" : ""}>${esc(l)}</option>`).join("");
@@ -2820,9 +3382,11 @@ const VIEWS = {
       <div id="v-dist"></div>
       <div id="v-counts" class="flex flex-wrap gap-x-10 gap-y-3 min-h-[58px]"></div>
       <div class="flex flex-wrap items-center gap-2">
-        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" value="${esc(F.q)}" placeholder="Search by risks & assets" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
+        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" value="${esc(F.q)}" placeholder="Search · or paste CVE ids" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
         <select id="v-evidence" class="${selCls}" aria-label="Filter findings by source" title="Active = our own scanners measured it · Passive = third-party intelligence we have not confirmed"></select>
         <select id="v-category" class="${selCls}" aria-label="Filter findings by category"></select>
+        <select id="v-cve" class="${selCls}" aria-label="CVE or not" title="CVE = a published vulnerability id · Non-CVE = configuration, weak-crypto and end-of-life checks">${opts([["", "CVE & non-CVE"], ["only", "CVEs only"], ["none", "Non-CVE checks"]], F.cve)}</select>
+        <select id="v-cvss" class="${selCls}" aria-label="Minimum CVSS">${opts([["", "Any CVSS"], ["9", "CVSS ≥ 9"], ["7", "CVSS ≥ 7"], ["4", "CVSS ≥ 4"]], F.cvss)}</select>
         <button id="v-kev" class="${selCls}" aria-pressed="false" title="Only findings on CISA's Known Exploited Vulnerabilities catalogue">Known exploited</button>
         <label class="inline-flex items-center gap-1.5 h-9 px-1 text-[12.5px] text-fg2 cursor-pointer select-none" title="Also show findings already marked in-progress or fixed"><input id="v-closed" type="checkbox" class="size-4 accent-[#2b4bf2]"/>Include resolved</label></div>
       <div id="v-chips" class="flex flex-wrap items-center gap-2"></div>
@@ -2833,14 +3397,14 @@ const VIEWS = {
         <button data-bulk="fixed" class="h-8 px-3 rounded-lg border border-good/30 bg-good/10 text-[12.5px] text-good hover:bg-good/20">Fixed</button>
         <button data-bulk="open" class="h-8 px-3 rounded-lg border border-border bg-surface text-[12.5px] text-fg2 hover:border-borderStrong">Reopen</button>
         <button id="v-bulk-clear" class="ml-auto h-8 px-2.5 text-[12.5px] text-muted hover:text-fg">Clear selection</button></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[1120px]"><thead><tr class="border-b border-border"><th class="pl-4 pr-1 py-3 w-9"><input id="v-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th><th class="pl-2 pr-2 py-3">Severity</th><th class="px-2 py-3">Finding</th><th class="px-2 py-3">Asset</th><th class="px-2 py-3">Exploit?</th><th class="px-2 py-3">Tags</th><th class="px-2 py-3">First seen</th><th class="px-2 py-3">Last seen</th><th class="px-2 py-3">Source</th><th class="pl-2 pr-5 py-3">Status</th></tr></thead><tbody id="v-body"></tbody></table></div>
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-colkey="vulns-v2" class="vuln-table w-full table-fixed text-[13px]"><thead><tr class="border-b border-border"><th style="width:4%" class="pl-4 pr-1 py-3"><input id="v-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th><th style="width:7%" class="pl-2 pr-2 py-3">Severity</th><th style="width:9%" class="px-2 py-3">CVE</th><th class="px-2 py-3">Finding</th><th style="width:12%" class="px-2 py-3">Asset</th><th style="width:6.5%" class="px-2 py-3">Exploit?</th><th style="width:9%" class="px-2 py-3">Tags</th><th style="width:6.5%" class="px-2 py-3">First seen</th><th style="width:6.5%" class="px-2 py-3">Last seen</th><th style="width:7%" class="px-2 py-3">Source</th><th style="width:10%" class="pl-2 pr-5 py-3">Status</th></tr></thead><tbody id="v-body"></tbody></table></div>
         <div id="v-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
     let timer;
     const refresh = async () => {
       const qs = new URLSearchParams({ page: F.page, size: 25, q: F.q, status: F.status });
       if (F.severity.length) qs.set("severity", F.severity.map((s) => (s === "info" ? "info|unknown" : s)).join("|"));
-      if (F.source) qs.set("source", F.source); if (F.category) qs.set("category", F.category); if (F.kev) qs.set("kev", "1"); if (F.evidence) qs.set("evidence", F.evidence);
-      let d; try { d = await api("/vulns?" + qs); } catch (e) { if (!viewStale(v) && $("#v-body")) $("#v-body").innerHTML = emptyRow(10, `Could not load findings: ${e.message}`); return; }
+      if (F.source) qs.set("source", F.source); if (F.category) qs.set("category", F.category); if (F.kev) qs.set("kev", "1"); if (F.evidence) qs.set("evidence", F.evidence); if (F.cve) qs.set("cve", F.cve); if (F.cvss) qs.set("cvss_min", F.cvss); if (F.cveid) qs.set("cve_id", F.cveid);
+      let d; try { d = await api("/vulns?" + qs); } catch (e) { if (!viewStale(v) && $("#v-body")) $("#v-body").innerHTML = emptyRow(11, `Could not load findings: ${e.message}`); return; }
       if (viewStale(v) || !$("#v-body")) return;   // the reader left the page while the request was in flight
       draw(d);
     };
@@ -2851,7 +3415,8 @@ const VIEWS = {
         return `<button data-sevf="${k}" class="text-left group" aria-pressed="${on}"><div class="text-[13px] ${on ? "text-fg" : "text-fg2"}">${l}</div><div class="text-[30px] leading-none font-semibold tnum mt-1 ${tone}">${fmt(c[k] || 0)}</div><div class="h-0.5 mt-2 rounded-full transition-colors ${on ? "bg-accent" : "bg-transparent group-hover:bg-border"}"></div></button>`; }).join("")
         + `<div class="pl-10 border-l border-border"><div class="text-[13px] text-fg2">Known exploited</div><div class="text-[30px] leading-none font-semibold tnum mt-1 text-crit">${fmt(c.kev || 0)}</div><div class="h-0.5 mt-2"></div></div>`;
       $("#v-counts").querySelectorAll("[data-sevf]").forEach((b) => b.onclick = () => { const k = b.dataset.sevf; F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k]; F.page = 1; refresh(); });
-      const any = F.severity.length || F.q || F.evidence || F.category || F.kev || F.status !== "open";
+      const any = F.severity.length || F.q || F.evidence || F.category || F.kev || F.cve || F.cvss || F.cveid || F.status !== "open";
+      const passiveElsewhere = F.evidence === "active" && !d.rows.length && (es.passive || 0) > 0;
       // clickable Risk Distribution numbers → toggle that severity filter
       $("#v-dist").querySelectorAll("[data-distsev]").forEach((b) => b.onclick = () => { const k = b.dataset.distsev; F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k]; F.page = 1; refresh(); });
       $("#v-total").textContent = fmt(d.total);
@@ -2859,8 +3424,8 @@ const VIEWS = {
       // engines revealed per-row in the Source column. The engine counts come from the page's evidence summary.
       const es = d.evidence || {};
       $("#v-evidence").innerHTML = opts([["", "All sources"],
-        ["active", `Active${es.active != null ? " · " + es.active : ""}`],
-        ["passive", `Passive${es.passive != null ? " · " + es.passive : ""}`]], F.evidence);
+        ["active", `Active · confirmed by our scan${es.active != null ? " (" + es.active + ")" : ""}`],
+        ["passive", `Passive · not seen actively${es.passive != null ? " (" + es.passive + ")" : ""}`]], F.evidence);
       $("#v-category").innerHTML = opts([["", "All categories"], ...(d.categories || []).map((x) => [x, x])], F.category);
       const cb = $("#v-closed"); if (cb) cb.checked = F.status === "all";
       const kevBtn = $("#v-kev");
@@ -2874,6 +3439,7 @@ const VIEWS = {
         ...(F.category ? [fchip(F.category, "cat", F.category, true)] : []),
         ...(F.kev ? [fchip("Known exploited", "kev", "1", true)] : []),
         ...(F.status === "all" ? [fchip("Including resolved", "st", F.status, true)] : []),
+        ...(F.cveid ? [fchip(F.cveid, "cveid", F.cveid, true)] : []),
       ];
       $("#v-chips").innerHTML = active.length
         ? `<span class="text-[12px] text-muted mr-0.5">Filtered by:</span>${active.join("")}<button id="v-clear" class="h-7 px-2.5 text-[12.5px] text-muted hover:text-fg">Clear all</button>`
@@ -2883,30 +3449,39 @@ const VIEWS = {
         else if (kind === "ev") F.evidence = "";
         else if (kind === "cat") F.category = "";
         else if (kind === "kev") F.kev = false;
+        else if (kind === "cveid") F.cveid = "";
         else F.severity = F.severity.filter((x) => x !== val);
         F.page = 1; refresh(); });
-      const clr = $("#v-clear"); if (clr) clr.onclick = () => { F.severity = []; F.evidence = ""; F.category = ""; F.kev = false; F.status = "open"; F.q = ""; $("#v-q").value = ""; F.page = 1; refresh(); };
+      const clr = $("#v-clear"); if (clr) clr.onclick = () => { F.severity = []; F.evidence = ""; F.category = ""; F.kev = false; F.cveid = ""; F.cve = ""; F.cvss = ""; F.status = "open"; F.q = ""; $("#v-q").value = ""; F.page = 1; refresh(); };
       const rowTr = (r) => {
         const cve = /^CVE-/i.test(r.vuln_id);
         const exploited = r.kev || (r.epss && r.epss >= 0.5);
         const exploitCell = exploited
           ? `<span class="inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium" style="color:#b3261e;background:#fbe9e1">${ph("warning-octagon", "text-[12px]")}${r.kev ? "KEV" : "Likely"}</span>`
           : `<span class="text-[12px] text-muted">No</span>`;
-        const tags = [r.category, r.cvss ? "CVSS " + r.cvss : "", r.epss ? "EPSS " + Math.round(r.epss * 100) + "%" : ""].filter(Boolean).slice(0, 3).map((t) => chip(t)).join("");
+        const tags = [r.category, !cve && r.cvss ? "CVSS " + r.cvss : "", r.epss ? "EPSS " + Math.round(r.epss * 100) + "%" : ""].filter(Boolean).slice(0, 3).map((t) => chip(t)).join("");
         const stCls = r.status === "open" ? "border-good/30 text-good bg-good/5" : r.status === "fixed" ? "border-border text-muted bg-surface" : "border-warn/30 text-warn bg-warn/5";
         const stNorm = r.status === "accepted" ? "in-progress" : (r.status || "open");
         return `<tr class="border-b border-border/50 last:border-0 align-top">
           <td class="pl-4 pr-1 py-3.5"><input type="checkbox" data-vck="${r.id}" class="size-4 accent-[#2b4bf2]"/></td>
           <td class="pl-2 pr-2 py-3.5">${badge(r.severity)}</td>
-          <td data-open="${r.id}" class="px-2 py-3.5 cursor-pointer group"><div class="flex items-center gap-x-1 max-w-[460px]">${r.kev ? kev() : ""}<span class="text-[13.5px] font-medium truncate group-hover:text-accent transition-colors" title="${esc(r.name)}">${esc(r.name)}</span>${cve ? `<span class="font-mono text-[11px] rounded-md border border-border bg-surface2 px-1.5 py-0.5 text-fg2 ml-1 shrink-0">${esc(r.vuln_id.toLowerCase())}</span>` : `<span class="text-[11px] rounded-md border border-border bg-surface2 px-1.5 py-0.5 text-muted ml-1 shrink-0">no CVE</span>`}</div>
-            <div class="text-[12px] text-muted mt-1 truncate max-w-[460px]" title="${esc(r.remediation || '')}">${esc(r.remediation || (cve ? "" : r.vuln_id))}</div></td>
-          <td class="px-2 py-3.5 whitespace-nowrap">${ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")}<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]">${esc(r.hostname || r.asn || "")}</div></td>
+          <td class="px-2 py-3.5 whitespace-nowrap">${cve
+            ? `<button data-cvef="${esc(r.vuln_id.toUpperCase())}" class="font-mono text-[12px] font-medium ${F.cveid === r.vuln_id.toUpperCase() ? "text-accent" : "text-fg"} hover:text-accent hover:underline" title="Show every asset with ${esc(r.vuln_id.toUpperCase())}">${esc(r.vuln_id.toUpperCase())}</button>
+               <div class="text-[11px] text-muted tnum mt-0.5">${r.cvss ? "CVSS " + r.cvss : "no score"}</div>`
+            : `<span class="text-[12px] text-muted" title="Configuration / weak-crypto / end-of-life checks have no CVE">—</span>`}</td>
+          <td data-open="${r.id}" class="cell-wrap px-2 py-3.5 cursor-pointer group"><div class="flex items-start gap-x-1 min-w-0">${r.kev ? `<span class="shrink-0 mt-0.5">${kev()}</span>` : ""}<span class="text-[13.5px] font-medium leading-snug whitespace-normal break-words line-clamp-2 group-hover:text-accent transition-colors" title="${esc(r.name)}">${esc(r.name)}</span></div>
+            <div class="text-[12px] text-muted mt-1 leading-snug whitespace-normal break-words line-clamp-1" title="${esc(r.remediation || "")}">${esc(r.remediation || (cve ? "" : r.vuln_id))}</div>
+            ${String(r.name || "").length > 110 || String(r.remediation || "").length > 90 ? `<span class="inline-block mt-0.5 text-[12px] font-medium text-accent group-hover:underline">See more</span>` : ""}</td>
+          <td class="px-2 py-3.5">${ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")}<div class="text-[11.5px] text-muted mt-0.5 truncate" title="${esc(r.hostname || r.asn || "")}">${esc(r.hostname || r.asn || "")}</div></td>
           <td class="px-2 py-3.5 whitespace-nowrap">${exploitCell}</td>
-          <td class="px-2 py-3.5"><div class="flex flex-nowrap overflow-hidden max-w-[220px]">${tags}</div></td>
+          <td class="px-2 py-3.5"><div class="flex flex-wrap items-center gap-1">${tags}</div></td>
           <td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.first_seen)}</td><td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}</td>
-          <td class="px-2 py-3.5"><div class="flex flex-wrap items-start gap-1.5 max-w-[210px]">${srcCell(r)}</div></td>
-          <td class="pl-2 pr-5 py-3.5"><select data-vuln="${r.id}" class="h-8 rounded-lg border px-2 text-[12px] outline-none cursor-pointer ${stCls}">${[["open", "Open"], ["in-progress", "In Progress"], ["fixed", "Fixed"]].map(([s, l]) => `<option ${s === stNorm ? "selected" : ""} value="${s}">${l}</option>`).join("")}</select></td></tr>`; };
-      $("#v-body").innerHTML = d.rows.map(rowTr).join("") || emptyRow(10, any ? "No findings match these filters." : "No findings yet.", any ? null : ["Run a scan", "#dashboard"]);
+          <td class="px-2 py-3.5"><div class="flex flex-wrap items-start gap-1.5">${srcCell(r)}</div></td>
+          <td class="pl-2 pr-5 py-3.5"><select data-vuln="${r.id}" class="h-8 w-full max-w-full rounded-lg border px-2 text-[12px] outline-none cursor-pointer ${stCls}">${[["open", "Open"], ["in-progress", "In Progress"], ["fixed", "Fixed"]].map(([s, l]) => `<option ${s === stNorm ? "selected" : ""} value="${s}">${l}</option>`).join("")}</select></td></tr>`; };
+      $("#v-body").innerHTML = d.rows.map(rowTr).join("") || emptyRow(11,
+        passiveElsewhere ? `No active findings match. ${fmt(es.passive)} passive finding${es.passive === 1 ? "" : "s"} are reported by third-party intelligence but not confirmed by our scans — choose Passive to review them.`
+          : any ? "No findings match these filters." : "No findings yet.", any ? null : ["Run a scan", "#dashboard"]);
+      $("#v-body").querySelectorAll("[data-cvef]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); F.cveid = F.cveid === b.dataset.cvef ? "" : b.dataset.cvef; F.page = 1; refresh(); });
       // multi-select + bulk status
       const selected = new Set();
       const syncBulk = () => { const n = selected.size; const bar = $("#v-bulk"); bar.classList.toggle("hidden", !n); bar.classList.toggle("flex", !!n); if (n) $("#v-bulk-n").textContent = `${n} finding${n === 1 ? "" : "s"} selected`; const all = $("#v-all"); if (all) all.checked = n > 0 && n === $("#v-body").querySelectorAll("[data-vck]").length; };
@@ -2929,6 +3504,8 @@ const VIEWS = {
     $("#v-q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { F.q = e.target.value; F.page = 1; refresh(); }, 280); };
     $("#v-evidence").onchange = (e) => { F.evidence = e.target.value; F.page = 1; refresh(); };
     $("#v-category").onchange = (e) => { F.category = e.target.value; F.page = 1; refresh(); };
+    $("#v-cve").onchange = (e) => { F.cve = e.target.value; F.page = 1; refresh(); };
+    $("#v-cvss").onchange = (e) => { F.cvss = e.target.value; F.page = 1; refresh(); };
     $("#v-closed").onchange = (e) => { F.status = e.target.checked ? "all" : "open"; F.page = 1; refresh(); };
     $("#v-kev").onclick = () => { F.kev = !F.kev; F.page = 1; refresh(); };
     await refresh();
@@ -2943,11 +3520,14 @@ const VIEWS = {
 
   async changes(v) { await tableView(v, "changes", "/changes", [
     ["at", "When", (r) => `<span class="text-fg2 whitespace-nowrap">${rel(r.at)}</span>`],
-    ["kind", "Change", (r) => { const m = devStyle(r.kind); return `<span class="inline-block rounded-md px-1.5 py-1 text-[11px] font-medium leading-none whitespace-nowrap ${m.cls}">${m.tag}</span>`; }],
+    ["kind", "Change", (r) => { const m = devStyle(r.kind); return `<span class="inline-block rounded-md px-2 py-1 text-[11.5px] font-medium leading-tight ${m.cls}">${esc(m.tag)}</span>`; }],
     ["ip", "Host", (r) => ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")],
     ["asn", "ASN", (r) => `<span class="font-mono text-fg2">${esc(r.asn || "—")}</span>`],
-    ["detail", "Detail", (r) => `<span class="text-fg2">${esc(r.detail)}</span>`],
-    ["evidence", "Source", (r) => `<span class="flex flex-wrap items-center gap-1.5 max-w-[200px]">${srcCell(r)}</span>`],
+    ["detail", "Detail", (r) => { const cve = eventCve(r); return `<div class="max-w-[560px]"><div class="flex flex-wrap items-center gap-1.5">
+      <span class="text-[13px] font-medium text-fg">${esc(eventTitle(r))}</span>
+      ${cve && !eventTitle(r).includes(cve) ? `<span class="rounded border border-border bg-surface2 px-1.5 py-0.5 font-mono text-[11px] text-fg2">${esc(cve)}</span>` : ""}</div>
+      <span class="block text-[12.5px] text-muted mt-0.5 truncate" title="${esc(r.detail)}">${esc(eventLine(r))} <button type="button" data-open-event="C${esc(r.id)}" class="text-[12px] font-medium text-accent hover:underline">Details</button></span></div>`; }],
+    ["evidence", "Source", (r) => `<span class="flex flex-wrap items-center gap-1.5 max-w-[210px]">${srcCell(r)}</span>`],
     ["severity", "Severity", (r) => badge(r.severity)],
   ], [], null, "Nothing has changed since the baseline.", ["Run a scan", "#dashboard"]); },
 
@@ -3005,6 +3585,88 @@ const VIEWS = {
   },
 
   /* ---------- Query pages — Surface Command "All IP Addresses" / "All Network Services" ---------- */
+  /* ---------- Inventory → Technologies: what the surface is built with, and which assets expose it ---------- */
+  async technologies(v) {
+    const d = await api("/technologies");
+    if (viewStale(v)) return;
+    const TERM = [/nginx|apache|iis|httpd|litespeed|caddy|openresty|tomcat|envoy|traefik|jetty|gunicorn|unicorn/i, /wordpress|drupal|joomla|magento|shopify|wix|squarespace|typo3|ghost|contentful/i,
+      /react|next\.?js|angular|vue|svelte|node\.?js|express|spring|laravel|django|flask|rails|asp\.?net|dotnet|jquery|bootstrap|tailwind|nuxt|gatsby/i,
+      /php|python|ruby|perl|java|golang|\bgo\b|rust|scala/i, /google analytics|gtag|hotjar|matomo|segment|mixpanel|plausible|clarity/i,
+      /cloudflare|akamai|sucuri|imperva|waf|recaptcha|hsts|mod_security/i, /mysql|postgres|mongo|redis|elastic|oracle|mssql|mariadb|memcached/i,
+      /cloudfront|fastly|vercel|netlify|heroku|azure|amazon|aws|google cloud|digitalocean/i];
+    const CATS = ["Web server", "CMS", "Framework / JS", "Language", "Analytics", "Security", "Database", "CDN / cloud", "Other"];
+    const catOf = (name) => { const i = TERM.findIndex((re) => re.test(name)); return i < 0 ? "Other" : CATS[i]; };
+    const rows = (d.rows || []).map((r) => ({ ...r, cat: catOf(r.name) }));
+    const cats = CATS.filter((c) => rows.some((r) => r.cat === c));
+    const rq = state.routeQuery || {};
+    // several categories and several technologies can be picked; the asset list shows services with any (or all) of them
+    let q = rq.q || "", match = "any";
+    const cats_ = new Set(String(rq.cat || "").split("|").filter(Boolean));
+    const sel = new Set(String(rq.tech || "").split("|").filter(Boolean).map((x) => x.toLowerCase()));
+    const icon = (n) => brandIcon(n, 26) || ph("stack", "text-[26px] text-[#9aa1ab]");
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="card p-5 flex flex-wrap items-center gap-5">
+        <span class="size-11 rounded-2xl bg-[#eef3fb] text-[#2f6bed] grid place-items-center shrink-0">${ph("stack", "text-[22px]")}</span>
+        <div class="min-w-0 flex-1 basis-[280px]"><div class="text-[17px] font-semibold text-[#17181c]">Technologies on your surface</div>
+          <div class="text-[12.5px] text-muted mt-1">Pick one or more technologies to see the assets exposing them. Categories can be combined too.</div></div>
+        <div class="flex gap-6 text-right shrink-0"><div><div class="text-[28px] leading-none font-semibold tnum">${fmt(d.total)}</div><div class="text-[11.5px] text-muted mt-1">technologies</div></div>
+          <div><div class="text-[28px] leading-none font-semibold tnum">${fmt(d.hosts)}</div><div class="text-[11.5px] text-muted mt-1">web hosts</div></div></div></div>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="tech-q" value="${esc(q)}" placeholder="Search technologies" class="h-9 w-[240px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong"/></div>
+        <div class="flex flex-wrap items-center gap-1">${cats.map((c) => `<button data-cat="${esc(c)}" class="tech-cat h-8 px-3 rounded-full border text-[12.5px] font-medium whitespace-nowrap"></button>`).join("")}</div>
+        <span class="ml-auto flex items-center gap-2"><span id="tech-n" class="text-[12px] text-muted tnum"></span>
+          <button id="tech-all" class="h-8 px-2.5 rounded-md text-[12px] text-accent hover:bg-accent/10">Select shown</button>
+          <button id="tech-none" class="h-8 px-2.5 rounded-md text-[12px] text-muted hover:bg-surface2">Clear</button></span></div>
+      <div id="tech-grid" class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3"></div>
+      <section id="tech-assets" class="card overflow-hidden hidden"></section></div>`;
+    const grid = $("#tech-grid", v), panel = $("#tech-assets", v), count = $("#tech-n", v);
+    const shown = () => { const ql = q.trim().toLowerCase(); return rows.filter((r) => (!cats_.size || cats_.has(r.cat)) && (!ql || r.name.toLowerCase().includes(ql))); };
+    const paintCats = () => v.querySelectorAll("[data-cat]").forEach((b) => { const c = b.dataset.cat, on = cats_.has(c), n = rows.filter((r) => r.cat === c).length;
+      b.className = `tech-cat h-8 px-3 rounded-full border text-[12.5px] font-medium whitespace-nowrap transition-colors ${on ? "border-accent/50 bg-accent/10 text-accent" : "border-border text-fg2 hover:border-borderStrong"}`;
+      b.innerHTML = `${on ? ph("check", "text-[11px] mr-1") : ""}${esc(c)} <span class="tnum opacity-60">${n}</span>`; });
+    const paintGrid = () => {
+      const list = shown();
+      count.textContent = `${fmt(list.length)} of ${fmt(rows.length)}${sel.size ? ` · ${sel.size} selected` : ""}`;
+      grid.innerHTML = list.map((r) => { const on = sel.has(r.name.toLowerCase());
+        return `<button data-tech="${esc(r.name)}" aria-pressed="${on}" class="card card-hover p-4 text-left flex items-start gap-3 ${on ? "ring-2 ring-accent/50 bg-[#f7faff]" : ""}">
+        <span class="size-10 rounded-xl bg-white border border-border grid place-items-center shrink-0">${icon(r.name)}</span>
+        <span class="min-w-0 flex-1"><span class="block text-[14px] font-semibold text-[#17181c] truncate" title="${esc(r.name)}">${esc(r.name)}</span>
+          <span class="block text-[11.5px] text-muted mt-0.5">${esc(r.cat)}</span>
+          <span class="block text-[12px] text-fg2 mt-2 tnum">${fmt(r.count)} service${r.count === 1 ? "" : "s"}</span></span>
+        <span class="size-5 rounded-md border grid place-items-center shrink-0 ${on ? "bg-accent border-accent text-white" : "border-border"}">${on ? ph("check", "text-[12px]") : ""}</span></button>`; }).join("")
+        || `<div class="card p-10 text-center text-[13px] text-muted col-span-full">No technology matches this filter.</div>`;
+      grid.querySelectorAll("[data-tech]").forEach((b) => b.onclick = () => { const k = b.dataset.tech.toLowerCase(); sel.has(k) ? sel.delete(k) : sel.add(k); paintGrid(); paintAssets(); });
+    };
+    const paintAssets = () => {
+      const picked = rows.filter((r) => sel.has(r.name.toLowerCase()));
+      if (!picked.length) { panel.classList.add("hidden"); return; }
+      const by = new Map();   // ip:port -> {asset, techs}
+      picked.forEach((t) => t.assets.forEach((a) => { const k = `${a.ip}:${a.port}`; const e = by.get(k) || { a, techs: [] }; e.techs.push(t.name); by.set(k, e); }));
+      const list = [...by.values()].filter((e) => match === "any" || e.techs.length === picked.length);
+      panel.classList.remove("hidden");
+      panel.innerHTML = `<div class="px-5 py-3 border-b border-border flex flex-wrap items-center gap-2">
+          <div class="flex flex-wrap items-center gap-1 min-w-0">${picked.map((t) => `<span class="inline-flex items-center gap-1 h-7 pl-1.5 pr-1 rounded-full border border-border bg-white text-[12px]">${brandIcon(t.name, 14) || ""}${esc(t.name)}<button data-unsel="${esc(t.name)}" class="size-5 grid place-items-center rounded-full text-muted hover:text-fg" aria-label="Remove ${esc(t.name)}">${ph("x", "text-[11px]")}</button></span>`).join("")}</div>
+          ${picked.length > 1 ? `<div class="inline-flex p-0.5 rounded-lg bg-[#f1f3f6] ml-1">${[["any", "Any of them"], ["all", "All of them"]].map(([k, l]) => `<button data-match="${k}" class="h-7 px-2.5 rounded-md text-[12px] font-medium ${match === k ? "bg-white shadow-sm ring-1 ring-[#e4e6eb] text-[#17181c]" : "text-[#6b7280]"}">${l}</button>`).join("")}</div>` : ""}
+          <span class="ml-auto text-[12px] text-muted tnum">${fmt(list.length)} service${list.length === 1 ? "" : "s"}</span>
+          <button id="tech-close" class="text-[12px] text-muted hover:text-fg">Close</button></div>
+        <div class="overflow-x-auto"><table class="w-full text-[13px]"><thead><tr class="border-b border-border"><th class="pl-5 pr-2 py-2.5">Asset</th><th class="px-2 py-2.5">Port</th><th class="px-2 py-2.5">Technologies</th><th class="px-2 py-2.5">Page</th><th class="px-2 py-2.5">Server</th></tr></thead>
+        <tbody>${list.map(({ a, techs }) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+          <td class="pl-5 pr-2 py-2.5">${ipLink(a.ip)}</td><td class="px-2 py-2.5 font-mono tnum text-fg2">${a.port}<span class="text-muted text-[11px]"> · ${esc(a.scheme)}</span></td>
+          <td class="px-2 py-2.5">${techLine(techs, 4)}</td>
+          <td class="px-2 py-2.5 text-fg2"><span class="block truncate max-w-[300px]" title="${esc(a.title || a.ip)}">${esc(a.title || "—")}</span></td>
+          <td class="px-2 py-2.5 text-fg2"><span class="block truncate max-w-[200px]">${esc(a.server || "—")}</span></td></tr>`).join("")
+          || `<tr><td colspan="5" class="px-5 py-8 text-center text-muted">No service runs all of the selected technologies.</td></tr>`}</tbody></table></div>`;
+      $("#tech-close", panel).onclick = () => { sel.clear(); panel.classList.add("hidden"); paintGrid(); };
+      panel.querySelectorAll("[data-unsel]").forEach((b) => b.onclick = () => { sel.delete(b.dataset.unsel.toLowerCase()); paintGrid(); paintAssets(); });
+      panel.querySelectorAll("[data-match]").forEach((b) => b.onclick = () => { match = b.dataset.match; paintAssets(); });
+    };
+    v.querySelectorAll("[data-cat]").forEach((b) => b.onclick = () => { const c = b.dataset.cat; cats_.has(c) ? cats_.delete(c) : cats_.add(c); paintCats(); paintGrid(); });
+    $("#tech-all", v).onclick = () => { shown().forEach((r) => sel.add(r.name.toLowerCase())); paintGrid(); paintAssets(); };
+    $("#tech-none", v).onclick = () => { sel.clear(); cats_.clear(); paintCats(); paintGrid(); paintAssets(); };
+    let tm; $("#tech-q", v).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { q = e.target.value; paintGrid(); }, 200); };
+    paintCats(); paintGrid(); paintAssets();
+  },
+
   async qips(v) {
     const rq = state.routeQuery || {};
     const qs = [];
@@ -3021,12 +3683,14 @@ const VIEWS = {
       if (st.q) q.set("q", st.q);
       if (state.qipsFilter) Object.entries(state.qipsFilter).forEach(([k, val]) => q.set(k, val));
       if (rq.new30) q.set("new30", "1");
-      if (st.sort) { const map = { 0: "ip", 2: "netname", 3: "asn", 4: "org", 5: "os_guess", 8: "attribution" };
+      Object.entries(st.serverFilters || {}).forEach(([k, val]) => q.set(k, val));
+      if (st.sort) { const map = { 0: "ip", 2: "netname", 3: "asn", 4: "org", 5: "os_guess", 9: "attribution" };
         q.set("sort", map[st.sort.i] || "ip"); q.set("dir", st.sort.dir < 0 ? "desc" : "asc"); }
       return api(`/hosts?${q.toString()}`);
     };
+    ipsFetch.colParams = { "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" };
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
-      ["IP Address", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "Public?", "Cloud Provider", "Attribution", "Tags"], "IP Address",
+      ["IP Address", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "VirusTotal", "Public?", "Cloud Provider", "Attribution", "Tags"], "IP Address",
       ipsFetch,
       (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = isPublicIp(r.ip); const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
@@ -3035,6 +3699,7 @@ const VIEWS = {
         <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[220px]" title="${esc(own)}">${esc(own)}${r.country && r.country !== "—" ? ` <span class="text-muted">· ${esc(r.country)}</span>` : ""}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: r.asset && r.asset.os })}</span></td>
+        <td class="px-2 py-3.5">${vtPill(r.vt)}</td>
         <td class="px-2 py-3.5">${pub ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>` : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`}</td>
         <td class="px-2 py-3.5 text-fg2">${cp || "—"}</td>
         <td class="px-2 py-3.5">${attrSelect(r.ip, attr, cp)}</td>
@@ -3058,10 +3723,12 @@ const VIEWS = {
       const q = new URLSearchParams({ state: pstate, page: st.page, size: st.size });
       if (st.q) q.set("q", st.q);
       if (rq.port) q.set("port", rq.port);
+      Object.entries(st.serverFilters || {}).forEach(([k, val]) => q.set(k, val));
       if (st.sort) { const map = { 0: "ip", 2: "port", 8: "risk", 10: "last_seen" }; q.set("sort", map[st.sort.i] || "port"); q.set("dir", st.sort.dir < 0 ? "desc" : "asc"); }
       else { q.set("sort", "port"); q.set("dir", "asc"); }
       return api(`/ports?${q.toString()}`);
     };
+    svcFetch.colParams = { "Port Number": "port", "Protocol": "proto" };
     let host_ = el(`<div></div>`);
     v.innerHTML = "";   // no state filter here: this page lists what our scans measured open (claimed ports stay labelled on each asset)
     if (rq.port) {
@@ -3074,12 +3741,12 @@ const VIEWS = {
       svcFetch,
       (r) => { const sk = qreg("service", `${r.ip}:${r.port}/${r.proto || "tcp"}`, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
-        <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || hmap[r.ip]?.asn || "—")}</td>
+        <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
         <td class="px-2 py-3.5 tnum">${r.port}${r.state && r.state !== "open" ? ` <span class="ml-1 align-middle">${portStatePill(r.state)}</span>` : ""}</td>
-        <td class="px-2 py-3.5 text-fg2">${esc(r.proto || "tcp")}</td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[240px]" title="${esc(hmap[r.ip]?.hostname || '')}">${esc(hmap[r.ip]?.hostname || "—")}</span></td>
-        <td class="px-2 py-3.5 text-fg2"><a href="#" data-qkind="service" data-qrow="${esc(sk)}" class="inline-block max-w-[150px] truncate align-bottom hover:text-accent hover:underline">${esc(r.service || SVCNAME[r.port] || "Unknown")}</a></td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc([r.product, r.version].filter(Boolean).join(' '))}">${esc([r.product, r.version].filter(Boolean).join(" ") || "—")}</span></td>
+        <td class="px-2 py-3.5"><span class="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase ${(r.proto || "tcp") === "udp" ? "bg-[#f3eefe] text-[#6d3fd1]" : "bg-[#eef3fd] text-[#2f6bed]"}">${esc(r.proto || "tcp")}</span></td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[240px]" title="${esc(r.hostname || '')}">${esc(r.hostname || "—")}</span></td>
+        <td class="px-2 py-3.5 text-fg2"><a href="#" data-qkind="service" data-qrow="${esc(sk)}" class="inline-flex items-center gap-1.5 max-w-[170px] align-bottom hover:text-accent hover:underline">${svcGlyph(r.service, r.port)}<span class="truncate">${esc(r.service || SVCNAME[r.port] || "Unknown")}</span></a></td>
+        <td class="px-2 py-3.5 text-fg2"><span class="inline-flex items-center gap-1.5 max-w-[220px]" title="${esc([r.product, r.version].filter(Boolean).join(' '))}">${r.product ? brandIcon(r.product, 14) : ""}<span class="truncate">${esc([r.product, r.version].filter(Boolean).join(" ") || "—")}</span></span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[260px]" title="${esc(r.http || r.banner || '')}">${esc(r.http || r.banner || "—")}</span></td>
         <td class="px-2 py-3.5">${riskPill(r.risk || 0)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${dshort(r.first_seen)}</td><td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${dshort(r.last_seen)}</td>
@@ -3141,7 +3808,7 @@ const VIEWS = {
     v.innerHTML = `<div class="anim">
       <div class="flex items-center gap-1.5">
         <h2 class="text-[26px] font-semibold leading-[1.2] tracking-[-0.02em] text-[#17181c]">External Attack Surface Insights</h2>
-        <button id="ds-pick" class="size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7]" style="color:#6b7280" title="Dashboard picker" aria-label="Dashboard picker">${ph("caret-down", "text-[16px]")}</button></div>
+</div>
       <p class="text-[14px] mt-2.5 max-w-[112ch]" style="color:#6b7280">This dashboard is driven from data in the Aether external attack surface management engine.</p>
       <p class="text-[14px] mt-1 max-w-[112ch]" style="color:#6b7280">To analyze your organization's footprint - go to Attack Surface, External Assets and add some seeds of your public domains, ASNs and any public IP ranges.</p>
       <div class="h-px mt-5" style="background:#e4e6eb"></div>
@@ -3220,90 +3887,157 @@ const VIEWS = {
 
   /* ---------- Events — unified alert + change stream with severity timeline ---------- */
   async events(v) {
-    const F = state.f_events = Object.assign({ sev: [], type: "", status: "", q: "", ev: "", mode: "delta", page: 1 }, state.f_events || {});
-    const _rqe = state.routeQuery || {};
-    if (_rqe.evidence) { F.ev = _rqe.evidence; F.page = 1; }
+    const F = state.f_events = Object.assign({ sev: [], type: "", source: "", status: "", q: "", mode: "delta", page: 1, ppage: 1 }, state.f_events || {});
+    if (F.ev !== undefined) delete F.ev;   // the source toggle is retired: the two evidence classes are separate sections
     if (F.triaged !== undefined) delete F.triaged;
+    if (F.ppage == null) F.ppage = 1;
     const SEVS = ["critical", "high", "medium", "low", "info"];
-    const load = async () => {
-      const qs = new URLSearchParams({ page: F.page, size: 25 });
+    const qsFor = (evidence, page, size) => {
+      const qs = new URLSearchParams({ page, size, evidence });
       if (F.sev.length) qs.set("severity", F.sev.join("|"));
       if (F.status) qs.set("status", F.status);
-      if (F.ev) qs.set("evidence", F.ev);
       if (F.q) qs.set("q", F.q);
-      let d; try { d = await api("/events?" + qs); } catch (e) { if (!viewStale(v)) v.innerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; return; }
-      if (viewStale(v)) return;   // the user moved on while the page was loading — don't paint over the new route
-      let rows = d.rows;
-      if (F.type) rows = rows.filter((r) => r.event_type === F.type);
-      draw(d, rows);
+      if (F.type) qs.set("type", F.type);
+      if (F.source) qs.set("source", F.source);
+      return qs;
     };
-    state.evRefresh = () => { if (location.hash.startsWith("#events")) load(); };
-    const draw = (d, rows) => {
-      const openN = rows.filter((r) => r.status !== "closed").length;
-      v.innerHTML = `<div class="space-y-4 anim">
-        <div class="grid grid-cols-2 md:grid-cols-5 gap-3">${SEVS.map((s) => { const on = F.sev.includes(s);
-          return `<button data-sev="${s}" class="r7card card-hover p-4 text-left relative overflow-hidden transition-shadow ${on ? "ring-2 ring-offset-1" : ""}" style="${on ? `--tw-ring-color:${SEVC[s]}` : ""}">
-            <span class="absolute left-0 top-0 bottom-0 w-[3px]" style="background:${SEVC[s]}"></span>
-            <div class="flex items-center justify-between"><span class="text-[12.5px] capitalize text-fg2">${s}</span><span class="size-2 rounded-full" style="background:${SEVC[s]}"></span></div>
-            <div class="text-[28px] leading-none font-semibold tnum mt-2" style="color:${SEVC[s]}">${fmt(d.counts[s] || 0)}</div>
-            <div class="text-[11px] text-muted mt-1.5">event${(d.counts[s] || 0) === 1 ? "" : "s"}</div></button>`; }).join("")}</div>
-        ${(d.type_counts || []).length ? `<div class="r7card p-4"><div class="text-[13px] font-medium mb-3">By event type</div>
-          <div class="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-2.5">${d.type_counts.map((t) => `<button data-etype="${esc(t.event_type)}" class="rounded-xl border px-3 py-2.5 text-left transition-colors ${F.type === t.event_type ? "border-accent/50 bg-accent/5" : "border-border hover:border-borderStrong"}"><div class="text-[11.5px] text-fg2 truncate" title="${esc(t.event_type)}">${esc(t.event_type)}</div><div class="text-[22px] font-semibold tnum mt-1">${fmt(t.total)}</div><div class="mt-1 flex flex-wrap gap-x-2 text-[10.5px]">${t.critical ? `<span class="text-crit">${t.critical} critical</span>` : ""}${t.high ? `<span class="text-serious">${t.high} high</span>` : ""}${t.medium ? `<span class="text-warn">${t.medium} med</span>` : ""}${(!t.critical && !t.high && !t.medium) ? `<span class="text-muted">low / info</span>` : ""}</div></button>`).join("")}</div></div>` : ""}
-        <div class="r7card p-5"><div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div class="flex items-center gap-2.5"><span class="text-[13.5px] font-medium">Events timeline</span><span class="ai-badge">${ph("sparkle", "text-[12px]")}ML severity correlation</span></div>
-          <div class="inline-flex rounded-lg border border-border bg-surface2 p-0.5">${[["delta", "Delta"], ["cumulative", "Cumulative"], ["unique", "Unique"]].map(([k, l]) => `<button data-mode="${k}" class="h-7 px-3 rounded-md text-[12.5px] transition-colors ${F.mode === k ? "bg-white text-fg font-medium shadow-sm border border-border" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div></div>
-          <div class="relative" style="height:240px"><canvas id="ev-tl"></canvas></div></div>
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="ev-q" value="${esc(F.q)}" placeholder="Search events" class="h-9 w-[280px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong transition-colors"/></div>
-          <div class="inline-flex rounded-lg border border-border bg-surface2 p-0.5">${[["", "All"], ["open", "Open"], ["closed", "Closed"]].map(([k, l]) => `<button data-state="${k}" class="h-8 px-3 rounded-md text-[12.5px] transition-colors ${F.status === k ? "bg-white text-fg font-medium shadow-sm border border-border" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
-          ${[["Network Vulnerability", "Network vulnerability"], ["Configuration Change", "Configuration change"]].map(([t, l]) => `<button data-type="${t}" class="fchip ${F.type === t ? "!border-accent/50 !bg-e8f1ff text-accent" : ""} cursor-pointer">${l}${F.type === t ? " ×" : ""}</button>`).join("")}
-          <span class="text-[12px] text-muted ml-1">Source:</span>${[["", "All"], ["active", `Active · ${fmt((d.evidence || {}).active || 0)}`], ["passive", `Passive · ${fmt((d.evidence || {}).passive || 0)}`]].map(([k, l]) => `<button data-evf="${k}" class="fchip ${F.ev === k ? "!border-accent/50 !bg-e8f1ff text-accent" : ""} cursor-pointer">${l}</button>`).join("")}
-          ${F.sev.length || F.type || F.status || F.q || F.ev ? `<button id="ev-clear" class="h-9 px-3 rounded-xl text-[13px] text-muted hover:text-fg transition-colors">Clear</button>` : ""}
-          <span class="ml-auto text-[12.5px] text-muted tnum"><b class="text-fg2">${fmt(openN)}</b> open · ${fmt(d.total)} total</span></div>
-        <div class="r7card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] min-w-[980px] w-full"><thead><tr class="border-b border-border text-left bg-surface2/60">
-          <th class="pl-5 pr-2 py-3 font-medium text-fg2">Event</th><th class="px-2 py-3 font-medium text-fg2">Type</th><th class="px-2 py-3 font-medium text-fg2">Asset</th>
-          <th class="px-2 py-3 font-medium text-fg2">Severity</th><th class="px-2 py-3 font-medium text-fg2">Occurred</th><th class="px-2 py-3 font-medium text-fg2">Delivery</th><th class="pl-2 pr-5 py-3 font-medium text-fg2">State</th></tr></thead>
-          <tbody>${rows.map((r) => `<tr data-ev-open="${r.id}" class="border-b border-border/50 last:border-0 align-top cursor-pointer hover:bg-surface2/50 transition-colors">
-            <td class="pl-5 pr-2 py-3"><div class="flex items-start gap-2 max-w-[420px]">
-              <span class="mt-1 size-2 rounded-full shrink-0" style="background:${SEVC[r.severity] || SEVC.info}" title="${esc(r.severity)}"></span>
-              <span class="min-w-0"><span class="block font-medium text-fg truncate" title="${esc(eventTitle(r))}">${esc(eventTitle(r))}</span>
-                <span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-0.5">${esc(r.src === "alert" ? "deviation alert" : "baseline change")}${r.ip ? " · " + esc(r.ip) : ""}${r.port ? ":" + r.port : ""}${srcCell(r)}</span>
-                ${r.remark ? `<span class="block text-[11.5px] text-muted italic mt-0.5 truncate max-w-[400px]" title="${esc(r.remark)}">“${esc(r.remark)}”</span>` : ""}</span></div></td>
-            <td class="px-2 py-3"><span class="flow-pill">${esc(r.event_type)}</span></td>
-            <td class="px-2 py-3 whitespace-nowrap">${r.ip ? ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "") : `<span class="text-muted">—</span>`}
-              <div class="font-mono text-[11.5px] text-muted mt-0.5">${esc(r.asn || "")}</div></td>
-            <td class="px-2 py-3">${badge(r.severity)}</td>
-            <td class="px-2 py-3 text-fg2 tnum whitespace-nowrap">${dshort(r.at)} <span class="text-muted">· ${rel(r.at)}</span>
-              ${r.status !== "open" ? `<div class="text-[11px] text-muted mt-0.5">updated ${dshort(r.updated_at)}</div>` : ""}</td>
-            <td class="px-2 py-3 whitespace-nowrap">${r.src === "alert" ? deliveryRows(r.delivery).map((d) => `<span class="mr-2 ${d.tone === "good" ? "text-good" : d.tone === "crit" ? "text-crit" : "text-muted"}" title="${esc(d.detail || "Configure delivery on the Connectors page")}">${d.short}: ${d.status}</span>`).join("") : `<span class="text-muted">—</span>`}</td>
-            <td class="pl-2 pr-5 py-3 whitespace-nowrap">${r.status === "closed"
-              ? `<span class="state-pill" style="background:#e6f6ee;color:#0f9d63;border-color:#bfe6cf">Closed</span><button data-ev-reopen="${r.id}" class="ml-2 text-[11px] text-muted hover:text-accent">Reopen</button>`
-              : `<span class="state-pill">Open</span><button data-ev-close="${r.id}" class="ml-2 text-[11px] text-accent hover:underline">Close</button>`}
-              <span class="ml-1.5 text-muted">${ph("caret-right", "text-[13px]")}</span></td></tr>`).join("")
-            || emptyRow(7, F.sev.length || F.q || F.type || F.status ? "No events match these filters." : "No events yet — deviations appear here after each scan.", ["Run a scan", "#dashboard"])}</tbody></table></div>
-          <div id="ev-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
-      /* timeline — delta = per-week counts (bars), cumulative = running totals (area), unique = non-stacked bars */
-      const weeks = d.timeline.weeks;
-      let datasets = SEVS.map((s) => ({ label: s[0].toUpperCase() + s.slice(1), data: d.timeline.series[s], backgroundColor: SEVC[s], borderRadius: 3 }));
-      let type = "bar", stacked = true;
-      if (F.mode === "cumulative") { let run = 0; datasets = SEVS.map((s) => { let acc = 0; return { label: s, data: d.timeline.series[s].map((x) => (acc += x)), borderColor: SEVC[s], backgroundColor: SEVC[s] + "22", fill: true, tension: .3, pointRadius: 0 }; }); type = "line"; }
-      if (F.mode === "unique") { datasets = datasets.map((x) => ({ ...x, stacked: false })); stacked = false; }
-      chart("ev-tl", type, { labels: weeks, datasets }, { scales: { x: { stacked }, y: { stacked, beginAtZero: true } }, plugins: { legend: { position: "bottom", labels: { boxWidth: 10, usePointStyle: true } } } });
-      v.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { const k = b.dataset.sev; F.sev = F.sev.includes(k) ? F.sev.filter((x) => x !== k) : [...F.sev, k]; F.page = 1; load(); });
-      v.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { F.mode = b.dataset.mode; draw(d, rows); });
-      v.querySelectorAll("[data-type]").forEach((b) => b.onclick = () => { const t = b.dataset.type; F.type = F.type === t ? "" : t; load(); });
-      v.querySelectorAll("[data-etype]").forEach((b) => b.onclick = () => { const t = b.dataset.etype; F.type = F.type === t ? "" : t; load(); });
-      v.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { F.status = b.dataset.state; F.page = 1; load(); });
-      v.querySelectorAll("[data-evf]").forEach((b) => b.onclick = () => { F.ev = b.dataset.evf; F.page = 1; load(); });
-      $("#ev-clear")?.addEventListener("click", () => { Object.assign(F, { sev: [], type: "", status: "", q: "", ev: "", page: 1 }); load(); });
-      v.querySelectorAll("[data-ev-open]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("[data-host],button,a")) return; openEvent(tr.dataset.evOpen); });
+    const fetchSection = async (evidence, page, size) => {
+      try { return await api("/events?" + qsFor(evidence, page, size)); }
+      catch (e) { return { rows: [], total: 0, counts: {}, evidence: {}, type_counts: [], timeline: { weeks: [], series: {} }, error: e.message }; }
+    };
+
+    const evPillS = (r) => r.evidence === "active" ? `<span class="inline-flex items-center gap-1 text-[11px] text-good">${ph("check-circle", "text-[12px]")}measured</span>`
+      : r.evidence === "passive" ? `<span class="inline-flex items-center gap-1 text-[11px] text-info">${ph("binoculars", "text-[12px]")}passive claim</span>` : "";
+    // One honest question on every alert row: did it reach Splunk? The other channels stay in the tooltip so the
+    // row keeps a single, scannable delivery fact.
+    const delivery = (r) => {
+      if (r.src !== "alert") return `<span class="inline-flex items-center gap-1.5 rounded-full border border-[#eef0f3] bg-[#fafbfc] px-2 py-1 text-[11.5px] text-[#9aa1ab]" title="A baseline change is recorded, not sent to an alert channel">${ph("git-diff", "text-[12px]")}Change</span>`;
+      const dl = deliveryRows(r.delivery), sp = dl.find((x) => x.short === "Splunk");
+      const tip = dl.map((x) => `${x.short}: ${x.status}`).join(" · ") || "No alert channel configured";
+      const [tone, label, icon] = !sp ? ["muted", "Splunk not set", "minus-circle"]
+        : sp.tone === "good" ? ["good", "Splunk sent", "check-circle"]
+        : sp.tone === "crit" ? ["crit", "Splunk failed", "x-circle"]
+        : ["muted", sp.status === "Switched off" ? "Splunk off" : "Splunk not set", "bell-slash"];
+      const cls = tone === "good" ? "border-[#bfe6cf] bg-[#eefaf3] text-good" : tone === "crit" ? "border-crit/25 bg-crit/5 text-crit" : "border-[#e4e6eb] bg-[#f7f8fa] text-[#77828f]";
+      return `<span title="${esc(tip)}" class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium ${cls}">${ph(icon, "text-[12px]")}${label}</span>`;
+    };
+    const rowHtml = (r) => {
+      const m = devStyle(r.kind), cve = eventCve(r), head = eventTitle(r);
+      const eng = (r.engines || []).slice(0, 2).map((t) => engMeta(engKey(t))[0]).join(", ");
+      return `<div data-ev-open="${r.id}" class="group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-4 px-5 py-3.5 cursor-pointer hover:bg-[#fafbfc] ${r.status === "closed" ? "opacity-60" : ""}">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold ${m.cls}">${esc(m.tag)}</span>
+            ${cve && !head.includes(cve) ? `<span class="shrink-0 rounded border border-[#e4e6eb] bg-[#f7f8fa] px-1.5 py-0.5 font-mono text-[10.5px] text-[#6b7280]">${esc(cve)}</span>` : ""}
+            <span class="truncate text-[15px] font-semibold text-[#17181c]" title="${esc(head)}">${esc(head)}</span></div>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-[12.5px] text-[#6b7280]">
+            ${r.ip ? `<span class="inline-flex items-center gap-1 font-mono text-[#3c4048]">${ipLink(r.ip, r.port ? `<span class="text-[#6b7280]">:${r.port}</span>` : "")}</span>` : ""}
+            <span class="truncate max-w-[420px]" title="${esc(r.detail || "")}">${esc(eventLine(r))}</span>
+            ${evPillS(r)}<span title="${esc(r.at)}">${rel(r.at)}</span>${r.remark ? `<span class="italic truncate max-w-[320px]" title="${esc(r.remark)}">“${esc(r.remark)}”</span>` : ""}</div></div>
+        <div class="flex items-center gap-3 shrink-0">
+          <span class="hidden xl:inline text-[12px] font-medium text-accent">Details</span>
+          ${delivery(r)}${badge(r.severity)}
+          ${r.status === "closed" ? `<button data-ev-reopen="${r.id}" class="h-8 px-3 rounded-lg text-[12.5px] text-[#6b7280] hover:bg-[#f1f3f6]">Reopen</button>` : `<button data-ev-close="${r.id}" class="h-8 px-3 rounded-lg text-[12.5px] font-medium text-[#2f6bed] hover:bg-[#eef3fd] inline-flex items-center gap-1.5">${ph("check", "text-[12px]")}Close</button>`}
+          ${ph("caret-right", "text-[12px] text-[#c4c9d1] group-hover:text-[#6b7280]")}</div>
+      </div>`;
+    };
+    const pager = (d, page, size, which) => {
+      const from = d.total ? (page - 1) * size + 1 : 0, to = Math.min(d.total, page * size);
+      return `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span><div class="flex items-center gap-1"><button data-pg="${which}" data-dir="-1" ${page <= 1 ? "disabled" : ""} class="h-7 px-2.5 rounded-md hover:bg-[#f1f3f6] disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${page}</span><button data-pg="${which}" data-dir="1" ${to >= d.total ? "disabled" : ""} class="h-7 px-2.5 rounded-md hover:bg-[#f1f3f6] disabled:opacity-40">Next</button></div>`;
+    };
+
+    v.innerHTML = `<div class="space-y-3 anim">
+      <section class="card">
+        <div class="flex flex-wrap items-center gap-2 px-4 py-2.5">
+          <span class="text-[11px] uppercase tracking-wide font-semibold text-muted mr-1">Filters</span>
+          ${SEVS.map((s) => `<button data-sev="${s}" class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors border-transparent hover:bg-[#f3f4f6]">
+            <span class="size-2 rounded-full" style="background:${SEVC[s]}"></span><span class="capitalize text-[#3c4048]">${s}</span><b data-sevn="${s}" class="tnum text-[#b0b6bf]">0</b></button>`).join("")}
+          <span class="h-5 w-px bg-[#e4e6eb] mx-1"></span>
+          <div class="inline-flex p-0.5 rounded-lg bg-[#f1f3f6]">${[["", "All"], ["open", "Open"], ["closed", "Closed"]].map(([k, l]) => `<button data-state="${k}" class="h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${(F.status || "") === k ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}">${l}</button>`).join("")}</div>
+          <select id="ev-type" class="h-7 rounded-md border border-[#e4e6eb] bg-white pl-2 pr-7 text-[12px] text-[#3c4048]"><option value="">All types</option></select>
+          <select id="ev-source" title="Only events backed by a record this engine observed" class="h-7 rounded-md border border-[#e4e6eb] bg-white pl-2 pr-7 text-[12px] text-[#3c4048]"><option value="">All sources</option></select>
+          <div class="relative ml-auto">${ph("magnifying-glass", "text-[14px] text-[#9aa1ab] absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="ev-q" value="${esc(F.q)}" placeholder="Search events" class="h-7 w-[220px] rounded-md border border-[#e4e6eb] bg-white pl-8 pr-2 text-[12.5px] outline-none focus:border-[#2f6bed]"/></div>
+          <button id="ev-clear" class="${F.sev.length || F.type || F.status || F.q ? "" : "hidden"} h-7 px-2 text-[12px] text-[#6b7280] hover:text-[#17181c]">Clear</button>
+        </div>
+        <details id="ev-tl-box" class="border-t border-[#eef0f3]" ${state.evTimeline ? "open" : ""}><summary class="list-none cursor-pointer px-4 py-2 flex items-center gap-2 text-[12px] text-[#6b7280] hover:text-[#17181c]">${ph("chart-bar", "text-[14px]")}Active evidence timeline<span class="ml-auto">${ph("caret-down", "text-[12px]")}</span></summary>
+          <div class="px-4 pb-3"><div class="flex justify-end mb-1"><div class="inline-flex p-0.5 rounded-lg bg-[#f1f3f6]">${[["delta", "Delta"], ["cumulative", "Cumulative"], ["unique", "Unique"]].map(([k, l]) => `<button data-mode="${k}" class="h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${F.mode === k ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}">${l}</button>`).join("")}</div></div>
+            <div class="relative" style="height:160px"><canvas id="ev-tl"></canvas></div></div></details>
+      </section>
+      <section class="card overflow-hidden">
+        <div class="px-4 py-2.5 border-b border-[#eef0f3] flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span class="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#17181c]">${ph("check-circle", "text-[15px] text-good")}Active scan evidence</span>
+          <span class="text-[12px] text-[#6b7280]">Measured by our own scanners — the default view</span>
+          <span id="ev-active-n" class="ml-auto text-[12px] text-[#6b7280] tnum"></span></div>
+        <div id="ev-active-list" class="divide-y divide-[#f0f1f4]"></div>
+        <div id="ev-active-pager" class="flex items-center justify-between gap-3 px-4 py-2 border-t border-[#eef0f3] text-[12px] text-[#6b7280]"></div></section>
+      <section class="card overflow-hidden">
+        <div class="px-4 py-2.5 border-b border-[#eef0f3] flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span class="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#17181c]">${ph("binoculars", "text-[15px] text-info")}Passive-only deltas</span>
+          <span class="text-[12px] text-[#6b7280]">Claimed by third-party intelligence and not confirmed by an active scan</span>
+          <span id="ev-passive-n" class="ml-auto text-[12px] text-[#6b7280] tnum"></span></div>
+        <div id="ev-passive-list" class="divide-y divide-[#f0f1f4]"></div>
+        <div id="ev-passive-pager" class="flex items-center justify-between gap-3 px-4 py-2 border-t border-[#eef0f3] text-[12px] text-[#6b7280]"></div></section></div>`;
+
+    const paint = (a, p) => {
+      // severity chip state + active counts
+      v.querySelectorAll("[data-sev]").forEach((b) => {
+        const on = F.sev.includes(b.dataset.sev), n = (a.counts || {})[b.dataset.sev] || 0;
+        b.className = `inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors ${on ? "border-[#2f6bed] bg-[#f4f8ff]" : "border-transparent hover:bg-[#f3f4f6]"}`;
+        const nEl = b.querySelector("[data-sevn]"); if (nEl) { nEl.textContent = fmt(n); nEl.className = `tnum ${n ? "text-[#17181c]" : "text-[#b0b6bf]"}`; }
+      });
+      v.querySelectorAll("[data-state]").forEach((b) => { const on = (F.status || "") === b.dataset.state; b.className = `h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${on ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}`; });
+      const ty = $("#ev-type", v);
+      if (ty) ty.innerHTML = `<option value="">All types</option>${(a.type_counts || []).map((t) => `<option value="${esc(t.event_type)}" ${F.type === t.event_type ? "selected" : ""}>${esc(t.event_type)} (${fmt(t.total)})</option>`).join("")}`;
+      const srcSel = $("#ev-source", v);
+      if (srcSel) srcSel.innerHTML = `<option value="">All sources</option>${(a.source_counts || []).map((s) => `<option value="${esc(s.source)}" ${F.source === s.source ? "selected" : ""}>${esc(engMeta(s.source)[0])} (${fmt(s.total)})</option>`).join("")}`;
+      const filtered = F.sev.length || F.type || F.source || F.status || F.q;
+      $("#ev-clear", v)?.classList.toggle("hidden", !filtered);
+
+      const activeList = $("#ev-active-list", v), passiveList = $("#ev-passive-list", v);
+      activeList.innerHTML = a.rows.map(rowHtml).join("") || `<div class="px-4 py-10 text-center text-[12.5px] text-[#6b7280]">${a.error ? esc(a.error) : (filtered ? "No active events match these filters." : "No active events yet — measured deviations appear here after each scan.")}</div>`;
+      $("#ev-active-n", v).textContent = `${fmt(a.total)} event${a.total === 1 ? "" : "s"}`;
+      $("#ev-active-pager", v).innerHTML = pager(a, F.page, 25, "active");
+      passiveList.innerHTML = p.rows.map(rowHtml).join("") || `<div class="px-4 py-8 text-center text-[12.5px] text-[#6b7280]">${p.error ? esc(p.error) : (filtered ? "No passive-only deltas match these filters." : "No passive-only deltas — nothing here is claimed without a supporting active observation.")}</div>`;
+      $("#ev-passive-n", v).textContent = `${fmt(p.total)} event${p.total === 1 ? "" : "s"}`;
+      $("#ev-passive-pager", v).innerHTML = pager(p, F.ppage, 10, "passive");
+
+      // timeline (active only) — delta = per-week counts (bars), cumulative = running totals (area), unique = non-stacked
+      const weeks = (a.timeline || {}).weeks || [], series = (a.timeline || {}).series || {};
+      if (weeks.length) {
+        let datasets = SEVS.map((s) => ({ label: s[0].toUpperCase() + s.slice(1), data: series[s] || [], backgroundColor: SEVC[s], borderRadius: 3 }));
+        let type = "bar", stacked = true;
+        if (F.mode === "cumulative") { datasets = SEVS.map((s) => { let acc = 0; return { label: s, data: (series[s] || []).map((x) => (acc += x)), borderColor: SEVC[s], backgroundColor: SEVC[s] + "22", fill: true, tension: .3, pointRadius: 0 }; }); type = "line"; }
+        if (F.mode === "unique") { datasets = datasets.map((x) => ({ ...x, stacked: false })); stacked = false; }
+        chart("ev-tl", type, { labels: weeks, datasets }, { scales: { x: { stacked }, y: { stacked, beginAtZero: true } }, plugins: { legend: { position: "bottom", labels: { boxWidth: 10, usePointStyle: true } } } });
+      } else if (state.charts["ev-tl"]) { state.charts["ev-tl"].destroy(); delete state.charts["ev-tl"]; }
+
+      v.querySelectorAll("#ev-active-list [data-ev-open],#ev-passive-list [data-ev-open]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("[data-host],button,a")) return; openEvent(tr.dataset.evOpen); });
       v.querySelectorAll("[data-ev-close]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openEvent(b.dataset.evClose, "triage"); });
       v.querySelectorAll("[data-ev-reopen]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await api(`/events/${b.dataset.evReopen}/state`, { method: "POST", body: { state: "open" } }); toast("Event reopened"); load(); } catch (x) { toast(x.message, true); } });
-      let tm; $("#ev-q").oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { F.q = e.target.value; F.page = 1; load(); }, 280); };
-      const from = d.total ? (F.page - 1) * 25 + 1 : 0, to = Math.min(d.total, F.page * 25);
-      $("#ev-pager").innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span><div class="flex items-center gap-2"><button id="pg-prev" ${F.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${F.page}</span><button id="pg-next" ${to >= d.total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
-      $("#pg-prev").onclick = () => { F.page--; load(); }; $("#pg-next").onclick = () => { F.page++; load(); };
+      v.querySelectorAll("[data-pg]").forEach((b) => b.onclick = () => {
+        if (b.dataset.pg === "active") F.page = Math.max(1, F.page + +b.dataset.dir); else F.ppage = Math.max(1, F.ppage + +b.dataset.dir);
+        load();
+      });
     };
+
+    let loadSeq = 0;
+    const load = async () => {
+      const seq = ++loadSeq;
+      const [a, p] = await Promise.all([fetchSection("active", F.page, 25), fetchSection("passive", F.ppage, 10)]);
+      if (seq !== loadSeq || viewStale(v)) return;
+      paint(a, p);
+      if (state.routeQuery && state.routeQuery.evidence === "passive") { delete state.routeQuery.evidence; $("#ev-passive-list", v)?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+    };
+    state.evRefresh = () => { if (location.hash.startsWith("#events")) load(); };
+
+    v.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { const k = b.dataset.sev; F.sev = F.sev.includes(k) ? F.sev.filter((x) => x !== k) : [...F.sev, k]; F.page = F.ppage = 1; load(); });
+    v.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { F.mode = b.dataset.mode; v.querySelectorAll("[data-mode]").forEach((x) => { const on = x.dataset.mode === F.mode; x.className = `h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${on ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}`; }); load(); });
+    v.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { F.status = b.dataset.state; F.page = F.ppage = 1; load(); });
+    $("#ev-clear")?.addEventListener("click", () => { Object.assign(F, { sev: [], type: "", source: "", status: "", q: "", page: 1, ppage: 1 }); load(); });
+    const ty = $("#ev-type", v); if (ty) ty.onchange = () => { F.type = ty.value; F.page = F.ppage = 1; load(); };
+    const srcSel = $("#ev-source", v); if (srcSel) srcSel.onchange = () => { F.source = srcSel.value; F.page = F.ppage = 1; load(); };
+    const tlb = $("#ev-tl-box", v); if (tlb) tlb.ontoggle = () => { state.evTimeline = tlb.open; };
+    let tm; $("#ev-q").oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { F.q = e.target.value; F.page = F.ppage = 1; load(); }, 280); };
     await load();
   },
 
@@ -3373,7 +4107,7 @@ const VIEWS = {
               <div class="flex items-end gap-2"><span class="text-[34px] leading-none font-semibold tnum ${sel.findings ? "text-crit" : "text-good"}">${fmt(sel.findings || 0)}</span><span class="text-[12px] text-muted mb-1">graded findings</span></div>
               <div class="text-[12px] text-muted mt-3">Mode: <span class="text-fg2">${esc(sel.mode)}</span> · Timeout: <span class="text-fg2">${sel.timeout_minutes} min</span></div></div>
             <div class="card p-5"><div class="text-[13.5px] font-medium mb-3">Technique library</div>
-              <div class="space-y-1.5">${d.techniques.map((t) => `<a href="#" data-tech="${esc(t.key)}" class="flex items-center gap-2 text-[12.5px] text-fg2 hover:text-accent transition-colors">${ph("lightning", "text-[14px] text-muted")}${esc(t.label)}<span class="ml-auto text-[11px] text-muted tnum">${t.steps.length} steps</span></a>`).join("")}</div></div></div>`
+              <div class="space-y-1.5">${d.techniques.map((t) => `<button data-tech="${esc(t.key)}" class="flex items-center gap-2 w-full text-[12.5px] text-fg2 hover:text-accent transition-colors text-left">${ph("lightning", "text-[14px] text-muted")}${esc(t.label)}<span class="ml-auto text-[11px] text-muted tnum">${t.steps.length} steps</span></button>`).join("")}</div></div></div>`
           : `<div class="card p-10 text-center text-muted text-[13.5px]">${ph("rocket-launch", "text-[28px] text-border block mb-3")}Select or create a campaign to see its attack flow.</div>`}</div>
       </div></div>`;
       v.querySelectorAll("[data-c]").forEach((b) => b.onclick = () => { state.ptSel = +b.dataset.c; render(); });
@@ -3391,6 +4125,8 @@ const VIEWS = {
         catch (e) { toast(`Could not delete the campaign: ${e.message}`, true); }
       });
       $("#pt-new").onclick = () => ptModal(d, tg);
+      // a library entry starts what it describes: the same new-review drawer, with that technique already chosen
+      v.querySelectorAll("[data-tech]").forEach((b) => b.onclick = () => ptModal(d, tg, b.dataset.tech));
   },
 
   /* ---------- Asset Graph — typed relationship graph (IP → ASN, netblock, hostname, services) ---------- */
@@ -3493,6 +4229,134 @@ const VIEWS = {
           <td class="pl-2 pr-5 py-3 text-muted"><span class="block truncate max-w-[320px]" title="${esc(r.note || '')}">${esc(r.note || "")}</span></td></tr>`).join("") || emptyRow(7, "No telecom services are exposed on the internet.", ["Run a scan", "#dashboard"])}</tbody></table></div></div></div>`;
   },
 
+  async scanners(v) {
+    const d = await api("/nodes");
+    if (viewStale(v)) return;
+    const rows = d.rows || [];
+    const online = rows.filter((n) => n.online).length;
+    const pinned = String(d.default_scanner_id || "");
+    const defBadge = (n) => String(n.id) === pinned ? `<span class="inline-flex items-center gap-1 rounded-full bg-accent/10 text-accent px-1.5 py-px text-[10.5px] font-medium">${ph("star-fill", "text-[10px]")}Default</span>`
+      : !pinned && d.remote_only && n.id === d.next_scanner_id ? `<span class="inline-flex items-center rounded-full bg-surface2 text-muted px-1.5 py-px text-[10.5px] font-medium" title="No default chosen: scans go to the least busy online scanner">Next scan</span>` : "";
+    const isAdmin = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
+    const showDeploy = (r, rotated) => {
+      const nid = r.node && r.node.id;
+      const envName = r.env_file || "aether-scanner.env";
+      const files = { env: [envName, r.deploy_env || ""], compose: ["docker-compose.yml", r.deploy_compose || ""] };
+      const run = `docker compose pull\ndocker compose up -d\ndocker compose ps\ndocker compose exec scanner python -m easm.agent --check`;
+      const block = (title, text, actions) => `<div class="rounded-lg border border-border bg-surface2/60 p-3">
+            <div class="eyebrow mb-1.5">${title}</div>
+            <pre class="text-[11.5px] leading-relaxed whitespace-pre-wrap break-all font-mono text-fg2 max-h-[180px] overflow-auto">${esc(text)}</pre>
+            <div class="flex flex-wrap gap-1.5 mt-2">${actions}</div></div>`;
+      const copyBtn = (k, label) => `<button type="button" data-copy="${k}" class="btn btn-ghost h-8 px-2.5">${ph("copy", "text-[13px]")}${label}</button>`;
+      const dlBtn = (k, label) => `<button type="button" data-dl="${k}" class="btn btn-ghost h-8 px-2.5">${ph("download-simple", "text-[13px]")}${label}</button>`;
+      const box = dialogShell({ title: rotated ? "New scanner token" : "Scanner created", verb: "Done", icon: "check-circle",
+        body: `${r.warning ? `<div class="rounded-lg border border-[#f3d48a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#7a5a00]">${ph("warning", "text-[13px] align-[-2px] mr-1")}${esc(r.warning)}</div>` : ""}
+          <div data-conn class="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-[12.5px]"><span class="inline-block h-2 w-2 rounded-full bg-[#d4a72c] animate-pulse"></span><span class="text-fg2">Waiting for the scanner to connect…</span></div>
+          <p class="text-[12.5px] text-fg2 leading-relaxed">${rotated ? "The old token has stopped working. Replace the env file on the scanner host and run <span class='font-mono'>docker compose up -d</span> again." : "The token is shown <b>once</b>. If you lose it, use <b>Rotate token</b> on this scanner."} It lives only in the env file, never on a command line.</p>
+          ${block(`1 · Save both files in one folder on the scanner host`, files.env[1], dlBtn("env", envName) + dlBtn("compose", "docker-compose.yml") + copyBtn("env", "Copy env"))}
+          ${block("2 · Start it and check the connection", `chmod 600 ${envName}\n${run}`, copyBtn("run", "Copy commands"))}
+          <p class="text-[11.5px] text-muted -mt-1"><span class="font-mono">docker compose ps</span> shows <b>healthy</b> once the scanner has reached this console. <span class="font-mono">--check</span> prints the connection and the tools it found. This panel turns green when it connects.</p>
+          <details class="rounded-lg border border-border px-3 py-2"><summary class="cursor-pointer text-[12px] text-fg2">Other ways to run it</summary><div class="mt-2 space-y-2">
+          ${block("docker-compose.yml", files.compose[1], copyBtn("compose", "Copy"))}
+          ${block("docker run, without compose", r.deploy_docker, copyBtn("docker", "Copy"))}
+          ${block("From source", r.deploy_python, copyBtn("python", "Copy"))}</div></details>` });
+      box.panel.style.width = "min(780px, 96vw)";
+      let poll = null;
+      const stop = () => { if (poll) clearInterval(poll); poll = null; };
+      box.form.onsubmit = (e) => { e.preventDefault(); stop(); box.close(); render(); };
+      const since = Date.now();
+      const conn = box.panel.querySelector("[data-conn]");
+      if (nid) poll = setInterval(async () => {
+        if (!document.body.contains(box.panel)) { stop(); return; }
+        try {
+          const n = ((await api("/nodes")).rows || []).find((x) => x.id === nid);
+          // only a contact made after this dialog opened counts (a rotated scanner was online with the old token)
+          if (n && n.online && n.seen_seconds != null && n.seen_seconds <= (Date.now() - since) / 1000 + 2) {
+            stop();
+            conn.innerHTML = `${ph("check-circle", "text-[15px] text-ok")}<span class="text-fg2"><b>Connected</b>${n.hostname ? ` from <span class="font-mono">${esc(n.hostname)}</span>` : ""}${n.version ? ` · ${esc(n.version)}` : ""}${(n.tools || []).length ? ` · ${(n.tools || []).length} tools` : ""}</span>`;
+            conn.classList.add("border-[#a7d8b8]", "bg-[#f0faf3]");
+          }
+        } catch { /* keep waiting */ }
+      }, 4000);
+      const text = { env: files.env[1], compose: files.compose[1], docker: r.deploy_docker, python: r.deploy_python, run: `chmod 600 ${envName}\n${run}` };
+      box.panel.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async () => {
+        try { await navigator.clipboard.writeText(text[b.dataset.copy] || ""); toast("Copied"); }
+        catch { toast("The browser blocked clipboard access — select the text and copy it manually", true); }
+      });
+      box.panel.querySelectorAll("[data-dl]").forEach((b) => b.onclick = () => {
+        const [name, body] = files[b.dataset.dl];
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([body], { type: "text/plain" }));
+        a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      });
+    };
+    const addScanner = () => {
+      const dlg = dialogShell({ title: "Add a scanner", verb: "Create scanner", icon: "hard-drives",
+        body: `<p class="text-[12.5px] text-fg2 leading-relaxed">Give the worker a name you will recognise. It gets its own token and runs the same scan pipeline from the machine you deploy it on.</p>
+          <label class="block text-[12px] text-fg2">Name<input data-name autocomplete="off" placeholder="e.g. London probe" class="mt-1 w-full h-10 rounded-lg border border-border bg-white px-3 text-[13px] outline-none focus:border-borderStrong"/></label>` });
+      dlg.form.onsubmit = async (e) => {
+        e.preventDefault();
+        const name = (dlg.panel.querySelector("[data-name]").value || "").trim();
+        if (!name) { toast("Give the scanner a name", true); return; }
+        const btn = dlg.form.querySelector("[type=submit]"); btn.disabled = true;
+        try { const r = await api("/nodes", { method: "POST", body: { name } }); dlg.close(); showDeploy(r); render(); }
+        catch (err) { toast(err.message, true); btn.disabled = false; }
+      };
+      setTimeout(() => dlg.panel.querySelector("[data-name]")?.focus(), 0);
+    };
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="card p-5 flex flex-wrap items-start gap-5">
+        <span class="size-10 rounded-xl bg-accent/10 text-accent grid place-items-center shrink-0">${ph("hard-drives", "text-[22px]")}</span>
+        <div class="min-w-0 flex-1 basis-[320px]"><div class="text-[15px] font-semibold">Remote scanners</div>
+          <p class="text-[12.5px] text-muted mt-1 max-w-[78ch]">Run the scan pipeline from a machine you control — a cloud probe, a branch host or a dedicated scanner. Every worker registers with its own token, runs the same engines locally, and uploads measured hosts, ports, findings and web fingerprints. This console still owns the baseline diff, Events and alert delivery.</p>
+          ${d.remote_only ? `<p class="text-[12px] text-fg2 mt-2 rounded-lg bg-[#eef3fb] px-2.5 py-1.5 inline-flex items-center gap-1.5">${ph("info", "text-[13px] text-accent")}This console has no scan tools: every scan, scheduled ones included, runs on a scanner below${rows.length ? "" : " — add one to start scanning"}.</p>` : ""}
+          <p class="text-[11.5px] text-muted mt-2">Scan toolbox: <span class="font-mono">nmap · masscan · naabu · nuclei · httpx · tlsx · subfinder · katana · screenshots</span></p></div>
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="text-[12px] text-muted">${rows.length} scanner${rows.length === 1 ? "" : "s"} · ${online} online</span>
+          <button data-refresh class="btn btn-ghost h-8 px-2.5" title="Refresh">${ph("arrows-clockwise", "text-[14px]")}</button>
+          ${isAdmin ? `<button data-add class="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90">${ph("plus", "text-[14px]")}Add scanner</button>` : ""}</div></div>
+      <div class="card overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-border flex items-center gap-2"><div class="text-[13.5px] font-medium">Scanner fleet</div><span class="text-[11.5px] text-muted">A worker polls every few seconds; scans are queued while it is offline.</span></div>
+        <div class="overflow-x-auto"><table class="w-full text-[12.5px] min-w-[860px]"><thead><tr class="border-b border-border text-left text-muted">
+          <th class="pl-5 pr-2 py-2.5 font-medium">Scanner</th><th class="px-2 py-2.5 font-medium">Status</th><th class="px-2 py-2.5 font-medium">Last seen</th><th class="px-2 py-2.5 font-medium">Version · tools</th><th class="px-2 py-2.5 font-medium">Jobs</th><th class="px-2 py-2.5 font-medium">Token</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
+          <tbody>${rows.length ? rows.map((n) => `<tr class="border-b border-border/50 last:border-0">
+            <td class="pl-5 pr-2 py-3"><div class="flex items-center gap-2.5"><span class="size-8 rounded-lg bg-surface2 border border-border grid place-items-center text-fg2">${ph("desktop-tower", "text-[16px]")}</span><div class="min-w-0"><div class="flex items-center gap-1.5"><span class="font-medium truncate max-w-[200px]">${esc(n.name)}</span>${defBadge(n)}</div><div class="text-[11px] text-muted">#${n.id}${n.last_ip ? ` · ${esc(n.last_ip)}` : ""}</div></div></div></td>
+            <td class="px-2 py-3"><span class="inline-flex items-center gap-1.5">${`<span class="size-2 rounded-full ${n.online ? "bg-good" : "bg-muted/40"}"></span>`}<span class="${n.online ? "text-good" : "text-muted"}">${n.online ? "Online" : "Offline"}</span></span></td>
+            <td class="px-2 py-3 text-muted whitespace-nowrap">${n.online ? "Now" : n.last_seen_at ? rel(n.last_seen_at) : "Never connected"}</td>
+            <td class="px-2 py-3"><div class="text-fg2 font-mono text-[11.5px]">${esc(n.version || "—")}${n.hostname ? ` <span class="text-muted">· ${esc(n.hostname)}</span>` : ""}</div>
+              ${(n.tools || []).length ? `<div class="flex flex-wrap gap-1 mt-1 max-w-[300px]" title="${esc(n.tools.join(", "))}">${n.tools.slice(0, 8).map((t) => `<span class="inline-flex items-center gap-1 rounded border border-border bg-surface2 px-1.5 py-px text-[10.5px] text-fg2">${engIcon(t, "11px")}${esc(t)}</span>`).join("")}${n.tools.length > 8 ? `<span class="text-[10.5px] text-muted">+${n.tools.length - 8}</span>` : ""}</div>` : `<div class="text-[10.5px] text-muted mt-0.5">${n.last_seen_at ? "no tools reported" : ""}</div>`}
+              ${n.online && (n.tools || []).length && !["nmap", "nuclei"].every((t) => n.tools.includes(t)) ? `<div class="text-[10.5px] text-warn mt-0.5">${ph("warning", "text-[11px] align-[-1px]")} missing ${["nmap", "nuclei"].filter((t) => !n.tools.includes(t)).join(" + ")}</div>` : ""}</td>
+            <td class="px-2 py-3 text-fg2 tnum whitespace-nowrap">${n.running ? `<span class="text-accent">${n.running} running</span>` : ""}${n.running && n.queued ? " · " : ""}${n.queued ? `${n.queued} queued` : ""}${!n.running && !n.queued ? `${fmt(n.finished || 0)} finished` : ""}</td>
+            <td class="px-2 py-3 text-muted font-mono text-[11.5px]">${esc(n.token_hint || "—")}</td>
+            <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">${isAdmin ? `<button data-default="${n.id}" class="inline-grid place-items-center size-8 rounded-md border border-border mr-1 ${String(n.id) === pinned ? "text-accent border-accent/40" : "text-muted hover:text-accent hover:border-accent/40"}" title="${String(n.id) === pinned ? "Default scanner — click to let scans go to the least busy one" : "Make this the default scanner"}">${ph(String(n.id) === pinned ? "star-fill" : "star", "text-[14px]")}</button><button data-rotate="${n.id}" class="inline-grid place-items-center size-8 rounded-md border border-border text-muted hover:text-accent hover:border-accent/40 mr-1" title="Rotate token (the old token stops working)">${ph("key", "text-[14px]")}</button><button data-del="${n.id}" class="inline-grid place-items-center size-8 rounded-md border border-border text-muted hover:text-crit hover:border-crit/40" title="Delete scanner">${ph("trash", "text-[14px]")}</button>` : `<span class="text-muted">—</span>`}</td></tr>`).join("")
+            : `<tr><td colspan="7" class="px-5 py-14 text-center"><div class="flex flex-col items-center gap-2.5"><span class="grid place-items-center size-10 rounded-xl bg-surface2 border border-border text-muted">${ph("hard-drives", "text-[20px]")}</span><div class="text-fg2 text-[13.5px]">No remote scanners yet.</div><div class="text-[12px] text-muted">Add one to run scans from another machine — the console keeps the inventory and alerts.</div>${isAdmin ? `<button data-add class="mt-1 inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium">${ph("plus", "text-[14px]")}Add scanner</button>` : ""}</div></td></tr>`}</tbody></table></div></div>
+      <div class="card p-5"><div class="text-[13px] font-medium mb-1">How it works</div>
+        <div class="grid md:grid-cols-3 gap-3 mt-3 text-[12px] text-fg2">
+          <div class="rounded-xl border border-border bg-surface2/40 p-3"><div class="font-medium mb-1">1 · Deploy</div>Run the Docker command on a host that can reach your seeds. The worker keeps a local DB and never writes to this console's database.</div>
+          <div class="rounded-xl border border-border bg-surface2/40 p-3"><div class="font-medium mb-1">2 · Scan</div>Pick the scanner in Scan Console and start a seed. The worker runs the same pipeline and streams phase / count heartbeats back.</div>
+          <div class="rounded-xl border border-border bg-surface2/40 p-3"><div class="font-medium mb-1">3 · Diff here</div>Results are applied to the central inventory. New ports, measured findings and offline hosts raise changes and alerts here, exactly like a local scan.</div></div></div></div>`;
+    v.querySelectorAll("[data-add]").forEach((b) => b.onclick = addScanner);
+    v.querySelector("[data-refresh]")?.addEventListener("click", () => render());
+    v.querySelectorAll("[data-default]").forEach((b) => b.onclick = async () => {
+      const next = b.dataset.default === pinned ? "" : b.dataset.default;
+      try { await api("/settings", { method: "PUT", body: { default_scanner_id: next } }); toast(next ? "Default scanner set" : "Scans go to the least busy online scanner"); render(); }
+      catch (e) { toast(e.message, true); }
+    });
+    v.querySelectorAll("[data-rotate]").forEach((b) => b.onclick = async () => {
+      const n = rows.find((x) => String(x.id) === b.dataset.rotate) || {};
+      if (!(await askConfirm({ title: `Rotate the token of “${n.name || b.dataset.rotate}”?`, body: "A new token is issued and the current one stops working at once. The running worker will be rejected until you give it the new env file and restart it. Scan history is kept.", verb: "Rotate token", icon: "key" }))) return;
+      try { const r = await api(`/nodes/${b.dataset.rotate}/rotate`, { method: "POST" }); showDeploy(r, true); render(); }
+      catch (e) { toast(e.message, true); }
+    });
+    v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+      const n = rows.find((x) => String(x.id) === b.dataset.del) || {};
+      if (!(await askConfirm({ title: `Delete scanner “${n.name || b.dataset.del}”?`, body: "The token stops working immediately. Its queued scans are cancelled; finished scan history stays.", danger: true, verb: "Delete scanner", icon: "trash" }))) return;
+      try { await api(`/nodes/${b.dataset.del}`, { method: "DELETE" }); toast("Scanner deleted"); render(); }
+      catch (e) { toast(e.message, true); }
+    });
+  },
+
   async settings(v) {
     // /integrations probes every installed scanner; right after a restart, with a scan running, that can take a while.
     // Never let it blank the page: render with what is known after 6s and repaint once tool detection lands.
@@ -3521,108 +4385,34 @@ const VIEWS = {
         ${sw(key, s[key] === '1')}</div>`;
 
     const installedCount = Object.values(tools).filter((t) => t.found).length, totalCount = Object.keys(tools).length;
-    const pipeline = `${phase(1, 'passive_enabled', 'Passive lookup', 'Internet databases answer first — no packet reaches a target, so this phase is safe on production ranges.', [['InternetDB', src.internetdb.on], ['crt.sh', src.crtsh.on], ['AlienVault OTX', src.alienvault.on], ['VirusTotal', src.virustotal.on], ['subfinder', f('subfinder')]])}
-      ${phase(2, 'fast_enabled', 'Fast port discovery', 'naabu, masscan or nmap sweep the common ports across a whole range in seconds. No version probes in this phase.', [['naabu', f('naabu')], ['masscan', f('masscan')], ['nmap', f('nmap')]])}
-      ${phase(3, 'active_enabled', 'Active assessment', 'nmap -sV service/version + UDP (-sU) + known-weakness templates. Non-intrusive only — no exploits, brute force or denial-of-service checks.', [['nmap -sV', f('nmap')], ['nmap -sU', f('nmap')], ['nuclei', f('nuclei')], ['nikto', f('nikto')]])}
-      ${phase(4, 'enrich_enabled', 'Web, TLS & name enrichment', 'Fingerprints web apps, audits certificates, resolves sub-domains and checks them for takeover. Deep work runs in a bounded worker pool.', [['httpx', f('httpx')], ['tlsx', f('tlsx')], ['sslscan', f('sslscan')], ['testssl.sh', f('testssl')], ['katana', f('katana')], ['subfinder', f('subfinder')], ['amass', f('amass')], ['dnsx', f('dnsx')]])}
-      <div class="flex items-start gap-2.5 mt-4 pt-4 border-t border-border/50 text-[11.5px] text-muted leading-snug">${ph('info', 'text-[14px] shrink-0 mt-0.5')}<span>Turn a phase off and every seed stops using it. Per-engine switches, data-source keys and deep-scan credentials live on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page.</span></div>`;
-
-    // ---- Consolidated "Sources by stage": every source/engine with its on/off in one place ----
-    const psSet = new Set((s.passive_sources || '').split(',').map((x) => x.trim()).filter(Boolean));
-    const metaPill = (kind) => { const m = { keyless: ['Keyless', '#e7f5ec', '#1e7f4f'], key: ['Needs key', '#fdf1e7', '#9a5b00'], tool: ['Local tool', '#eef1f6', '#3c4048'], missing: ['Not installed', '#f1f2f4', '#6b7280'] }[kind] || ['', '#eef1f6', '#3c4048']; return `<span class="text-[10.5px] font-medium rounded px-1.5 py-0.5 shrink-0" style="background:${m[1]};color:${m[2]}">${m[0]}</span>`; };
-    // a flag-backed toggle (writes <key>_enabled via the shared collect()); `inst` false shows a greyed "not installed" note
-    // derive the connector-test name from the row's own control, so each source can show a live status chip
-    const NO_TEST = new Set(['os_detect', 'verify_major_ports', 'udp', 'takeover', 'fast', 'active', 'passive', 'enrich']);
-    const srow = (label, meta, ctrl, on2 = true) => {
-      let tn = '', m;
-      if ((m = ctrl.match(/data-psrc="([^"]+)"/))) tn = m[1];
-      else if ((m = ctrl.match(/data-set="([a-z0-9]+)_enabled"/))) tn = m[1];
-      const chip = (tn && !NO_TEST.has(tn)) ? `<span data-srcstat="${tn}" class="shrink-0 text-[11px] text-muted whitespace-nowrap">· not checked</span>` : '';
-      return `<div class="flex items-center gap-3 py-2.5 border-b border-border/40 last:border-0 ${on2 ? '' : 'opacity-55'}"><div class="min-w-0 flex-1 flex items-center gap-2"><span class="text-[13px] font-medium truncate">${label}</span>${meta}</div>${chip}${ctrl}</div>`;
-    };
+    // Which tools a scan runs is the Scan Policies page's job (On-demand / Weekly). Settings keeps only what applies to
+    // every scan whatever its policy: how nmap fingerprints, the deep-scan engine, range sharding and BBOT's flavour.
     const swFlag = (k) => sw(k, s[k] === '1');
-    // passive source toggle (list membership, not a flag) — recomputed into a hidden passive_sources input
-    const swPsrc = (tok) => `<label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-psrc="${tok}" ${psSet.has(tok) ? 'checked' : ''} class="sr-only peer"/><span class="block w-9 h-5 rounded-full bg-[#d7dde6] peer-checked:bg-[#2f6bed] transition-colors"></span><span class="pointer-events-none absolute top-0.5 left-0.5 block size-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"></span></label>`;
-    const selRow = (k, label, opts) => `<div class="flex items-center gap-3 py-2.5 border-b border-border/40"><div class="text-[13px] font-medium flex-1">${label}</div><select data-set="${k}" class="${inp} w-auto min-w-[160px]">${opts.map(([val, l]) => `<option value="${val}" ${String(s[k]) === String(val) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
-    const stageBox = (title, phaseKey, rows) => `<div class="rounded-xl border border-border/70 overflow-hidden">
-        <div class="flex items-center justify-between gap-2 px-4 py-2.5 bg-surface2/50 border-b border-border/60">
-          <span class="text-[12.5px] font-semibold text-fg2">${title}</span>${phaseKey ? `<span class="inline-flex items-center gap-1.5 text-[11.5px] text-muted">phase ${sw(phaseKey, s[phaseKey] === '1')}</span>` : ''}</div>
-        <div class="px-4">${rows}</div></div>`;
-    const sourcesByStage = `<input type="hidden" data-set="passive_sources" id="ps-hidden" value="${esc([...psSet].join(','))}"/>
-      <div class="flex items-center gap-2 mb-3"><button id="src-check" class="btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5 border border-border rounded-lg">${ph('lightning', 'text-[13px]')}Check which sources work</button><span id="src-check-note" class="text-[11.5px] text-muted"></span></div>
-      <div class="grid lg:grid-cols-2 gap-3">
-        ${stageBox('1 · Passive intel', null, [
-          srow('Shodan InternetDB', metaPill('keyless'), swPsrc('internetdb')),
-          srow('crt.sh', metaPill('keyless'), swPsrc('crtsh')),
-          srow('AlienVault OTX', metaPill('key'), swPsrc('alienvault')),
-          srow('VirusTotal', metaPill('key'), swPsrc('virustotal')),
-          srow('AbuseIPDB', metaPill('key'), swPsrc('abuseipdb')),
-          srow('LeakIX', metaPill('key'), swPsrc('leakix')),
-          srow('URLhaus', metaPill('key'), swPsrc('urlhaus'))].join(''))}
-        ${stageBox('2 · Recon (domain seeds)', null, [
-          srow('subfinder', metaPill(f('subfinder') ? 'tool' : 'missing'), swFlag('subfinder_enabled'), f('subfinder')),
-          srow('OWASP Amass', metaPill(f('amass') ? 'tool' : 'missing'), swFlag('amass_enabled'), f('amass')),
-          srow('BBOT (recursive recon)', metaPill(f('bbot') ? 'tool' : 'missing'), swFlag('bbot_enabled'), f('bbot')),
-          selRow('bbot_preset', 'BBOT preset', [['aether-free', 'Free modules Aether lacks (passive; safe active ones on authorised seeds)'], ['subdomain-enum', 'subdomain-enum'], ['subdomain-enum,email-enum', 'subdomain-enum + email-enum'], ['subdomain-enum,cloud-enum', 'subdomain-enum + cloud-enum'], ['email-enum', 'email-enum'], ['web', 'web (active modules: authorised seeds only)']]),
-          srow('BBOT active modules (authorised seeds only)', metaPill('tool'), swFlag('bbot_active'), f('bbot')),
-          srow('dnsx (resolve)', metaPill(f('dnsx') ? 'tool' : 'missing'), swFlag('dnsx_enabled'), f('dnsx')),
-          srow('gau (URL archives)', metaPill(f('gau') ? 'tool' : 'missing'), swFlag('gau'), f('gau')),
-          srow('Keyless OSINT feeds', metaPill('keyless'), '<span class="text-[11.5px] text-muted whitespace-nowrap">Anubis · RapidDNS · CertSpotter · HackerTarget · Wayback</span>'),
-          srow('Subdomain-takeover check', metaPill('keyless'), swFlag('takeover_enabled'))].join(''))}
-        ${stageBox('3 · TCP discovery + service', null, [
-          selRow('tcp_discovery_engine', 'Discovery engine', [['both', 'masscan + naabu'], ['masscan', 'masscan only'], ['naabu', 'naabu only']]),
-          srow('nmap service/version (-sV)', metaPill(f('nmap') ? 'tool' : 'missing'), swFlag('nmap_enabled'), f('nmap')),
-          srow('OS / device fingerprint (-O)', metaPill('tool'), swFlag('os_detect_enabled')),
-          srow('Verify major TCP ports', metaPill('tool'), swFlag('verify_major_ports')),
-          srow('Shard large ranges (mapcidr)', metaPill(f('mapcidr') ? 'tool' : 'missing'), swFlag('mapcidr'), f('mapcidr')),
-          srow('UDP service scan (nmap -sU)', metaPill('tool'), swFlag('udp_enabled'))].join(''))}
-        ${stageBox('4 · Vulnerability checks', null, [
-          srow('nuclei templates', metaPill(f('nuclei') ? 'tool' : 'missing'), swFlag('nuclei_enabled'), f('nuclei')),
-          srow('nikto web-server checks', metaPill(f('nikto') ? 'tool' : 'missing'), swFlag('nikto_enabled'), f('nikto'))].join(''))}
-        ${stageBox('5 · Web & TLS fingerprint', null, [
-          srow('httpx (web probe)', metaPill(f('httpx') ? 'tool' : 'missing'), swFlag('httpx_enabled'), f('httpx')),
-          srow('katana (crawl)', metaPill(f('katana') ? 'tool' : 'missing'), swFlag('katana_enabled'), f('katana')),
-          srow('whatweb (tech)', metaPill(f('whatweb') ? 'tool' : 'missing'), swFlag('whatweb_enabled'), f('whatweb')),
-          srow('wafw00f (WAF)', metaPill(f('wafw00f') ? 'tool' : 'missing'), swFlag('wafw00f_enabled'), f('wafw00f')),
-          srow('cdncheck (CDN)', metaPill(f('cdncheck') ? 'tool' : 'missing'), swFlag('cdncheck_enabled'), f('cdncheck')),
-          srow('tlsx (certs)', metaPill(f('tlsx') ? 'tool' : 'missing'), swFlag('tlsx_enabled'), f('tlsx')),
-          srow('sslscan (ciphers)', metaPill(f('sslscan') ? 'tool' : 'missing'), swFlag('sslscan_enabled'), f('sslscan')),
-          srow('testssl.sh (TLS audit)', metaPill(f('testssl') ? 'tool' : 'missing'), swFlag('testssl_enabled'), f('testssl')),
-          srow('Page screenshots', metaPill('tool'), swFlag('screenshot_enabled'))].join(''))}
-        ${stageBox('6 · Deep vulnerability scan', null, [
-          selRow('deep_scan_engine', 'Deep-scan engine', [['openvas', 'OpenVAS only'], ['nessus', 'Nessus only'], ['nessus,openvas', 'Both'], ['off', 'Off']]),
-          srow('OpenVAS / Greenbone (free)', metaPill('key'), swFlag('openvas_enabled')),
-          srow('Nessus (paid)', metaPill('key'), swFlag('nessus_enabled'))].join(''))}
-      </div>
-      <div class="flex items-start gap-2.5 mt-4 text-[11.5px] text-muted leading-snug">${ph('info', 'text-[14px] shrink-0 mt-0.5')}<span>Every toggle here maps to the exact source the pipeline uses. API keys for the keyed sources are entered on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page.</span></div>`;
+    const selRow = (k, label, opts, hint = '') => `<div class="flex items-center gap-3 py-2.5 border-b border-border/40 last:border-0"><div class="flex-1 min-w-0"><div class="text-[13px] font-medium">${label}</div>${hint ? `<div class="text-[11.5px] text-muted mt-0.5 leading-snug">${hint}</div>` : ''}</div><select data-set="${k}" class="${inp} w-auto min-w-[180px]">${opts.map(([val, l]) => `<option value="${val}" ${String(s[k]) === String(val) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
+    const policyLink = `<div class="flex flex-wrap items-center gap-3 rounded-xl border border-[#cfe0fb] bg-[#f5f9ff] px-4 py-3.5">
+        <span class="size-9 rounded-xl grid place-items-center shrink-0 bg-white text-[#2f6bed] border border-[#cfe0fb]">${ph('sliders-horizontal', 'text-[18px]')}</span>
+        <div class="flex-1 min-w-[240px]"><div class="text-[13.5px] font-semibold text-fg">Which tools run is set per scan policy</div>
+          <div class="text-[12px] text-fg2 mt-0.5">On-demand (every Scan now) and Weekly each choose their passive sources, discovery engine, port sweep, nmap, UDP, nuclei, web / TLS tools, screenshots and deep scan.</div></div>
+        <a href="#policies" class="btn btn-accent h-9 px-4 inline-flex items-center gap-1.5 shrink-0">Open Scan Policies ${ph('arrow-right', 'text-[13px]')}</a></div>`;
+    const engines = `${policyLink}
+      <div class="grid lg:grid-cols-2 gap-x-8 mt-4">
+        <div>${toggleRow('os_detect_enabled', 'OS / device fingerprint', 'nmap -O on the live hosts during verification — identifies routers, firewalls and server OSes. Adds a little time per host.')}
+          ${toggleRow('verify_major_ports', 'Always check the major ports', 'Verification also probes 22, 80, 443, 3389 and the other well-known service ports on every live host, so a missed packet in the sweep never hides them.')}
+          ${toggleRow('mapcidr_enabled', 'Split large ranges', 'Ranges bigger than the discovery shard size are swept as parallel shards.')}
+          ${toggleRow('artifacts_enabled', 'Scan artifacts', 'Record every command a scan runs — the exact arguments, exit code, duration and output — for the Scan Artifacts page. Off: nothing is recorded (already stored commands stay until they age out or are deleted).')}</div>
+        <div>${selRow('deep_scan_engine', 'Deep vulnerability engine', [['openvas', 'OpenVAS / Greenbone'], ['nessus', 'Nessus'], ['nessus,openvas', 'Both'], ['off', 'Off']], 'Used when a policy runs a deep scan. Credentials are on Connectors.')}
+          ${selRow('bbot_preset', 'BBOT preset', [['aether-free', 'Free modules Aether lacks'], ['subdomain-enum', 'subdomain-enum'], ['subdomain-enum,email-enum', 'subdomain-enum + email-enum'], ['subdomain-enum,cloud-enum', 'subdomain-enum + cloud-enum'], ['email-enum', 'email-enum'], ['web', 'web (authorised seeds only)']], 'Only used when a policy switches BBOT on (off by default).')}
+          ${toggleRow('bbot_active', 'BBOT active modules', 'Lets BBOT send packets — only on seeds marked authorised.')}</div></div>`;
 
-    const scale = `<div class="grid sm:grid-cols-2 gap-3">
-        ${num('max_concurrent_scans', 'Scans at the same time', 'How many scan jobs the queue runs in parallel. Raise it on a beefy scanner host; each job opens its own sockets.', 'jobs', 1, 16)}
-        ${num('scan_target_workers', 'Seeds in parallel', 'Within one scan, how many seed targets are discovered and assessed at once. The main speed-up for scans with many seeds.', 'seeds', 1, 16)}
-        ${num('passive_workers', 'Passive lookup workers', 'Parallel internet-database lookups across IPs in the passive phase.', 'IPs', 1, 24)}
-        ${num('deep_workers', 'Deep-scan workers', 'Worker pool for nuclei, katana and the active phase per host.', 'workers', 1, 32)}
-        ${num('enrich_workers', 'Enrichment workers', 'Hosts fingerprinted (web, TLS, screenshots) in parallel.', 'hosts', 1, 16)}
-        ${num('rate_limit', 'nmap packet rate', 'nmap --min-rate. Higher is faster and louder on the target network.', 'p/sec', 100, 20000)}
-        ${num('fast_rate', 'Discovery rate', 'naabu / masscan rate for the fast port phase. Sharding divides it across the lanes, so the offered rate stays the same.', 'p/sec', 100, 50000)}
-        ${num('discovery_shard_ips', 'Discovery shard size', 'A single range seed bigger than this is sliced into shards of this many addresses and swept in parallel (0 disables sharding). A /8 becomes 256 /16 sweeps instead of one long scan.', 'addrs', 0, 1048576)}
-        ${num('host_timeout', 'Host timeout', 'nmap --host-timeout: stop waiting on a filtered host instead of stalling the scan.', 'sec', 30, 3600)}
-        ${num('passive_max_ips', 'Passive per-IP limit', 'Above this scope size the per-IP passive lookups are skipped — they cannot keep up with very large ranges.', 'IPs', 1, 1048576)}
-        ${num('nvd_max_lookups', 'NVD CVE enrichment budget', 'How many CVEs a scan scores from NIST NVD. NVD allows 5 requests per 30 s without a key (so 10 costs about a minute) and 50 with a free key. Answers are cached for a day, so the next scan picks up the rest; known-exploited (KEV) and high-EPSS CVEs are served first.', 'CVEs', 0, 500)}
-        ${num('max_scope', 'Largest seed scope', 'Addresses a single seed may hold. The default is a /8.', 'addrs', 256, 16777216)}
-        ${num('screenshot_cap', 'Screenshots per scan', 'Upper bound on captured page images, so a big range stays bounded.', 'pages', 0, 1000)}
-        ${num('artifact_max_kb', 'Output kept per command', 'Tail of each tool\'s stdout/stderr stored as a scan artifact (the exact argv, exit code and duration are always kept). 0 stores nothing, and the Scan Artifacts page then shows only commands from running scans.', 'KB', 0, 1024)}
-        ${num('artifact_max_rows', 'Commands stored per scan', 'How many tool invocations one scan may write to the database. A /8 runs tens of thousands of commands; the live scan view always keeps the latest 200.', 'commands', 0, 20000)}
-        ${num('artifact_max_mb', 'Output stored per scan', 'Total command output one scan may write, across every tool it ran.', 'MB', 0, 1024)}
-        ${num('artifact_retention_days', 'Keep artifacts for', 'Stored command artifacts older than this are deleted as later scans record theirs.', 'days', 1, 3650)}
-        ${num('deep_recheck_hours', 'Deep re-check interval', 'The slow engines (nuclei, katana, web & TLS fingerprint) are skipped on a host whose open ports and service versions are identical to the last deep pass until this many hours have passed. Findings those engines reported stay open through the skip; 0 re-runs them on every scan.', 'hours', 0, 720)}
-        ${num('bbot_timeout', 'BBOT time budget', 'BBOT is the recursive recon engine: it follows the names its own sources return. This caps the whole BBOT step for one seed — a slow certificate-transparency mirror is stopped at the budget while the fast modules that cover something the other engines do not have already answered. Lower it for a faster scan, raise it to let the slow sources finish.', 'sec', 10, 1800)}</div>`;
-
-    const alerts = `<div class="-mt-1">${toggleRow('alert_new_host', 'New or recovered host', 'Alert when a host first appears, comes back online after being unreachable, or drops offline.')}${toggleRow('alert_new_port', 'New open port', 'Alert when a scan finds a port that was not in the accepted baseline.')}${toggleRow('alert_new_subdomain', 'New sub-domain', 'Alert when a newly discovered name appears on an already-mapped target.')}${toggleRow('alert_new_vuln', 'New vulnerability', 'Alert on a finding that was not there at the last accepted baseline.')}</div>
+    // Health check: every engine, data source and integration probed in one go. Alert channels are left out on purpose:
+    // their test sends a real sample alert, so they are tested one by one on Connectors.
+    const alerts = `<div class="-mt-1">${toggleRow('alert_new_port', 'New open port', 'Alert when a scan finds a port that was not in the accepted baseline.')}${toggleRow('alert_new_vuln', 'New or reopened vulnerability', 'Alert on a finding that an active scan measured and that was not there at the last accepted baseline.')}${toggleRow('alert_new_host', 'Host goes offline', 'Alert when a previously reachable host stops answering. A host that merely reappears is recorded as a change, not an alert.')}</div>
       <div class="grid sm:grid-cols-2 gap-3 mt-4 pt-4 border-t border-border/50">
         <div class="rounded-xl border border-border/70 px-4 py-3.5"><div class="text-[12.5px] font-medium text-fg2 mb-2">Minimum severity to alert on</div>
           <select data-set="alert_min_vuln_severity" class="${inp}">${[['critical', 'Critical only'], ['high', 'High and above'], ['medium', 'Medium and above'], ['low', 'Low and above'], ['informational', 'Every finding']].map(([k, l]) => `<option value="${k}" ${s.alert_min_vuln_severity === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
-        ${num('alert_cert_days', 'Certificate expiry warning', 'Raise an alert when a TLS certificate expires within this many days.', 'days', 0, 365)}</div>
-      <div class="flex items-start gap-2.5 mt-4 text-[11.5px] text-muted leading-snug">${ph('bell-ringing', 'text-[14px] shrink-0 mt-0.5')}<span>Where alerts go — webhook, Microsoft Teams, Splunk — is set on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page. Change history and deviations stay visible on <a href="#events" class="text-accent font-medium hover:underline">Deviations</a>.</span></div>`;
+        <div class="rounded-xl border border-border/70 px-4 py-3.5"><div class="text-[12.5px] font-medium text-fg2">Only measured deviations alert</div>
+          <div class="text-[11.5px] text-muted mt-1 leading-snug">A scan that fails or is cancelled midway never sends an alert. New sub-domains, certificate expiry and host recovery stay in the change feed.</div></div></div>
+      <div class="flex items-start gap-2.5 mt-4 text-[11.5px] text-muted leading-snug">${ph('bell-ringing', 'text-[14px] shrink-0 mt-0.5')}<span>Where alerts go — webhook, Microsoft Teams, Splunk — is set on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page. Delivery status is shown on every alert on <a href="#events" class="text-accent font-medium hover:underline">Events</a>.</span></div>`;
 
     const surface = `<div class="grid sm:grid-cols-2 gap-3">
         <div class="rounded-xl border border-border/70 px-4 py-4"><div class="flex items-center gap-2.5"><span class="size-8 rounded-lg grid place-items-center bg-[#0b2540] text-white shrink-0">${ph('plug', 'text-[15px]')}</span><div class="min-w-0"><div class="text-[13.5px] font-medium">Connectors</div><div class="text-[11.5px] text-muted">${installedCount} of ${totalCount} scan engines found on this host</div></div></div>
@@ -3631,15 +4421,21 @@ const VIEWS = {
         <div class="rounded-xl border border-border/70 px-4 py-4"><div class="flex items-center gap-2.5"><span class="size-8 rounded-lg grid place-items-center bg-[#eef3fb] text-[#2f6bed] shrink-0">${ph('download-simple', 'text-[15px]')}</span><div class="min-w-0"><div class="text-[13.5px] font-medium">Export the surface</div><div class="text-[11.5px] text-muted">Vulnerabilities, hosts, ports and web findings</div></div></div>
           <div class="flex flex-wrap gap-2 mt-3">${['vulns', 'hosts', 'ports', 'web'].flatMap((k) => [['csv', 'CSV'], ['json', 'JSON']].map(([fmtk, l]) => `<a href="/api/easm/export/${k}?fmt=${fmtk}" class="btn btn-ghost h-8 px-2.5 text-[11.5px] inline-flex items-center gap-1">${k} · ${l}</a>`)).join('')}</div></div></div>`;
 
+    const danger = `<div class="rounded-xl border border-crit/25 bg-crit/[.03] px-4 py-4">
+        <div class="flex flex-wrap items-start gap-4">
+          <span class="size-9 rounded-xl grid place-items-center shrink-0 bg-crit/10 text-crit">${ph('trash', 'text-[18px]')}</span>
+          <div class="min-w-0 flex-1"><div class="text-[13.5px] font-semibold text-fg">Delete all scan data</div>
+            <div class="text-[12px] text-fg2 mt-0.5 leading-snug">Removes every scan run, host, port, finding, web fingerprint, screenshot, change and alert. Seeds, scan policies, connectors and users are kept. This cannot be undone.</div></div>
+          <button id="st-wipe" class="btn h-9 px-4 shrink-0 inline-flex items-center gap-1.5 text-crit border border-crit/30 bg-white hover:bg-crit/5">${ph('trash', 'text-[14px]')}Delete scan data</button></div></div>`;
+
     v.innerHTML = `<div class="anim max-w-[1160px] pb-24">
       <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
-        <div class="text-[12.5px] text-muted max-w-[72ch] leading-relaxed">Console-wide policy. Engine switches, data-source keys and alert channels live on the <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a> page.</div>
+        <div class="text-[12.5px] text-muted max-w-[72ch] leading-relaxed">Console-wide settings. Which tools a scan runs is on <a href="#policies" class="text-accent font-medium hover:underline">Scan Policies</a>; keys and alert channels are on <a href="#connectors" class="text-accent font-medium hover:underline">Connectors</a>.</div>
         <div class="text-[11.5px] text-muted flex items-center gap-1.5">${ph('shield-check', 'text-[14px]')}Non-intrusive scanning only</div></div>
-      <div class="space-y-5">${sect('lightning', 'Scan pipeline', 'Four phases run in order on every scan. Switch off a phase to skip its engines for all seeds.', pipeline)}
-        ${sect('sliders-horizontal', 'Sources by stage', 'Every data source and engine, grouped by the stage it runs in — turn each one on or off here.', sourcesByStage)}
-        ${sect('gauge', 'Speed &amp; scale', 'How hard the scanner host pushes, and how large a scope it will accept.', scale)}
-        ${sect('bell-ringing', 'Deviation alerts', 'What counts as a change worth raising an alert on.', alerts)}
-        ${sect('plug', 'Surface &amp; data', 'Engines, credentials, alert channels and downloads.', surface)}</div></div>
+      <div class="space-y-5">${sect('cpu', 'Scanner behaviour', 'Applies to every scan, whatever its policy.', engines)}
+        ${sect('bell-ringing', 'Deviation alerts', 'Only the deviations that need a human: a new port, a measured vulnerability, a host going offline.', alerts)}
+        ${sect('plug', 'Surface &amp; data', 'Engines, credentials, alert channels and downloads.', surface)}
+        ${sect('trash', 'Danger zone', 'Irreversible cleanup of everything the scanner has collected.', danger)}</div></div>
       <div id="st-bar" class="fixed bottom-14 left-1/2 z-40 -translate-x-1/2 flex items-center gap-2.5 rounded-full border border-[#d8dce3] bg-white shadow-lg pl-4 pr-2 py-2 opacity-0 translate-y-3 pointer-events-none transition-all duration-200">
         <span class="text-[12.5px] text-fg2 whitespace-nowrap"><b id="st-n" class="tnum text-[#17181c]">0</b> unsaved</span>
         <button id="st-discard" class="btn btn-ghost h-8 px-3 text-[12.5px]">Discard</button>
@@ -3650,41 +4446,20 @@ const VIEWS = {
     let baseObj = collect();
     const dirty = () => Object.keys(baseObj).filter((k) => String(collect()[k]) !== String(baseObj[k]));
     const paint = () => { const d = dirty(); $('#st-n', v).textContent = d.length; bar.classList.toggle('opacity-0', !d.length); bar.classList.toggle('translate-y-3', !d.length); bar.classList.toggle('pointer-events-none', !d.length); };
-    // passive sources are a single comma list, not per-source flags: recompute the hidden field from the toggles
-    const syncPsrc = () => { const h = document.getElementById('ps-hidden'); if (h) h.value = [...v.querySelectorAll('[data-psrc]:checked')].map((c) => c.dataset.psrc).join(','); };
     // property handlers, not addEventListener: #view outlives this page, and stacked listeners kept firing (and
     // throwing on the missing #st-n) on every keystroke anywhere in the app after one visit to Settings
-    v.oninput = v.onchange = () => { if (!document.getElementById('st-bar')) return; syncPsrc(); paint(); };
-    // per-source live check: test every source in the panel and badge each row working / needs key / failing
-    const srcCheck = document.getElementById('src-check');
-    if (srcCheck) srcCheck.onclick = async () => {
-      const chips = [...v.querySelectorAll('[data-srcstat]')];
-      if (!chips.length) return;
-      srcCheck.disabled = true; const note = document.getElementById('src-check-note');
-      chips.forEach((c) => { c.textContent = '· checking…'; c.style.color = '#6b7280'; });
-      let ok = 0, key = 0, fail = 0, done = 0;
-      const classify = (r) => r.ok ? 'ok' : /key|not installed|configured|disabled|required|running|anonymous/i.test(r.detail || '') ? 'setup' : 'fail';
-      // small concurrency so we don't open too many connections at once on a modest VM
-      const queue = chips.slice();
-      const worker = async () => {
-        while (queue.length) {
-          const c = queue.shift(); const name = c.dataset.srcstat;
-          let r; try { r = await api('/connectors/test/' + encodeURIComponent(name), { method: 'POST' }); } catch (e) { r = { ok: false, detail: String(e.message || e) }; }
-          const k = classify(r);
-          k === 'ok' ? ok++ : k === 'setup' ? key++ : fail++;
-          // an installed binary and a source that answered are different claims — say which one happened
-          const PROVE = { answered: 'answered with data', connected: 'connected', delivered: 'alert delivered', binary: 'installed', 'binary-off': 'installed · switched off' };
-          const style = { ok: ['✓ ' + (PROVE[r.proves] || 'working'), '#1e7f4f'], setup: ['needs key / setup', '#9a5b00'], fail: ['✗ not working', '#b42318'] }[k];
-          c.textContent = '· ' + style[0]; c.style.color = style[1]; c.title = r.detail || '';
-          note.textContent = `${++done}/${chips.length} checked`;
-        }
-      };
-      await Promise.all(Array.from({ length: 3 }, worker));
-      note.textContent = `${ok} passed · ${key} need a key/setup · ${fail} not working`;
-      srcCheck.disabled = false;
-    };
+    v.oninput = v.onchange = () => { if (!document.getElementById('st-bar')) return; paint(); };
     const save = async () => { const btn = document.getElementById('st-save'); btn.disabled = true; try { const r = await api('/settings', { method: 'PUT', body: collect() }); baseObj = collect(); paint(); toast('Settings saved'); return r; } catch (e) { toast(e.message, true); } finally { btn.disabled = false; } };
     document.getElementById('st-save').onclick = save;
+    const wipe = document.getElementById('st-wipe');
+    if (wipe) wipe.onclick = async () => {
+      const ok = await askConfirm({ title: "Delete all scan data?", danger: true, verb: "Delete everything", icon: "trash",
+        body: "Every scan run, host, port, finding, web fingerprint, screenshot, change and alert will be deleted. Seeds, policies, connectors and users stay. This cannot be undone." });
+      if (!ok) return;
+      wipe.disabled = true;
+      try { const r = await api("/scan/data?confirm=DELETE", { method: "DELETE" }); const n = Object.values(r.deleted || {}).reduce((a, b) => a + b, 0); toast(`Scan data deleted — ${fmt(n)} rows removed`); render(); }
+      catch (e) { toast(e.message, true); wipe.disabled = false; }
+    };
     document.getElementById('st-discard').onclick = () => { render(); toast('Unsaved changes discarded'); };
   },
 };
@@ -3768,9 +4543,18 @@ function gauge(id, color, pct) {
 // old route ids that no longer have a page of their own — redirected, never "Page not found"
 const ROUTE_ALIASES = { scans: "dashboard", console: "dashboard", remediation: "vulns", modules: "settings" };
 
+/* modules this deployment turns off (production edition: EASM_EDITION / EASM_HIDE_MODULES on the server). Their code
+   stays; they leave the rail and their links land on the overview. */
+const HIDDEN = new Set();
+function hideModules(ids) {
+  (ids || []).forEach((id) => HIDDEN.add(id));
+  for (let i = NAV.length - 1; i >= 0; i--) if (HIDDEN.has(NAV[i][0])) NAV.splice(i, 1);
+}
+
 function parseHash() {
   const raw = location.hash.slice(1);
-  const [route, qs] = raw.split("?");
+  let [route, qs] = raw.split("?");
+  if (HIDDEN.has(route) || HIDDEN.has(NAV_PARENT[route])) { route = "overview"; qs = ""; history.replaceState(null, "", "#overview"); }
   const pseudo = NAV.find((n) => n[0] === route && n[5]);   // Search is an action, not a page
   const moved = ROUTE_ALIASES[route];
   state.route = pseudo ? "overview" : (moved || route || "overview");

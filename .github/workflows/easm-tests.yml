@@ -4,9 +4,9 @@ name: easm-tests
 
 on:
   push:
-    paths: ["easm/**", "requirements.txt", ".github/workflows/easm-tests.yml"]
+    paths: ["easm/**", ".github/workflows/easm-tests.yml"]
   pull_request:
-    paths: ["easm/**", "requirements.txt", ".github/workflows/easm-tests.yml"]
+    paths: ["easm/**", ".github/workflows/easm-tests.yml"]
 
 jobs:
   unit:
@@ -19,7 +19,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt httpx pyflakes
+          pip install -r easm/requirements.txt httpx pyflakes
       - name: Lint (pyflakes on EASM code)
         run: python -m pyflakes easm/*.py easm/tests/*.py
       - name: Unit tests

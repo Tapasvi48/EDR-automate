@@ -75,9 +75,9 @@ class RolePolicyTests(unittest.TestCase):
         self.assertEqual(r("GET", "/api/easm/overview"), "viewer")
         self.assertEqual(r("GET", "/shots/x.png"), "viewer")
         self.assertEqual(r("GET", "/openapi.json"), "viewer")
-        self.assertEqual(r("POST", "/api/easm/scan"), "analyst")
-        self.assertEqual(r("PUT", "/api/easm/vulns/3"), "analyst")
-        self.assertEqual(r("POST", "/api/easm/targets"), "analyst")
+        self.assertEqual(r("POST", "/api/easm/scan"), "admin")
+        self.assertEqual(r("PUT", "/api/easm/vulns/3"), "admin")
+        self.assertEqual(r("POST", "/api/easm/targets"), "admin")
         self.assertEqual(r("DELETE", "/api/easm/targets/3"), "admin")
         self.assertEqual(r("PUT", "/api/easm/settings"), "admin")
         self.assertEqual(r("POST", "/api/easm/connectors/test/nessus"), "admin")
@@ -85,7 +85,20 @@ class RolePolicyTests(unittest.TestCase):
         self.assertEqual(r("GET", "/api/easm/audit"), "admin")
         self.assertEqual(r("GET", "/api/easm/auth/users"), "admin")
         self.assertEqual(r("POST", "/api/easm/auth/logout"), "viewer")
-        self.assertEqual(r("POST", "/api/easm/brand-new-endpoint"), "analyst")   # unknown writes default to analyst
+        self.assertEqual(r("POST", "/api/easm/brand-new-endpoint"), "admin")   # every write needs admin
+
+
+class EditionTests(unittest.TestCase):
+    def test_production_edition_hides_query_automation_and_labs(self):
+        with mock.patch.dict(os.environ, {"EASM_EDITION": "production", "EASM_HIDE_MODULES": ""}):
+            hidden = auth.hidden_modules()
+        for m in ("workspace", "savedqueries", "referencelists", "workflows", "vector", "anomaly"):
+            self.assertIn(m, hidden)
+        self.assertNotIn("ai", hidden)
+        with mock.patch.dict(os.environ, {"EASM_EDITION": "", "EASM_HIDE_MODULES": "recon, Identities"}):
+            self.assertEqual(auth.hidden_modules(), ["identities", "recon"])
+        with mock.patch.dict(os.environ, {"EASM_EDITION": "", "EASM_HIDE_MODULES": ""}):
+            self.assertEqual(auth.hidden_modules(), [])
 
 
 class BootstrapTests(unittest.TestCase):
@@ -131,7 +144,7 @@ class ApiAuthBase(unittest.TestCase):
         self._env = mock.patch.dict(os.environ, {"EASM_API_TOKEN": "", "EASM_COOKIE_SECURE": "auto"})
         self._env.start()
         auth.create_user("alice", PW, "admin", must_change=False)
-        auth.create_user("anna", PW, "analyst", must_change=False)
+        auth.create_user("anna", PW, "admin", must_change=False)
         auth.create_user("victor", PW, "viewer", must_change=False)
 
     def tearDown(self):
@@ -213,7 +226,7 @@ class LoginTests(ApiAuthBase):
         self.assertEqual(c.get("/api/easm/overview").status_code, 401)
 
     def test_forced_password_change(self):
-        auth.create_user("newbie", "temporary-pass-1", "analyst", must_change=True)
+        auth.create_user("newbie", "temporary-pass-1", "viewer", must_change=True)
         c = self.login("newbie", "temporary-pass-1")
         r = c.get("/api/easm/overview")
         self.assertEqual((r.status_code, r.json()["code"]), (403, "password_change_required"))
@@ -240,17 +253,17 @@ class RoleEnforcementTests(ApiAuthBase):
         self.assertEqual(c.post("/api/easm/scan", json={"target_id": 1}).status_code, 403)
         self.assertEqual(c.get("/api/easm/audit").status_code, 403)
 
-    def test_analyst_can_triage_but_not_administer(self):
-        c = self.login("anna")
-        self.assertEqual(c.post("/api/easm/tags", json={"name": "triage"}).status_code, 200)
-        r = c.post("/api/easm/targets", json={"value": "45.33.32.156", "autoscan": False})
-        self.assertEqual(r.status_code, 200, r.text)
-        tid = r.json()["id"]
-        self.assertEqual(c.put("/api/easm/settings", json={"rate_limit": "2000"}).status_code, 403)
-        self.assertEqual(c.delete(f"/api/easm/targets/{tid}").status_code, 403)
-        self.assertEqual(c.post("/api/easm/connectors/test/nessus").status_code, 403)
-        self.assertEqual(c.get("/api/easm/auth/users").status_code, 403)
-        self.assertEqual(c.post("/api/easm/auth/users", json={"username": "x1", "role": "admin"}).status_code, 403)
+    def test_only_viewer_and_admin_roles_exist(self):
+        self.assertEqual(auth.ROLES, ("viewer", "admin"))
+        with self.assertRaises(ValueError):
+            auth.create_user("old-style", PW, "analyst", must_change=False)
+        # an account left over from the retired analyst role is migrated to viewer, never to admin
+        db.get_conn().execute("UPDATE users SET role='analyst' WHERE username='victor'")
+        auth.init_schema(db.get_conn())
+        self.assertEqual(auth.get_user("victor")["role"], "viewer")
+        c = self.login("victor")
+        self.assertEqual(c.post("/api/easm/tags", json={"name": "triage"}).status_code, 403)
+        self.assertEqual(c.post("/api/easm/targets", json={"value": "45.33.32.156", "autoscan": False}).status_code, 403)
 
     def test_admin_can_administer(self):
         c = self.login("alice")
@@ -279,13 +292,16 @@ class RoleEnforcementTests(ApiAuthBase):
 
     def test_user_admin_guards(self):
         c = self.login("alice")
-        r = c.post("/api/easm/auth/users", json={"username": "carol", "role": "analyst"})
+        self.assertEqual(c.post("/api/easm/auth/users", json={"username": "carol", "role": "analyst"}).status_code, 400)
+        r = c.post("/api/easm/auth/users", json={"username": "carol", "role": "viewer"})
         self.assertEqual(r.status_code, 200, r.text)
         temp = r.json()["password"]
         self.assertEqual(self.client().post("/api/easm/auth/login", json={"username": "carol", "password": temp}).status_code, 200)
         self.assertEqual(c.post("/api/easm/auth/users", json={"username": "carol", "role": "viewer"}).status_code, 400)
         self.assertEqual(c.post("/api/easm/auth/users", json={"username": "bad name!", "role": "viewer"}).status_code, 400)
         self.assertEqual(c.post("/api/easm/auth/users", json={"username": "dave", "role": "root"}).status_code, 400)
+        anna = auth.get_user("anna")["id"]                 # leave alice as the only admin
+        self.assertEqual(c.put(f"/api/easm/auth/users/{anna}", json={"role": "viewer"}).status_code, 200)
         me = auth.get_user("alice")["id"]
         self.assertEqual(c.delete(f"/api/easm/auth/users/{me}").status_code, 400)
         self.assertEqual(c.put(f"/api/easm/auth/users/{me}", json={"role": "viewer"}).status_code, 400)   # last admin
@@ -327,7 +343,7 @@ class AuditTests(ApiAuthBase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(db.one("SELECT created_by FROM targets WHERE id=?", (r.json()["id"],))["created_by"], "anna")
         row = db.one("SELECT * FROM audit_log WHERE action='POST /api/easm/targets' ORDER BY id DESC")
-        self.assertEqual((row["actor"], row["role"], row["via"], row["status"], row["target"]), ("anna", "analyst", "session", 200, "45.33.32.158"))
+        self.assertEqual((row["actor"], row["role"], row["via"], row["status"], row["target"]), ("anna", "admin", "session", 200, "45.33.32.158"))
         self.assertTrue(row["ip"])
         self.assertTrue(row["at"].endswith("Z"))
         c.put("/api/easm/vulns/999999", json={"status": "open"})

@@ -1,5 +1,8 @@
 # Running Aether EASM in Docker (with a sandboxed scan engine)
 
+> This page is the **all-in-one local/development** image (the console scans by itself). For production — a slim
+> console plus separate scanners from the registry — see [deployment.md](deployment.md).
+
 The app and its full external-scan tool chain are bundled into one image, so **scans execute inside the
 container, isolated from the host** — the container *is* the scan sandbox. Nothing needs to be installed on
 the host except Docker.

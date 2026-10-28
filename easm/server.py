@@ -12,16 +12,18 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import attribution, auth, db, evidence, integrations, intel, ml, notify, policy, scanner, sources, sso
+from . import attribution, auth, db, evidence, integrations, intel, ml, notify, policy, remote, scanner, sources, sso
 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source")
@@ -95,6 +97,8 @@ def _startup():
     # probe the installed tools once now, in the background, so the first Settings / Connectors view after a restart
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
+    threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings), _quiet(sources.backfill_cves)), daemon=True,
+                     name="findings-upkeep").start()
 
 
 # ------------------------------------------------------------------ asset context from the main console (read-only)
@@ -208,9 +212,27 @@ def _evidence_clause(p, column):
 
 
 # ------------------------------------------------------------------ dashboard
+def _scan_tool_status():
+    """sources.tool_status() for the machines that actually scan: this container, or — on a remote-only console,
+    which has no scan tools of its own — the tools its registered scanners report (path = "on <scanner>")."""
+    st = sources.tool_status()
+    if not scanner.remote_only():
+        return st
+    seen = {}
+    for n in remote.list_nodes():
+        for b in n.get("tools") or []:
+            seen.setdefault(b, set()).add(n["name"])
+    out = {}
+    for t in sources.TOOLS:
+        names = sorted(set().union(*[seen.get(b, set()) for b in t["bins"]]))
+        out[t["key"]] = {**(st.get(t["key"]) or {}), "found": bool(names), "version": "",
+                         "path": ("on " + ", ".join(names)) if names else ""}
+    return out
+
+
 def _tool_flags():
     """{engine: installed?} from the resolver (so a same-named Python script is never mistaken for the real tool)."""
-    return {k: bool(v.get("found")) for k, v in sources.tool_status().items()}
+    return {k: bool(v.get("found")) for k, v in _scan_tool_status().items()}
 
 
 def _asset_totals():
@@ -366,6 +388,12 @@ def _edr_summary(cap=500):
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
     running = {j.get("target_id"): j for j in scanner.jobs_snapshot() if j.get("running") and j.get("target_id")}
+    for r in db.rows("SELECT target_id, status, progress FROM remote_jobs WHERE status IN ('queued','running') AND target_id IS NOT NULL"):
+        try:
+            phase = (json.loads(r.get("progress") or "{}").get("phase") or ("remote scan" if r["status"] == "running" else "waiting for scanner"))
+        except (TypeError, ValueError):
+            phase = "remote scan"
+        running.setdefault(r["target_id"], {"phase": phase, "remote": True})
     rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at,
                       (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
                       (SELECT s.id FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_id
@@ -446,7 +474,7 @@ def model_coverage():
 def overview():
     # the dashboard polls this every few seconds; a short TTL cache keeps it cheap on a lakhs-of-rows database.
     import time as _t
-    if not scanner.any_running() and _OV_CACHE["data"] and _t.time() - _OV_CACHE["at"] < 4:
+    if not scanner.any_running() and not db.one("SELECT 1 FROM remote_jobs WHERE status IN ('queued','running','ingesting') LIMIT 1") and _OV_CACHE["data"] and _t.time() - _OV_CACHE["at"] < 4:
         return _OV_CACHE["data"]
     o = _overview_build()
     _OV_CACHE.update(at=_t.time(), data=o)
@@ -478,14 +506,33 @@ def _overview_build():
         "targets": db.one("SELECT COUNT(*) n, SUM(enabled) enabled FROM targets"),
         "hosts_up": db.one("SELECT COUNT(*) n FROM hosts WHERE up=1")["n"],
         "open_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"],
-        "risky_ports": db.one(f"SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80 AND {CONF}")["n"],
-        "vulns": db.one(f"""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high,
-                           SUM(severity='medium') medium, SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {CONF}"""),
+        "risky_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80")["n"],
+        # The dashboard counts every open finding, exactly like the Vulnerabilities page; `confirmed` is the
+        # active-engine subset, so the two numbers can never disagree again (they used to: the dashboard applied
+        # the CONF predicate and the findings page did not, showing 10 vs 202 on the same database).
+        "vulns": db.one(f"""SELECT COUNT(*) total, SUM(CASE WHEN {CONF} THEN 1 ELSE 0 END) confirmed,
+                           SUM(severity='critical') critical, SUM(severity='high') high,
+                           SUM(severity='medium') medium, SUM(severity='low') low,
+                           SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev
+                           FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"""),
         "web": db.one("SELECT COUNT(*) n FROM web")["n"],
         "evidence": _evidence_rollup(),
         "tls_stats": _tls_stats(),
-        "by_target": db.rows("""SELECT t.label, t.value, COUNT(h.ip) hosts, COALESCE(MAX(h.risk),0) top_risk, COALESCE(SUM(h.open_ports),0) ports
-                                FROM targets t LEFT JOIN hosts h ON h.target_id=t.id AND h.up=1 WHERE t.enabled=1 GROUP BY t.id ORDER BY hosts DESC LIMIT 8"""),
+        # A domain seed owns no host row when the same address was last scanned under an IP seed, so match the
+        # host's target_id OR its hostname (exact / sub-domain). COUNT(DISTINCT ip) keeps a host from being
+        # counted twice when both conditions are true.
+        "by_target": db.rows("""SELECT t.label, t.value,
+                                (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND (
+                                    h.target_id=t.id
+                                    OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
+                                    OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))) hosts,
+                                COALESCE((SELECT MAX(h.risk) FROM hosts h WHERE h.up=1 AND (
+                                    h.target_id=t.id OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
+                                    OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))),0) top_risk,
+                                COALESCE((SELECT SUM(h.open_ports) FROM hosts h WHERE h.up=1 AND (
+                                    h.target_id=t.id OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
+                                    OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))),0) ports
+                                FROM targets t WHERE t.enabled=1 ORDER BY hosts DESC LIMIT 8"""),
         "by_asn": db.rows("""SELECT COALESCE(NULLIF(asn,''),'—') asn, COALESCE(NULLIF(asn_holder,''),'Unknown network') holder,
                              COUNT(*) hosts, COALESCE(MAX(risk),0) top_risk, COALESCE(SUM(open_ports),0) ports
                              FROM hosts WHERE up=1 GROUP BY asn ORDER BY hosts DESC LIMIT 10"""),
@@ -509,7 +556,7 @@ def _overview_build():
         "edr": _edr_summary(),
         "scan_queue": _scan_queue(),
         "last_scan": db.one("SELECT * FROM scans ORDER BY id DESC LIMIT 1"),
-        "scanning": scanner.any_running(),
+        "scanning": scanner.any_running() or bool(db.one("SELECT 1 FROM remote_jobs WHERE status IN ('queued','running') LIMIT 1")),
         "tools": _tool_flags(),
         "top_risky": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports WHERE state='open' ORDER BY risk DESC, ip LIMIT 10"""),
         "recent_alerts": db.rows("SELECT * FROM alerts WHERE status='open' ORDER BY id DESC LIMIT 8"),
@@ -577,9 +624,13 @@ def _target_fields(data, keys):
 
 @app.get("/api/easm/targets")
 def targets():
-    rows = db.rows("""SELECT t.*, (SELECT COUNT(*) FROM hosts h WHERE h.target_id=t.id AND h.up=1) hosts_up,
-                      (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.target_id=t.id AND h.asn IS NOT NULL AND h.asn!='') asns,
-                      (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=t.id AND p.state='open') open_ports,
+    # A host lives under the seed that scanned it last; a domain seed and the IP seed that resolves to it must
+    # still report the same live hosts / ports. Match on target_id OR the host's hostname, exactly as /domains does.
+    match = """(h.target_id=t.id OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
+                OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))"""
+    rows = db.rows(f"""SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
+                      (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.asn IS NOT NULL AND h.asn!='' AND {match}) asns,
+                      (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {match}) open_ports,
                       (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
                       (SELECT s.finished_at FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_finished
                       FROM targets t ORDER BY t.id DESC""")
@@ -817,8 +868,159 @@ def _scan_groups(entries):
     return groups, unknown
 
 
+def _node_public_base(request: Request):
+    return (os.environ.get("EASM_PUBLIC_URL", "").strip() or str(request.base_url)).rstrip("/")
+
+
+def _node_row(row):
+    return {k: v for k, v in (row or {}).items() if k != "token_hash"}
+
+
+def _node_deploy(request: Request, node, token):
+    """Everything an operator needs to start a worker, generated for where this console is hosted:
+    (console URL, docker command, python command, env text, env file name, warning, compose text).
+    The token lives only in the env file (chmod 600) — never on a command line, so it stays out of shell history and
+    `ps` / `docker inspect`. A console on localhost is reached from a container as host.docker.internal."""
+    base = _node_public_base(request)
+    image = os.environ.get("EASM_SCANNER_IMAGE", "aether-scanner:latest")
+    name = f"aether-scanner-{node['id']}"
+    env_name = f"{name}.env"
+    pu = urlparse(base)
+    host = (pu.hostname or "").lower()
+    local = host in ("localhost", "127.0.0.1", "::1")
+    # a container's 127.0.0.1 is the container itself: point it at the Docker host instead
+    container_base = base.replace(pu.netloc, pu.netloc.replace(pu.hostname or "", "host.docker.internal"), 1) if local else base
+    env = (f"EASM_CENTRAL_URL={container_base}\nEASM_NODE_ID={node['id']}\nEASM_NODE_TOKEN={token}\n"
+           f"EASM_DB_PATH=/data/agent.db\n")
+    compose = f"""# Aether ASM remote scanner #{node['id']} ({node['name']})
+# 1) put {env_name} next to this file and run: chmod 600 {env_name}
+# 2) docker compose pull && docker compose up -d
+# 3) docker compose ps            -> STATUS shows "healthy" once the scanner reaches the console
+#    docker compose exec scanner python -m easm.agent --check
+services:
+  scanner:
+    image: {image}
+    container_name: {name}
+    hostname: {name}                # shown on the console's Scanners page
+    command: ["python", "-m", "easm.agent"]
+    restart: unless-stopped
+    env_file: {env_name}
+    shm_size: "1gb"                 # headless Chrome for screenshots
+    cap_add: [NET_RAW, NET_ADMIN]   # raw sockets for masscan / nmap SYN scans
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["{name}:/data"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "easm.agent", "--health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+volumes:
+  {name}:
+"""
+    docker = (f"chmod 600 {env_name}\n"
+              f"docker run -d --name {name} --restart unless-stopped \\\n"
+              f"  --shm-size=1g --cap-add NET_RAW --cap-add NET_ADMIN --add-host host.docker.internal:host-gateway \\\n"
+              f"  --health-cmd 'python -m easm.agent --health' --health-interval 30s \\\n"
+              f"  --env-file {env_name} -v {name}:/data {shlex.quote(image)} python -m easm.agent")
+    python = (f"chmod 600 {env_name}\n"
+              f"set -a; . ./{env_name}; set +a; EASM_CENTRAL_URL={shlex.quote(base)} EASM_DB_PATH=./data/agent.db python -m easm.agent")
+    warn = "" if base.lower().startswith("https://") or local else \
+        "The console URL is plain HTTP: the scanner token and every result would cross the network unencrypted. " \
+        "Put the console behind HTTPS (EASM_PUBLIC_URL=https://…) before deploying a scanner on another machine."
+    return base, docker, python, env, env_name, warn, compose
+
+
+def _require_node(request: Request, node_id: int):
+    authz = request.headers.get("authorization", "").strip()
+    token = authz[7:].strip() if authz.lower().startswith("bearer ") else request.headers.get("x-node-token", "").strip()
+    node = remote.authenticate_node(node_id, token)
+    if not node:
+        raise HTTPException(401, "Invalid scanner token")
+    return node
+
+
+@app.get("/api/easm/nodes")
+def nodes_list(request: Request):
+    remote.sweep_stale()
+    pick = remote.pick_node()
+    return {"rows": remote.list_nodes(), "public_url": _node_public_base(request), "remote_only": scanner.remote_only(),
+            "default_scanner_id": str(db.get_settings().get("default_scanner_id") or ""),
+            "next_scanner_id": pick["id"] if pick else None}
+
+
+@app.post("/api/easm/nodes")
+def nodes_create(request: Request, data: dict = Body(default={})):
+    try:
+        node, token = remote.create_node(data.get("name"), auth.actor_name(request))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    base, docker, python, env, env_name, warn, compose = _node_deploy(request, node, token)
+    request.state.audit_target = f"scanner {node['id']} ({node['name']})"
+    return {"ok": True, "node": _node_row(node), "token": token, "central_url": base, "deploy_compose": compose,
+            "deploy_docker": docker, "deploy_python": python, "deploy_env": env, "env_file": env_name, "warning": warn}
+
+
+@app.post("/api/easm/nodes/{node_id}/rotate")
+def nodes_rotate(request: Request, node_id: int):
+    """A new token for this scanner (the old one stops working immediately). Admin only, like every /nodes write."""
+    got = remote.rotate_token(node_id)
+    if not got:
+        raise HTTPException(404, "No such scanner")
+    node, token = got
+    base, docker, python, env, env_name, warn, compose = _node_deploy(request, node, token)
+    request.state.audit_target = f"scanner {node['id']} ({node['name']}) token rotated"
+    return {"ok": True, "node": _node_row(node), "token": token, "central_url": base, "deploy_compose": compose,
+            "deploy_docker": docker, "deploy_python": python, "deploy_env": env, "env_file": env_name, "warning": warn}
+
+
+@app.delete("/api/easm/nodes/{node_id}")
+def nodes_delete(node_id: int):
+    try:
+        if not remote.delete_node(node_id):
+            raise HTTPException(404, "No such scanner")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"ok": True}
+
+
+@app.post("/api/easm/nodes/{node_id}/ping")
+def node_ping(request: Request, node_id: int, data: dict = Body(default={})):
+    """Connection check for a worker (`python -m easm.agent --check`): authenticates the token and records the
+    heartbeat, but never claims a scan."""
+    node = _require_node(request, node_id)
+    remote.touch(node, data, auth.client_ip(request))
+    return {"ok": True, "node": {"id": node["id"], "name": node["name"]}, "console_time": db.iso(),
+            "queued": db.one("SELECT COUNT(*) n FROM remote_jobs WHERE node_id=? AND status='queued'", (node["id"],))["n"]}
+
+
+@app.post("/api/easm/nodes/{node_id}/next")
+def node_next(request: Request, node_id: int, data: dict = Body(default={})):
+    node = _require_node(request, node_id)
+    job = remote.next_job(node, data, auth.client_ip(request))
+    return {"ok": True, "job": job, "poll_after": 15}
+
+
+@app.post("/api/easm/nodes/{node_id}/jobs/{job_id}/progress")
+def node_progress(request: Request, node_id: int, job_id: int, data: dict = Body(default={})):
+    node = _require_node(request, node_id)
+    cancel = remote.progress(node, job_id, data)
+    if cancel is None:
+        raise HTTPException(409, "This scan is no longer running")
+    return {"ok": True, "cancel_requested": bool(cancel)}
+
+
+@app.post("/api/easm/nodes/{node_id}/jobs/{job_id}/result")
+def node_result(request: Request, node_id: int, job_id: int, data: dict = Body(default={})):
+    node = _require_node(request, node_id)
+    res = remote.finish(node, job_id, data)
+    if res is None:
+        raise HTTPException(409, "This scan is no longer running or was already closed")
+    return res
+
+
 @app.post("/api/easm/scan")
-def start_scan(data: dict = Body(default={})):
+def start_scan(request: Request, data: dict = Body(default={})):
     tid = data.get("target_id")
     if tid not in (None, "", 0):
         try:
@@ -860,6 +1062,21 @@ def start_scan(data: dict = Body(default={})):
     deep = bool(data.get("deep"))
     if deep and mode in ("passive", "fast"):
         mode = "full"   # a deep scan is always on top of the full scan
+    node_id = data.get("node_id")
+    if node_id not in (None, "", 0):
+        if groups:
+            raise HTTPException(400, "A remote scan covers one seed at a time — choose a seed or scan locally")
+        if not tid:
+            raise HTTPException(400, "Choose a seed to scan on a remote scanner")
+        try:
+            rid, sid = remote.dispatch(int(node_id), t, mode=mode, deep=deep, asset_ips=asset_ips, policy="ondemand")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        node = db.one("SELECT name FROM scanner_nodes WHERE id=?", (int(node_id),)) or {}
+        request.state.audit_target = f"remote scan {sid} on scanner {(node.get('name') or node_id)}"
+        return {"ok": True, "mode": mode, "job_id": -rid, "remote_job_id": rid, "scan_id": sid,
+                "node": node.get("name") or str(node_id),
+                "message": f"Scan queued on {node.get('name') or 'the remote scanner'}"}
     scan_settings = db.get_settings()
     if mode in ("nessus", "openvas"):
         # the same question the deep phase asks, so a request cannot start a scan whose engine then does nothing
@@ -884,6 +1101,10 @@ def start_scan(data: dict = Body(default={})):
     job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep, policy="ondemand")
     if job_id is None:
         return {"ok": False, "message": scanner.refusal_reason(tid)}
+    if job_id < 0:   # remote-only console: queued on a scanner
+        node = db.one("SELECT n.name FROM remote_jobs j JOIN scanner_nodes n ON n.id=j.node_id WHERE j.id=?", (-job_id,)) or {}
+        return {"ok": True, "mode": mode, "job_id": job_id, "remote_job_id": -job_id,
+                "node": node.get("name"), "message": f"Scan queued on {node.get('name') or 'a remote scanner'}"}
     return {"ok": True, "mode": mode, "job_id": job_id}
 
 
@@ -984,6 +1205,43 @@ def scan_artifacts(job_id: int = None, scan_id: int = None, tool: str = "", phas
     return {"rows": rows, "live": live[-limit:]}
 
 
+@app.get("/api/easm/scan/artifacts/runs")
+def scan_artifact_runs(limit: int = 100):
+    """Every run that recorded commands, newest first, built from the artifacts themselves — so a run whose scan row
+    was removed (or a live job without one yet) is still listed. Each: key, label fields, command count, tools, errors."""
+    rows = db.rows("""SELECT a.scan_id, MAX(a.job_id) job_id, COUNT(*) n, GROUP_CONCAT(DISTINCT a.tool) tools,
+                             SUM(CASE WHEN a.timed_out=1 OR a.cancelled=1 OR (a.exit_code IS NOT NULL AND a.exit_code<>0) THEN 1 ELSE 0 END) errors,
+                             MIN(a.created_at) first_at, MAX(a.created_at) last_at, SUM(a.duration_ms) ms,
+                             s.scope, s.status, s.policy, s.trigger
+                      FROM scan_artifacts a LEFT JOIN scans s ON s.id = a.scan_id
+                      WHERE a.scan_id IS NOT NULL GROUP BY a.scan_id ORDER BY MAX(a.id) DESC LIMIT ?""",
+                   (max(1, min(int(limit or 100), 500)),))
+    for r in rows:
+        r["tools"] = sorted({t for t in (r.get("tools") or "").split(",") if t})
+    return {"rows": rows}
+
+
+@app.delete("/api/easm/scan/artifacts")
+def delete_scan_artifacts(request: Request, scan_id: int = None, job_id: int = None):
+    """Delete a run's recorded commands (admin only). The scan's findings are untouched — only the command trail goes."""
+    if not scan_id and not job_id:
+        raise HTTPException(400, "Pass scan_id or job_id")
+    col, val = ("scan_id", int(scan_id)) if scan_id else ("job_id", int(job_id))
+    n = db.get_conn().execute(f"DELETE FROM scan_artifacts WHERE {col}=?", (val,)).rowcount
+    request.state.audit_target = f"artifacts {col}={val} ({n} commands)"
+    return {"ok": True, "deleted": n}
+
+
+@app.delete("/api/easm/scan/artifacts/{aid}")
+def delete_scan_artifact(request: Request, aid: int):
+    """Delete one recorded command (admin only)."""
+    n = db.get_conn().execute("DELETE FROM scan_artifacts WHERE id=?", (int(aid),)).rowcount
+    if not n:
+        raise HTTPException(404, "No such command")
+    request.state.audit_target = f"artifact #{aid}"
+    return {"ok": True, "deleted": n}
+
+
 def _clip_artifact_output(rows):
     """Trim each artifact's carried output to a response-sized tail, then stop paying for output once the whole
     response has spent its budget. The command, exit code, duration and byte count stay on every row either way —
@@ -992,8 +1250,17 @@ def _clip_artifact_output(rows):
     for r in rows:
         out = r.get("output") or ""
         if len(out) > 16 * 1024:
+            # trim stdout and stderr separately: one tail across both let a tool's progress chatter on stderr push its
+            # result (stdout comes first) out of the response
             r["output_clipped"] = True
-            out = out[-(16 * 1024):]
+            i = out.find("\nstderr:\n")
+            so, se = (out[:i], out[i + 1:]) if i >= 0 else (out, "")
+            se = se[-(4 * 1024):] if len(se) > 4 * 1024 else se
+            keep = 16 * 1024 - len(se)
+            so = so if len(so) <= keep else ("stdout:\n[... clipped ...]\n" + so[-(keep - 30):] if so.startswith("stdout:") else so[-keep:])
+            out = so + ("\n" + se if se else "")
+            if se and not se.startswith("stderr:"):
+                out = so + "\nstderr:\n" + se
         if len(out) > budget:
             r["output_clipped"] = True
             out = "(response budget reached — filter by tool or narrow the run)"
@@ -1004,18 +1271,78 @@ def _clip_artifact_output(rows):
     return rows
 
 
+@app.delete("/api/easm/scan/data")
+def delete_scan_data(request: Request, confirm: str = "", keep_targets: bool = True):
+    """Wipe every result a scan produced, keeping seeds and settings by default.
+
+    Destructive and irreversible, so it needs `?confirm=DELETE` and refuses while a scan is running. The seed list
+    (`targets`) and the console/connector settings are configuration, not scan output; `keep_targets=0` removes the
+    seeds too for a completely clean install."""
+    if confirm != "DELETE":
+        raise HTTPException(400, "Pass confirm=DELETE to wipe scan data")
+    live = [j for j in scanner.jobs_snapshot() if str(j.get("status") or "").lower() in ("running", "queued")]
+    remote_live = db.one("SELECT 1 FROM remote_jobs WHERE status IN ('queued','running','ingesting') LIMIT 1")
+    if live or remote_live:
+        raise HTTPException(409, "A scan is running or queued — stop it before deleting scan data")
+    c = db.get_conn()
+    tables = ("scan_artifacts", "scan_engine_failures", "scans", "changes", "alert_delivery", "alerts",
+              "hosts", "ports", "vulns", "web", "page_shots", "subdomains", "dns_records", "takeovers",
+              "identities", "leaked_creds", "pentest_campaigns", "threat_intel", "remediation",
+              "bbot_events", "attribution_candidates", "remote_jobs")
+    deleted = {}
+    for t in tables:
+        try:
+            deleted[t] = c.execute(f"DELETE FROM {t}").rowcount
+        except sqlite3.OperationalError:
+            pass
+    if not keep_targets:
+        try:
+            deleted["targets"] = c.execute("DELETE FROM targets").rowcount
+        except sqlite3.OperationalError:
+            pass
+    else:
+        c.execute("UPDATE targets SET last_scan_at=NULL, last_scan_id=NULL")
+    c.commit()
+    # screenshots / mirrored HTML live on disk beside the DB: rows are gone, the files must not linger either
+    import shutil
+    base = os.path.dirname(db.DB_PATH)
+    for sub in ("screenshots", "mirror", "snapshots"):
+        d = os.path.join(base, sub)
+        try:
+            for name in os.listdir(d):
+                path = os.path.join(d, name)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+        except OSError:
+            pass
+    request.state.audit_target = f"all scan data ({sum(deleted.values())} rows)"
+    return {"ok": True, "deleted": deleted, "kept_targets": bool(keep_targets)}
+
+
 @app.get("/api/easm/scan/status")
 def scan_status():
     jobs = sorted(scanner.jobs_snapshot(), key=lambda j: j.get("job_id", 0), reverse=True)
     views = [_job_view(j) for j in jobs]
+    remote_jobs = remote.remote_views()
+    views.extend(remote_jobs)
     running = [v for v in views if v.get("running")]
     return {"running": bool(running), "running_count": len(running), "jobs": views,
+            "remote_jobs": remote_jobs,
             "max_concurrent": int(db.get_settings().get("max_concurrent_scans") or 3),
             "runs": db.rows("SELECT * FROM scans ORDER BY id DESC LIMIT 20")}
 
 
 @app.post("/api/easm/scan/{job_id}/cancel")
 def cancel_scan(job_id: int):
+    if job_id < 0:
+        state = remote.cancel(-job_id)
+        if not state:
+            raise HTTPException(409, "This remote scan is no longer running")
+        if state == "queued":
+            return {"ok": True, "message": "Cancelled before a scanner picked it up"}
+        return {"ok": True, "message": "Cancellation requested; the scanner will stop at its next safe checkpoint"}
     if not scanner.cancel_scan(job_id):
         raise HTTPException(409, "Scan is no longer running")
     return {"ok": True, "message": "Cancellation requested; the scan will stop at its next safe checkpoint"}
@@ -1081,9 +1408,15 @@ def ports(request: Request):
         w.append("p.risk>=80")
     if p.get("new") == "1":
         w.append("p.baselined=0")
-    if p.get("port"):
-        w.append("p.port=?")
-        prm.append(int(p["port"]))
+    if p.get("port"):   # one port, or "22|80" = any of them (the column filter)
+        ports_ = [int(x) for x in str(p["port"]).split("|") if x.strip().isdigit()]
+        if ports_:
+            w.append(f"p.port IN ({','.join('?' * len(ports_))})")
+            prm += ports_
+    if p.get("proto"):
+        protos = [x.strip().lower() for x in p["proto"].split("|") if x.strip()]
+        w.append(f"LOWER(COALESCE(p.proto,'tcp')) IN ({','.join('?' * len(protos))})")
+        prm += protos
     eq, ep = _evidence_clause(p, "p.source")
     if eq:
         w.append(eq)
@@ -1118,8 +1451,28 @@ def vulns(request: Request):
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
     if p.get("q"):
-        w.append("(v.ip LIKE ? OR v.name LIKE ? OR v.vuln_id LIKE ?)")
-        prm += [f"%{p['q']}%"] * 3
+        cves = [c.upper() for c in re.findall(r"(?i)cve-\d{4}-\d{4,7}", p["q"])]
+        if len(cves) > 1:   # several CVE ids pasted: any of them, exactly
+            w.append(f"v.vuln_id IN ({','.join('?' * len(cves))})")
+            prm += cves
+        else:
+            w.append("(v.ip LIKE ? OR v.name LIKE ? OR v.vuln_id LIKE ?)")
+            prm += [f"%{p['q']}%"] * 3
+    if p.get("cve_id"):   # exact CVE ids (comma / space separated) — the CVE column's click-to-filter
+        ids = [c.upper() for c in re.findall(r"(?i)cve-\d{4}-\d{4,7}", p["cve_id"])]
+        if ids:
+            w.append(f"v.vuln_id IN ({','.join('?' * len(ids))})")
+            prm += ids
+    if p.get("cve") == "only":     # findings that are a CVE
+        w.append("v.vuln_id LIKE 'CVE-%'")
+    elif p.get("cve") == "none":   # configuration / weak-crypto / end-of-life checks (no CVE exists for them)
+        w.append("v.vuln_id NOT LIKE 'CVE-%'")
+    if p.get("cvss_min"):
+        try:
+            w.append("COALESCE(v.cvss,0)>=?")
+            prm.append(float(p["cvss_min"]))
+        except ValueError:
+            pass
     if p.get("ip"):
         w.append("v.ip=?")
         prm.append(p["ip"])
@@ -1150,10 +1503,18 @@ def vulns(request: Request):
         r["asset"] = ctx.get(r["ip"])
     _annotate_evidence(out["rows"])
     out["evidence"] = evidence.summary(db.rows(f"SELECT v.source FROM vulns v WHERE {' AND '.join(base_where)}", base_prm))
-    cw = (["status=?"] if not show_all else []) + ["vuln_id NOT LIKE 'telco-exposure-%'", CONF]
+    # The severity tiles and distribution follow the evidence class on screen. Showing active rows beside a
+    # confirmed-only count was right; showing passive rows beside that same confirmed count was not. "All sources"
+    # counts every finding in the status, matching the pager total.
+    cw = (["status=?"] if not show_all else []) + ["vuln_id NOT LIKE 'telco-exposure-%'"]
+    cprm = [st] if not show_all else []
+    ev_kind = str(p.get("evidence") or "").strip().lower()
+    if ev_kind in ("active", "passive", "unverified"):
+        eq, ep = evidence.clause("source", ev_kind)
+        cw.append(eq); cprm += ep
     out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high, SUM(severity='medium') medium,
                               SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns
-                              WHERE {' AND '.join(cw)}""", ((st,) if not show_all else ()))
+                              WHERE {' AND '.join(cw)}""", cprm)
     out["status"] = st
     # one token per engine, never a transport variant or a repeat — the UI offers these as filter choices
     out["sources"] = sorted({t.split("-", 1)[0] for r in db.rows(
@@ -1212,6 +1573,13 @@ def _host_order(p):
     return f"{col} {direction}, h.ip_num ASC"
 
 
+def _quiet(fn):
+    try:
+        fn()
+    except Exception:  # noqa: BLE001 - a background enrichment must never take the server down
+        pass
+
+
 @app.get("/api/easm/hosts")
 def hosts(request: Request):
     p = dict(request.query_params)
@@ -1228,28 +1596,37 @@ def hosts(request: Request):
         if ips:
             w.append(f"h.ip IN ({','.join('?' * len(ips))})")
             prm += ips
-    if p.get("asn"):
-        w.append("h.asn=?")
-        prm.append(p["asn"])
+    if p.get("asn"):   # "a|b" = any of (the column filter sends every picked value)
+        vals = [x for x in p["asn"].split("|") if x]
+        w.append(f"h.asn IN ({','.join('?' * len(vals))})")
+        prm += vals
     if p.get("org"):
         w.append("COALESCE(NULLIF(h.org,''),h.asn_holder)=?")
         prm.append(p["org"])
     if p.get("risky") == "1":
         w.append("h.risk>=80")
     if p.get("netname"):
-        w.append("(h.netname=? OR h.netname LIKE ?)")
-        prm += [p["netname"], f"%{p['netname']}%"]
+        vals = [x for x in p["netname"].split("|") if x]
+        w.append("(" + " OR ".join("(h.netname=? OR h.netname LIKE ?)" for _ in vals) + ")")
+        for x in vals:
+            prm += [x, f"%{x}%"]
     if p.get("country"):
         w.append("h.country=?")
         prm.append(p["country"])
     if p.get("os"):
-        w.append("h.os_guess LIKE ?")
-        prm.append(f"%{p['os']}%")
+        vals = [x for x in p["os"].split("|") if x]
+        w.append("(" + " OR ".join("h.os_guess LIKE ?" for _ in vals) + ")")
+        prm += [f"%{x}%" for x in vals]
     if p.get("attribution"):
-        w.append("COALESCE(h.attribution,'unverified')=?")
-        prm.append(p["attribution"])
+        vals = [x.strip().lower() for x in p["attribution"].split("|") if x.strip()]
+        w.append(f"LOWER(COALESCE(h.attribution,'unverified')) IN ({','.join('?' * len(vals))})")
+        prm += vals
     if p.get("watched") == "1":
         w.append("h.watched=1")
+    if p.get("vt") == "flagged":  # VirusTotal vendors flag the address
+        w.append("EXISTS (SELECT 1 FROM threat_intel t WHERE t.ip=h.ip AND t.source='virustotal' AND t.malicious+t.suspicious>0)")
+    elif p.get("vt") == "unchecked":
+        w.append("NOT EXISTS (SELECT 1 FROM threat_intel t WHERE t.ip=h.ip AND t.source='virustotal')")
     if p.get("critical") == "1":  # assets with an open critical finding or a critical-risk open port
         w.append("""(EXISTS (SELECT 1 FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical'
                                           AND v.vuln_id NOT LIKE 'telco-exposure-%')
@@ -1260,9 +1637,10 @@ def hosts(request: Request):
     if p.get("new30") == "1":  # asset first seen in the last 30 days (the "New" surface filter)
         w.append("h.first_seen>=?")
         prm.append(db.iso(db.now() - timedelta(days=30)))
-    if p.get("tag"):
-        w.append("(',' || COALESCE(h.tags,'') || ',') LIKE ?")
-        prm.append(f"%,{p['tag'].strip()},%")
+    if p.get("tag"):   # one tag, or "a|b" = a host carrying any of them
+        vals = [x.strip() for x in p["tag"].split("|") if x.strip()]
+        w.append("(" + " OR ".join("(',' || COALESCE(h.tags,'') || ',') LIKE ?" for _ in vals) + ")")
+        prm += [f"%,{x},%" for x in vals]
     if p.get("target"):  # assets discovered under one seed/scope
         w.append("h.target_id=?")
         prm.append(int(p["target"]))
@@ -1292,11 +1670,31 @@ def hosts(request: Request):
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     # one Nessus lookup table per page instead of 500 scan rows re-read for every asset
     nessus = _nessus_status_index(out["rows"])
+    intel = db.intel_for(r["ip"] for r in out["rows"])
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
+        vt = intel.get(r["ip"], {}).get("virustotal")
+        r["vt"] = {k: vt.get(k) for k in ("malicious", "suspicious", "harmless", "undetected", "reputation", "fetched_at", "link")} if vt else None
         r["ports"] = db.rows("SELECT port, proto, service, risk FROM ports WHERE ip=? AND state='open' ORDER BY port", (r["ip"],))
         r["nessus_status"] = _nessus_match(nessus, r["ip"], r.get("target_id"))
     return out
+
+
+@app.post("/api/easm/host/{ip}/intel")
+def host_intel_refresh(ip: str):
+    """Ask VirusTotal about one address now (passive: the address itself is never contacted) and store the verdict."""
+    if not db.one("SELECT 1 FROM hosts WHERE ip=?", (ip,)):
+        raise HTTPException(404, "Unknown host")
+    s = db.get_settings()
+    if not s.get("vt_key"):
+        raise HTTPException(400, "Add a VirusTotal API key in Settings → Integrations first")
+    data, err = sources.virustotal_ip(ip, s["vt_key"])
+    if err:
+        raise HTTPException(502, f"VirusTotal: {err}")
+    c = db.get_conn()
+    db.save_intel(c, ip, {"virustotal": data})
+    c.commit()
+    return db.intel_for([ip]).get(ip, {})
 
 
 @app.put("/api/easm/hosts/{ip}/watch")
@@ -1470,6 +1868,7 @@ def host_detail(ip: str):
         "web": evidence.summary(h["web"]),
     }
     h["identity"] = _host_identity(h, h["ports"])
+    h["intel"] = db.intel_for([ip]).get(ip, {})
     # A host with no Nessus run is explicitly pending when Nessus is configured.
     h["nessus_last_scan"] = _nessus_status(ip, h.get("target_id"))
     h["nessus_status"] = h["nessus_last_scan"].get("status", "unknown")
@@ -1619,6 +2018,43 @@ def web(request: Request):
     return out
 
 
+@app.get("/api/easm/technologies")
+def technologies():
+    """Web technologies observed on the external surface, grouped for the inventory view.
+
+    Every name comes from a fingerprint an engine actually stored on a `web` row (httpx / whatweb / Wappalyzer
+    output in `web.tech`), plus the HTTP Server product. The asset list behind each name is what makes the section
+    actionable: click a technology and see exactly which hosts expose it."""
+    rows = db.rows("SELECT ip, port, scheme, url, title, server, tech, source FROM web ORDER BY ip, port")
+    found = {}
+    for r in rows:
+        names = []
+        try:
+            tech = json.loads(r.get("tech") or "[]")
+            if isinstance(tech, list):
+                names.extend(str(x).strip() for x in tech if str(x).strip())
+        except (ValueError, TypeError):
+            pass
+        srv = str(r.get("server") or "").strip()
+        if srv:
+            # "nginx/1.18.0" -> "nginx": the version belongs in the asset detail, not in the technology name
+            names.append(srv.split("/", 1)[0].strip())
+        seen = set()
+        for name in names:
+            key = name.lower()
+            if key in seen or len(key) > 80:
+                continue
+            seen.add(key)
+            rec = found.setdefault(key, {"name": name, "count": 0, "assets": []})
+            rec["count"] += 1
+            if len(rec["assets"]) < 250:
+                rec["assets"].append({"ip": r["ip"], "port": r["port"], "scheme": r.get("scheme") or "https",
+                                      "title": r.get("title") or "", "server": srv,
+                                      "source": r.get("source") or ""})
+    out = sorted(found.values(), key=lambda x: (-x["count"], x["name"].lower()))
+    return {"total": len(out), "hosts": len({r["ip"] for r in rows}), "web_rows": len(rows), "rows": out}
+
+
 # ------------------------------------------------------------------ findings / assessment report
 @app.get("/api/easm/findings")
 def findings():
@@ -1703,30 +2139,58 @@ def domains():
     attack-surface tree. Built from the targets you added plus the sub-domains and web certificates discovered."""
     import json as _j
     rows = db.rows("""SELECT t.id, t.label, t.value, t.kind, t.created_at, t.last_scan_at,
-                      (SELECT COUNT(*) FROM subdomains s WHERE s.target_id=t.id) subdomains,
-                      (SELECT COUNT(*) FROM hosts h WHERE h.target_id=t.id AND h.up=1) hosts,
-                      (SELECT GROUP_CONCAT(h.ip, ', ') FROM hosts h WHERE h.target_id=t.id AND h.up=1) ips
+                      (SELECT COUNT(*) FROM subdomains s WHERE s.target_id=t.id) subdomains
                       FROM targets t WHERE t.enabled=1 ORDER BY subdomains DESC, t.id DESC""")
-    # soonest cert expiry per target (from stored TLS on its hosts' ports)
+    # A host is stored under the seed that last scanned it, so a domain seed and the IP seed that resolves to it
+    # used to disagree: the domain row had no addresses and its panel showed 0 hosts / 0 ports / 0 findings even
+    # though the host was right there. Resolve every target from three sources: the hosts linked to it, the
+    # addresses recorded on its sub-domains, and any host whose hostname belongs to the domain.
+    all_hosts = db.rows("SELECT ip, hostname, up, target_id FROM hosts")
+    subs = db.rows("SELECT target_id, host, ips FROM subdomains")
+    linked = {}
+    for h in all_hosts:
+        if h.get("target_id") is not None:
+            linked.setdefault(h["target_id"], []).append(h)
     for r in rows:
+        name = str(r["value"] or "").strip().lower().split("/")[0]
+        ips = set()
+        for h in linked.get(r["id"], []):
+            if h.get("up") and h.get("ip"):
+                ips.add(h["ip"])
+        for s in subs:
+            if s["target_id"] != r["id"] or not s.get("ips"):
+                continue
+            for ip in re.split(r"[,\s]+", str(s["ips"])):
+                if ip.strip():
+                    ips.add(ip.strip())
+        if re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", name):
+            for h in all_hosts:
+                hn = str(h.get("hostname") or "").lower()
+                if h.get("up") and h.get("ip") and (hn == name or hn.endswith("." + name)):
+                    ips.add(h["ip"])
+        r["ips_list"] = sorted(ips)
+        r["hosts"] = len(r["ips_list"])
+        r["ips"] = ", ".join(r["ips_list"])
+        # soonest cert expiry per resolved address (from stored TLS on its open ports)
         days = None
-        for p in db.rows("""SELECT p.tls FROM ports p JOIN hosts h ON h.ip=p.ip
-                            WHERE h.target_id=? AND p.tls IS NOT NULL AND p.state='open'""", (r["id"],)):
-            try:
-                dl = (_j.loads(p["tls"]) or {}).get("days_left")
-            except ValueError:
-                dl = None
-            if dl is not None and (days is None or dl < days):
-                days = dl
+        for ip in r["ips_list"]:
+            for p in db.rows("SELECT tls FROM ports WHERE ip=? AND state='open' AND tls IS NOT NULL", (ip,)):
+                try:
+                    dl = (_j.loads(p["tls"]) or {}).get("days_left")
+                except ValueError:
+                    dl = None
+                if dl is not None and (days is None or dl < days):
+                    days = dl
         r["cert_days"] = days
-        # CDN / WAF / SaaS tags inferred from the fingerprinted web services on this target's hosts
+        # CDN / WAF / SaaS tags inferred from the fingerprinted web services on the resolved addresses
         tags = set()
-        for w in db.rows("""SELECT w.cdn, w.waf, w.tech FROM web w JOIN hosts h ON h.ip=w.ip WHERE h.target_id=?""", (r["id"],)):
-            for v in (w["cdn"], w["waf"]):
-                if v:
-                    tags.add(str(v).upper().split()[0])
-            if w["tech"] and any(x in w["tech"].lower() for x in ("wordpress", "shopify", "salesforce", "hubspot", "zendesk")):
-                tags.add("SAAS")
+        for ip in r["ips_list"]:
+            for w in db.rows("SELECT cdn, waf, tech FROM web WHERE ip=?", (ip,)):
+                for v in (w["cdn"], w["waf"]):
+                    if v:
+                        tags.add(str(v).upper().split()[0])
+                if w["tech"] and any(x in w["tech"].lower() for x in ("wordpress", "shopify", "salesforce", "hubspot", "zendesk")):
+                    tags.add("SAAS")
         r["tags"] = sorted(tags)[:4]
     # registrar + expiry straight from the registry (RDAP via rdap.org, cached ~24h in intel) — the Domains view
     # would otherwise have nothing honest to put in its Registrar column.
@@ -1924,9 +2388,9 @@ def leaked(request: Request):
     if p.get("q"):
         w.append("(account LIKE ? OR source LIKE ?)")
         prm += [f"%{p['q']}%"] * 2
-    out = _paged(f"SELECT id, account, domain, source, password_hint, breach_date, first_seen FROM leaked_creds WHERE {' AND '.join(w)}", prm, p, "breach_date DESC, id DESC")
-    out["configured"] = bool(db.get_settings().get("hibp_key"))
-    return out
+    # password_hint is not selected: imports discard passwords, so the column is empty by design and returning it
+    # only invites a UI to render a "Passwords" column that can never show anything.
+    return _paged(f"SELECT id, account, domain, source, breach_date, first_seen FROM leaked_creds WHERE {' AND '.join(w)}", prm, p, "breach_date DESC, id DESC")
 
 
 @app.post("/api/easm/import/nessus")
@@ -2076,9 +2540,9 @@ def leaked_import(data: dict = Body(...)):
         bdate = row[2].strip() if len(row) > 2 else ""
         domain = account.split("@")[-1] if "@" in account else ""
         try:
-            c.execute("""INSERT INTO leaked_creds(account, domain, source, password_hint, breach_date, first_seen)
-                         VALUES (?,?,?,?,?,?) ON CONFLICT(account, source) DO NOTHING""",
-                      (account, domain, source, "", bdate, db.iso()))
+            c.execute("""INSERT INTO leaked_creds(account, domain, source, breach_date, first_seen)
+                         VALUES (?,?,?,?,?) ON CONFLICT(account, source) DO NOTHING""",
+                      (account, domain, source, bdate, db.iso()))
             n += 1
         except sqlite3.Error:
             pass
@@ -2132,7 +2596,32 @@ def ip_intel(ip: str):
     ip = ip.strip()
     if not (intel.is_ip(ip) or re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", ip)):
         raise HTTPException(400, "Enter an IP address or a host name")
-    return cached_call("ip-intel", ip.lower(), 1800, lambda: intel.passive_profile(ip, db.get_settings()))
+    # Stored, not fetched per view: the profile is saved with the address (threat_intel, source "profile") and read
+    # back instantly; one older than a day is refreshed in the background. Only a never-seen address waits on the
+    # live lookups (scans pre-fill the profile of every host they measure).
+    stored = db.intel_for([ip.lower()]).get(ip.lower(), {}).get("profile")
+    if stored:
+        if (_age_hours(stored.get("fetched_at")) or 0) > 24:
+            threading.Thread(target=_refresh_profile, args=(ip,), daemon=True).start()
+        return stored
+    return _refresh_profile(ip)
+
+
+def _age_hours(ts):
+    try:
+        return (db.now() - datetime.strptime(ts, db.ISO).replace(tzinfo=timezone.utc)).total_seconds() / 3600
+    except (TypeError, ValueError):
+        return None
+
+
+def _refresh_profile(ip):
+    prof = cached_call("ip-intel", ip.lower(), 1800, lambda: intel.passive_profile(ip, db.get_settings()))
+    if isinstance(prof, dict) and prof:
+        c = db.get_conn()
+        db.save_intel(c, ip.lower(), {"profile": prof})
+        c.commit()
+        prof = {**prof, "fetched_at": db.iso()}
+    return prof
 
 
 @app.post("/api/easm/asn/resolve")
@@ -2290,7 +2779,7 @@ def integrations_status():
     s = db.get_settings()
     want = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",") if x.strip()}
     return {
-        "tools": sources.tool_status(),
+        "tools": _scan_tool_status(),
         "sources": {
             "internetdb": {"label": "Shodan InternetDB", "on": "internetdb" in want, "keyless": True,
                            "what": "Ports, CVEs, hostnames Shodan already recorded — keyless"},
@@ -2624,7 +3113,7 @@ def _connector_probe(name: str):
             ntemplates = len((probe or {}).get("templates") or [])
             via = "UI session login" if have_login else "API keys"
             return {"ok": True, "detail": f"Nessus ready for deep scans — {ntype or 'connected'} via {via} ({ntemplates} scan templates)", "quota": None}
-        if name == "nuclei":
+        if name == "nuclei" and not scanner.remote_only():   # remote-only: answered from the scanners below
             exe = sources.tool_exe("nuclei")
             if not exe:
                 return {"ok": False, "detail": "nuclei is not installed on this scan host"}
@@ -2655,11 +3144,15 @@ def _connector_probe(name: str):
             return {"ok": False, "detail": "theHarvester is not installed on this scan host — the pipeline skips it"}
         # An engine connector is proven by the binary being there and answering -version — there is no service
         # to dial. This is what lets "Test all" cover every scan tool the page lists, not just a handful.
-        tool = sources.tool_status().get(name)
+        tool = _scan_tool_status().get(name)
         if tool:
+            if tool["found"] and scanner.remote_only():
+                return {"ok": True, "detail": f"{tool['label']} installed {tool['path']}", "quota": None}
             if tool["found"]:
                 return {"ok": True, "detail": f"{tool['label']} installed{(' · ' + tool['version']) if tool['version'] else ''}",
                         "quota": None}
+            if scanner.remote_only():
+                return {"ok": False, "detail": f"{tool['label']} is not on any registered scanner — scans skip it"}
             return {"ok": False, "detail": f"{tool['label']} is not installed on this scan host — the pipeline skips it"}
         # Sub-domain sources are checked through the same session and the same URL the pipeline uses — a probe
         # with a different User-Agent or client can be blocked where the real call is not, which would make the
@@ -2765,6 +3258,10 @@ def _validate_setting(k, v):
         if sv.lower() not in _ENUM_SETTINGS[k]:
             raise HTTPException(400, f"{k} must be one of {', '.join(_ENUM_SETTINGS[k])}")
         return sv.lower()
+    if k == "default_scanner_id":
+        if sv and not (sv.isdigit() and db.one("SELECT 1 FROM scanner_nodes WHERE id=?", (int(sv),))):
+            raise HTTPException(400, "default_scanner_id must be the id of a registered scanner, or empty")
+        return sv
     if k == "sso_ca_pem":
         if not sv:
             return ""
@@ -2881,11 +3378,15 @@ def dashboards():
         "external_ips": n("SELECT COUNT(*) FROM hosts WHERE up=1"),
         "network_services": n("SELECT COUNT(*) FROM ports WHERE state='open'"),
         "certs": certs,
-        "domains": n("SELECT COUNT(DISTINCT value) FROM targets WHERE kind='domain'"),
+        # Seeds added as a hostname are stored with kind='host' (e.g. scanme.nmap.org), so counting kind='domain'
+        # alone reported 0 domains while the Domains page listed the seed. Count both hostname seed kinds.
+        "domains": n("SELECT COUNT(DISTINCT value) FROM targets WHERE kind IN ('domain','host')"),
         "subdomains": n("SELECT COUNT(*) FROM subdomains"),
         "trend_network_services": _daily_series("ports.first_seen"),
     }
-    total_cves = n("SELECT COUNT(*) FROM vulns v JOIN ports p ON p.ip=v.ip AND p.port=v.port WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%'")
+    # Count every open CVE, not only the ones whose port row still exists — a finding without a live port is
+    # still a finding, and the Vulnerabilities page counts it.
+    total_cves = n("SELECT COUNT(*) FROM vulns v WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%'")
     non_std = n("SELECT COUNT(*) FROM vulns v JOIN ports p ON p.ip=v.ip AND p.port=v.port WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%' AND p.port NOT IN (80,443)")
     vuln = {
         "total_cves": total_cves,
@@ -3010,7 +3511,9 @@ def _event_rows(status="any"):
         awhere.append("status=?"); aparams.append(status)
     for r in db.rows("SELECT a.id, a.at, a.kind, a.severity, a.ip, a.port, a.title, a.detail, a.status, a.acked_at, a.remark, a.change_id, h.asn FROM alerts a LEFT JOIN hosts h ON h.ip=a.ip" + (" WHERE " + " AND ".join(awhere) if awhere else ""), aparams):
         rows.append({"id": "A" + str(r["id"]), "src": "alert", "at": r["at"], "updated_at": r["acked_at"] or r["at"], "kind": r["kind"] or "deviation",
-                     "title": r["title"] or r["detail"] or "", "detail": r["detail"] or "", "severity": (r["severity"] or "info"),
+                     # a finding alert's title ("New medium vulnerability on 1.2.3.4") does not say WHICH finding: lead with it
+                     "title": (r["detail"] if (r["kind"] or "") in ("new_vuln", "vuln_reopened") and r["detail"] else r["title"] or r["detail"] or ""),
+                     "detail": r["detail"] or "", "severity": (r["severity"] or "info"),
                      "ip": r["ip"], "asn": r["asn"], "port": r["port"], "status": r["status"], "remark": r["remark"], "change_id": r["change_id"],
                      "delivery": db.rows("SELECT channel, status, detail FROM alert_delivery WHERE alert_id=? ORDER BY channel", (r["id"],)),
                      "triaged": 1 if r["status"] != "open" else 0, "event_type": _event_type(r["kind"])})
@@ -3031,7 +3534,7 @@ def _event_rows(status="any"):
     return rows
 
 
-_VULN_KINDS = ("vuln", "kev", "exposure", "auth", "misconfig", "weak")
+_VULN_KINDS = ("vuln", "kev", "exposure", "auth", "misconfig", "weak")   # matches new_vuln, vuln_confirmed, vuln_fixed, vuln_reopened
 
 
 def _event_evidence(ev, lookup=None):
@@ -3236,6 +3739,19 @@ def events(request: Request):
     ev_kind = str(p.get("evidence") or "").strip().lower()
     if ev_kind in evidence_counts:
         rows = [r for r in rows if r["evidence"] == ev_kind]
+    # which engine raised the record behind each event: lets a reader isolate one source (e.g. everything Tenable
+    # Nessus reported) without leaving the delta feed. Counted before the filter so the picker keeps every option.
+    sc = {}
+    for r in rows:
+        for t in (r.get("engines") or []):
+            key = str(t).split("-", 1)[0]
+            b = sc.setdefault(key, {"source": key, "total": 0})
+            b["total"] += 1
+    source_counts = sorted(sc.values(), key=lambda x: (-x["total"], x["source"]))
+    src_filter = {x.strip().lower() for x in str(p.get("source") or "").split("|") if x.strip()}
+    if src_filter:
+        rows = [r for r in rows if any(str(t) in src_filter or str(t).split("-", 1)[0] in src_filter
+                                       for t in (r.get("engines") or []))]
     rows.sort(key=lambda r: (sev_rank.get(r["severity"], 0), r["updated_at"] or ""), reverse=True)
     counts = {s: sum(1 for r in rows if r["severity"] == s) for s in ("critical", "high", "medium", "low", "info")}
     # weekly stacked timeline (last 12 weeks)
@@ -3255,7 +3771,12 @@ def events(request: Request):
         b["total"] += 1
         b[r["severity"] if r["severity"] in b else "info"] += 1
     type_counts = sorted(tc.values(), key=lambda x: (x["critical"] + x["high"], x["total"]), reverse=True)
-    return {"total": len(rows), "counts": counts, "evidence": evidence_counts, "type_counts": type_counts, "timeline": {"weeks": weeks, "series": wseries},
+    # the type tiles are the picker, so they keep every type and its count; the list below is what gets filtered
+    want_type = str(p.get("type") or "").strip()
+    if want_type:
+        rows = [r for r in rows if r["event_type"] == want_type]
+    return {"total": len(rows), "counts": counts, "evidence": evidence_counts, "type_counts": type_counts, "source_counts": source_counts,
+            "timeline": {"weeks": weeks, "series": wseries},
             "rows": rows[(page - 1) * size: page * size], "page": page, "size": size}
 
 

@@ -70,12 +70,7 @@
     const pv = byId("-prev"); if (pv) pv.onclick = () => o.prev();
     const nx = byId("-next"); if (nx) nx.onclick = () => o.next();
     root.querySelectorAll("[data-r7row]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); asIpPanel(a.dataset.r7row); });
-    root.querySelectorAll("[data-qm-open]").forEach((b) => b.onclick = (e) => {
-      e.stopPropagation();
-      const p = b.parentElement.querySelector("[data-qmpop]");
-      root.querySelectorAll("[data-qmpop]").forEach((x) => { if (x !== p) x.classList.add("hidden"); });
-      if (p) p.classList.toggle("hidden");
-    });
+    root.querySelectorAll("[data-qm-open]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); toggleQmPop(root, b); });
     root.querySelectorAll("[data-qmpop] [data-qm]").forEach((b) => b.onclick = (e) => {
       e.stopPropagation();
       const pop = b.closest("[data-qmpop]"); pop.classList.add("hidden");
@@ -143,13 +138,11 @@
     return { ip, name, os, org, network: r.netname || "—", version: ip.includes(":") ? "IPv6" : "IPv4", pub, cloud: cloudOf(org) || "—", ports, last: r.last_seen, risk: r.risk || 0, vulns: r.vulns || 0 };
   };
 
-  /* Assets — the unified host inventory with a live filter bar (text search + org/ASN/country/OS
-     facets + high-risk toggle), removable filter chips, a loading skeleton and client-side pagination.
-     Text/org/asn/risky go to the server (/hosts supports them); country + OS are post-filtered client-side
-     since the endpoint has no param for them. Rows open the shared host drawer via data-host/ipLink. */
+  /* Assets — the unified host inventory: a live search box, the watchlist / critical / new-port filters and
+     seed deep-links, all resolved by /hosts in SQL, plus client-side pagination of the returned page.
+     Rows open the shared host drawer via data-host/ipLink. */
   async function r7assets(v) {
     const st = state.r7as = Object.assign({ q: "", page: 1, size: 25 }, state.r7as || {});
-    st.org = st.asn = st.country = st.os = st.netname = ""; st.risky = false;
     st.watched = !!st.watched; st.critical = !!st.critical; st.newports = !!st.newports;
     // scope deep-links from a seed click: #assets?target=|cidr=|domain=|ips= — the table then shows that seed's assets only
     const arq = state.routeQuery || {};
@@ -271,11 +264,41 @@
     }
     const COLS = 15;
     st.selected = st.selected || [];
-    const osOf = (r) => r.os_guess || (r.asset && r.asset.os) || "";
+    st.colFilters = st.colFilters || {};
     const distinct = (rows, f) => [...new Set(rows.map(f).map((x) => (x == null ? "" : String(x).trim())).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-    const anyFilter = () => !!(st.q || st.watched || st.critical || st.newports);
 
-
+    /* Column facets. Each returns one clean value per row so the funnel menu reads as data, not as the
+       concatenation of a stacked cell: Asset = IP only, Open ports = comma-separated ports, Findings =
+       "1,203 total · 2 critical · 76 high". */
+    const portNums = (r) => [...new Set((r.ports || []).map((p) => +p.port).filter((n) => Number.isFinite(n)))].sort((a, b) => a - b);
+    const orgOf = (r) => r.org || (r.asset && r.asset.lobs) || "—";
+    const osLabel = (r) => String(r.os_guess || (r.asset && r.asset.os) || "").trim() || "—";
+    const nessusLabel = (r) => { const s = typeof r.nessus_status === "object" && r.nessus_status ? (r.nessus_status.status || r.nessus_status.state) : r.nessus_status; return String(s || "Unknown").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()); };
+    const findingsLabel = (r) => { const parts = []; if (r.vulns) parts.push(`${fmt(r.vulns)} total`); if (r.vulns_critical) parts.push(`${fmt(r.vulns_critical)} critical`); if (r.vulns_high) parts.push(`${fmt(r.vulns_high)} high`); return parts.join(" · ") || "None"; };
+    const riskBand = (r) => { const n = r.risk || 0; return n >= 80 ? "Critical" : n >= 40 ? "High" : n > 0 ? "Medium" : "None"; };
+    const AF = {
+      ip: ["Asset", (r) => r.ip || "—"],
+      type: ["Type", () => "IP address"],
+      ipver: ["IP version", (r) => (r.ip || "").includes(":") ? "IPv6" : "IPv4"],
+      network: ["Network", (r) => r.netname || "—"],
+      asn: ["ASN", (r) => r.asn || "—"],
+      public: ["Public?", (r) => isPublicIp(r.ip) ? "True" : "False"],
+      cloud: ["Cloud provider", (r) => cloudOf(orgOf(r)) || "—"],
+      owner: ["Owner / Org", orgOf],
+      os: ["Operating System", osLabel],
+      // one facet value per port, so selecting "22" returns every asset listening on 22
+      ports: ["Open ports", (r) => { const l = portNums(r); return l.length ? l.map(String) : ["—"]; }],
+      nessus: ["Nessus scan", nessusLabel],
+      findings: ["Findings", findingsLabel],
+      risk: ["Risk", riskBand],
+      last: ["Last seen", (r) => dshort(r.last_seen)],
+    };
+    const activeFacets = () => Object.entries(st.colFilters).filter(([k, vals]) => vals && vals.length && AF[k]);
+    const facetVals = (r, k) => { const v = AF[k][1](r); return (Array.isArray(v) ? v : [v]).map((x) => (x == null ? "" : String(x).trim())).filter(Boolean); };
+    // a row passes when it matches any selected value of each active column (ports are multi-valued: 22, 80, 443)
+    const passesFacets = (r) => activeFacets().every(([k, vals]) => { const own = facetVals(r, k); return vals.some((v) => own.includes(v)); });
+    const anyFilter = () => !!(st.q || st.watched || st.critical || st.newports || activeFacets().length);
+    const fh = (key, label, cls) => { const on = activeFacets().some(([k]) => k === key); return `<th class="${cls} py-3 font-semibold whitespace-nowrap"><span class="inline-flex items-center gap-1">${label}<button type="button" data-afilter="${key}" title="Filter by ${esc(label)}" class="inline-grid place-items-center size-5 rounded align-middle ${on ? "text-accent bg-accent/10" : "text-muted hover:text-accent hover:bg-surface2"}">${ph("funnel-simple", "text-[12px]")}</button></span></th>`; };
 
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab on shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab shrink-0">Seeds</button></div>
@@ -292,24 +315,25 @@
         <button id="as-watch" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.watched ? "bg-[#fff4d6] border-[#e6c15a] text-[#7a5a00]" : "border-border text-fg2 hover:border-borderStrong"}">${ph(st.watched ? "star-fill" : "star", "text-[13px]")}Watchlist</button>
         <button id="as-crit" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.critical ? "bg-[#fbe9e1] border-[#e3a48f] text-[#8a2d16]" : "border-border text-fg2 hover:border-borderStrong"}">${ph("warning-octagon", "text-[13px]")}Critical only</button>
         <button id="as-newp" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.newports ? "bg-[#e7ecfe] border-[#a9bcf2] text-[#1d3fa8]" : "border-border text-fg2 hover:border-borderStrong"}">${ph("clock-counter-clockwise", "text-[13px]")}New ports · 7d</button>
-        <span class="ml-auto text-[12px] text-muted">Use the funnel on a column to select values</span></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="text-[13px] w-full min-w-[1440px]">
+        ${activeFacets().length ? `<button id="as-clearf" class="h-8 px-3 rounded-[14px] border border-accent/30 bg-accent/10 text-[12.5px] text-accent inline-flex items-center gap-1.5">${ph("funnel-simple", "text-[13px]")}Clear ${plural(activeFacets().length, "column filter")}</button>` : ""}
+        <span class="ml-auto text-[12px] text-muted">Search, or use the funnel on a column heading</span></div>
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="text-[13px] w-full min-w-[1440px]">
         <thead><tr class="border-b border-border text-left text-fg2">
           <th class="pl-5 pr-2 py-3"><input id="as-select-page" type="checkbox" aria-label="Select page assets"/></th>
-          <th class="pl-5 pr-2 py-3 font-semibold">Asset</th>
-          <th class="px-2 py-3 font-semibold">Type</th>
-          <th class="px-2 py-3 font-semibold">IP version</th>
-          <th class="px-2 py-3 font-semibold">Network</th>
-          <th class="px-2 py-3 font-semibold">ASN</th>
-          <th class="px-2 py-3 font-semibold">Public?</th>
-          <th class="px-2 py-3 font-semibold">Cloud provider</th>
-          <th class="px-2 py-3 font-semibold">Owner / Org</th>
-          <th class="px-2 py-3 font-semibold">Operating System</th>
-          <th class="px-2 py-3 font-semibold">Open ports</th>
-          <th class="px-2 py-3 font-semibold">Nessus scan</th>
-          <th class="px-2 py-3 font-semibold">Findings</th>
-          <th class="px-2 py-3 font-semibold">Risk</th>
-          <th class="pl-2 pr-5 py-3 font-semibold">Last seen</th></tr></thead>
+          ${fh("ip", "Asset", "pl-5 pr-2")}
+          ${fh("type", "Type", "px-2")}
+          ${fh("ipver", "IP version", "px-2")}
+          ${fh("network", "Network", "px-2")}
+          ${fh("asn", "ASN", "px-2")}
+          ${fh("public", "Public?", "px-2")}
+          ${fh("cloud", "Cloud provider", "px-2")}
+          ${fh("owner", "Owner / Org", "px-2")}
+          ${fh("os", "Operating System", "px-2")}
+          ${fh("ports", "Open ports", "px-2")}
+          ${fh("nessus", "Nessus scan", "px-2")}
+          ${fh("findings", "Findings", "px-2")}
+          ${fh("risk", "Risk", "px-2")}
+          ${fh("last", "Last seen", "pl-2 pr-5")}</tr></thead>
         <tbody id="as-body"></tbody></table></div>
         <div id="as-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
 
@@ -325,13 +349,14 @@
       const a = r.asset || {};
       const sub = r.hostname || a.name || "";
       const ports = r.ports || [];
-      const portList = ports.slice(0, 4).map((p) => p.port).join(", ") + (ports.length > 4 ? ` +${ports.length - 4}` : "");
+      const portAll = portNums(r);
+      const portShow = portAll.slice(0, 6).join(", ") + (portAll.length > 6 ? ` +${portAll.length - 6}` : "");
       const org = r.org || a.lobs || "—";
       const meta = [r.country, a.lobs].filter(Boolean).join(" · ");
       const findings = r.vulns || 0;
       return `<tr data-host="${esc(ip)}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
         <td class="pl-5 pr-2 py-3.5"><input data-select-ip="${esc(ip)}" type="checkbox" ${st.selected.includes(ip) ? "checked" : ""} aria-label="Select ${esc(ip)}"/></td>
-        <td class="pl-5 pr-2 py-3.5"><div class="flex items-start gap-1.5"><button data-watch="${esc(ip)}" class="shrink-0 mt-0.5 ${r.watched ? "text-[#d29a00]" : "text-muted hover:text-[#d29a00]"} transition-colors" title="${r.watched ? "Remove from watchlist" : "Add to watchlist"}" aria-label="${r.watched ? "Remove from watchlist" : "Add to watchlist"}">${ph(r.watched ? "star-fill" : "star", "text-[15px]")}</button><div class="min-w-0">${ipLink(ip)}${sub ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]">${esc(sub)}</div>` : ""}</div></div></td>
+        <td class="pl-5 pr-2 py-3.5" data-fv="${esc(ip)}"><div class="flex items-start gap-1.5"><button data-watch="${esc(ip)}" class="shrink-0 mt-0.5 ${r.watched ? "text-[#d29a00]" : "text-muted hover:text-[#d29a00]"} transition-colors" title="${r.watched ? "Remove from watchlist" : "Add to watchlist"}" aria-label="${r.watched ? "Remove from watchlist" : "Add to watchlist"}">${ph(r.watched ? "star-fill" : "star", "text-[15px]")}</button><div class="min-w-0">${ipLink(ip)}${sub ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]">· ${esc(sub)}</div>` : ""}</div></div></td>
         <td class="px-2 py-3.5 text-fg2">IP address</td>
         <td class="px-2 py-3.5 text-fg2">${r.ip.includes(":") ? "IPv6" : "IPv4"}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || '')}">${esc(r.netname || "—")}</span></td>
@@ -340,29 +365,53 @@
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[140px]">${esc(cloudOf(org) || "—")}</span></td>
         <td class="px-2 py-3.5"><div class="text-fg2 truncate max-w-[220px]" title="${esc(org)}">${esc(org)}</div>${meta ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]" title="${esc(meta)}">${esc(meta)}</div>` : ""}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: a.os })}</span></td>
-        <td class="px-2 py-3.5"><span class="tnum text-fg">${fmt(r.open_ports || ports.length || 0)}</span>${portList ? `<div class="text-[11.5px] text-muted mt-0.5 font-mono">${esc(portList)}</div>` : ""}</td>
+        <td class="px-2 py-3.5" data-fv="${esc(portAll.join(", ") || "—")}"><span class="tnum text-fg">${fmt(r.open_ports || portAll.length || 0)}</span>${portShow ? `<span class="text-[11.5px] text-muted font-mono"> · ${esc(portShow)}</span>` : ""}</td>
         <td class="px-2 py-3.5">${r7nessusPill(r.nessus_status)}</td>
-        <td class="px-2 py-3.5"><span class="tnum ${findings ? "text-crit font-medium" : "text-muted"}">${fmt(findings)}</span>${r.vulns_critical ? `<div class="text-[11px] text-crit font-medium mt-0.5">${fmt(r.vulns_critical)} critical</div>` : ""}${r.vulns_high ? `<div class="text-[11px] text-serious mt-0.5">${fmt(r.vulns_high)} high</div>` : ""}</td>
+        <td class="px-2 py-3.5" data-fv="${esc(findingsLabel(r))}"><span class="tnum ${findings ? "text-crit font-medium" : "text-muted"}">${fmt(findings)}</span>${r.vulns_critical ? `<span class="text-[11px] text-crit font-medium"> · ${fmt(r.vulns_critical)} critical</span>` : ""}${r.vulns_high ? `<span class="text-[11px] text-serious"> · ${fmt(r.vulns_high)} high</span>` : ""}</td>
         <td class="px-2 py-3.5">${riskPill(r.risk || 0)}${r.critical_ports ? `<div class="text-[10.5px] text-crit mt-0.5">${plural(r.critical_ports, "critical port")}</div>` : ""}</td>
         <td class="pl-2 pr-5 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}${r.new_ports_7d ? `<div class="text-[10.5px] text-accent mt-0.5">${plural(r.new_ports_7d, "new port")} · 7d</div>` : ""}${r.last_change_at ? `<div class="text-[10.5px] text-muted mt-0.5">changed ${rel(r.last_change_at)}</div>` : ""}</td></tr>`;
     };
 
     v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; r7assets(v); });
 
-    const drawFilters = () => {};
-    const drawChips = () => {};
+    /* Funnel menu for one column. Options come from the facet accessors above, so ports are offered as a
+       comma-separated list and Asset as the bare IP — never as one mashed-together display string. */
+    const openAssetFilter = (anchor, key) => {
+      if (!AF[key]) return;
+      const label = AF[key][0], valOf = AF[key][1];
+      const values = [...new Set((st._rows || []).flatMap((r) => { const v = valOf(r); return Array.isArray(v) ? v : [v]; }).map((v) => (v == null ? "" : String(v).trim())).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+      const sel = st.colFilters[key] || [];
+      const opts = values.map((val) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-cv value="${esc(val)}" ${sel.includes(val) ? "checked" : ""}/><span class="truncate" title="${esc(val)}">${esc(val)}</span></label>`).join("");
+      const pop = qsMenu(anchor, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(label)}</div><div class="flex gap-3 px-2 py-1 text-[11px]"><button type="button" data-ca class="text-accent">Select all</button><button type="button" data-cn class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${opts || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-cd class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
+      pop.querySelector("[data-ca]").onclick = () => pop.querySelectorAll("[data-cv]").forEach((x) => { x.checked = true; });
+      pop.querySelector("[data-cn]").onclick = () => pop.querySelectorAll("[data-cv]").forEach((x) => { x.checked = false; });
+      pop.querySelector("[data-cd]").onclick = () => {
+        const checked = [...pop.querySelectorAll("[data-cv]:checked")].map((x) => x.value);
+        if (!checked.length || checked.length === values.length) delete st.colFilters[key]; else st.colFilters[key] = checked;
+        st.page = 1; pop.remove(); r7assets(v);
+      };
+    };
+    v.querySelectorAll("[data-afilter]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openAssetFilter(b, b.dataset.afilter); });
+    const clearFacets = $("#as-clearf", v); if (clearFacets) clearFacets.onclick = () => { st.colFilters = {}; st.page = 1; r7assets(v); };
 
     const draw = (rows) => {
       const total = rows.length, pages = Math.max(1, Math.ceil(total / st.size));
+      const serverTotal = Math.max(total, st._total || 0);
       st.page = Math.min(Math.max(1, st.page), pages);
       const from = (st.page - 1) * st.size, slice = rows.slice(from, from + st.size), to = Math.min(total, from + st.size);
-      $("#as-total", v).textContent = fmt(total);
-      drawFilters(); drawChips();
+      $("#as-total", v).textContent = fmt(serverTotal);
       $("#as-body", v).innerHTML = slice.length ? slice.map(rowTr).join("")
         : emptyRow(COLS, anyFilter() ? "No assets match these filters." : "No internal assets yet — run a scan to populate the unified model.", anyFilter() ? null : ["Run a scan", "#dashboard"]);
-      $("#as-pager", v).innerHTML = `<span class="tnum">${total ? fmt(from + 1) : 0}–${fmt(to)} of ${fmt(total)}</span><div class="flex items-center gap-2"><button id="as-prev" ${st.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${fmt(st.page)} of ${fmt(pages)}</span><button id="as-next" ${to >= total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
+      $("#as-pager", v).innerHTML = `<span class="tnum">${total ? fmt(from + 1) : 0}–${fmt(to)} of ${fmt(total)}${serverTotal > total ? ` (loaded ${fmt(total)} of ${fmt(serverTotal)})` : ""}</span><div class="flex items-center gap-2"><button id="as-prev" ${st.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${fmt(st.page)} of ${fmt(pages)}</span><button id="as-next" ${to >= total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
       $("#as-prev", v).onclick = () => { if (st.page > 1) { st.page--; draw(rows); } };
       $("#as-next", v).onclick = () => { if (st.page < pages) { st.page++; draw(rows); } };
+      // The whole row opens the asset, matching the vulnerability table's row interaction. Controls inside the row
+      // (watch star, checkbox, links) keep their own behaviour.
+      v.querySelectorAll("#as-body tr[data-host]").forEach((tr) => tr.onclick = (e) => {
+        if (e.target.closest("button,a,input,select,label")) return;
+        if (typeof openHost === "function") openHost(tr.dataset.host);
+      });
       const updateNessus = () => { const w = $("#as-wf", v); if (w) w.disabled = !st.selected.length; const b = $("#as-nessus", v); if (b) { b.disabled = !st.selected.length; b.innerHTML = `${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}`; } };
       v.querySelectorAll("[data-select-ip]").forEach((cb) => { cb.onclick = (e) => e.stopPropagation(); cb.onchange = (e) => { e.stopPropagation(); st.selected = e.target.checked ? [...new Set([...st.selected, e.target.dataset.selectIp])] : st.selected.filter((ip) => ip !== e.target.dataset.selectIp); updateNessus(); }; });
       v.querySelectorAll("[data-watch]").forEach((b) => b.onclick = async (e) => {
@@ -373,9 +422,12 @@
       });
       const pageSelect = $("#as-select-page", v);
       if (pageSelect) { pageSelect.checked = slice.length > 0 && slice.every((r) => st.selected.includes(r.ip)); pageSelect.onchange = () => { const ips = slice.map((r) => r.ip); st.selected = pageSelect.checked ? [...new Set([...st.selected, ...ips])] : st.selected.filter((ip) => !ips.includes(ip)); draw(rows); }; }
+      updateNessus();   // "select page" changed the bulk buttons but draw() used to leave them stale
     };
 
+    let loadSeq = 0;
     const load = async () => {
+      const seq = ++loadSeq;
       skeleton();
       const qs = new URLSearchParams({ size: 500 });
       if (st.q) qs.set("q", st.q);
@@ -384,10 +436,10 @@
       if (st.newports) qs.set("new_ports", "1");
       if (st.scope) st.scope.split("&").forEach((kv) => { const [k, val] = kv.split("="); if (k) qs.set(k, decodeURIComponent(val || "")); });
       let d; try { d = await api("/hosts?" + qs); } catch (e) { const b = $("#as-body", v); if (b) b.innerHTML = emptyRow(COLS, e.message || "Could not load assets."); return; }
-      if (!$("#as-total", v)) return;   // the user navigated away while the fetch was in flight — the nodes this paints into are gone
-      // OS is derived from console-context (asset.os), not a hosts column, so filter it client-side
-      const rows = (d.rows || []).filter((r) => !st.os || osOf(r) === st.os);
-      draw(rows);
+      if (seq !== loadSeq || !$("#as-total", v)) return;   // stale response, or the user navigated away mid-fetch
+      st._rows = d.rows || [];
+      st._total = d.total || st._rows.length;
+      draw(st._rows.filter(passesFacets));
     };
 
     let timer;
@@ -532,24 +584,29 @@
     const ipList = (ips) => { const a = (ips || []).filter(Boolean); return { txt: a.slice(0, 2).join(", ") + (a.length > 2 ? ` +${a.length - 2}` : "") || "—", first: a[0] || "" }; };
     const rows = [];
     (dm.rows || []).forEach((r) => {
-      const l = ipList(ipsByTarget[r.id] || []);
+      // the API resolves a domain from its linked hosts, its sub-domain addresses and any host whose hostname
+      // belongs to it — use that list first so a domain seed and the IP seed that resolves to it agree.
+      const resolved = (r.ips_list && r.ips_list.length) ? r.ips_list : String(r.ips || "").split(/,\s*/).filter(Boolean);
+      const all = resolved.length ? resolved : (ipsByTarget[r.id] || []);
+      const l = ipList(all);
       const hostLike = /[a-z]/i.test(String(r.value)) && !/^[0-9.:]+$/.test(String(r.value).replace(/\/.*$/, ""));
       if (!hostLike) return;   // a CIDR / bare-IP seed is a network target, not a domain — don't list it as one
       rows.push({
         name: r.value, type: r7domType(r.value), reg: r.registrar || "—", expiry: r.expiry || "",
-        org: r.label || r.value, ips: l.txt, asn: asnsFor(ipsByTarget[r.id] || []), ip: l.first,
+        org: r.label || r.value, ips: l.txt, ipsFull: all.join(", "), asn: asnsFor(all), ip: l.first,
         active: l.txt !== "—", registered: true,
         first: r.created_at, last: r.last_scan_at,
         _s: [r.value, r.label, r.kind, "Domain", r.registrar || ""].join(" "),
       });
     });
     (sd.rows || []).forEach((r) => {
-      const ips = jparse(r.ips, []) || [];
-      const l = ipList(Array.isArray(ips) ? ips : [ips]);
+      const raw = jparse(r.ips, []) || [];
+      const ips = (Array.isArray(raw) ? raw : [raw]).filter(Boolean);
+      const l = ipList(ips);
       rows.push({
         name: r.host, type: r7domType(r.host), reg: "—", org: r.target || (String(r.host).split(".").slice(-2).join(".")),
-        ips: l.txt, asn: asnsFor(Array.isArray(ips) ? ips : [ips]), ip: l.first || r.host,
-        active: (Array.isArray(ips) ? ips : [ips]).filter(Boolean).length > 0,
+        ips: l.txt, ipsFull: ips.join(", "), asn: asnsFor(ips), ip: l.first || r.host,
+        active: ips.length > 0,
         first: r.first_seen, last: r.last_seen,
         _s: [r.host, r.source || "", "Subdomain"].join(" "),
       });
@@ -558,9 +615,28 @@
       if (!h.hostname) return;
       if (rows.some((x) => x.name === h.hostname)) return;
       const l = ipList([h.ip]);
-      rows.push({ name: h.hostname, type: r7domType(h.hostname), reg: "—", org: h.org || h.asn_holder || "—", ips: l.txt, asn: h.asn || "—", ip: h.ip, active: !!h.up, first: h.first_seen, last: h.last_seen, _s: h.hostname + " Subdomain" });
+      rows.push({ name: h.hostname, type: r7domType(h.hostname), reg: "—", org: h.org || h.asn_holder || "—", ips: l.txt, ipsFull: h.ip, asn: h.asn || "—", ip: h.ip, active: !!h.up, first: h.first_seen, last: h.last_seen, _s: h.hostname + " Subdomain" });
     });
-    rows.sort((a, b) => String(b.last || "").localeCompare(String(a.last || "")));
+    // a sub-domain row repeats the seed when both names are the same — merge them into one row with all addresses.
+    const merged = new Map();
+    rows.forEach((r) => {
+      const k = String(r.name || "").toLowerCase(), prev = merged.get(k);
+      if (!prev) { merged.set(k, r); return; }
+      const ips = [...new Set([...(prev.ipsFull || "").split(/,\s*/), ...(r.ipsFull || "").split(/,\s*/)])].filter((x) => x && x !== "—");
+      const l = ipList(ips);
+      prev.ips = l.txt; prev.ipsFull = ips.join(", "); prev.active = prev.active || r.active;
+      if (!prev.reg || prev.reg === "—") prev.reg = r.reg;
+      if (!prev.org || prev.org === "—") prev.org = r.org;
+      if (!prev.asn || prev.asn === "—") prev.asn = r.asn;
+      if (!prev.ip) prev.ip = l.first;
+      // keep the widest observed window, not whichever row happened to be inserted first
+      if (r.first && (!prev.first || String(r.first) < String(prev.first))) prev.first = r.first;
+      if (r.last && (!prev.last || String(r.last) > String(prev.last))) prev.last = r.last;
+      prev._s = [prev.name, prev.type, prev.reg, prev.org, prev.ips, prev.asn, prev.ip, prev.active ? "active" : ""].join(" ");
+    });
+    const uniq = [...merged.values()];
+    uniq.sort((a, b) => String(b.last || "").localeCompare(String(a.last || "")));
+    rows.length = 0; rows.push(...uniq);
     await qpage(v, "qdoms", "All Domains", "DOMAIN",
       ["Name", "Type", "Registrar", "Organization", "IP Addresses", "ASN", "Testing Status", r7qi("Severity"), r7qi("Status"), "First Discovered", "Last Discovered"], "Name",
       r7local(rows),
@@ -1352,12 +1428,12 @@
     cdncheck: { sw: "cdncheck_enabled", i: "cloud", cat: "Web & TLS Fingerprinting" },
     subfinder: { sw: "subfinder_enabled", i: "binoculars", cat: "Domain Reconnaissance" },
     amass: { sw: "amass_enabled", i: "binoculars", cat: "Domain Reconnaissance" },
-    bbot: { sw: "bbot_enabled", i: "robot", cat: "Domain Reconnaissance", note: "One pass per seed, in the recon phase, and only for the sources nobody else in the pipeline covers: the certificate mirrors (crt_db, myssl) are dropped when crt.sh or subfinder is on, the certificate and takeover modules when tlsx / sslscan / testssl and the takeover check are — the scan message lists every module it did not run, with the engine that already does it. On an address seed it can only reverse-DNS the address and re-probe its web ports — measured on 45.33.32.156: 23 s for 3 events, all already in the inventory — so address seeds are skipped now. On a domain seed it is the extra eye: sister domains in the same Microsoft tenant or on shared records, names published in CAA / BIMI / TLS-RPT, public code, images and CI/CD pipelines, open buckets, mobile apps, e-mail addresses and social profiles. It runs beside subfinder and crt.sh rather than after them, and each seed gets the BBOT time budget in Settings → Speed & scale (180 s by default); BBOT writes every event as it finds it, so a budget cut keeps what it had already answered — measured on airtel.com: 18 sub-domains, 49 e-mail identities and 76 intelligence events inside 180 s, where the same passive scan used to take 1053 s. Passive modules only, unless “active modules” is on and the seed is authorised.", fields: [r7f("bbot_preset", "Preset(s), comma-separated"), r7f("bbot_timeout", "Timeout per seed (seconds)"), r7f("bbot_modules", "Extra modules (-m)"), r7f("bbot_exclude_modules", "Excluded modules (-em)")] },
+    bbot: { sw: "bbot_enabled", i: "robot", cat: "Domain Reconnaissance", note: "One pass per seed, in the recon phase, and only for the sources nobody else in the pipeline covers: the certificate mirrors (crt_db, myssl) are dropped when crt.sh or subfinder is on, the certificate and takeover modules when tlsx / sslscan / testssl and the takeover check are — the scan message lists every module it did not run, with the engine that already does it. On an address seed it can only reverse-DNS the address and re-probe its web ports — measured on 45.33.32.156: 23 s for 3 events, all already in the inventory — so address seeds are skipped now. On a domain seed it is the extra eye: sister domains in the same Microsoft tenant or on shared records, names published in CAA / BIMI / TLS-RPT, public code, images and CI/CD pipelines, open buckets, mobile apps, e-mail addresses and social profiles. It runs beside subfinder and crt.sh rather than after them, and each seed gets the BBOT time budget (the bbot_timeout setting, 180 s by default); BBOT writes every event as it finds it, so a budget cut keeps what it had already answered — measured on airtel.com: 18 sub-domains, 49 e-mail identities and 76 intelligence events inside 180 s, where the same passive scan used to take 1053 s. Passive modules only, unless “active modules” is on and the seed is authorised.", fields: [r7f("bbot_preset", "Preset(s), comma-separated"), r7f("bbot_timeout", "Timeout per seed (seconds)"), r7f("bbot_modules", "Extra modules (-m)"), r7f("bbot_exclude_modules", "Excluded modules (-em)")] },
     dnsx: { sw: "dnsx_enabled", i: "globe", cat: "Domain Reconnaissance" },
     theharvester: { sw: "theharvester_enabled", i: "magnifying-glass", cat: "Domain Reconnaissance" },
     asnmap: { sw: "asnmap_enabled", i: "map-trifold", cat: "Domain Reconnaissance", fields: [r7f("pdcp_key", "ProjectDiscovery Cloud key (org lookups)", "password")] },
     gau: { sw: "gau_enabled", i: "link", cat: "Domain Reconnaissance", note: "Harvests archived URLs from Wayback, CommonCrawl, OTX and urlscan, then keeps the hostnames inside them. Slow (~100 s per domain) but finds names no certificate log published." },
-    mapcidr: { sw: "mapcidr_enabled", i: "map", cat: "Port & Service Discovery", note: "Slices a large range seed into shards so masscan/naabu sweep them in parallel. Used only for range seeds bigger than “Discovery shard size” in Settings → Speed & scale." },
+    mapcidr: { sw: "mapcidr_enabled", i: "map", cat: "Port & Service Discovery", note: "Slices a large range seed into shards so masscan/naabu sweep them in parallel. Used only for range seeds bigger than the discovery_shard_ips setting." },
   };
   const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "tlsx", "sslscan", "testssl", "katana", "whatweb", "wafw00f", "cdncheck", "subfinder", "amass", "bbot", "dnsx", "gau", "theharvester", "asnmap"];
 
