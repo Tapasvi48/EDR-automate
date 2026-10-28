@@ -107,21 +107,23 @@ class EvidenceClassTests(DBTestCase):
         counted = {r["source"] for r in db.rows(f"SELECT source FROM ports WHERE {evidence.counted_sql('source')}")}
         self.assertEqual(counted, {s for s in samples if evidence.classify(s) == "active"})
 
-    def test_passive_claim_alert_does_not_read_as_a_measurement(self):
-        """A VirusTotal vendor count is not a vulnerability we found; the alert an operator pages on has to say so."""
-        def latest(ip):
-            return db.one("SELECT title FROM alerts WHERE kind='new_vuln' AND ip=? ORDER BY id DESC LIMIT 1", (ip,))["title"]
+    def test_only_measured_findings_alert(self):
+        """A VirusTotal vendor count or a simulated claim is a lead, not a finding we measured: it becomes a change
+        row but never pages a human. An active engine's finding is the only one that raises an alert."""
+        def alert(ip):
+            return db.one("SELECT title FROM alerts WHERE kind='new_vuln' AND ip=? ORDER BY id DESC LIMIT 1", (ip,))
 
         def claim(vid, source, port=0):
             return {"port": port, "vuln_id": vid, "name": vid, "severity": "high", "cvss": 7, "source": source}
 
         self.apply(1, "203.0.113.9", [], [claim("CVE-2020-1111", "virustotal")])
-        self.assertIn("passive intel claim", latest("203.0.113.9"))
+        self.assertIsNone(alert("203.0.113.9"))
+        self.assertEqual(self.changes("new_vuln"), 1)   # still visible in the deviation feed
         self.apply(2, "203.0.113.10", [], [claim("CVE-2020-2222", "simulated")])
-        self.assertIn("unconfirmed finding", latest("203.0.113.10"))
+        self.assertIsNone(alert("203.0.113.10"))
         ip = "203.0.113.11"
         self.apply(3, ip, [self.port(ip, 80)], [claim("CVE-2020-3333", "nuclei", 80)])
-        self.assertIn("high vulnerability on", latest(ip))
+        self.assertIn("CVE-2020-3333", alert(ip)["title"])
 
 
 # ------------------------------------------------------------------ scope parsing
@@ -339,14 +341,16 @@ class ApplyHostTests(DBTestCase):
             scanner._apply_host(1, self.IP, rec, self.s, True, partial=True, target_id=1)
         self.assertEqual(sum(1 for v in rec["vulns"] if v["vuln_id"].startswith("telco-exposure")), 1)
 
-    def test_cert_alert_once_and_not_on_partial(self):
+    def test_cert_expiry_is_a_change_not_an_alert(self):
+        """Certificate expiry is context, not one of the three deviations that page a human (new port, measured
+        vulnerability, host offline). It appears once in the change feed and never on partial applies."""
         p = self.port(self.IP, 443, service="https", tls={"days_left": 5})
         self.apply(1, self.IP, [self.port(self.IP, 80)], first=True)
         self.apply(2, self.IP, [p], partial=True)
-        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='cert_expiring'")["n"], 0)
         self.apply(2, self.IP, [p])
         self.apply(3, self.IP, [p])
-        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='cert_expiring'")["n"], 1)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='cert_expiring'")["n"], 0)
+        self.assertEqual(self.changes("cert_expiring"), 1)
 
     def test_hostname_not_blanked_and_passive_does_not_revive_host(self):
         self.apply(1, self.IP, [self.port(self.IP, 80)], first=True, hostname="scanme.nmap.org")
@@ -510,6 +514,25 @@ class ExclusionTests(unittest.TestCase):
         self.assertIn("--exclude", seen["cmd"])
         self.assertEqual(set(found), {"45.33.32.156"})
 
+    def test_masscan_only_pipeline_still_resolves_host_names(self):
+        """masscan drops every host name, so a masscan-only setting would sweep nothing for a domain seed and the
+        scan finished with 0 ports / 0 hosts. A resolver lane must be added for the names."""
+        seen = []
+
+        def fake_run(cmd, timeout, cancel_event=None, **kw):
+            seen.append(cmd[0])
+            if cmd[0] == "naabu":
+                return mock.Mock(stdout="45.33.32.156:22\n", stderr="", returncode=0)
+            return mock.Mock(stdout="", stderr="", returncode=0)
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t in ("masscan", "naabu")), \
+             mock.patch.object(scanner, "_run_cancellable", side_effect=fake_run):
+            found, src = scanner._fast_discover("scanme.nmap.org", "standard",
+                                                 {"tcp_discovery_engine": "masscan", "discovery_shard_ips": "0"},
+                                                 lambda m: None, ports=[22])
+        self.assertIn("naabu", seen)
+        self.assertIn("naabu", src)
+        self.assertEqual(found, {"45.33.32.156": {22: {"naabu"}}})
+
     def test_discovery_failure_is_reported_not_silent(self):
         errs = []
         with mock.patch.object(scanner, "have", side_effect=lambda t: t == "masscan"), \
@@ -521,9 +544,10 @@ class ExclusionTests(unittest.TestCase):
         self.assertEqual(found, {})
         self.assertTrue(errs and "masscan" in errs[0])
 
-    def test_half_finished_sweep_is_a_failure_not_a_short_list(self):
-        """A lane cut off mid-sweep prints the ports it reached and is silent about the rest — that silence must not
-        close last scan's findings, so a non-zero exit fails the lane even with output."""
+    def test_half_finished_sweep_keeps_partial_output_but_fails_the_lane(self):
+        """A lane cut off mid-sweep prints the ports it reached and is silent about the rest. Keep that partial
+        output, but record the failure so the caller marks the sweep non-authoritative and never closes findings
+        from the ports the lane did not reach."""
         errs = []
         with mock.patch.object(scanner, "have", side_effect=lambda t: t == "masscan"), \
              mock.patch.object(scanner, "_run_cancellable",
@@ -531,7 +555,7 @@ class ExclusionTests(unittest.TestCase):
              mock.patch.object(scanner.time, "sleep"):
             found, _ = scanner._fast_discover("45.33.32.156", "standard", {"tcp_discovery_engine": "masscan"},
                                               lambda m: None, ports=[22], errors=errs)
-        self.assertEqual(found, {})
+        self.assertEqual(found, {"45.33.32.156": {22: {"masscan"}}})
         self.assertTrue(errs and "rc=137" in errs[0])
 
     def test_discovery_cancel_is_not_swallowed(self):

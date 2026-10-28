@@ -236,7 +236,7 @@
     const tabHost = `<div class="px-4 pt-4"><div class="flex items-center gap-2.5 flex-wrap mb-3"><span style="color:${ORANGE}">${ph("compass", "text-[18px]")}</span>
       <span class="text-[16px] font-semibold" style="color:${INK}">${esc(t.label || t.value)}</span>
       <span class="font-mono text-[12px] px-2 py-0.5 rounded-md" style="background:${HAIR2};color:${INK2}">${esc(t.value)}</span>
-      <button id="suf-new" class="ml-2 inline-flex items-center gap-1.5 text-[12px] px-2.5 py-1 rounded-md border transition-colors" style="${state.sufNew ? `border-color:${ORANGE};color:${ORANGE};background:#fdece0` : `border-color:${HAIR};color:${INK2};background:#fff`}">${ph(state.sufNew ? "funnel" : "funnel", "text-[13px]")}Filter by newly added</button>
+      <button id="suf-new" class="ml-2 inline-flex items-center gap-1.5 text-[12px] px-2.5 py-1 rounded-md border transition-colors" style="${state.sufNew ? `border-color:${ORANGE};color:${ORANGE};background:#fdece0` : `border-color:${HAIR};color:${INK2};background:#fff`}">${ph("funnel", "text-[13px]")}Newly added domains</button>
       <span class="ml-auto text-[12.5px]" style="color:${GRAY}">last scan ${t.last_scan_at ? rel(t.last_scan_at) : "never"}</span></div>
       <div id="suf-tabs" class="flex flex-wrap gap-1 border-b" style="border-color:${HAIR}"></div></div>
       <div id="suf-body"><div class="px-5 py-12 text-center text-[13px]" style="color:${GRAY}"><span class="inline-flex items-center gap-2">${ph("circle-notch", "text-[16px] spin")}Loading…</span></div></div>`;
@@ -265,7 +265,7 @@
       drawTabs(counts);
       const body = $("#suf-body", v);
       const mono = (s) => `<span class="font-mono text-[12.5px]" style="color:${INK}">${esc(s)}</span>`;
-      // FireCompass masks breached accounts / passwords by default; the reveal toggle shows them in full.
+      // breached account names are masked by default; the reveal toggle shows them in full.
       const mask = (s, keep = 2) => { s = String(s || ""); if (!s) return "—"; if (s.length <= keep + 1) return "*".repeat(s.length); return s.slice(0, keep) + "*".repeat(Math.max(3, s.length - keep - 1)) + s.slice(-1); };
       const maskUser = (a) => { a = String(a || ""); const at = a.indexOf("@"); if (at < 0) return mask(a); const loc = a.slice(0, at), dom = a.slice(at); return (loc.length <= 2 ? mask(loc) : loc.slice(0, 2) + "*".repeat(Math.max(3, loc.length - 3)) + loc.slice(-1)) + dom; };
       if (state.sufTab === "dom") {
@@ -304,7 +304,7 @@
         ports.map((r) => [mono(r.ip), `<span class="tnum" style="color:${INK}">${r.port}</span>`, esc(r.proto || "tcp"), esc(r.service || "—"), esc([r.product, r.version].filter(Boolean).join(" ") || "—"), r.tls ? `<span class="pill-amber">TLS</span>` : `<span style="color:${GRAY}">—</span>`, riskPill(r.risk || 0)]),
         "No open ports recorded on this surface.");
       else if (state.sufTab === "apps") body.innerHTML = fcTable(["URL", "Status", "Title", "Server", "Tech", "WAF / CDN", "TLS grade"],
-        webs.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, esc(r.title || "—"), esc(r.server || "—"), esc(((jparse(r.tech, []) || []).slice(0, 3).join(", ")) || "—"), esc([r.waf, r.cdn].filter(Boolean).join(" / ") || "—"), r.tls_grade ? `<span class="flow-pill">${esc(r.tls_grade)}</span>` : "—"]),
+        webs.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, esc(r.title || "—"), (r.server ? techChip(r.server) : "—"), techLine(jparse(r.tech, []) || [], 3), esc([r.waf, r.cdn].filter(Boolean).join(" / ") || "—"), r.tls_grade ? `<span class="flow-pill">${esc(r.tls_grade)}</span>` : "—"]),
         "No fingerprinted web applications on this surface.");
       else if (state.sufTab === "dns") body.innerHTML = fcTable(["Host", "Type", "Value", "First seen", "Last seen"],
         (dns.rows || []).map((r) => [mono(r.host), `<span class="flow-pill">${esc(r.type)}</span>`, `<span class="break-all" style="color:${INK2}">${esc(r.value)}</span>`, `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`, `<span style="color:${GRAY}">${dshort(r.last_seen)}</span>`]),
@@ -313,18 +313,18 @@
         const rv = !!state.sufLeakReveal, rows = lk.rows || [];
         const bar = `<div class="flex items-center gap-2 px-5 py-3 flex-wrap" style="border-bottom:1px solid ${HAIR}">
           <span class="text-[15px] font-semibold" style="color:${INK}">Leaked Credentials <span style="color:${GRAY};font-weight:400">(${fmt(rows.length)})</span></span>
-          <button id="leak-reveal" class="ml-auto inline-flex items-center gap-1.5 text-[12.5px] px-3 py-1.5 rounded-md border transition-colors" style="${rv ? `border-color:${ORANGE};color:${ORANGE};background:#fdece0` : `border-color:${HAIR};color:${INK2};background:#fff`}" aria-pressed="${rv}">${ph(rv ? "eye-slash" : "eye", "text-[14px]")}Show Username Credentials</button></div>`;
-        body.innerHTML = bar + fcTable(["Account", "Source", "Created At", "Passwords", "Last Breach Date"], rows.map((r) => [
+          <button id="leak-reveal" class="ml-auto inline-flex items-center gap-1.5 text-[12.5px] px-3 py-1.5 rounded-md border transition-colors" style="${rv ? `border-color:${ORANGE};color:${ORANGE};background:#fdece0` : `border-color:${HAIR};color:${INK2};background:#fff`}" aria-pressed="${rv}">${ph(rv ? "eye-slash" : "eye", "text-[14px]")}Show account names</button></div>`;
+        // Aether stores which account leaked where, never a password: the import path discards that column.
+        body.innerHTML = bar + fcTable(["Account", "Source", "Created At", "Last Breach Date"], rows.map((r) => [
           `<span class="font-mono text-[12.5px]" style="color:${INK}">${esc(rv ? r.account : maskUser(r.account))}</span>`,
           `<span style="color:${INK2}">${esc(r.source || "—")}</span>`,
           `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`,
-          `<span class="font-mono text-[12.5px]" style="color:${rv ? INK : GRAY}">${esc(rv ? (r.password_hint || "—") : mask(r.password_hint))}</span>`,
           `<span style="color:${INK2}">${esc(r.breach_date || "—")}</span>`,
         ]), "No leaked credentials matched to this surface.");
         $("#leak-reveal", body).onclick = () => { state.sufLeakReveal = !rv; load(); };
       }
       else body.innerHTML = fcTable(["Endpoint", "Method hint", "Owning app", "Status", "Tech"],
-        apis.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="flow-pill">GET</span>`, esc(r.title || r.server || r.ip), `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, esc(((jparse(r.tech, []) || []).slice(0, 2).join(", ")) || "—")]),
+        apis.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="flow-pill">GET</span>`, esc(r.title || r.server || r.ip), `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, techLine(jparse(r.tech, []) || [], 2)]),
         "No API endpoints fingerprinted on this surface.");
     };
     await load();

@@ -20,7 +20,7 @@ Who is admitted (group-gated just-in-time provisioning, the policy the operator 
     the claim can carry (`hasgroups`), we cannot evaluate it and refuse rather than guess.
   * First admission creates the account with `sso_default_role` (viewer unless an admin says otherwise) and an
     unusable password hash — the directory is the authenticator for that account. An admin promotes it from the Users
-    page. `sso_analyst_groups` / `sso_admin_groups` re-assert the role on every sign-in; nobody is ever demoted by an
+    page. `sso_admin_groups` re-asserts admin on every sign-in; nobody is ever demoted by an
     empty group claim, so a manual promotion survives.
   * A directory identity is never merged into an existing local account by name. The durable key is
     (sso_issuer, sso_subject); a name collision is refused and audited, and an admin links the two explicitly.
@@ -150,10 +150,9 @@ def config(s=None):
         "client_secret": str(s.get("sso_client_secret") or ""),
         "scopes": scopes,
         "auto_provision": _truthy(s.get("sso_auto_provision")),
-        "default_role": (str(s.get("sso_default_role") or "viewer").strip().lower() or "viewer"),
+        "default_role": _known_role(s.get("sso_default_role")),
         "allowed_groups": _csv(s.get("sso_allowed_groups")),
         "admin_groups": _csv(s.get("sso_admin_groups")),
-        "analyst_groups": _csv(s.get("sso_analyst_groups")),
         "allowed_domains": _csv(s.get("sso_allowed_domains")),
         "verify_tls": _truthy(s.get("sso_verify_tls")),
     }
@@ -171,7 +170,7 @@ def problems(c):
     if not c["client_id"]:
         bad.append("Application (client) ID is empty.")
     if c["default_role"] not in auth.RANK:
-        bad.append(f"Default role {c['default_role']!r} is not viewer, analyst or admin.")
+        bad.append(f"Default role {c['default_role']!r} is not viewer or admin.")
     if c.get("ca_pem"):
         try:
             from cryptography import x509
@@ -510,15 +509,19 @@ def gate(claims, c):
     return True, ""
 
 
+def _known_role(value):
+    """The configured role for new accounts; the retired "analyst" (and anything unknown) means viewer."""
+    role = str(value or "viewer").strip().lower()
+    return role if role in auth.RANK else "viewer"
+
+
 def role_for(claims, c, current="viewer"):
-    """Group claims re-assert admin/analyst on every sign-in. An empty claim never demotes, so a role an admin set by
+    """Admin-group claims re-assert admin on every sign-in. An empty claim never demotes, so a role an admin set by
     hand survives a sign-in that carried no groups."""
     groups = set(_groups_of(claims))
     if groups & set(c["admin_groups"]):
         return "admin"
-    if groups & set(c["analyst_groups"]):
-        return "analyst"
-    return current
+    return current if current in auth.RANK else "viewer"
 
 
 def _find_identity(claims, issuer):

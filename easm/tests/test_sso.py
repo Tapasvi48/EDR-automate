@@ -453,13 +453,12 @@ class GateTests(SsoBase):
         self.assertIn("no e-mail or UPN domain", self.refused(self.round_trip()[1]))
 
     def test_group_claims_set_the_role_on_every_sign_in(self):
-        db.set_settings({"sso_admin_groups": "grp-easm-admins", "sso_analyst_groups": "grp-easm-analysts",
-                         "sso_allowed_groups": "grp-easm-admins,grp-easm-analysts"})
+        db.set_settings({"sso_admin_groups": "grp-easm-admins", "sso_allowed_groups": "grp-easm-admins,grp-easm-staff"})
+        self.idp.claims["groups"] = ["grp-easm-staff"]
+        self.assertEqual(self.sign_in().get("/api/easm/auth/me").json()["role"], "viewer")
         self.idp.claims["groups"] = ["grp-easm-admins"]
         self.assertEqual(self.sign_in().get("/api/easm/auth/me").json()["role"], "admin")
-        self.idp.claims["groups"] = ["grp-easm-analysts"]
-        self.assertEqual(self.sign_in().get("/api/easm/auth/me").json()["role"], "analyst")
-        self.assertEqual(db.one("SELECT role FROM users WHERE username=?", (USERNAME,))["role"], "analyst")
+        self.assertEqual(db.one("SELECT role FROM users WHERE username=?", (USERNAME,))["role"], "admin")
 
     def test_no_groups_never_demotes_a_promoted_account(self):
         db.set_settings({"sso_admin_groups": "grp-easm-admins"})
@@ -487,7 +486,7 @@ class CollisionTests(SsoBase):
         msg = self.refused(self.round_trip()[1])
         self.assertIn("already exists", msg)
         self.assertIn("link", msg)
-        self.assertEqual(db.one("SELECT role, source FROM users WHERE username='anna'")["role"], "analyst")
+        self.assertEqual(db.one("SELECT role, source FROM users WHERE username='anna'")["role"], "admin")
         self.assertIsNone(db.one("SELECT 1 FROM users WHERE source='sso'"))
 
     def test_a_name_that_breaks_the_user_name_rule_falls_back_to_the_object_id(self):

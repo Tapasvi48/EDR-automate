@@ -100,6 +100,12 @@ CREATE INDEX IF NOT EXISTS ix_engine_failures_status ON scan_engine_failures(sta
 
 -- every external command a scan ran: the exact argv, exit code, duration and a bounded output tail. This is the
 -- audit trail behind a finding ("which tool said this, with what arguments, and what did it print?").
+-- threat-intelligence verdicts per address (VirusTotal today): what the reputation services say about an IP we scanned,
+-- kept even when nobody flags it ("0 of 94 vendors" is an answer too), refreshed by every passive lookup
+CREATE TABLE IF NOT EXISTS threat_intel (
+  ip TEXT, source TEXT, malicious INTEGER DEFAULT 0, suspicious INTEGER DEFAULT 0, harmless INTEGER DEFAULT 0,
+  undetected INTEGER DEFAULT 0, reputation INTEGER DEFAULT 0, data TEXT, fetched_at TEXT, PRIMARY KEY (ip, source));
+
 CREATE TABLE IF NOT EXISTS scan_artifacts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, scan_id INTEGER, job_id INTEGER, target_id INTEGER, ip TEXT,
   phase TEXT, tool TEXT, command TEXT, exit_code INTEGER, duration_ms INTEGER, bytes_out INTEGER DEFAULT 0,
@@ -183,9 +189,11 @@ CREATE TABLE IF NOT EXISTS identities (
   first_seen TEXT, last_seen TEXT, PRIMARY KEY (target_id, value, type, source));
 CREATE INDEX IF NOT EXISTS ix_identities_value ON identities(value);
 
--- leaked / breached credentials for the organisation's accounts (from a breach-data source or CSV import)
+-- leaked / breached credentials for the organisation's accounts (from a breach-data source or CSV import).
+-- password_hint is retired and kept empty: imports discard passwords on purpose, so a "Passwords" column could
+-- only ever be blank — and a plaintext credential would be one bad INSERT away.
 CREATE TABLE IF NOT EXISTS leaked_creds (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, domain TEXT, source TEXT, password_hint TEXT,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, domain TEXT, source TEXT, password_hint TEXT DEFAULT '',
   breach_date TEXT, first_seen TEXT, UNIQUE(account, source));
 CREATE INDEX IF NOT EXISTS ix_leaked_domain ON leaked_creds(domain);
 
@@ -217,6 +225,26 @@ CREATE TABLE IF NOT EXISTS remediation (
   status TEXT DEFAULT 'open', due_at TEXT, note TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
 
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+
+-- remote scanner workers: a machine you control polls the console for a queued seed, runs the same scan
+-- pipeline locally, and posts the results back. Only the SHA-256 hash of the node token is stored.
+CREATE TABLE IF NOT EXISTS scanner_nodes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, token_hint TEXT,
+  created_at TEXT, created_by TEXT, last_seen_at TEXT, last_ip TEXT, version TEXT,
+  status TEXT DEFAULT 'offline', note TEXT);
+
+-- one scan handed to one scanner node. `progress` is the worker's last heartbeat (phase, counts, live rows);
+-- `result` is the small summary kept after ingest. Cancellation is cooperative: the worker polls and stops its
+-- own local scan at its next safe checkpoint.
+CREATE TABLE IF NOT EXISTS remote_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER NOT NULL, scan_id INTEGER, target_id INTEGER,
+  mode TEXT, deep INTEGER DEFAULT 0, policy TEXT, asset_ips TEXT,
+  status TEXT DEFAULT 'queued', created_at TEXT, started_at TEXT, finished_at TEXT, heartbeat_at TEXT,
+  message TEXT, progress TEXT, cancel_requested INTEGER DEFAULT 0, result TEXT,
+  FOREIGN KEY(node_id) REFERENCES scanner_nodes(id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS ix_remote_jobs_node ON remote_jobs(node_id, status, id);
+CREATE INDEX IF NOT EXISTS ix_remote_jobs_status ON remote_jobs(status, id);
+CREATE INDEX IF NOT EXISTS ix_remote_jobs_target ON remote_jobs(target_id, status);
 """
 
 DEFAULT_SETTINGS = {
@@ -327,6 +355,8 @@ DEFAULT_SETTINGS = {
     "gau_enabled": "1",                    # gau: hostnames from Wayback/CommonCrawl/OTX/urlscan URL archives (slow, ~100 s)
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
+    "nmap_vuln_scripts": "1",              # nmap verify also runs vulners / ssl-heartbleed / smb-protocols (safe NSE)
+    "vulners_min_cvss": "4.0",             # vulners lists CVEs at or above this CVSS for a detected version
     "vt_key": "",                          # optional free VirusTotal API v3 key; the on/off switch is passive_sources
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key
     "chaos_key": "",                       # optional free ProjectDiscovery Chaos API key
@@ -351,6 +381,8 @@ DEFAULT_SETTINGS = {
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
     "port_close_misses": "2",              # consecutive authoritative scans a port/finding must be missing before it is closed/fixed
+    "default_scanner_id": "",              # remote-only console (EASM_SCAN_MODE=remote): the scanner that gets every scan; empty = least busy online one
+    "artifacts_enabled": "1",              # record every command a scan runs (Scan Artifacts); 0 records nothing, live or stored
     "artifact_max_kb": "64",                # per-command output tail kept in scan_artifacts (0 disables persistence)
     "artifact_max_rows": "2000",            # most command rows one scan may persist (live view keeps the latest 200)
     "artifact_max_mb": "16",                # most output bytes one scan may persist, across all of its commands
@@ -363,6 +395,7 @@ DEFAULT_SETTINGS = {
     "max_scope": "16777216",               # largest scope (addresses) a single target may hold (default /8 = 16.7M)
     "screenshot_cap": "60",                # most web screenshots to capture per scan (keeps big scans bounded)
     "page_shots_per_host": "8",            # extra screenshots of crawled pages per web host (0 = service landing page only)
+    "mirror_pages_per_host": "100",        # pages the site mirror keeps per web host (the mirror stores each page's HTML)
     "max_concurrent_scans": "3",           # how many scans may run at the same time
     # ---- passive internet databases ----
     "nvd_max_lookups": "10",               # CVEs per scan scored by a NIST NVD CVSS lookup (its limit: 5 req/30s keyless, 50 with a key); answers cache for a day, so later scans pick up the rest
@@ -370,7 +403,6 @@ DEFAULT_SETTINGS = {
     "abuseipdb_key": "",                   # optional free AbuseIPDB API key (reputation + geolocation, 1k lookups/day)
     "leakix_key": "",                      # optional free LeakIX API key (breach / exposure data, generous limits)
     "urlhaus_key": "",                     # free URLhaus API key (malicious URLs / payloads; abuse.ch requires a key on every call)
-    "hibp_key": "",                        # removed — Have I Been Pwned is a paid key with no wiring (tile removed from Connectors)
     # ---- Nessus (Community now; Professional when a licence is added), REST API on :8834 ----
     "nessus_enabled": "0",
     "nessus_url": "https://127.0.0.1:8834",
@@ -390,7 +422,7 @@ DEFAULT_SETTINGS = {
     "sso_auto_provision": "1",               # first sign-in creates the account with the default role below
     "sso_default_role": "viewer",            # role given to a provisioned account an admin has not promoted yet
     "sso_allowed_groups": "",                # comma-separated IdP group object IDs or names that may sign in at all (empty = no group gate)
-    "sso_analyst_groups": "",                # members of any of these get the analyst role on every sign-in
+    "sso_analyst_groups": "",                # retired with the analyst role (kept so old settings still load); ignored
     "sso_admin_groups": "",                  # members of any of these get the admin role on every sign-in
     "sso_allowed_domains": "",               # comma-separated e-mail domains allowed to sign in (empty = any domain the IdP vouches for)
     "sso_verify_tls": "1",                   # verify the IdP's TLS certificate on the token and JWKS endpoints
@@ -408,7 +440,7 @@ DEFAULT_SETTINGS = {
 # leaves the process in a response body, browser cache, proxy log or support screenshot.
 SECRET_SETTINGS = frozenset({
     "vt_key", "otx_key", "urlscan_key", "securitytrails_key", "chaos_key",
-    "hibp_key", "pdcp_key", "nvd_api_key", "abuseipdb_key", "leakix_key", "urlhaus_key",
+    "pdcp_key", "nvd_api_key", "abuseipdb_key", "leakix_key", "urlhaus_key",
     "nessus_access_key", "nessus_secret_key", "nessus_pass", "splunk_hec_token", "openvas_pass",
     # a Slack / Teams / generic webhook URL carries the delivery token in its path, so the URL itself is a credential
     "webhook_url", "teams_webhook_url",
@@ -425,11 +457,12 @@ def init_db():
     c.executescript(SCHEMA)
     # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
     for dead in ("shodan_key", "censys_id", "censys_secret", "sn1per_enabled", "sn1per_path", "sn1per_mode",
-                 "reconng_enabled", "osint_urlscan", "osint_virustotal", "scan_profile"):
+                 "reconng_enabled", "osint_urlscan", "osint_virustotal", "scan_profile", "hibp_key"):
         c.execute("DELETE FROM settings WHERE key=?", (dead,))
     # the campaign access key was never read by any engine, so a pasted credential sat in a plaintext column and came
     # back on every list call; the form no longer asks, and values saved before that are dropped
     c.execute("UPDATE pentest_campaigns SET access_key='' WHERE COALESCE(access_key,'')<>''")
+    c.execute("UPDATE leaked_creds SET password_hint='' WHERE COALESCE(password_hint,'')<>''")
     c.execute("UPDATE targets SET profile='standard' WHERE lower(COALESCE(profile,''))='telco'")
     passive = c.execute("SELECT value FROM settings WHERE key='passive_sources'").fetchone()
     if passive:
@@ -526,6 +559,11 @@ def init_db():
     acols = {r[1] for r in c.execute("PRAGMA table_info(alerts)")}
     if "remark" not in acols:
         c.execute("ALTER TABLE alerts ADD COLUMN remark TEXT")
+    ncols = {r[1] for r in c.execute("PRAGMA table_info(scanner_nodes)")}
+    if ncols and "tools" not in ncols:  # tools the worker reported it has installed (JSON list) and its hostname
+        c.execute("ALTER TABLE scanner_nodes ADD COLUMN tools TEXT")
+        c.execute("ALTER TABLE scanner_nodes ADD COLUMN hostname TEXT")
+        c.execute("ALTER TABLE scanner_nodes ADD COLUMN token_rotated_at TEXT")
     chcols = {r[1] for r in c.execute("PRAGMA table_info(changes)")}
     if "remark" not in chcols:  # closure remark for change-type events
         c.execute("ALTER TABLE changes ADD COLUMN remark TEXT")
@@ -557,8 +595,12 @@ def init_db():
                 c.execute(f"UPDATE {table} SET source=? WHERE rowid=?", (fixed, rid))
     backfill_os()
     c.commit()
-    from . import auth   # users / sessions / audit_log live with the auth module (imported late: auth imports db)
-    auth.init_schema(c)
+    try:
+        from . import auth   # users / sessions / audit_log live with the auth module (imported late: auth imports db)
+    except ImportError:      # the remote-scanner image ships without the console's login code
+        auth = None
+    if auth:
+        auth.init_schema(c)
 
 
 _OS_RANK = {"nessus": 3, "nmap": 2, "banner": 1}
@@ -655,6 +697,36 @@ def set_settings(vals):
             stored = _seal(stored)
         c.execute("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, stored))
     c.commit()
+
+
+def save_intel(c, ip, intel):
+    """Store threat-intel verdicts {source: record} for one address (record from sources.virustotal_ip & co)."""
+    import json
+    for src, d in (intel or {}).items():
+        if not isinstance(d, dict):
+            continue
+        c.execute("""INSERT INTO threat_intel(ip, source, malicious, suspicious, harmless, undetected, reputation, data, fetched_at)
+                     VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(ip, source) DO UPDATE SET malicious=excluded.malicious,
+                     suspicious=excluded.suspicious, harmless=excluded.harmless, undetected=excluded.undetected,
+                     reputation=excluded.reputation, data=excluded.data, fetched_at=excluded.fetched_at""",
+                  (ip, src, int(d.get("malicious") or 0), int(d.get("suspicious") or 0), int(d.get("harmless") or 0),
+                   int(d.get("undetected") or 0), int(d.get("reputation") or 0), json.dumps(d), iso()))
+
+
+def intel_for(ips):
+    """{ip: {source: record}} for these addresses."""
+    import json
+    out, ips = {}, list(ips)
+    for i in range(0, len(ips), 500):
+        ch = ips[i:i + 500]
+        for r in rows(f"SELECT ip, source, data, fetched_at FROM threat_intel WHERE ip IN ({','.join('?' * len(ch))})", ch):
+            try:
+                d = json.loads(r["data"] or "{}")
+            except (ValueError, TypeError):
+                d = {}
+            d["fetched_at"] = r["fetched_at"]
+            out.setdefault(r["ip"], {})[r["source"]] = d
+    return out
 
 
 def rows(sql, params=()):

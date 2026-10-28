@@ -297,21 +297,29 @@ def crtsh_names(host, limit=5):
 
 
 def virustotal_ip(ip, key):
-    """VirusTotal IP report (v3 API, needs a free key). Returns ({detection stats, vendors}, err) — passive only."""
+    """VirusTotal IP report (v3 API, needs a free key). Returns ({verdict counts, reputation, flagging engines, network,
+    owner, tags, community votes}, err) — passive only: VirusTotal is asked about the address, the address is never touched."""
     data, err = _get(f"https://www.virustotal.com/api/v3/ip_addresses/{ip}", timeout=15, retries=2,
                      headers={"x-apikey": key})
     if err or not isinstance(data, dict):
         return None, err or "no data"
     a = (data.get("data") or {}).get("attributes") or {}
     stats = a.get("last_analysis_stats") or {}
-    malicious = int(stats.get("malicious") or 0)
-    suspicious = int(stats.get("suspicious") or 0)
-    flagged = [f"{eng}: {res}" for eng, res in (a.get("last_analysis_results") or {}).items()
-               if isinstance(res, dict) and res.get("category") in ("malicious", "suspicious")][:8]
-    return {"malicious": malicious, "suspicious": suspicious, "harmless": int(stats.get("harmless") or 0),
+    flagged = [{"engine": eng, "category": res.get("category"), "result": res.get("result")}
+               for eng, res in (a.get("last_analysis_results") or {}).items()
+               if isinstance(res, dict) and res.get("category") in ("malicious", "suspicious")][:20]
+    cert = a.get("last_https_certificate") or {}
+    return {"malicious": int(stats.get("malicious") or 0), "suspicious": int(stats.get("suspicious") or 0),
+            "harmless": int(stats.get("harmless") or 0), "undetected": int(stats.get("undetected") or 0),
+            "timeout": int(stats.get("timeout") or 0),
             "reputation": a.get("reputation") or 0, "total_votes": a.get("total_votes") or {},
-            "tags": a.get("tags") or [], "last_modseen": a.get("last_modification_date") or "",
-            "country": a.get("country") or "", "asn": a.get("as_owner") or "", "flagged": flagged}, None
+            "tags": a.get("tags") or [], "last_analysis_date": a.get("last_analysis_date") or 0,
+            "last_modified": a.get("last_modification_date") or 0,
+            "country": a.get("country") or "", "continent": a.get("continent") or "", "asn": a.get("asn") or "",
+            "as_owner": a.get("as_owner") or "", "network": a.get("network") or "", "rir": a.get("regional_internet_registry") or "",
+            "jarm": a.get("jarm") or "",
+            "cert_subject": ((cert.get("subject") or {}).get("CN") or ""), "cert_issuer": ((cert.get("issuer") or {}).get("O") or ""),
+            "flagged": flagged, "link": f"https://www.virustotal.com/gui/ip-address/{ip}"}, None
 
 
 _LEAKIX_SEV = {"critical": "critical", "high": "high", "medium": "medium", "low": "low",
@@ -403,7 +411,9 @@ def passive_lookup(ip, s, sources=None):
         data, err = cached_call("provider-virustotal", f"{ip}:{cache_id}", 1800, lambda: virustotal_ip(ip, s["vt_key"]))
         if err:
             out["errors"]["virustotal"] = err
-        elif data and (data.get("malicious") or data.get("suspicious")):
+        elif data:
+            out.setdefault("intel", {})["virustotal"] = data   # kept for the asset, flagged or not
+        if data and not err and (data.get("malicious") or data.get("suspicious")):
             hits = data.get("malicious", 0) + data.get("suspicious", 0)
             out["vulns"].append({"port": 0, "vuln_id": f"VT-{ip.replace('.', '-')}", "name":
                                  f"VirusTotal: {hits} vendor(s) flag this IP" + (f" · {', '.join(data.get('tags')[:3])}" if data.get("tags") else ""),
@@ -411,7 +421,8 @@ def passive_lookup(ip, s, sources=None):
                                  "source": "virustotal", "category": "Threat intelligence (passive)",
                                  "kev": 0, "epss": 0, "remediation": "Review why VirusTotal vendors flag this address; verify it is genuinely yours and expected.",
                                  "info": {"malicious": data.get("malicious"), "suspicious": data.get("suspicious"),
-                                          "flagged_by": data.get("flagged"), "country": data.get("country"), "asn": data.get("asn")}})
+                                          "flagged_by": [f"{f['engine']}: {f['result']}" for f in data.get("flagged") or []][:8],
+                                          "country": data.get("country"), "asn": data.get("as_owner")}})
     if "alienvault" in want and s.get("otx_key"):   # OTX's IP endpoints need a key; unkeyed calls only time out
         data, err = cached_call("provider-otx-ip", ip, 1800,
                                 lambda: _get(f"https://otx.alienvault.com/api/v1/indicators/IPv4/{ip}/passive_dns",
@@ -585,6 +596,30 @@ def _nvd_lookup(cve, s):
     return None, None, None, None
 
 
+def _sev_of(cvss):
+    try:
+        c = float(cvss or 0)
+    except (TypeError, ValueError):
+        return None
+    return "critical" if c >= 9 else "high" if c >= 7 else "medium" if c >= 4 else "low" if c > 0 else None
+
+
+def _cvedb_lookup(cve):
+    """Shodan CVEDB (free, no key, the database behind InternetDB): (cvss, severity, summary, action, kev, epss) or None.
+    Unlike NVD (5 requests / 30 s without a key) it answers every CVE of a scan in seconds."""
+    try:
+        import requests
+        r = requests.get(f"https://cvedb.shodan.io/cve/{cve}", timeout=12)
+        if r.status_code != 200:
+            return None
+        d = r.json() or {}
+        cvss = d.get("cvss_v3") or d.get("cvss") or d.get("cvss_v2")
+        return (cvss, _sev_of(cvss), (d.get("summary") or "")[:1000], (d.get("propose_action") or "")[:600] or None,
+                1 if d.get("kev") else 0, float(d.get("epss") or 0))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _epss_batch(cves):
     """EPSS for many CVEs in one request per 100 (FIRST's API takes a comma list). Returns {cve: score}."""
     import requests
@@ -620,7 +655,21 @@ def _kev_epss_nvd(cves, s, nvd=True):
             cached_call("epss", cve, 86400, lambda cve=cve: fetched[cve])
         epss = peek("epss", cve) or 0
         out[cve] = {"kev": 1 if cve in kev_set else 0, "epss": epss, "cvss": None, "severity": None, "description": None}
-    if not nvd:   # passive claims: KEV + EPSS only; NVD's rate limit is spent on confirmed findings, never on claims
+    # CVSS + summary from CVEDB for every CVE (cached a week; a CVE's score does not move between scans), in parallel
+    todo = [c for c in cves if peek("cvedb", c) is None]
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for cve, rec in zip(todo, ex.map(_cvedb_lookup, todo)):
+                if rec:
+                    cached_call("cvedb", cve, 7 * 86400, lambda rec=rec: rec)
+    for cve in cves:
+        rec = peek("cvedb", cve)
+        if rec:
+            cvss, sev, summ, action, kev, epss = rec
+            out[cve].update({"cvss": cvss, "severity": sev, "description": summ or None, "remediation": action})
+            out[cve]["kev"] = out[cve]["kev"] or kev
+            out[cve]["epss"] = out[cve]["epss"] or epss
+    if not nvd:   # passive claims: NVD's rate limit is spent on confirmed findings, never on claims
         return out
     key = s.get("nvd_api_key") or ""
     spacing = 0.7 if key else 6.0
@@ -628,6 +677,8 @@ def _kev_epss_nvd(cves, s, nvd=True):
     last_at = 0.0
     spent = 0
     for cve in sorted(cves, key=lambda c: (-out[c]["kev"], -(out[c]["epss"] or 0), c)):
+        if out[cve]["cvss"]:
+            continue              # CVEDB already scored it
         cached = peek("nvd", cve)
         if cached is None:
             if spent >= cap:
@@ -642,8 +693,37 @@ def _kev_epss_nvd(cves, s, nvd=True):
         if not cached:
             continue
         cvss, sev, desc = (list(cached) + [None, None, None])[:3]
-        out[cve].update({"cvss": cvss, "severity": sev, "description": desc})
+        out[cve].update({"cvss": cvss, "severity": sev or _sev_of(cvss), "description": desc})
     return out
+
+
+def backfill_cves(s=None, limit=3000):
+    """Score stored CVE findings that still have no CVSS (found before CVEDB was wired in, or when a lookup failed):
+    CVSS, severity (only where it was unknown), KEV, EPSS and the summary. -> rows updated."""
+    s = s or db.get_settings()
+    c = db.get_conn()
+    # a score without a severity (scored by an older run): the CVSS bands decide it
+    fixed = c.execute("""UPDATE vulns SET severity=CASE WHEN cvss>=9 THEN 'critical' WHEN cvss>=7 THEN 'high' WHEN cvss>=4 THEN 'medium'
+                         ELSE 'low' END WHERE COALESCE(severity,'') IN ('','unknown') AND COALESCE(cvss,0)>0""").rowcount
+    c.commit()
+    cves = [r[0] for r in c.execute("""SELECT DISTINCT vuln_id FROM vulns WHERE vuln_id LIKE 'CVE-%' AND COALESCE(cvss,0)=0
+                                        LIMIT ?""", (limit,))]
+    if not cves:
+        return fixed
+    enr = _kev_epss_nvd(cves, s, nvd=False)
+    n = 0
+    for cve, e in enr.items():
+        if not e.get("cvss"):
+            continue
+        n += c.execute("""UPDATE vulns SET cvss=?, kev=MAX(COALESCE(kev,0),?), epss=CASE WHEN COALESCE(epss,0)=0 THEN ? ELSE epss END,
+                            severity=CASE WHEN COALESCE(severity,'') IN ('','unknown') THEN ? ELSE severity END,
+                            name=CASE WHEN name=vuln_id AND ? IS NOT NULL THEN ? ELSE name END,
+                            remediation=CASE WHEN COALESCE(remediation,'')='' THEN ? ELSE remediation END
+                          WHERE vuln_id=? AND COALESCE(cvss,0)=0""",
+                       (e["cvss"], e.get("kev") or 0, e.get("epss") or 0, e.get("severity") or "unknown", e.get("description"),
+                        e.get("description"), e.get("remediation") or "", cve)).rowcount
+    c.commit()
+    return n + fixed
 
 
 def passive_many(ips, s, sources=None, workers=None):

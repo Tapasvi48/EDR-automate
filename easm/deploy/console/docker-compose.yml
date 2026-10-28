@@ -1,0 +1,18 @@
+# Aether ASM console (production image): API, web UI and database only — no scan tools. Every scan runs on a remote
+# scanner (aether-scanner); add one on the Scanners page and run the docker-compose.yml it generates.
+#
+#   cp console.env.example console.env     # set EASM_PUBLIC_URL, then:
+#   docker compose up -d
+#   docker compose logs console | grep -i password    # first run: the admin's one-time password
+services:
+  console:
+    image: ${EASM_CONSOLE_IMAGE:-tapasvi1/aether-console:latest}
+    container_name: aether-console
+    restart: unless-stopped
+    env_file: console.env
+    ports:
+      - "127.0.0.1:8770:8770"     # put a TLS reverse proxy in front (scanners must reach it over https://)
+    volumes:
+      - aether-console-data:/data   # SQLite database, backups, page snapshots, the at-rest encryption key
+volumes:
+  aether-console-data:

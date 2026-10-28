@@ -1,0 +1,30 @@
+# Aether ASM remote scanner.
+# The console generates this file (and the matching env file) for each scanner: Scanners → Add scanner →
+# "docker-compose.yml". This copy is for reference; use the generated one so the image, env file name and
+# volume match the scanner id.
+#
+#   cp scanner.env.example aether-scanner.env   # fill in the three values from the console, then:
+#   chmod 600 aether-scanner.env
+#   docker compose pull && docker compose up -d
+#   docker compose ps                             # STATUS: healthy once the console answered
+#   docker compose exec scanner python -m easm.agent --check
+services:
+  scanner:
+    image: ${EASM_SCANNER_IMAGE:-aether-scanner:latest}
+    container_name: aether-scanner
+    hostname: aether-scanner
+    command: ["python", "-m", "easm.agent"]
+    restart: unless-stopped
+    env_file: aether-scanner.env
+    shm_size: "1gb"                 # headless Chrome for screenshots
+    cap_add: [NET_RAW, NET_ADMIN]   # raw sockets for masscan / nmap SYN scans
+    extra_hosts: ["host.docker.internal:host-gateway"]   # reach a console on this same machine
+    volumes: ["aether-scanner:/data"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "easm.agent", "--health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+volumes:
+  aether-scanner:

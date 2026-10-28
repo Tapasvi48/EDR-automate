@@ -2,8 +2,8 @@
 
 Roles (lowest to highest):
   viewer   read-only: every GET, plus signing out and changing their own password
-  analyst  viewer + triage and scanning: every write except the admin-only ones below
-  admin    analyst + settings, connectors, alert-delivery tests, users, seed deletion, and reading the audit log
+  admin    everything: triage, scanning, settings, connectors, alert-delivery tests, users, seed deletion, the audit log
+(An older "analyst" role is migrated to viewer by init_schema: least privilege, an admin promotes who needs more.)
 
 How a request is authenticated (checked by `middleware`, which server.py installs):
   * `Authorization: Bearer <EASM_API_TOKEN>` when that env var is set, for automation. The token acts with the role in
@@ -44,7 +44,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import db
 
-ROLES = ("viewer", "analyst", "admin")
+ROLES = ("viewer", "admin")
 RANK = {r: i for i, r in enumerate(ROLES)}
 SESSION_COOKIE = "easm_session"
 CSRF_COOKIE = "easm_csrf"
@@ -85,6 +85,8 @@ def init_schema(conn):
         if col not in cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_sso ON users(sso_issuer, sso_subject) WHERE sso_subject IS NOT NULL")
+    # two roles only: a retired role (the old "analyst") becomes viewer, never silently admin
+    conn.execute("UPDATE users SET role='viewer' WHERE role NOT IN (%s)" % ",".join("'%s'" % r for r in ROLES))
     # a sign-in started from a session we already issued must end as that same person, so remember who started it
     if "user_id" not in {r[1] for r in conn.execute("PRAGMA table_info(sso_state)")}:
         conn.execute("ALTER TABLE sso_state ADD COLUMN user_id INTEGER")
@@ -320,7 +322,7 @@ def create_user(username, password, role, *, must_change=True, created_by="syste
     if not USERNAME_RE.match(username):
         raise ValueError("User name: 2-64 characters, letters, digits and . _ @ - only")
     if role not in RANK:
-        raise ValueError("Role must be viewer, analyst or admin")
+        raise ValueError("Role must be viewer or admin")
     problem = password_problem(password, username)
     if problem:
         raise ValueError(problem)
@@ -440,11 +442,12 @@ def authenticate(request):
 
 
 # ------------------------------------------------------------------ role policy
-# admin-only reads and writes; everything else: GET → viewer, write → analyst
+# admin-only reads and writes; everything else: GET → viewer, write → admin (kept separate: they also mark what
+# stays admin-only if a write role is ever added back)
 _ADMIN_READ = [re.compile(p) for p in (r"^/api/easm/auth/users(/|$)", r"^/api/easm/audit(/|$)")]
 _ADMIN_WRITE = [(None, re.compile(p)) for p in (
     r"^/api/easm/settings/?$", r"^/api/easm/connectors(/|$)", r"^/api/easm/notify(/|$)", r"^/api/easm/nessus/test/?$",
-    r"^/api/easm/auth/users(/|$)", r"^/api/easm/auth/sso/(test|link)", r"^/api/easm/policies/?$")] + [("DELETE", re.compile(r"^/api/easm/targets/[^/]+/?$"))]
+    r"^/api/easm/auth/users(/|$)", r"^/api/easm/auth/sso/(test|link)", r"^/api/easm/policies/?$", r"^/api/easm/nodes(/|$)")] + [("DELETE", re.compile(r"^/api/easm/targets/[^/]+/?$")), ("DELETE", re.compile(r"^/api/easm/scan/artifacts(/|$)"))]
 _SELF_SERVICE = {"/api/easm/auth/logout", "/api/easm/auth/password"}
 # the single sign-on round trip runs in the browser before anyone is signed in: /start sends the user to the IdP and
 # /callback comes back with it. /status only says whether the door exists. The state/nonce check in easm/sso.py is what
@@ -453,12 +456,16 @@ _PUBLIC = {("POST", "/api/easm/auth/login"), ("GET", "/api/easm/health"), ("HEAD
            ("GET", "/api/easm/auth/sso/status"), ("GET", "/api/easm/auth/sso/start"),
            ("GET", "/api/easm/auth/sso/callback")}
 _MUST_CHANGE_OK = {"/api/easm/auth/me", "/api/easm/auth/password", "/api/easm/auth/logout"}
+# scanner workers authenticate with their own bearer token, not a browser session
+_NODE_AGENT_RX = re.compile(r"^/api/easm/nodes/\d+/(?:next|ping|jobs/\d+/(?:progress|result))$")
 _PROTECTED_NON_API = ("/shots/", "/docs", "/redoc", "/openapi.json")
 
 
 def required_role(method, path):
     """The lowest role allowed to make this request, or None when it is public (the SPA shell, static assets, login)."""
     method = method.upper()
+    if method == "POST" and _NODE_AGENT_RX.match(path):
+        return None
     if (method, path) in _PUBLIC:
         return None
     if not path.startswith("/api/") and not path.startswith(_PROTECTED_NON_API):
@@ -471,7 +478,7 @@ def required_role(method, path):
         return "admin"
     if path in _SELF_SERVICE:
         return "viewer"
-    return "analyst"
+    return "admin"
 
 
 def _deny(status, detail, code):
@@ -495,6 +502,8 @@ def _action_of(request):
 async def middleware(request, call_next):
     """Authenticate, enforce the role and CSRF, and audit every write. server.py installs this as HTTP middleware."""
     path, method = request.scope.get("path", ""), request.method.upper()
+    if path.startswith("/api/easm/pentest") and "vector" in hidden_modules():
+        return _deny(404, "Vector Command is not part of this edition", "module_off")   # its campaigns send traffic
     need = required_role(method, path)
     if need is None:
         return await call_next(request)
@@ -591,11 +600,25 @@ def logout(request: Request):
     return resp
 
 
+# The production edition leaves these console modules out of the UI and refuses their APIs; the code stays.
+PRODUCTION_HIDDEN = ("workspace", "assetgraph", "savedqueries", "referencelists", "workflows",   # Queries & Automation
+                     "vector", "pentest", "anomaly")                                              # Labs
+
+
+def hidden_modules():
+    """Console modules this deployment turns off: EASM_EDITION=production hides the preset above, and
+    EASM_HIDE_MODULES (comma-separated route ids) adds or, on its own, replaces it."""
+    out = list(PRODUCTION_HIDDEN) if os.environ.get("EASM_EDITION", "").strip().lower() == "production" else []
+    out += [m.strip().lower() for m in os.environ.get("EASM_HIDE_MODULES", "").split(",") if m.strip()]
+    return sorted(set(out))
+
+
 @router.get("/api/easm/auth/me")
 def me(request: Request):
     p = principal(request) or {}
     out = {"username": p.get("username"), "role": p.get("role"), "via": p.get("via"), "must_change": bool(p.get("must_change")),
-           "roles": list(ROLES)}
+           "roles": list(ROLES), "hidden_modules": hidden_modules(),
+           "scan_mode": "remote" if os.environ.get("EASM_SCAN_MODE", "").strip().lower() == "remote" else "local"}
     if p.get("via") == "session":
         out["csrf"] = p.get("csrf")
         u = db.one("SELECT last_login_at, source, email, display_name, password_hash FROM users WHERE id=?", (p.get("user_id"),))
@@ -676,7 +699,7 @@ def edit_user(uid: int, request: Request, data: dict = Body(...)):
     if "role" in data:
         role = str(data["role"]).strip().lower()
         if role not in RANK:
-            raise HTTPException(400, "Role must be viewer, analyst or admin")
+            raise HTTPException(400, "Role must be viewer or admin")
         if u["role"] == "admin" and role != "admin" and not _active_admins(exclude_id=uid):
             raise HTTPException(400, "This is the last active admin — promote another user first")
         changes["role"] = role

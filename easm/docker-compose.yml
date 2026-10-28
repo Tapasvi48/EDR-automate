@@ -7,6 +7,7 @@ services:
     build:
       context: ..
       dockerfile: easm/Dockerfile
+      target: console             # the full console; `production` (pushed to the registry) hides the Labs modules
     container_name: aether-easm
     restart: unless-stopped
     # headless Chrome (page screenshots) crashes with Docker's default 64 MB /dev/shm — give it room

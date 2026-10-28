@@ -115,7 +115,7 @@ All three rules are optional and combine with AND.
 | **Groups allowed to sign in** | the `groups` claim must contain one of these values — group **object IDs** are what Entra puts in the claim, names work if your issuer sends them. Compared case-insensitively. |
 | **Create an account on first sign-in** (`sso_auto_provision`) | on: a person who passes the gates gets a console account with the *default role*. off: an administrator must create the account first, and the sign-in of an unknown person is refused and audited. |
 
-**Groups that get the analyst / admin role**: matched on every sign-in, so a directory group change promotes the user
+**Groups that get the admin role**: matched on every sign-in, so a directory group change promotes the user
 next time they sign in. An empty or missing `groups` claim never **demotes** anyone — a role an admin set by hand on
 the Users page survives a sign-in that carried no groups.
 

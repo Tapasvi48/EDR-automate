@@ -1,0 +1,39 @@
+# Build and push every Aether image, for amd64 and arm64, with one command (from the repository root):
+#
+#   docker login
+#   docker buildx create --name aether-multi --driver docker-container   # once per machine
+#   REGISTRY=docker.io/tapasvi1 TAG=2026.10.28 \
+#     docker compose -f easm/deploy/images.compose.yml build --builder aether-multi --push
+#
+# One image only:   … build --builder aether-multi --push scanner
+# One platform:     PLATFORMS are set per service below; edit them, or build for this machine with
+#                   docker compose -f easm/deploy/images.compose.yml build console scanner   (no --push, local test)
+#
+# easm/scripts/push-images.sh does the same and additionally refuses to publish an image whose contents are wrong
+# (scan tools in the console, console code in the scanner) — use it for releases.
+x-build: &build
+  context: ../..
+  dockerfile: easm/Dockerfile
+  platforms: [linux/amd64, linux/arm64]
+
+services:
+  console:            # the console only, no scan tools, remote-only (every scan runs on a scanner)
+    image: ${REGISTRY:-docker.io/tapasvi1}/aether-console:${TAG:-latest}
+    build:
+      <<: *build
+      target: production
+      tags: ["${REGISTRY:-docker.io/tapasvi1}/aether-console:latest"]
+
+  scanner:            # every scan tool, Chromium included (screenshots, site mirror)
+    image: ${REGISTRY:-docker.io/tapasvi1}/aether-scanner:${TAG:-latest}
+    build:
+      <<: *build
+      target: scanner
+      tags: ["${REGISTRY:-docker.io/tapasvi1}/aether-scanner:latest"]
+
+  scanner-lite:       # every scan tool except Chromium: ~700 MB smaller, no screenshots
+    image: ${REGISTRY:-docker.io/tapasvi1}/aether-scanner:${TAG:-latest}-lite
+    build:
+      <<: *build
+      target: scanner-lite
+      tags: ["${REGISTRY:-docker.io/tapasvi1}/aether-scanner:lite"]

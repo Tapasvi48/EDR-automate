@@ -8,8 +8,8 @@ Each policy names its tools step by step (passive sources, discovery engine and 
 katana, nuclei, the web / TLS tools, mirror, identity, BBOT, deep scan), so an operator can make a fast on-demand
 pass and a thorough weekly one.
 
-A policy can only switch steps OFF relative to Settings: a tool that Settings turns off (or that is not installed)
-stays off whatever the policy says, so BBOT stays off while `bbot_enabled` is "0". The policy is applied by handing
+The policy is the single authority on which tools run (Settings no longer carries per-tool switches); a tool still has
+to be installed, and a keyed source still needs its key. BBOT is off in both default policies. The policy is applied by handing
 the pipeline a settings dict with the step toggles narrowed (`effective_settings`), so the pipeline's own rules —
 which engines "ran" and may therefore close their findings, the deep-pass fingerprint, the sweep stamps — follow
 the policy without a second copy of that logic.
@@ -29,6 +29,9 @@ PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "R
 REPUTATION_TOKENS = ("alienvault", "virustotal", "abuseipdb", "leakix", "urlhaus")
 ENGINES = ("masscan", "naabu")
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f")
+# whatweb is off by default: httpx -td already identifies the technology stack (Wappalyzer fingerprints) from the same
+# response, and whatweb added up to 40 s per host for the same answer. It stays selectable per policy.
+DEFAULT_WEB_TOOLS = [t for t in WEB_TOOLS if t != "whatweb"]
 PORT_CHOICES = ("off", "top", "auto", "full")
 DEEP_CHOICES = ("off", "due", "on")
 
@@ -43,7 +46,9 @@ STEPS = [
     {"key": "engines", "label": "Discovery engine", "type": "tools", "tools": list(ENGINES),
      "what": "masscan is the fastest raw SYN sweep; adding naabu double-checks it but halves each engine's packet rate."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
-     "what": "nmap -sV on the ports the sweep found and the ports already known open — confirms, versions and closes."},
+     "what": "nmap -sV on the ports the sweep found, the ports passive sources claim and the ports already known open — "
+             "confirms, versions and closes; safe NSE scripts add version-matched CVEs with CVSS (vulners), Heartbleed "
+             "and SMBv1."},
     {"key": "udp", "label": "UDP", "type": "bool", "what": "nmap UDP probe of the major UDP services (DNS, SNMP, IKE, SIP, …)."},
     {"key": "katana", "label": "Katana crawl", "type": "bool", "what": "Crawls each web service for extra pages to test."},
     {"key": "nuclei", "label": "Nuclei", "type": "bool", "what": "Non-intrusive nuclei templates on web and network services."},
@@ -53,7 +58,7 @@ STEPS = [
      "what": "Landing-page snapshot, HTML mirror of each site and page screenshots."},
     {"key": "identity", "label": "Identity", "type": "bool", "what": "ASN / whois owner for hosts that lack it (cached a day)."},
     {"key": "bbot", "label": "BBOT", "type": "bool",
-     "what": "Optional BBOT recon pass (slow). Also needs Settings → BBOT on; active modules follow Settings."},
+     "what": "Optional BBOT recursive recon (slow — off by default). Its preset and active modules are in Settings."},
     {"key": "deep", "label": "Deep scan (Nessus / OpenVAS)", "type": "deep",
      "what": "off · when due (Settings: first-scan / every-14-days deep toggles) · on every run of this policy."},
 ]
@@ -64,22 +69,27 @@ TOOL_STEPS = {"passive": PASSIVE_TOOLS, "engines": ENGINES, "web": WEB_TOOLS}
 NEEDS_VERIFY = ("udp", "katana", "nuclei", "web", "mirror")
 
 DEFAULTS = {
-    # fast and useful: what is exposed now, verified, with web fingerprints and nuclei — no full sweep, no crawl
-    "ondemand": {"passive": ["internetdb", "crtsh", "subfinder", "dnsx", "takeover"], "ports": "top", "engines": ["masscan"],
-                 "verify": True, "udp": False, "katana": False, "nuclei": True, "web": ["httpx", "tlsx"],
-                 "mirror": False, "identity": True, "bbot": False, "deep": "off"},
-    # thorough: every web / TLS tool, crawl, mirror, deep scan when due. Ports are "auto": a top-port sweep each
-    # week, and a full 65,535 sweep only when `full_sweep_days` says this seed is due — a weekly full sweep of a
-    # million addresses is not a scan, it is a denial of service against your own uplink.
-    "weekly": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "udp": True,
-               "katana": True, "nuclei": True, "web": list(WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
+    # the first look at a seed — and every Scan now: the complete picture. Every passive source, all 65,535 ports on the
+    # hosts that are alive (two-stage sweep), nmap verification + UDP, katana crawl, nuclei, every web / TLS tool, site
+    # mirror with screenshots, and a deep scan when Settings marks one due (a seed's first scan is).
+    "ondemand": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
+                 "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
+                 "deep": "due"},
+    # the recurring re-check: the same pipeline as the first look. masscan sweeps all 65,535 ports of the hosts that
+    # are alive (two-stage: ping / top ports across the range, then every port on the live hosts), nmap verifies what
+    # it found plus the major ports and every port seen open before — so the weekly delta (new / closed ports,
+    # new / confirmed / fixed findings) is measured against the same coverage every week.
+    "weekly": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
+               "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
                "deep": "due"},
 }
 DEFAULT_NOTES = {
-    "ondemand": "Fast: passive recon, a top-port sweep (plus every port already known open), nmap verification, "
-                "nuclei and httpx / tlsx. A /24 typically finishes in minutes.",
-    "weekly": "Thorough: top ports plus a full 65,535-port sweep when this seed is due (full_sweep_days), UDP, katana, "
-              "nuclei, the full web / TLS set, site mirror and screenshots, and a deep scan when Settings says one is due.",
+    "ondemand": "The complete first look — every Scan now and every new seed: all passive sources, all 65,535 ports on "
+                "the live hosts, nmap verification, UDP, katana, nuclei, every web / TLS tool, screenshots, and a deep "
+                "scan when one is due.",
+    "weekly": "The weekly re-check with the same pipeline: masscan on all 65,535 ports of the live hosts, nmap on what it "
+              "found plus the major ports and every port seen open before, then the same web and vulnerability tools — "
+              "the weekly delta. A deep scan runs when one is due.",
 }
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
@@ -116,7 +126,11 @@ def validate(pol):
         out[k] = pol[k]
     if pol["ports"] not in PORT_CHOICES:
         errs.append("ports must be one of " + ", ".join(PORT_CHOICES))
-    out["ports"] = pol["ports"]
+    # The sweep is not a choice any more: every policy runs masscan over all 65,535 ports of the live hosts and nmap
+    # on what it found plus the major and previously-open ports, so a weekly delta is measured against the same
+    # coverage as the first look. "top" / "auto" saved by an older version read as the full sweep; "off" (a
+    # passive-only policy) stays off.
+    out["ports"] = "full" if pol["ports"] in ("top", "auto") else pol["ports"]
     if pol["deep"] not in DEEP_CHOICES:
         errs.append("deep must be one of " + ", ".join(DEEP_CHOICES))
     out["deep"] = pol["deep"]
@@ -216,28 +230,28 @@ def cadence_for(target, s=None, now=None):
 
 # ------------------------------------------------------------------ applying a policy to one scan
 def effective_settings(s, pol):
-    """Settings narrowed to the policy. A step runs only when the policy AND Settings both switch it on."""
+    """Settings with every tool step set by the policy. The policy is the single authority on WHICH tools run (the
+    per-tool switches left Settings): a stale "off" from an older Settings page can no longer block a tool the policy
+    runs. What still gates a tool: it must be installed, and a keyed source still needs its API key."""
     e = dict(s)
 
-    def gate(flag, key, default="1"):
-        e[key] = "1" if flag and str(s.get(key, default)) == "1" else "0"
+    def gate(flag, key):
+        e[key] = "1" if flag else "0"
     passive = set(pol["passive"])
     gate(bool(passive), "passive_enabled")
-    keep = []
-    for tok in [t.strip() for t in str(s.get("passive_sources") or "").split(",") if t.strip()]:
-        group = "reputation" if tok in REPUTATION_TOKENS else tok
-        if group in passive or group not in ("internetdb", "crtsh", "reputation"):
-            keep.append(tok)
-    e["passive_sources"] = ",".join(keep)
+    e["passive_sources"] = ",".join([t for t in ("internetdb", "crtsh") if t in passive]
+                                    + (list(REPUTATION_TOKENS) if "reputation" in passive else []))
     gate("subfinder" in passive, "subfinder_enabled")
-    gate("subfinder" in passive, "amass_enabled", default="0")
+    e["amass_enabled"] = "0"   # not bundled, slow, and subfinder + the OSINT sources cover it
     gate("dnsx" in passive, "dnsx_enabled")
     gate("takeover" in passive, "takeover_enabled")
-    for k in [k for k in s if k.startswith("osint_")]:
+    for k in [k for k in s if k.startswith("osint_")] + ["gau_enabled"]:
         gate("osint" in passive, k)
     gate(pol["ports"] != "off", "fast_enabled")
     eng = pol["engines"]
     e["tcp_discovery_engine"] = "both" if len(eng) == 2 else (eng[0] if eng else "masscan")
+    if pol["ports"] != "off" or pol["verify"] or pol["udp"]:
+        e["nmap_enabled"] = "1"   # verification, UDP and the ping stage of a full sweep all need nmap
     gate(pol["verify"], "active_enabled")
     gate(pol["udp"], "udp_enabled")
     gate(pol["katana"], "katana_enabled")
@@ -248,7 +262,7 @@ def effective_settings(s, pol):
         gate(t in web, f"{t}_enabled")
     for key in ("mirror_enabled", "snapshot_enabled", "screenshot_enabled"):
         gate(pol["mirror"], key)
-    gate(pol["bbot"], "bbot_enabled", default="0")
+    gate(pol["bbot"], "bbot_enabled")
     e["policy_sweep"] = pol["ports"]
     e["policy_deep"] = pol["deep"]
     e["policy_identity"] = "1" if pol["identity"] else "0"
@@ -290,6 +304,18 @@ def summary(cadence, pol, s=None):
     return f"{CADENCE_LEAD[cadence]}: {body}."
 
 
+def _commands(pols, s):
+    """{policy: {step: [commands]}} built by the pipeline's own command builders (scanner.command_preview)."""
+    from . import scanner   # lazy: scanner imports this module
+    out = {}
+    for k in CADENCES:
+        try:
+            out[k] = scanner.command_preview(pols[k], s)
+        except Exception as e:  # noqa: BLE001 - a preview must never take the policies page down
+            out[k] = {"_error": [{"tool": "", "cmd": f"preview unavailable: {e}", "kind": "http", "note": ""}]}
+    return out
+
+
 def overview(s=None):
     """What GET /api/easm/policies returns."""
     s = s or db.get_settings()
@@ -305,6 +331,7 @@ def overview(s=None):
         "summaries": {k: summary(k, pols[k], s) for k in CADENCES},
         "meta": meta(), "seeds": seeds, "week_days": WEEK_DAYS,
         "weekly_enabled": s.get("weekly_scan_enabled") == "1",
+        "commands": _commands(pols, s),
         "settings": {k: s.get(k) for k in ("full_sweep_days", "warm_top_ports", "bbot_enabled", "bbot_active", "fast_rate",
                                            "auto_scan_minutes", "first_scan_deep", "deep_scan_biweekly", "deep_scan_engine")},
     }

@@ -19,8 +19,9 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from .jobctx import JobPool as ThreadPoolExecutor   # tasks keep the scan job, so their commands are recorded
 from datetime import datetime, timezone
 
 from . import sources
@@ -84,7 +85,7 @@ def tls_ports(ports, web):
     ws = {p for p, sch in web if sch == "https"}
     for p in ports:
         svc = (p.get("service") or "").lower()
-        if p.get("proto", "tcp") == "tcp" and p.get("port") and (svc in TLS_SERVICES or p.get("tls")):
+        if p.get("proto", "tcp") == "tcp" and p.get("port") and (svc in TLS_SERVICES or svc.startswith("ssl/") or p.get("tls")):
             ws.add(p["port"])
     return sorted(ws)
 
@@ -105,6 +106,16 @@ def _engine_token(binary):
 _JOB_ENGINES = {"tls": ("tlsx", "sslscan", "testssl"), "nikto": ("nikto",), "fp": ("wafw00f", "whatweb", "cdncheck")}
 
 
+def _artifact(cmd, started, code, out="", err="", **kw):
+    """Record the command on the scan it runs for (Scan Artifacts). Outside a scan (a connector test) nothing is kept."""
+    from . import jobctx, scanner   # lazy: scanner imports this module
+    if jobctx.current() is None:
+        return
+    def _s(x):
+        return x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else (x or "")
+    scanner._record_artifact([str(c) for c in cmd], started, code, _s(out), _s(err), **kw)
+
+
 def _run(cmd, stdin=None, timeout=120, engine=None):
     """stdout of an engine, or "" when it answered with nothing.
 
@@ -112,10 +123,24 @@ def _run(cmd, stdin=None, timeout=120, engine=None):
     scanner closes a previous finding only on the first of those. A timeout or an OS-level failure is therefore
     also recorded in the per-host sink (see `enrich_host`), keyed by the engine that failed, so an engine that died
     cannot be credited as a measurement that proves absence."""
+    started = time.time()
     try:
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
+        _artifact(cmd, started, p.returncode, p.stdout, p.stderr, stdin=stdin)
+        if p.returncode not in (0, None) and not (p.stdout or "").strip():
+            # A tool that exits non-zero and printed nothing did not answer: its silence must not prove a finding
+            # gone. (A non-zero exit WITH output is kept as a partial result.)
+            sink = _engine_sink.get()
+            if sink is not None:
+                token = engine or _engine_token(cmd[0] if cmd else "")
+                if token:
+                    sink.add(token)
         return p.stdout or ""
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError) as e:
+        if isinstance(e, subprocess.TimeoutExpired):
+            _artifact(cmd, started, None, e.output or "", e.stderr or "", timed_out=True, stdin=stdin)
+        else:
+            _artifact(cmd, started, None, error=e, stdin=stdin)
         sink = _engine_sink.get()
         if sink is not None:
             token = engine or _engine_token(cmd[0] if cmd else "")
@@ -516,7 +541,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
     # After httpx, the TLS audit, nikto and the WAF / tech fingerprint are independent of one another. Run one after
     # another they summed to ~110s per host (testssl 45s + nikto 40s per port + wafw00f 40s + whatweb 40s caps); run
     # together the host costs the slowest of them. Results are collected first and merged here, on one thread.
-    from concurrent.futures import ThreadPoolExecutor
+    from .jobctx import JobPool as ThreadPoolExecutor
     tl = tls_ports(ports, web_t)
     tls_on = tl and (s.get("tlsx_enabled", "1") == "1" or s.get("sslscan_enabled", "1") == "1" or s.get("testssl_enabled", "1") == "1")
 
@@ -643,10 +668,12 @@ def _theharvester(osint, domain, emails):
     return {n: "theHarvester" for n in hosts}
 
 
-def subdomains(domain, s, phase=lambda m: None, emails=None):
+def subdomains(domain, s, phase=lambda m: None, emails=None, records=None):
     """Passive sub-domain discovery (subfinder + OWASP Amass) and resolution (dnsx). Returns [{host, ips, source}].
     Intelligence only — a discovered name is recorded, never auto-scanned, because it is not in the seed list.
-    Pass a list as `emails` to also receive the e-mail addresses theHarvester harvested for the same domain."""
+    Pass a list as `emails` to also receive the e-mail addresses theHarvester harvested for the same domain, and a list
+    as `records` to receive every DNS record (A / AAAA / CNAME / MX / NS / TXT) of the domain and all its names — one
+    dnsx pass serves both the address list and the takeover check."""
     domain = (domain or "").lower()
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
         return []
@@ -705,24 +732,25 @@ def subdomains(domain, s, phase=lambda m: None, emails=None):
         for n, src in part.items():
             found.setdefault(n, src)
     names = sorted(found)[:2000]
+    ips = {}
+    if s.get("dnsx_enabled", "1") == "1":
+        # ONE dnsx pass over the domain and every name found, with every record type. It used to be two: an A-only pass
+        # here, then a full-record pass capped at the first 200 names (resolving ones first) — so the names that do NOT
+        # resolve, typically dangling CNAMEs, never reached the takeover check.
+        recs = dns_records([domain] + names, s, phase, cap=2001)
+        for r in recs:
+            if r["type"] == "A":
+                ips.setdefault(r["host"], []).append(r["value"])
+        if records is not None:
+            records.extend(recs)
     if not names:
         return []
-    ips = {}
-    dx = sources.tool_exe("dnsx")
-    if dx and s.get("dnsx_enabled", "1") == "1":
-        phase(f"dnsx {len(names)} names")
-        for line in _run([dx, "-silent", "-json", "-a", "-resp", "-retry", "1"], stdin="\n".join(names), timeout=120).splitlines():
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            ips[(d.get("host") or "").lower()] = list(d.get("a") or [])
     # names that resolve first (they are the live ones), then the rest alphabetically
     return [{"host": n, "ips": ips.get(n, []), "source": found.get(n, "subfinder")}
             for n in sorted(names, key=lambda n: (not ips.get(n), n))]
 
 
-def dns_records(hosts, s, phase=lambda m: None, cap=400):
+def dns_records(hosts, s, phase=lambda m: None, cap=2001):
     """Resolve A / AAAA / CNAME / MX / NS / TXT for a set of host names with dnsx. Returns [{host, type, value}]."""
     dx = sources.tool_exe("dnsx")
     hosts = [h for h in dict.fromkeys(hosts) if h][:cap]
@@ -731,7 +759,7 @@ def dns_records(hosts, s, phase=lambda m: None, cap=400):
     phase(f"dnsx records · {len(hosts)} names")
     out = []
     raw = _run([dx, "-silent", "-json", "-a", "-aaaa", "-cname", "-mx", "-ns", "-txt", "-resp", "-retry", "1"],
-               stdin="\n".join(hosts), timeout=180)
+               stdin="\n".join(hosts), timeout=300)
     for line in raw.splitlines():
         try:
             d = json.loads(line)
@@ -1037,7 +1065,7 @@ def mirror_site(start, snap_dir, max_pages=100, max_depth=3, timeout=8):
 
 def mirror_pages(urls, snap_dir, workers=4):
     """HTML for a list of already-known page URLs (for example what katana found). Returns {url: info}."""
-    from concurrent.futures import ThreadPoolExecutor as _TPE
+    from .jobctx import JobPool as _TPE
 
     def one(url):
         info, _html = _fetch_html(url, snap_dir)
