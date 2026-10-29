@@ -38,7 +38,7 @@ Edit `console.env`:
 | `EASM_SCANNER_IMAGE` | `tapasvi1/aether-scanner:latest` (or a dated tag) — the image the generated scanner files pull |
 | `EASM_ADMIN_USER` | The first admin's user name |
 | `EASM_ADMIN_PASSWORD` | Optional. Leave it out to get a one-time password in the log, changed at first sign-in |
-| `EASM_COOKIE_SECURE` | `1` behind HTTPS |
+| `EASM_TRUST_PROXY` | `1` behind a TLS proxy, so sign-in cookies are marked Secure from its `X-Forwarded-Proto`. Leave `EASM_COOKIE_SECURE` unset: forced to `1` on a plain `http://` URL, every sign-in loops back to the login page |
 
 Start it:
 
@@ -148,6 +148,7 @@ imports the finished result. See [scanning.md](scanning.md) for OpenVAS.
 | `--check`: certificate error | The console's certificate is not trusted. Use a real certificate; `EASM_NODE_INSECURE=1` in the env file is for testing only. |
 | Scan stays "Queued" | No scanner is online. Check the scanner's `docker compose ps` and logs. |
 | "No remote scanner is registered" | Add a scanner (section 2). |
+| Sign-in succeeds but you land back on the login page | The session cookie is marked Secure but the page is plain `http://`. Remove `EASM_COOKIE_SECURE=1` from `console.env` (or use HTTPS) and `docker compose up -d` |
 | Scanner `unhealthy` | It has not reached the console for 2 minutes — see its logs. |
 | Ports found but no web findings | nuclei templates missing on the scanner: `docker compose exec scanner nuclei -update-templates`. |
 
