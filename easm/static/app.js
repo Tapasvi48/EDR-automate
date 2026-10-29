@@ -3416,13 +3416,13 @@ const VIEWS = {
         + `<div class="pl-10 border-l border-border"><div class="text-[13px] text-fg2">Known exploited</div><div class="text-[30px] leading-none font-semibold tnum mt-1 text-crit">${fmt(c.kev || 0)}</div><div class="h-0.5 mt-2"></div></div>`;
       $("#v-counts").querySelectorAll("[data-sevf]").forEach((b) => b.onclick = () => { const k = b.dataset.sevf; F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k]; F.page = 1; refresh(); });
       const any = F.severity.length || F.q || F.evidence || F.category || F.kev || F.cve || F.cvss || F.cveid || F.status !== "open";
+      const es = d.evidence || {};
       const passiveElsewhere = F.evidence === "active" && !d.rows.length && (es.passive || 0) > 0;
       // clickable Risk Distribution numbers → toggle that severity filter
       $("#v-dist").querySelectorAll("[data-distsev]").forEach((b) => b.onclick = () => { const k = b.dataset.distsev; F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k]; F.page = 1; refresh(); });
       $("#v-total").textContent = fmt(d.total);
       // Source is the evidence class — Active (we measured it) vs Passive (third-party intel) — with the actual
       // engines revealed per-row in the Source column. The engine counts come from the page's evidence summary.
-      const es = d.evidence || {};
       $("#v-evidence").innerHTML = opts([["", "All sources"],
         ["active", `Active · confirmed by our scan${es.active != null ? " (" + es.active + ")" : ""}`],
         ["passive", `Passive · not seen actively${es.passive != null ? " (" + es.passive + ")" : ""}`]], F.evidence);
