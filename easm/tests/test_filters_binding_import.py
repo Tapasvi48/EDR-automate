@@ -160,5 +160,39 @@ class PortLists(Base):
         self.assertIn("-p 53,161", " ".join(scanner._nmap_udp_cmd("198.51.100.1", {"udp_major_ports": "53,161"})[0]))
 
 
+class RangeFullSweep(Base):
+    def test_a_known_host_with_no_top_port_still_gets_the_full_sweep(self):
+        """A range seed: stage 1 (top ports) finds nothing, yet a host this seed already knows — here one listening
+        only on 30000 — must still get the 65,535-port sweep instead of being skipped."""
+        c = db.get_conn()
+        tid = c.execute("INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, created_at)"
+                        " VALUES ('range','cidr','45.33.32.0/30',1,1,0,16,?)", (db.iso(),)).lastrowid
+        c.execute("INSERT INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen) VALUES ('45.33.32.2', ?, ?, 1, ?, ?)",
+                  (db.ip_to_num("45.33.32.2"), tid, db.iso(), db.iso()))
+        c.commit()
+        stage2 = []
+
+        def fake_disc(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
+            if ports is None:          # stage 2: all 65,535 ports
+                stage2.append(value)
+                return {"45.33.32.2": {30000: {"masscan"}}}, []
+            return {}, []              # stage 1: no host answers a top port
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t == "nmap" or t == "masscan"), \
+             mock.patch.object(scanner, "_fast_discover", side_effect=fake_disc), \
+             mock.patch.object(scanner, "_nmap_detail", return_value={}), \
+             mock.patch.object(scanner, "_nmap_udp", return_value={}), \
+             mock.patch.object(scanner, "_run_nuclei", return_value=({}, set())), \
+             mock.patch.object(scanner, "cdn_classify", return_value={}), \
+             mock.patch.object(scanner.enrich, "enrich_host", return_value={"ports": [], "vulns": [], "web": [], "failed": set()}), \
+             mock.patch.object(scanner.enrich, "mirror_site"), \
+             mock.patch.object(scanner.sources, "passive_many", return_value=[]), \
+             mock.patch.object(scanner.sources, "tool_exe", return_value=None), \
+             mock.patch.object(scanner, "cached_call", return_value={}), \
+             mock.patch.object(scanner.notify, "dispatch", return_value={}):
+            job = scanner._new_job("t", "full", tid)
+            scanner._worker(job, tid, None, "manual", "full", [], False, "ondemand")
+        self.assertTrue(any("45.33.32.2" in v.split() for v in stage2), stage2)
+
+
 if __name__ == "__main__":
     unittest.main()

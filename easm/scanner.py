@@ -2805,6 +2805,15 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     # hosts that answer ICMP yet have no common port open, many networks drop ICMP anyway, and it was
                     # one more nmap run per range for little gain.
                     live = set(top_found)
+                    # A host listening only on a port outside the top list (say 30000) answers nothing in stage 1. Hosts
+                    # this seed already knows — seen up by an earlier scan, or with a port claimed by Shodan / InternetDB
+                    # — get the full sweep anyway, so such a host is caught once any source has ever seen it.
+                    known_hosts = {r["ip"] for r in db.rows(
+                        """SELECT DISTINCT h.ip FROM hosts h LEFT JOIN ports p ON p.ip=h.ip
+                           WHERE (h.target_id=? OR LOWER(COALESCE(h.hostname,''))=LOWER(?))
+                             AND (h.up=1 OR p.state='claimed')""", (tid, t["value"]))}
+                    added = {ip for ip in known_hosts - live if tgt_of(ip) is not None}
+                    live |= added
                     if live and s.get("cdncheck_enabled", "1") == "1":
                         # a large range is not expanded up-front, so the pre-sweep cdn_ips set is empty: classify the
                         # stage-1 survivors now or every CDN edge gets a 65,535-port sweep.
@@ -2815,7 +2824,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                                 notes.append(f"{len(late)} CDN-fronted address(es) found at stage 2: top-port sweep only")
                     live = sorted(ip for ip in live if ip not in cdn_ips and tgt_of(ip) is not None and not excl.excluded(ip))
                     with _apply_lock:
-                        notes.append(f"full sweep: {len(live)} live host(s) of {n_addr} address(es) (top ports + ping)")
+                        notes.append(f"full sweep: {len(live)} live host(s) of {n_addr} address(es) (answered a top port"
+                                     + (f", or already known: {len(added)})" if added else ")"))
                     if live:
                         phase_fn(f"fast ports · full 65,535 sweep of {len(live)} live host(s)")
                         _merge_found(_fast_discover(" ".join(live), profile, s, phase_fn, cancel_event=cancel, ports=None,
@@ -3854,13 +3864,13 @@ def command_preview(pol, s=None):
                 add("ports", e, _disc_cmd(e, rng, False, top, per), "stage 1 of 2: top ports across the whole range")
             for e in engines:
                 add("ports", e, _disc_cmd(e, "<live-hosts>" if e == "naabu" else host, True, None, per),
-                    "stage 2 of 2: all 65,535 ports, only on the hosts stage 1 found")
+                    "stage 2 of 2: all 65,535 ports on the hosts stage 1 found, plus hosts already known on this seed")
         else:
             for e in engines:
                 add("ports", e, _disc_cmd(e, rng, full, None if full else top, per), "all 65,535 ports" if full else "top ports")
             if pol["ports"] == "auto":
                 add("ports", "nmap + " + " + ".join(engines), "when this seed's full sweep is due (Settings → full sweep days): the "
-                    "two-stage full sweep instead — ping + top ports across the range, then all 65,535 ports on the live hosts",
+                    "two-stage full sweep instead — top ports across the range, then all 65,535 ports on the hosts that answered or are already known",
                     "full sweep when due", "http")
     if pol.get("verify"):
         add("verify", "nmap", _nmap_detail_cmd(host, [22, 80, 443], "standard", s), "on the ports discovery found (example: 22, 80, 443)")

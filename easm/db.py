@@ -253,7 +253,7 @@ DEFAULT_SETTINGS = {
     "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
     "fast_enabled": "1",                   # phase 2: fast SYN/top-port discovery (naabu, masscan or nmap without -sV)
     "full_sweep_days": "30",               # every seed/host gets a full 1-65535 TCP sweep this often; other scans sweep the top ports
-    "full_sweep_live_only": "1",           # on a range, give the 65,535-port sweep only to hosts that answer a ping or a top port
+    "full_sweep_live_only": "1",           # on a range, give the 65,535-port sweep only to hosts that answer a top port or are already known (0 = every address)
     "weekly_scan_enabled": "0",            # the Weekly scan policy: re-scan every enabled seed 7 days after its last scan
     "nuclei_template_update": "1",         # refresh nuclei's detection templates on a schedule (they are baked into the image at build)
     "nuclei_template_days": "7",           # how often the nuclei templates are refreshed

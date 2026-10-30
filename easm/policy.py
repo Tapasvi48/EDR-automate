@@ -42,7 +42,7 @@ STEPS = [
              "takeover check and the keyless OSINT sources."},
     {"key": "ports", "label": "Port sweep", "type": "ports",
      "what": "Top ports (plus every port already known open), an automatic choice (top ports, with a full 65,535 sweep "
-             "when the seed is due for one), or all 65,535 — on a range, only on hosts that answer a ping or a top port."},
+             "when the seed is due for one), or all 65,535 — on a range, only on hosts that answer a top port or that an earlier scan or Shodan already knows."},
     {"key": "engines", "label": "Discovery engine", "type": "tools", "tools": list(ENGINES),
      "what": "masscan is the fastest raw SYN sweep; adding naabu double-checks it but halves each engine's packet rate."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
