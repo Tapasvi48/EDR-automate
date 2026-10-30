@@ -115,6 +115,16 @@ A scanner exists only after an admin creates it on the console. There is no self
 anyone who can reach the console could otherwise enrol a machine and receive scan jobs, including the API keys in
 the scan settings.
 
+## Which scanner scans a seed
+
+- **Pinned:** a seed can be pinned to one scanner when it is added (Add seeds → *Scan with*) or later on Scan Console
+  (*Scanner* column). Every scan of it — the first one, Scan now and the weekly scan — then runs there.
+- **Not pinned:** on a console with tools it scans locally; on a remote-only console it goes to the default scanner
+  (star on the Scanners page), else the least-busy online one.
+- **Scan Console → Run on** overrides both for one manual scan.
+- **Deleting a seed** stops its scans first: a local scan is cancelled at its next checkpoint, a queued remote job
+  is cancelled, a running one is asked to stop, and a result uploaded later for the deleted seed is discarded.
+
 ## Behaviour
 
 - **One seed at a time per scanner.** Jobs for a scanner run in queue order. A seed that is already queued or running

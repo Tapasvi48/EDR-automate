@@ -513,6 +513,10 @@ def finish(node, job_id, body):
         now = db.one("SELECT status FROM remote_jobs WHERE id=?", (row["id"],))
         return {"ok": True, "duplicate": True, "status": now["status"]} if now and now["status"] in ("done", "cancelled", "error") else None
     db.get_conn().commit()
+    if not db.one("SELECT 1 FROM targets WHERE id=?", (row["target_id"],)):
+        # the seed was deleted while this scan ran: its results have nowhere to go and must not recreate its hosts
+        _fail_job(row, "The seed was deleted while this scan ran; its results were discarded", cancelled=True)
+        return {"ok": True, "status": "cancelled", "discarded": True}
     cancelled = bool(body.get("cancelled") or row.get("cancel_requested"))
     try:
         stats = ingest(row, body.get("payload") or {}, cancelled=cancelled)

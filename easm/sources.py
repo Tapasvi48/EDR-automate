@@ -892,7 +892,7 @@ def nessus_status(s, timeout=8):
     if not (tmpls or {}).get("templates"):
         tmpls, _ = _nessus_call(s, "/scan-templates", timeout=timeout)
     policies = [{"id": p.get("id"), "name": p.get("name"), "kind": "policy"} for p in (pols or {}).get("policies") or []]
-    templates = [{"id": t.get("uuid") or t.get("id"), "name": t.get("name") or t.get("title") or "template",
+    templates = [{"id": t.get("uuid") or t.get("id"), "name": t.get("title") or t.get("name") or "template",
                   "kind": "template"} for t in (tmpls or {}).get("templates") or []]
     return {"enabled": True, "ok": True, "url": base, "version": server.get("version") or "",
             "uuid": server.get("uuid") or "", "status": status or "unknown", "feed": feed or "",
@@ -1195,6 +1195,23 @@ def nessus_run(s, ips, phase=lambda m: None, timeout=1800, cancel=None):
 
 def _openvas_sev(threat):
     return {"high": "high", "medium": "medium", "low": "low", "log": "info", "critical": "critical"}.get(str(threat or "").lower(), "info")
+
+
+def openvas_configs(s, timeout=10):
+    """Names of the scan configs on the GVM server (for the deep-scan profile choice). [] when unreachable."""
+    import xml.etree.ElementTree as ET
+    try:
+        from gvm.connections import TLSConnection
+        from gvm.protocols.gmp import Gmp
+    except ImportError:
+        return []
+    host, port = s.get("openvas_host") or "127.0.0.1", int(s.get("openvas_port") or 9390)
+    if host in ("127.0.0.1", "localhost", "::1"):
+        host = (host_url("http://%s" % host).split("://")[-1].split(":")[0]) or host
+    with Gmp(TLSConnection(hostname=host, port=port, timeout=timeout)) as gmp:
+        gmp.authenticate(s.get("openvas_user") or "", s.get("openvas_pass") or "")
+        configs = ET.fromstring(gmp.get_scan_configs())
+        return [c.findtext("name") for c in configs.findall(".//config") if c.findtext("name")]
 
 
 def openvas_run(s, ips, phase=lambda m: None, timeout=7200, cancel=None):

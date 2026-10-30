@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import threading
 import time
@@ -394,7 +395,7 @@ def _scan_queue():
         except (TypeError, ValueError):
             phase = "remote scan"
         running.setdefault(r["target_id"], {"phase": phase, "remote": True})
-    rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at,
+    rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at, t.scanner_id,
                       (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
                       (SELECT s.id FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_id
                       FROM targets t ORDER BY t.id DESC""")
@@ -410,7 +411,7 @@ def _scan_queue():
         else:
             st, phase = "idle", "manual"
         row = {**{k: t[k] for k in ("id", "label", "value", "profile", "enabled", "schedule_minutes",
-                                    "last_scan_at", "last_scan_status", "last_scan_id")},
+                                    "last_scan_at", "last_scan_status", "last_scan_id", "scanner_id")},
                "status": st, "phase": phase,
                "recurring": bool(t["schedule_minutes"] and t["enabled"])}
         if job:
@@ -617,6 +618,13 @@ def _target_fields(data, keys):
             if str(v) not in ("external", "internal"):
                 raise HTTPException(400, "surface must be external or internal")
             out[k] = str(v)
+        elif k == "scanner_id":   # pin the seed to a remote scanner; empty / 0 = the default (this server or any)
+            if v in (None, "", 0, "0"):
+                out[k] = None
+            else:
+                if not str(v).isdigit() or not db.one("SELECT 1 FROM scanner_nodes WHERE id=?", (int(v),)):
+                    raise HTTPException(400, "scanner_id must be the id of a registered scanner")
+                out[k] = int(v)
     if "label" in out and not out["label"]:
         raise HTTPException(400, "label must not be empty")
     return out
@@ -723,13 +731,14 @@ def add_target(request: Request, data: dict = Body(...)):
                     skipped.append(cidr)   # already covered by a seed: never add a duplicate
                     continue
                 try:
-                    cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
-                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by, scanner_id)
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                   (f"{value} · {cidr}", "cidr", cidr, data.get("owner", ""), data.get("tags", ""), data.get("lob", ""),
                                    1, 1, max(0, int(data.get("schedule_minutes", 10080))), int(data.get("max_ips") or 1024),
                                    "standard", f"Expanded from {value} via asnmap", db.iso(),
                                    "internal" if data.get("surface") == "internal" else "external",
-                                   str(data.get("created_by") or "aether.admin")))
+                                   str(data.get("created_by") or "aether.admin"),
+                                   _target_fields({"scanner_id": data.get("scanner_id")}, ("scanner_id",)).get("scanner_id")))
                     created.append(cur.lastrowid)
                     if cidr in to_scan:
                         scan_ids.append(cur.lastrowid)
@@ -755,12 +764,13 @@ def add_target(request: Request, data: dict = Body(...)):
         names = ", ".join(t["value"] for t in inside[:5]) + (f" and {len(inside) - 5} more" if len(inside) > 5 else "")
         raise HTTPException(409, f"Overlaps existing seeds: {value} contains {len(inside)} seed(s) already added ({names}).")
     try:
-        cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by)
-                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        pin = _target_fields({"scanner_id": data.get("scanner_id")}, ("scanner_id",)).get("scanner_id")
+        cur = db.get_conn().execute("""INSERT INTO targets(label, kind, value, owner, tags, lob, authorized, enabled, schedule_minutes, max_ips, profile, note, created_at, surface, created_by, scanner_id)
+                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                               (data.get("label") or value, kind, value, data.get("owner", ""), data.get("tags", ""), data.get("lob", ""),
                                1, 1, max(0, int(data.get("schedule_minutes", 10080))), int(data.get("max_ips") or 1024),
                                "standard", data.get("note", ""), db.iso(), "internal" if data.get("surface") == "internal" else "external",
-                               str(data.get("created_by") or "aether.admin")))
+                               str(data.get("created_by") or "aether.admin"), pin))
         tid = cur.lastrowid
         db.get_conn().commit()
     except sqlite3.IntegrityError:
@@ -777,12 +787,13 @@ def add_target(request: Request, data: dict = Body(...)):
 def edit_target(tid: int, data: dict = Body(...)):
     if not db.one("SELECT 1 FROM targets WHERE id=?", (tid,)):
         raise HTTPException(404, "No such target")
-    fields = _target_fields(data, ("label", "owner", "tags", "lob", "authorized", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface"))
+    fields = _target_fields(data, ("label", "owner", "tags", "lob", "authorized", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface", "scanner_id"))
     if not fields:
         return {"ok": True}
     sets = ", ".join(f"{k}=?" for k in fields)
     db.get_conn().execute(f"UPDATE targets SET {sets} WHERE id=?", list(fields.values()) + [tid])
     db.get_conn().commit()
+    _OV_CACHE["at"] = 0   # the Scan Console reads seeds from /overview: show the change on its next poll
     return {"ok": True}
 
 
@@ -792,6 +803,7 @@ def del_target(tid: int):
     remove IP-keyed rows whose IP no longer belongs to any remaining host — another seed that still claims the
     address keeps its data. target-keyed tables (subdomains, DNS, takeovers, scans, identities, BBOT events) are
     removed outright, as is the attribution queue, which keys its rows on the seed."""
+    stopped = _stop_seed_scans(tid)
     c = db.get_conn()
     ips = [r["ip"] for r in c.execute("SELECT ip FROM hosts WHERE target_id=?", (tid,)).fetchall()]
     for t in ("subdomains", "dns_records", "takeovers", "scans", "scan_engine_failures", "identities", "bbot_events"):
@@ -816,7 +828,24 @@ def del_target(tid: int):
                 pass
     c.execute("DELETE FROM targets WHERE id=?", (tid,))
     c.commit()
-    return {"ok": True, "deleted_hosts": len(ips)}
+    _OV_CACHE["at"] = 0
+    return {"ok": True, "deleted_hosts": len(ips), "stopped_scans": stopped}
+
+
+def _stop_seed_scans(tid, wait_seconds=20):
+    """A seed being deleted must not keep scanning: cancel its local scan (and wait for it to reach a checkpoint, so
+    it cannot write rows back after the delete) and its queued / running remote jobs. Returns how many were stopped."""
+    jids = [j["job_id"] for j in scanner.jobs_snapshot() if j.get("running") and j.get("scope_target_id") == tid]
+    for jid in jids:
+        scanner.cancel_scan(jid)
+    rjobs = db.rows("SELECT id FROM remote_jobs WHERE target_id=? AND status IN ('queued','running')", (tid,))
+    for r in rjobs:
+        remote.cancel(r["id"])
+    deadline = time.time() + wait_seconds
+    while jids and time.time() < deadline and any(
+            j.get("running") for j in scanner.jobs_snapshot() if j.get("job_id") in jids):
+        time.sleep(0.5)
+    return len(jids) + len(rjobs)
 
 
 # ------------------------------------------------------------------ scans
@@ -1439,17 +1468,16 @@ def ports(request: Request):
 @app.get("/api/easm/vulns")
 def vulns(request: Request):
     p = dict(request.query_params)
-    st = str(p.get("status") or "open").strip().lower()
-    if st == "":
-        st = "open"
-    show_all = st not in _VULN_STATUSES
+    # status: one value, several separated by | (open|in-progress), or "all"; in-progress also matches the old
+    # "accepted" state the table shows under the same label
+    st = str(p.get("status") or "open").strip().lower() or "open"
+    sts = [x for x in st.split("|") if x in _VULN_STATUSES]
+    if "in-progress" in sts and "accepted" not in sts:
+        sts.append("accepted")
     # Telecom exposure classifications are useful inventory context, not vulnerability findings.
-    w, prm = (["v.status=?"], [st]) if not show_all else ([], [])
+    w, prm = ([f"v.status IN ({','.join('?' * len(sts))})"], list(sts)) if sts else ([], [])
     w.append("v.vuln_id NOT LIKE 'telco-exposure-%'")
-    if p.get("severity"):
-        sevs = p["severity"].split("|")
-        w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
-        prm += sevs
+    sevs = [x for x in str(p.get("severity") or "").split("|") if x]
     if p.get("q"):
         cves = [c.upper() for c in re.findall(r"(?i)cve-\d{4}-\d{4,7}", p["q"])]
         if len(cves) > 1:   # several CVE ids pasted: any of them, exactly
@@ -1486,16 +1514,35 @@ def vulns(request: Request):
         w.append(eq)
         prm += ep
     if p.get("category"):
-        w.append("v.category=?")
-        prm.append(p["category"])
+        cats = [x for x in p["category"].split("|") if x]
+        w.append(f"v.category IN ({','.join('?' * len(cats))})")
+        prm += cats
     if p.get("kev") == "1":
         w.append("v.kev=1")
+    if p.get("exploit"):   # kev | likely (EPSS ≥ 50 %, not on KEV) | no — several separated by |
+        parts = {"kev": "v.kev=1", "likely": "(COALESCE(v.kev,0)=0 AND COALESCE(v.epss,0)>=0.5)",
+                 "no": "(COALESCE(v.kev,0)=0 AND COALESCE(v.epss,0)<0.5)"}
+        sel = [parts[x] for x in p["exploit"].split("|") if x in parts]
+        if sel:
+            w.append("(" + " OR ".join(sel) + ")")
+    if p.get("asset"):     # IP, host name or ASN text
+        w.append("(v.ip LIKE ? OR v.ip IN (SELECT ip FROM hosts WHERE hostname LIKE ? OR asn LIKE ? OR asn_holder LIKE ?))")
+        prm += [f"%{p['asset']}%"] * 4
+    for key, col in (("first_days", "v.first_seen"), ("last_days", "v.last_seen")):
+        if str(p.get(key) or "").isdigit():   # seen within the last N days
+            w.append(f"{col}>=?")
+            prm.append(db.iso(db.now() - timedelta(days=int(p[key]))))
     # counts on the same slice without the evidence filter, so the filter chips show real totals
     base_where, base_prm = list(w), list(prm)
     eq, ep = _evidence_clause(p, "v.source")
     if eq:
         w.append(eq)
         prm += ep
+    # the severity tiles count every other filter on screen, so they read as "of these, how many are critical"
+    cnt_where, cnt_prm = list(w), list(prm)
+    if sevs:
+        w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
+        prm += sevs
     out = _paged(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
                  "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC")
     ctx = _console_assets({r["ip"] for r in out["rows"]})
@@ -1503,18 +1550,10 @@ def vulns(request: Request):
         r["asset"] = ctx.get(r["ip"])
     _annotate_evidence(out["rows"])
     out["evidence"] = evidence.summary(db.rows(f"SELECT v.source FROM vulns v WHERE {' AND '.join(base_where)}", base_prm))
-    # The severity tiles and distribution follow the evidence class on screen. Showing active rows beside a
-    # confirmed-only count was right; showing passive rows beside that same confirmed count was not. "All sources"
-    # counts every finding in the status, matching the pager total.
-    cw = (["status=?"] if not show_all else []) + ["vuln_id NOT LIKE 'telco-exposure-%'"]
-    cprm = [st] if not show_all else []
-    ev_kind = str(p.get("evidence") or "").strip().lower()
-    if ev_kind in ("active", "passive", "unverified"):
-        eq, ep = evidence.clause("source", ev_kind)
-        cw.append(eq); cprm += ep
-    out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(severity='critical') critical, SUM(severity='high') high, SUM(severity='medium') medium,
-                              SUM(severity='low') low, SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev FROM vulns
-                              WHERE {' AND '.join(cw)}""", cprm)
+    out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(v.severity='critical') critical, SUM(v.severity='high') high,
+                              SUM(v.severity='medium') medium, SUM(v.severity='low') low,
+                              SUM(v.severity IN ('info','unknown')) info, SUM(v.kev=1) kev FROM vulns v
+                              WHERE {' AND '.join(cnt_where)}""", cnt_prm)
     out["status"] = st
     # one token per engine, never a transport variant or a repeat — the UI offers these as filter choices
     out["sources"] = sorted({t.split("-", 1)[0] for r in db.rows(
@@ -2393,73 +2432,149 @@ def leaked(request: Request):
     return _paged(f"SELECT id, account, domain, source, breach_date, first_seen FROM leaked_creds WHERE {' AND '.join(w)}", prm, p, "breach_date DESC, id DESC")
 
 
-@app.post("/api/easm/import/nessus")
-def import_nessus(data: dict = Body(...)):
-    """Import an existing Nessus scan export (CSV). Creates/updates hosts + findings (source=nessus).
-    `target_id` attaches the imported hosts to a current seed; otherwise they land on the external surface."""
+IMPORT_FORMATS = {
+    "nessus-csv": ("Nessus CSV", "nessus"), "nessus-xml": ("Nessus .nessus (XML)", "nessus"),
+    "openvas-csv": ("OpenVAS / Greenbone CSV", "openvas"), "qualys-csv": ("Qualys CSV", "qualys"),
+    "generic-csv": ("Other CSV (columns matched by name)", "import"),
+}
+_SEV_WORDS = {"critical": "critical", "high": "high", "medium": "medium", "moderate": "medium", "low": "low",
+              "none": "info", "": "info", "info": "info", "informational": "info", "log": "info", "debug": "info"}
+
+
+def _import_records(fmt, text):
+    """Normalise a scanner export into [{ip, port, vid, name, severity, cvss, solution}] — one parser per template, so a
+    Qualys report (1-5 severities, preamble lines before the header) or an OpenVAS one (NVT names, OIDs) imports as
+    faithfully as a Nessus CSV."""
     import csv
     import io
-    text = str(data.get("csv") or "")
+    out = []
+    if fmt == "nessus-xml":
+        import xml.etree.ElementTree as ET
+        try:
+            root = ET.fromstring(text.encode("utf-8", "replace"))
+        except ET.ParseError:
+            raise HTTPException(400, "Not a .nessus XML file (export the scan as Nessus, not CSV, for this template)")
+        for rh in root.iter("ReportHost"):
+            ip = next((t.text for t in rh.iter("tag") if t.get("name") == "host-ip"), None) or rh.get("name") or ""
+            for it in rh.iter("ReportItem"):
+                cves = [c.text.strip().upper() for c in it.findall("cve") if c.text]
+                pid = it.get("pluginID") or ""
+                out.append({"ip": ip, "port": int(it.get("port") or 0), "name": it.get("pluginName") or "Nessus finding",
+                            "vid": cves[0] if cves else (f"nessus-{pid}" if pid else ""),
+                            "severity": {"4": "critical", "3": "high", "2": "medium", "1": "low"}.get(it.get("severity") or "0", "info"),
+                            "cvss": float(it.findtext("cvss3_base_score") or it.findtext("cvss_base_score") or 0),
+                            "solution": (it.findtext("solution") or "").strip()})
+        return out
+    lines = text.splitlines()
+    if fmt == "qualys-csv":   # Qualys puts report metadata above the real header row
+        start = next((i for i, ln in enumerate(lines) if '"QID"' in ln or ",QID," in ln or ln.startswith("QID,")), 0)
+        lines = lines[start:]
+    try:
+        reader = csv.DictReader(io.StringIO("\n".join(lines)))
+        rows = list(reader)
+    except csv.Error:
+        raise HTTPException(400, "Could not parse the CSV")
+
+    def pick(row, *names):
+        low = {str(k or "").strip().lower(): v for k, v in row.items()}
+        for nm in names:
+            v = low.get(nm.lower())
+            if v not in (None, ""):
+                return str(v).strip()
+        return ""
+
+    def num(x):
+        try:
+            return float(str(x).split()[0])
+        except (ValueError, IndexError):
+            return 0.0
+    for row in rows:
+        if fmt == "qualys-csv":
+            ip, qid = pick(row, "IP"), pick(row, "QID")
+            cves = [c.strip().upper() for c in re.split(r"[,\s]+", pick(row, "CVE ID", "CVE")) if c.strip().upper().startswith("CVE-")]
+            out.append({"ip": ip, "port": int(num(pick(row, "Port"))), "name": pick(row, "Title") or f"Qualys QID {qid}",
+                        "vid": cves[0] if cves else (f"qualys-{qid}" if qid else ""),
+                        "severity": {"5": "critical", "4": "high", "3": "medium", "2": "low"}.get(pick(row, "Severity")[:1], "info"),
+                        "cvss": num(pick(row, "CVSS3.1 Base", "CVSS3 Base", "CVSS Base")), "solution": pick(row, "Solution")})
+        elif fmt == "openvas-csv":
+            oid = pick(row, "NVT OID", "OID")
+            cves = [c.strip().upper() for c in re.split(r"[,\s]+", pick(row, "CVEs", "CVE")) if c.strip().upper().startswith("CVE-")]
+            sev = _SEV_WORDS.get(pick(row, "Severity").lower(), "")
+            cvss = num(pick(row, "CVSS", "Severity Score"))
+            if not sev:
+                sev = "critical" if cvss >= 9 else "high" if cvss >= 7 else "medium" if cvss >= 4 else "low" if cvss > 0 else "info"
+            out.append({"ip": pick(row, "IP", "Host"), "port": int(num(pick(row, "Port"))), "name": pick(row, "NVT Name", "Name") or "OpenVAS finding",
+                        "vid": cves[0] if cves else (f"openvas-{oid}" if oid else ""), "severity": sev, "cvss": cvss,
+                        "solution": pick(row, "Solution", "Summary")})
+        else:   # nessus-csv and generic-csv: columns matched by their usual names
+            cve = pick(row, "CVE", "CVE ID", "CVEs").split(",")[0].strip().upper()
+            pid = pick(row, "Plugin ID", "PluginID", "Plugin", "QID", "ID", "Check ID")
+            name = pick(row, "Name", "Plugin Name", "Vulnerability", "Title", "Finding")
+            cvss = num(pick(row, "CVSS v3.0 Base Score", "CVSS3 Base Score", "CVSS", "CVSS Base Score", "Score"))
+            sev = _SEV_WORDS.get(pick(row, "Risk", "Severity").lower())
+            if sev is None:
+                sev = "critical" if cvss >= 9 else "high" if cvss >= 7 else "medium" if cvss >= 4 else "low" if cvss > 0 else "info"
+            pre = "nessus" if fmt == "nessus-csv" else "import"
+            out.append({"ip": pick(row, "Host", "IP Address", "IP", "Address", "Asset"), "port": int(num(pick(row, "Port"))),
+                        "name": name or f"{IMPORT_FORMATS[fmt][0]} finding",
+                        "vid": cve if cve.startswith("CVE-") else (f"{pre}-{pid}" if pid else (f"{pre}-" + name[:40] if name else "")),
+                        "severity": sev, "cvss": cvss, "solution": pick(row, "Solution", "Steps to Remediate", "Remediation", "Fix")})
+    return out
+
+
+@app.post("/api/easm/import/nessus")
+def import_nessus(data: dict = Body(...)):
+    """Import a vulnerability-scanner export. `format` picks the template: nessus-csv (default), nessus-xml,
+    openvas-csv, qualys-csv or generic-csv. Creates/updates hosts + findings, tagged with the scanner they came from.
+    `target_id` attaches the imported hosts to a current seed; otherwise they land on the external surface."""
+    fmt = str(data.get("format") or "nessus-csv").strip().lower()
+    if fmt not in IMPORT_FORMATS:
+        raise HTTPException(400, f"format must be one of {', '.join(IMPORT_FORMATS)}")
+    text = str(data.get("csv") or data.get("content") or "")
     if not text.strip():
-        raise HTTPException(400, "No CSV content — export your Nessus scan as CSV and paste/upload it.")
+        raise HTTPException(400, "Nothing to import — upload or paste the exported scan.")
+    label, engine = IMPORT_FORMATS[fmt]
     tid = data.get("target_id")
     tid = int(tid) if str(tid or "").isdigit() else None
     now = db.iso()
     c = db.get_conn()
-
-    def pick(row, *names):
-        for nm in names:
-            for k in row:
-                if k and k.strip().lower() == nm.lower():
-                    return (row[k] or "").strip()
-        return ""
-    sevmap = {"critical": "critical", "high": "high", "medium": "medium", "low": "low",
-              "none": "info", "": "info", "info": "info", "informational": "info"}
-    hosts, nv = set(), 0
-    try:
-        reader = csv.DictReader(io.StringIO(text))
-    except csv.Error:
-        raise HTTPException(400, "Could not parse the CSV")
-    for row in reader:
-        ip = pick(row, "Host", "IP Address", "IP", "ip")
-        if not ip or db.ip_to_num(ip) is None:
+    hosts, nv, skipped_info, bad = set(), 0, 0, 0
+    for r in _import_records(fmt, text):
+        ip = (r.get("ip") or "").strip()
+        if not ip or db.ip_to_num(ip) is None or not r.get("vid"):
+            bad += 1
             continue
-        name = pick(row, "Name", "Plugin Name", "Vulnerability") or "Nessus finding"
-        sev = sevmap.get(pick(row, "Risk", "Severity").lower(), "info")
-        try:
-            port = int(pick(row, "Port") or 0)
-        except ValueError:
-            port = 0
-        cve = pick(row, "CVE").split(",")[0].strip().upper()
-        pid = pick(row, "Plugin ID", "PluginID", "Plugin")
-        vid = cve if cve.startswith("CVE-") else (f"nessus-{pid}" if pid else "nessus-" + name[:40])
-        try:
-            cvss = float(pick(row, "CVSS v3.0 Base Score", "CVSS3 Base Score", "CVSS", "CVSS Base Score") or 0)
-        except ValueError:
-            cvss = 0
-        sol = pick(row, "Solution", "Steps to Remediate", "Remediation")
+        port, vid, sev = int(r.get("port") or 0), r["vid"], r.get("severity") or "info"
         if ip not in hosts:
             hosts.add(ip)
             c.execute("""INSERT INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen) VALUES (?,?,?,1,?,?)
                          ON CONFLICT(ip) DO UPDATE SET up=1, last_seen=excluded.last_seen,
                            target_id=COALESCE(hosts.target_id, excluded.target_id)""",
                       (ip, db.ip_to_num(ip), tid, now, now))
-        vsrc = evidence.merge((db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, port, vid)) or {}).get("source"), "nessus")
         if sev == "info":
-            # Nessus exports every informational plugin ("Nessus Scan Information", service detection, TCP
-            # timestamps, OS detection) with Risk = Info or None. Those are recon facts about the host, not
-            # weaknesses: stored as open findings they inflated the per-host risk count and the vulnerabilities
-            # tile. The API pull (sources._nessus_read_scan) drops them for the same reason — both paths agree.
+            # Scanner exports list every informational plugin (scan information, service detection, OS detection)
+            # as Info / Log. Those are recon facts about the host, not weaknesses: stored as open findings they
+            # inflated the per-host risk count and the vulnerabilities tile. The Nessus API pull drops them too.
+            skipped_info += 1
             continue
+        vsrc = evidence.merge((db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, port, vid)) or {}).get("source"), engine)
         c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
-                     VALUES (?,?,?,?,?,?,?, 'open', ?,?, 'Nessus', ?)
+                     VALUES (?,?,?,?,?,?,?, 'open', ?,?, ?, ?)
                      ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
                        cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open',
                        source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END""",
-                  (ip, port, vid, name, sev, cvss, vsrc, now, now, sol))
+                  (ip, port, vid, r.get("name") or vid, sev, float(r.get("cvss") or 0), vsrc, now, now,
+                   {"nessus": "Nessus", "openvas": "OpenVAS", "qualys": "Qualys"}.get(engine, "Imported"), r.get("solution") or ""))
         nv += 1
     c.commit()
-    return {"ok": True, "hosts": len(hosts), "findings": nv}
+    if not hosts:
+        raise HTTPException(400, f"No rows with an IP address were found for the {label} template — check the template matches the file")
+    return {"ok": True, "format": fmt, "hosts": len(hosts), "findings": nv, "informational_skipped": skipped_info, "unreadable_rows": bad}
+
+
+@app.get("/api/easm/import/formats")
+def import_formats():
+    return {"formats": [{"key": k, "label": v[0]} for k, v in IMPORT_FORMATS.items()]}
 
 
 @app.post("/api/easm/nessus/import-results")
@@ -3258,6 +3373,11 @@ def _validate_setting(k, v):
         if sv.lower() not in _ENUM_SETTINGS[k]:
             raise HTTPException(400, f"{k} must be one of {', '.join(_ENUM_SETTINGS[k])}")
         return sv.lower()
+    if k in ("tcp_major_ports", "udp_major_ports"):
+        ports = scanner.port_list(sv)
+        if sv and not ports:
+            raise HTTPException(400, f"{k}: list ports as numbers or ranges, e.g. 22, 80, 8000-8100")
+        return ",".join(str(p) for p in ports)
     if k == "default_scanner_id":
         if sv and not (sv.isdigit() and db.one("SELECT 1 FROM scanner_nodes WHERE id=?", (int(sv),))):
             raise HTTPException(400, "default_scanner_id must be the id of a registered scanner, or empty")
@@ -3321,7 +3441,97 @@ def put_settings(data: dict = Body(...)):
 # ------------------------------------------------------------------ scan policies (what a scheduled scan runs, per cadence)
 @app.get("/api/easm/policies")
 def get_policies():
-    return policy.overview()
+    out = policy.overview()
+    s = db.get_settings()
+    out["remote_only"] = scanner.remote_only()
+    out["scanners"] = [{"id": n["id"], "name": n["name"], "online": n["online"]} for n in remote.list_nodes()]
+    out["tool_status"] = _policy_tool_status(s)
+    out["sources_detail"] = _passive_sources_detail(s)
+    out["port_lists"] = {
+        "tcp": scanner.tcp_major_ports(s), "tcp_default": list(scanner.TCP_MAJOR_PORTS), "tcp_custom": bool(s.get("tcp_major_ports")),
+        "udp": scanner.udp_major_ports(s), "udp_default": list(scanner.UDP_MAJOR_PORTS), "udp_custom": bool(s.get("udp_major_ports"))}
+    out["deep_profile"] = {"nessus": s.get("nessus_policy") or "", "openvas": s.get("openvas_config") or "Full and fast",
+                           "engine": s.get("deep_scan_engine") or "off"}
+    return out
+
+
+def _policy_tool_status(s):
+    """{tool: {ok, where, note}} for every tile on the Scan Policies page, from the machines that actually scan (this
+    container, or on a remote-only console the tools its scanners report). API sources are always reachable; a keyed
+    one is flagged when its key is missing; Nessus / OpenVAS are flagged when not configured."""
+    st = _scan_tool_status()
+    out = {}
+    for k, v in st.items():
+        out[k] = {"ok": bool(v.get("found")), "where": v.get("path") or "", "note": "" if v.get("found") else
+                  ("not on any registered scanner" if scanner.remote_only() else "not installed on this server")}
+    have_chrome = any("chromium" in (n.get("tools") or []) or "google-chrome" in (n.get("tools") or []) for n in remote.list_nodes()) \
+        if scanner.remote_only() else bool(shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
+    out["chromium"] = {"ok": have_chrome, "where": "", "note": "" if have_chrome else "Chromium missing: no screenshots"}
+    for k in ("internetdb", "crtsh", "takeover", "rdap", "reputation", "osint"):
+        out[k] = {"ok": True, "where": "API call", "note": "no packets to the target"}
+    if not s.get("otx_key") and not s.get("vt_key") and not s.get("abuseipdb_key"):
+        out["reputation"]["note"] = "keyless feeds only: add API keys on Connectors for more"
+    nes = s.get("nessus_enabled") == "1" and bool(s.get("nessus_url")) and bool(
+        (s.get("nessus_access_key") and s.get("nessus_secret_key")) or (s.get("nessus_user") and s.get("nessus_pass")))
+    ov = s.get("openvas_enabled") == "1" and bool(s.get("openvas_user") and s.get("openvas_pass"))
+    out["nessus"] = {"ok": nes, "where": s.get("nessus_url") or "", "note": "" if nes else "not configured on Connectors"}
+    out["openvas"] = {"ok": ov, "where": f"{s.get('openvas_host')}:{s.get('openvas_port')}", "note": "" if ov else "not configured on Connectors"}
+    return out
+
+
+def _passive_sources_detail(s):
+    """What "Reputation feeds" and "OSINT sources" actually call, each with whether it will return anything."""
+    def src(key, label, setting=None, needs=None, optional_key=None):
+        on = s.get(setting, "1") == "1" if setting else True
+        if needs:
+            state = "ready" if s.get(needs) else "needs key"
+        elif optional_key:
+            state = "ready" if s.get(optional_key) else "keyless"
+        else:
+            state = "keyless"
+        return {"key": key, "label": label, "on": on, "state": state}
+    return {
+        "reputation": [src("virustotal", "VirusTotal", needs="vt_key"), src("alienvault", "AlienVault OTX", needs="otx_key"),
+                       src("abuseipdb", "AbuseIPDB", needs="abuseipdb_key"), src("leakix", "LeakIX", optional_key="leakix_key"),
+                       src("urlhaus", "URLhaus", needs="urlhaus_key")],
+        "osint": [src("hackertarget", "HackerTarget", "osint_hackertarget"), src("wayback", "Wayback Machine", "osint_wayback"),
+                  src("certspotter", "Cert Spotter", "osint_certspotter"), src("anubis", "Anubis", "osint_anubis"),
+                  src("rapiddns", "RapidDNS", "osint_rapiddns"), src("gau", "gau (URL archives)", "gau_enabled"),
+                  src("otx-dns", "OTX passive DNS", "osint_alienvault", needs="otx_key"),
+                  src("urlscan", "urlscan.io", optional_key="urlscan_key"),
+                  src("securitytrails", "SecurityTrails", needs="securitytrails_key"), src("chaos", "Chaos", needs="chaos_key")],
+    }
+
+
+@app.get("/api/easm/deep/profiles")
+def deep_profiles():
+    """Scan profiles the deep scan can use: Nessus templates + saved policies, OpenVAS scan configs. Read live from the
+    servers when this console can reach them; otherwise the standard names, so a profile can still be chosen (the
+    scanner that runs the deep scan resolves the name on its side)."""
+    s = db.get_settings()
+    nessus = {"current": s.get("nessus_policy") or "", "live": False, "error": "",
+              "options": ["Basic Network Scan", "Advanced Scan", "Web Application Tests", "Credentialed Patch Audit",
+                          "Malware Scan", "Policy Compliance Auditing"]}
+    if s.get("nessus_enabled") == "1":
+        try:
+            st = sources.nessus_status(s, timeout=6)
+            if st.get("ok"):
+                names = [p["name"] for p in (st.get("policies") or [])] + [t["name"] for t in (st.get("templates") or [])]
+                nessus.update(live=True, options=list(dict.fromkeys(n for n in names if n)))
+            else:
+                nessus["error"] = st.get("error") or ""
+        except Exception as exc:  # noqa: BLE001 - a listing must never fail the page
+            nessus["error"] = str(exc)[:200]
+    openvas = {"current": s.get("openvas_config") or "Full and fast", "live": False, "error": "",
+               "options": ["Full and fast", "Base", "Discovery", "Host Discovery", "System Discovery", "Log4Shell"]}
+    if s.get("openvas_enabled") == "1" and s.get("openvas_user") and s.get("openvas_pass"):
+        try:
+            names = sources.openvas_configs(s)
+            if names:
+                openvas.update(live=True, options=names)
+        except Exception as exc:  # noqa: BLE001
+            openvas["error"] = str(exc)[:200]
+    return {"nessus": nessus, "openvas": openvas, "engine": s.get("deep_scan_engine") or "off"}
 
 
 @app.put("/api/easm/policies")
