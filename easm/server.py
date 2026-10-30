@@ -3333,7 +3333,7 @@ def get_settings():
 # numeric settings: (min, max). A value outside the range is rejected — "abc" or "-1" used to be stored and then
 # crash every scan at int(), or (rate 10^9, workers 10^6) turn the scanner into a flood.
 _NUM_SETTINGS = {
-    "full_sweep_days": (1, 365), "warm_top_ports": (10, 65535), "fast_rate": (100, 100000),
+    "full_sweep_days": (1, 365), "warm_top_ports": (10, 65535), "full_sweep_one_stage_max": (1, 16777216), "fast_rate": (100, 100000),
     "discovery_shard_ips": (0, 16777216), "auto_scan_minutes": (0, 1), "alert_cert_days": (0, 3650),
     "scan_target_workers": (1, 16), "passive_workers": (1, 24), "deep_workers": (1, 32), "enrich_workers": (1, 16),
     "openvas_port": (1, 65535), "rate_limit": (10, 100000), "host_timeout": (10, 7200),

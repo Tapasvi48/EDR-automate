@@ -161,23 +161,25 @@ class PortLists(Base):
 
 
 class RangeFullSweep(Base):
-    def test_a_known_host_with_no_top_port_still_gets_the_full_sweep(self):
-        """A range seed: stage 1 (top ports) finds nothing, yet a host this seed already knows — here one listening
-        only on 30000 — must still get the 65,535-port sweep instead of being skipped."""
+    def sweep(self, one_stage_max, known_ip=None):
+        """Run a full scan of 45.33.32.0/30 where no host answers a top port; return (top-port calls, full calls)."""
+        db.set_settings({"full_sweep_one_stage_max": str(one_stage_max)})
         c = db.get_conn()
         tid = c.execute("INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, created_at)"
                         " VALUES ('range','cidr','45.33.32.0/30',1,1,0,16,?)", (db.iso(),)).lastrowid
-        c.execute("INSERT INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen) VALUES ('45.33.32.2', ?, ?, 1, ?, ?)",
-                  (db.ip_to_num("45.33.32.2"), tid, db.iso(), db.iso()))
+        if known_ip:
+            c.execute("INSERT INTO hosts(ip, ip_num, target_id, up, first_seen, last_seen) VALUES (?, ?, ?, 1, ?, ?)",
+                      (known_ip, db.ip_to_num(known_ip), tid, db.iso(), db.iso()))
         c.commit()
-        stage2 = []
+        top, full = [], []
 
         def fake_disc(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
-            if ports is None:          # stage 2: all 65,535 ports
-                stage2.append(value)
+            if ports is None:          # all 65,535 ports
+                full.append(value)
                 return {"45.33.32.2": {30000: {"masscan"}}}, []
-            return {}, []              # stage 1: no host answers a top port
-        with mock.patch.object(scanner, "have", side_effect=lambda t: t == "nmap" or t == "masscan"), \
+            top.append(value)
+            return {}, []              # no host answers a top port
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t in ("nmap", "masscan")), \
              mock.patch.object(scanner, "_fast_discover", side_effect=fake_disc), \
              mock.patch.object(scanner, "_nmap_detail", return_value={}), \
              mock.patch.object(scanner, "_nmap_udp", return_value={}), \
@@ -191,7 +193,20 @@ class RangeFullSweep(Base):
              mock.patch.object(scanner.notify, "dispatch", return_value={}):
             job = scanner._new_job("t", "full", tid)
             scanner._worker(job, tid, None, "manual", "full", [], False, "ondemand")
-        self.assertTrue(any("45.33.32.2" in v.split() for v in stage2), stage2)
+        return top, full
+
+    def test_a_small_range_gets_one_full_pass_over_every_address(self):
+        """Up to full_sweep_one_stage_max addresses: no top-port stage that could skip a host listening only on 30000."""
+        top, full = self.sweep(256)
+        self.assertEqual(top, [])
+        self.assertEqual(len(full), 1)
+        self.assertEqual(set(full[0].split()), {"45.33.32.1", "45.33.32.2"})   # the range's usable addresses, every port
+
+    def test_a_large_range_still_sweeps_the_hosts_it_already_knows(self):
+        """Above the limit it is two-stage; a known host with no top port open must still get the full sweep."""
+        top, full = self.sweep(1, known_ip="45.33.32.2")
+        self.assertTrue(top)
+        self.assertTrue(any("45.33.32.2" in v.split() for v in full), full)
 
 
 if __name__ == "__main__":

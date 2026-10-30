@@ -27,6 +27,17 @@ PASSIVE_TOOLS = ("internetdb", "crtsh", "reputation", "subfinder", "dnsx", "take
 PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "Reputation feeds", "subfinder": "subfinder",
                  "dnsx": "dnsx", "takeover": "Takeover check", "osint": "OSINT sources"}
 REPUTATION_TOKENS = ("alienvault", "virustotal", "abuseipdb", "leakix", "urlhaus")
+REPUTATION_LABEL = {"virustotal": "VirusTotal", "alienvault": "AlienVault OTX", "abuseipdb": "AbuseIPDB", "leakix": "LeakIX",
+                    "urlhaus": "URLhaus"}
+# which keyless / keyed sub-domain sources "OSINT sources" runs, and the setting (switch or API key) each one reads
+OSINT_SOURCES = ("hackertarget", "wayback", "certspotter", "anubis", "rapiddns", "alienvault", "gau", "urlscan",
+                 "securitytrails", "chaos")
+OSINT_LABEL = {"hackertarget": "HackerTarget", "wayback": "Wayback Machine", "certspotter": "Cert Spotter", "anubis": "Anubis",
+               "rapiddns": "RapidDNS", "alienvault": "OTX passive DNS", "gau": "gau URL archives", "urlscan": "urlscan.io",
+               "securitytrails": "SecurityTrails", "chaos": "Chaos"}
+OSINT_SWITCH = {"hackertarget": "osint_hackertarget", "wayback": "osint_wayback", "certspotter": "osint_certspotter",
+                "anubis": "osint_anubis", "rapiddns": "osint_rapiddns", "alienvault": "osint_alienvault", "gau": "gau_enabled"}
+OSINT_KEYED = {"urlscan": "urlscan_key", "securitytrails": "securitytrails_key", "chaos": "chaos_key"}
 ENGINES = ("masscan", "naabu")
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f")
 # whatweb is off by default: httpx -td already identifies the technology stack (Wappalyzer fingerprints) from the same
@@ -40,9 +51,15 @@ STEPS = [
     {"key": "passive", "label": "Passive recon", "type": "tools", "tools": list(PASSIVE_TOOLS), "tool_labels": PASSIVE_LABEL,
      "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, subfinder + dnsx sub-domains, "
              "takeover check and the keyless OSINT sources."},
+    {"key": "reputation_feeds", "label": "Reputation feeds", "type": "tools", "tools": list(REPUTATION_TOKENS),
+     "tool_labels": REPUTATION_LABEL, "sub_of": "passive",
+     "what": "Which reputation databases the 'Reputation feeds' source asks about each address."},
+    {"key": "osint_sources", "label": "OSINT sources", "type": "tools", "tools": list(OSINT_SOURCES),
+     "tool_labels": OSINT_LABEL, "sub_of": "passive",
+     "what": "Which sub-domain databases the 'OSINT sources' source queries for domain seeds."},
     {"key": "ports", "label": "Port sweep", "type": "ports",
      "what": "Top ports (plus every port already known open), an automatic choice (top ports, with a full 65,535 sweep "
-             "when the seed is due for one), or all 65,535 — on a range, only on hosts that answer a top port or that an earlier scan or Shodan already knows."},
+             "when the seed is due for one), or all 65,535 — one pass over every address of a range up to 256 addresses; on a larger range only on hosts that answer a top port or that an earlier scan or Shodan already knows."},
     {"key": "engines", "label": "Discovery engine", "type": "tools", "tools": list(ENGINES),
      "what": "masscan is the fastest raw SYN sweep; adding naabu double-checks it but halves each engine's packet rate."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
@@ -64,7 +81,8 @@ STEPS = [
 ]
 STEP_KEYS = tuple(st["key"] for st in STEPS)
 BOOL_STEPS = tuple(st["key"] for st in STEPS if st["type"] == "bool")
-TOOL_STEPS = {"passive": PASSIVE_TOOLS, "engines": ENGINES, "web": WEB_TOOLS}
+TOOL_STEPS = {"passive": PASSIVE_TOOLS, "engines": ENGINES, "web": WEB_TOOLS,
+              "reputation_feeds": REPUTATION_TOKENS, "osint_sources": OSINT_SOURCES}
 # steps that work on what nmap verified: without verification there is nothing for them to run on
 NEEDS_VERIFY = ("udp", "katana", "nuclei", "web", "mirror")
 
@@ -74,14 +92,14 @@ DEFAULTS = {
     # mirror with screenshots, and a deep scan when Settings marks one due (a seed's first scan is).
     "ondemand": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
                  "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
-                 "deep": "due"},
+                 "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS), "osint_sources": list(OSINT_SOURCES)},
     # the recurring re-check: the same pipeline as the first look. masscan sweeps all 65,535 ports of the hosts that
     # are alive (two-stage: ping / top ports across the range, then every port on the live hosts), nmap verifies what
     # it found plus the major ports and every port seen open before — so the weekly delta (new / closed ports,
     # new / confirmed / fixed findings) is measured against the same coverage every week.
     "weekly": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
                "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
-               "deep": "due"},
+               "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS), "osint_sources": list(OSINT_SOURCES)},
 }
 DEFAULT_NOTES = {
     "ondemand": "The complete first look — every Scan now and every new seed: all passive sources, all 65,535 ports on "
@@ -115,6 +133,8 @@ def validate(pol):
     """(clean policy, [errors]). Every step key must be present with the right type; unknown keys are refused."""
     if not isinstance(pol, dict):
         return None, ["policy must be an object"]
+    # the per-source choices came later: a policy (or API caller) without them runs every source, as before
+    pol = {**{k: list(TOOL_STEPS[k]) for k in ("reputation_feeds", "osint_sources")}, **pol}
     unknown = sorted(set(pol) - set(STEP_KEYS))
     missing = [k for k in STEP_KEYS if k not in pol]
     if unknown or missing:
@@ -158,6 +178,8 @@ def validate(pol):
 def _migrate(stored):
     """Policies saved by the older 4-cadence model kept `passive` as a bool and had no `engines` step."""
     st = {k: v for k, v in stored.items() if k in STEP_KEYS}
+    for k in ("reputation_feeds", "osint_sources"):   # added later: a policy saved before them runs every source
+        st.setdefault(k, list(TOOL_STEPS[k]))
     if isinstance(st.get("passive"), bool):
         st["passive"] = list(PASSIVE_TOOLS) if st["passive"] else []
     return st
@@ -239,14 +261,21 @@ def effective_settings(s, pol):
         e[key] = "1" if flag else "0"
     passive = set(pol["passive"])
     gate(bool(passive), "passive_enabled")
+    feeds = pol.get("reputation_feeds", list(REPUTATION_TOKENS))
     e["passive_sources"] = ",".join([t for t in ("internetdb", "crtsh") if t in passive]
-                                    + (list(REPUTATION_TOKENS) if "reputation" in passive else []))
+                                    + ([t for t in REPUTATION_TOKENS if t in feeds] if "reputation" in passive else []))
     gate("subfinder" in passive, "subfinder_enabled")
     e["amass_enabled"] = "0"   # not bundled, slow, and subfinder + the OSINT sources cover it
     gate("dnsx" in passive, "dnsx_enabled")
     gate("takeover" in passive, "takeover_enabled")
+    chosen = set(pol.get("osint_sources", list(OSINT_SOURCES))) if "osint" in passive else set()
     for k in [k for k in s if k.startswith("osint_")] + ["gau_enabled"]:
         gate("osint" in passive, k)
+    for src, key in OSINT_SWITCH.items():
+        gate(src in chosen, key)
+    for src, key in OSINT_KEYED.items():   # a keyed source runs when its key is set: an unchosen one gets no key
+        if src not in chosen:
+            e[key] = ""
     gate(pol["ports"] != "off", "fast_enabled")
     eng = pol["engines"]
     e["tcp_discovery_engine"] = "both" if len(eng) == 2 else (eng[0] if eng else "masscan")
@@ -332,6 +361,6 @@ def overview(s=None):
         "meta": meta(), "seeds": seeds, "week_days": WEEK_DAYS,
         "weekly_enabled": s.get("weekly_scan_enabled") == "1",
         "commands": _commands(pols, s),
-        "settings": {k: s.get(k) for k in ("full_sweep_days", "warm_top_ports", "bbot_enabled", "bbot_active", "fast_rate",
+        "settings": {k: s.get(k) for k in ("full_sweep_days", "warm_top_ports", "bbot_enabled", "bbot_active", "fast_rate", "full_sweep_one_stage_max",
                                            "auto_scan_minutes", "first_scan_deep", "deep_scan_biweekly", "deep_scan_engine")},
     }

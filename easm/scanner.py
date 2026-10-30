@@ -2790,11 +2790,17 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         for p, srcs in ps.items():
                             tgt_ports.setdefault(p, set()).update(srcs)
                 def _full_sweep(scope_str):
-                    """All 65,535 ports — on a multi-address scope, two-stage: a top-port sweep plus a ping sweep
-                    across every address finds what is alive, and only those hosts get the full sweep. A /24 with 20
-                    live hosts is ~1.6M probes instead of ~16.8M. `full_sweep_live_only` = "0" sweeps every address."""
+                    """All 65,535 ports. A scope of up to `full_sweep_one_stage_max` addresses (default 256, a /24) gets one
+                    masscan pass over every address and port, so no host can be skipped — at 3,000 packets/s that is
+                    ~22 s per address. A larger range is two-stage: a top-port sweep finds what answers, and only those
+                    hosts plus the ones the seed already knows get the full sweep (a /16 in one stage would take
+                    weeks). `full_sweep_live_only` = "0" sweeps every address in one stage whatever the size."""
                     n_addr = _count_addrs(scope_str)
-                    if s.get("full_sweep_live_only", "1") != "1" or n_addr <= 1:
+                    try:
+                        one_stage_max = max(1, int(s.get("full_sweep_one_stage_max") or 256))
+                    except (TypeError, ValueError):
+                        one_stage_max = 256
+                    if s.get("full_sweep_live_only", "1") != "1" or n_addr <= one_stage_max:
                         _merge_found(_fast_discover(scope_str, profile, s, phase_fn, cancel_event=cancel, ports=None,
                                                     errors=disc_errors, exclude=excl, status=STATUS)[0])
                         return
@@ -3848,7 +3854,9 @@ def command_preview(pol, s=None):
     if "crtsh" in passive:
         add("passive", "crtsh", "GET https://crt.sh/?q=%25.example.com&output=json", "certificate-transparency names", "http")
     if "reputation" in passive:
-        add("passive", "reputation", f"GET VirusTotal / AlienVault OTX / AbuseIPDB / LeakIX / URLhaus for {host}", "only the feeds with a key or keyless access", "http")
+        feeds = [_policy.REPUTATION_LABEL[t] for t in _policy.REPUTATION_TOKENS if t in (pol.get("reputation_feeds") or [])]
+        add("passive", "reputation", f"GET {' / '.join(feeds) or 'no feed chosen'} for {host}",
+            "only the chosen feeds that have a key or keyless access", "http")
     if "subfinder" in passive:
         add("passive", "subfinder", ["subfinder", "-d", "example.com", "-silent", "-timeout", "20", "-max-time", "2"], "domain seeds only")
     if "dnsx" in passive:
@@ -3856,15 +3864,19 @@ def command_preview(pol, s=None):
     if "takeover" in passive:
         add("passive", "takeover", "resolve each sub-domain's CNAME and match it against known takeover fingerprints", "", "http")
     if "osint" in passive:
-        add("passive", "osint", "GET hackertarget · Wayback CDX · CertSpotter · Anubis · RapidDNS (keyless)", "", "http")
+        srcs = [_policy.OSINT_LABEL[t] for t in _policy.OSINT_SOURCES if t in (pol.get("osint_sources") or [])]
+        add("passive", "osint", f"GET {' · '.join(srcs) or 'no source chosen'} for example.com", "domain seeds only; keyed sources need their key", "http")
     if pol.get("ports") != "off" and engines:
         full = pol["ports"] == "full"
-        if full and s.get("full_sweep_live_only", "1") == "1":
+        if full:
+            one_max = s.get("full_sweep_one_stage_max") or "256"
             for e in engines:
-                add("ports", e, _disc_cmd(e, rng, False, top, per), "stage 1 of 2: top ports across the whole range")
-            for e in engines:
-                add("ports", e, _disc_cmd(e, "<live-hosts>" if e == "naabu" else host, True, None, per),
-                    "stage 2 of 2: all 65,535 ports on the hosts stage 1 found, plus hosts already known on this seed")
+                add("ports", e, _disc_cmd(e, rng, True, None, per),
+                    f"one pass: all 65,535 ports on every address (a range of up to {one_max} addresses — this /24 is 256)")
+            if s.get("full_sweep_live_only", "1") == "1":
+                add("ports", " + ".join(engines), f"a range larger than {one_max} addresses: two stages — top ports across the "
+                    "range, then all 65,535 ports on the hosts that answered plus the hosts the seed already knows",
+                    "larger ranges only", "http")
         else:
             for e in engines:
                 add("ports", e, _disc_cmd(e, rng, full, None if full else top, per), "all 65,535 ports" if full else "top ports")
