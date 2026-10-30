@@ -219,15 +219,17 @@ def _scan_tool_status():
     st = sources.tool_status()
     if not scanner.remote_only():
         return st
-    seen = {}
+    seen, idle = {}, {}
     for n in remote.list_nodes():
         for b in n.get("tools") or []:
-            seen.setdefault(b, set()).add(n["name"])
+            (seen if n["online"] else idle).setdefault(b, set()).add(n["name"])
     out = {}
     for t in sources.TOOLS:
         names = sorted(set().union(*[seen.get(b, set()) for b in t["bins"]]))
-        out[t["key"]] = {**(st.get(t["key"]) or {}), "found": bool(names), "version": "",
-                         "path": ("on " + ", ".join(names)) if names else ""}
+        off = sorted(set().union(*[idle.get(b, set()) for b in t["bins"]]) - set(names))
+        # only a scanner that is online right now can run the tool; one reported by an offline scanner is not usable
+        out[t["key"]] = {**(st.get(t["key"]) or {}), "found": bool(names), "version": "", "offline_on": off,
+                         "path": ("on " + ", ".join(names)) if names else (("on " + ", ".join(off) + " (offline)") if off else "")}
     return out
 
 
@@ -3060,8 +3062,17 @@ def page_shots(request: Request):
     return {"rows": out, "total": len(out), "services": services}
 
 
+_LAST_TEST = {}   # connector / tool / source name -> {ok, detail, at}: the last live test, shown on Scan Policies
+
+
 @app.post("/api/easm/connectors/test/{name}")
 def connector_test(name: str, request: Request):
+    r = _connector_test(name, request)
+    _LAST_TEST[name] = {"ok": bool(r.get("ok")), "detail": str(r.get("detail") or "")[:300], "at": db.iso()}
+    return r
+
+
+def _connector_test(name: str, request: Request):
     """Live check for a single connector: returns {ok, detail, quota, proves}.
 
     `proves` says what the check actually demonstrated, so the UI can never claim more than it earned:
@@ -3100,7 +3111,20 @@ ENGINE_SWITCH = {
 }
 
 
+def _rdap_probe():
+    import requests
+    try:
+        r = requests.get("https://rdap.org/ip/1.1.1.1", timeout=15)
+        return {"ok": r.status_code == 200, "detail": "RDAP answered" if r.status_code == 200 else f"RDAP HTTP {r.status_code}"}
+    except requests.RequestException as e:
+        return {"ok": False, "detail": f"RDAP unreachable: {e}"[:200]}
+
+
 def _connector_probe(name: str):
+    if name == "rdap":
+        return _rdap_probe()
+    if name == "takeover":   # pure DNS + fingerprint logic on the scanner: nothing external to reach
+        return {"ok": True, "detail": "Built in: resolves CNAMEs and matches takeover fingerprints, no external service", "proves": "binary"}
     """Live check for a single connector: returns {ok, detail, proves} where `proves` states what the check
     demonstrated. Works from inside the container so network egress is real."""
     s = db.get_settings()
@@ -3456,26 +3480,71 @@ def get_policies():
 
 
 def _policy_tool_status(s):
-    """{tool: {ok, where, note}} for every tile on the Scan Policies page, from the machines that actually scan (this
-    container, or on a remote-only console the tools its scanners report). API sources are always reachable; a keyed
-    one is flagged when its key is missing; Nessus / OpenVAS are flagged when not configured."""
-    st = _scan_tool_status()
+    """{name: {state, label, note, where, test, tested}} for every tool and source on Scan Policies — the REAL state:
+    state ok / warn / fail. A binary counts only on a scanner that is online now (or this server); an API source runs
+    on the scanner too, so with no scanner online it cannot run at all; a keyed source without its key returns
+    nothing; and a live test result (Test buttons) overrides the inferred state until the next test."""
+    remote_only = scanner.remote_only()
+    nodes = remote.list_nodes()
+    online = [n["name"] for n in nodes if n["online"]]
+    runner = (", ".join(online) if online else "") if remote_only else "this server"
+    no_runner = remote_only and not online
+    offline_note = ("no scanner is online — it runs when one connects" if nodes else "no scanner registered — add one on the Scanners page")
     out = {}
-    for k, v in st.items():
-        out[k] = {"ok": bool(v.get("found")), "where": v.get("path") or "", "note": "" if v.get("found") else
-                  ("not on any registered scanner" if scanner.remote_only() else "not installed on this server")}
-    have_chrome = any("chromium" in (n.get("tools") or []) or "google-chrome" in (n.get("tools") or []) for n in remote.list_nodes()) \
-        if scanner.remote_only() else bool(shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
-    out["chromium"] = {"ok": have_chrome, "where": "", "note": "" if have_chrome else "Chromium missing: no screenshots"}
-    for k in ("internetdb", "crtsh", "takeover", "rdap", "reputation", "osint"):
-        out[k] = {"ok": True, "where": "API call", "note": "no packets to the target"}
-    if not s.get("otx_key") and not s.get("vt_key") and not s.get("abuseipdb_key"):
-        out["reputation"]["note"] = "keyless feeds only: add API keys on Connectors for more"
-    nes = s.get("nessus_enabled") == "1" and bool(s.get("nessus_url")) and bool(
-        (s.get("nessus_access_key") and s.get("nessus_secret_key")) or (s.get("nessus_user") and s.get("nessus_pass")))
-    ov = s.get("openvas_enabled") == "1" and bool(s.get("openvas_user") and s.get("openvas_pass"))
-    out["nessus"] = {"ok": nes, "where": s.get("nessus_url") or "", "note": "" if nes else "not configured on Connectors"}
-    out["openvas"] = {"ok": ov, "where": f"{s.get('openvas_host')}:{s.get('openvas_port')}", "note": "" if ov else "not configured on Connectors"}
+
+    def put(name, state, label, note="", where="", test=None):
+        last = _LAST_TEST.get(test or name)
+        out[name] = {"state": state, "label": label, "note": note, "where": where, "test": test or name,
+                     "tested": last}
+        if last:   # a live test says more than any inference
+            if not last["ok"]:
+                out[name].update(state="fail", label="Test failed", note=last["detail"])
+            elif state == "warn" and label == "Needs API key":
+                pass   # it answered without a key, but a keyed source still returns nothing until the key is set
+            elif no_runner:
+                out[name].update(state="warn", label="Scanner offline", note=f"answered a test from the console; {offline_note}")
+            else:
+                out[name].update(state="ok", label="Tested OK", note=last["detail"])
+    for k, v in _scan_tool_status().items():
+        if v.get("found"):
+            put(k, "ok", "Ready", "", v.get("path") or runner)
+        elif v.get("offline_on"):
+            put(k, "warn", "Scanner offline", f"installed on {', '.join(v['offline_on'])}, which is offline", v.get("path") or "")
+        else:
+            put(k, "fail", "Not installed", "not on any online scanner" if remote_only else "not installed on this server")
+    chrome_on = any(("chromium" in (n.get("tools") or []) or "google-chrome" in (n.get("tools") or [])) for n in nodes if n["online"]) \
+        if remote_only else bool(shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
+    put("chromium", "ok" if chrome_on else ("warn" if no_runner else "fail"), "Ready" if chrome_on else ("Scanner offline" if no_runner else "Chromium missing"),
+        "" if chrome_on else ("" if no_runner else "no screenshots without Chromium"), runner, test="screenshot")
+    keyed = {"virustotal": "vt_key", "alienvault": "otx_key", "abuseipdb": "abuseipdb_key", "urlhaus": "urlhaus_key"}
+    api_sources = {"internetdb": "internetdb", "crtsh": "crtsh", "rdap": "rdap", "takeover": "takeover",
+                   "virustotal": "virustotal", "alienvault": "alienvault", "abuseipdb": "abuseipdb", "leakix": "leakix", "urlhaus": "urlhaus",
+                   "hackertarget": "osint_hackertarget", "wayback": "osint_wayback", "certspotter": "osint_certspotter",
+                   "anubis": "osint_anubis", "rapiddns": "osint_rapiddns", "urlscan": "urlscan_key",
+                   "securitytrails": "securitytrails_key", "chaos": "chaos_key"}
+    needs = {**keyed, "securitytrails": "securitytrails_key", "chaos": "chaos_key"}
+    for name, test in api_sources.items():
+        if needs.get(name) and not s.get(needs[name]):
+            put(name, "warn", "Needs API key", "returns nothing until its key is set on Connectors", "", test)
+        elif no_runner:
+            put(name, "warn", "Scanner offline", offline_note, "", test)
+        else:
+            put(name, "ok", "Ready", "API call from the scanner — not tested yet" if remote_only else "API call — not tested yet", runner, test)
+    # the two grouped passive tiles summarise their chosen members
+    for grp, members in (("reputation", ("virustotal", "alienvault", "abuseipdb", "leakix", "urlhaus")),
+                         ("osint", ("hackertarget", "wayback", "certspotter", "anubis", "rapiddns", "urlscan", "securitytrails", "chaos"))):
+        states = [out[m]["state"] for m in members if m in out]
+        bad = [m for m in members if m in out and out[m]["state"] != "ok"]
+        state = "ok" if states and not bad else ("fail" if "ok" not in states and "fail" in states else "warn")
+        put(grp, state, {"ok": "Ready", "warn": "Partly ready" if "ok" in states else "Not ready", "fail": "Failing"}[state],
+            f"{len(states) - len(bad)} of {len(states)} sources ready — see the list below" if bad else "", runner, test=grp)
+        out[grp]["tested"] = None
+    for name, configured in (("nessus", s.get("nessus_enabled") == "1" and bool(s.get("nessus_url")) and bool(
+            (s.get("nessus_access_key") and s.get("nessus_secret_key")) or (s.get("nessus_user") and s.get("nessus_pass")))),
+                             ("openvas", s.get("openvas_enabled") == "1" and bool(s.get("openvas_user") and s.get("openvas_pass")))):
+        put(name, "ok" if configured else "fail", "Configured" if configured else "Not configured",
+            "" if configured else "set it up on Connectors", s.get("nessus_url") if name == "nessus" else f"{s.get('openvas_host')}:{s.get('openvas_port')}")
+    out["_runner"] = {"remote_only": remote_only, "online": online, "offline": [n["name"] for n in nodes if not n["online"]]}
     return out
 
 

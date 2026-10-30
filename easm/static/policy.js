@@ -86,33 +86,145 @@
     const SWEEP = { off: "Off", top: `Top ${top}`, auto: `Auto (top ${top}, full when due)`, full: "All 65,535 ports" };
     const DEEP = { off: "Off", due: "When due", on: "Every run" };
 
-    /* a tool pill. Selectable tools toggle on click (on = filled light blue, off = plain grey); a code button that shows
-       on hover opens the exact command. Fixed tools (nmap, nuclei …) are neutral pills that open their command. */
-    /* is the tool there on the machines that scan? (this console, or the scanners on a remote-only console) */
-    const TS = d.tool_status || {};
-    const statusOf = (stepKey, tool) => {
-      const k = stepKey === "mirror" ? "chromium" : stepKey === "deep" ? tool : tool;
-      const a = TS[k], b = stepKey === "mirror" ? TS.httpx : null;
-      if (!a) return null;
-      if (b && !b.ok) return b;
-      return a;
-    };
-    const dot = (st) => !st ? "" : `<span class="size-1.5 rounded-full shrink-0 ${st.ok ? "bg-[#22a06b]" : "bg-[#e5484d]"}" title="${esc(st.ok ? (st.where ? "Available · " + st.where : "Available") : st.note || "Not available")}"></span>`;
-    /* a tool: a selectable one is a checkbox chip (ticked = runs in this policy), a fixed one (nmap, nuclei …) a plain
-       chip; both carry the availability dot and a </> button that opens the exact command */
-    const tile = (cad, stepKey, tool, label, on, toggle) => {
-      const what = (DOC().tools[tool] || {}).what || "";
-      const st = statusOf(stepKey, tool);
-      const logo = `<span class="grid place-items-center size-4 shrink-0 ${on ? "" : "opacity-40 grayscale"}">${engIcon(tool, "14px")}</span>`;
-      const code = `<button type="button" data-open="${stepKey}" data-tool="${esc(tool)}" title="Show the exact command" aria-label="Show the ${esc(label)} command"
-        class="grid place-items-center size-6 -mr-1 rounded-md text-[#9aa1ab] hover:text-[#1e4fc2] hover:bg-[#eef3fb] transition-colors">${ph("code", "text-[13px]")}</button>`;
-      if (toggle) {
-        const box = `<span class="grid place-items-center size-4 rounded-[5px] border shrink-0 transition-colors ${on ? "bg-[#2f6bed] border-[#2f6bed] text-white" : "bg-white border-[#c9ced6]"}">${on ? ph("check", "text-[11px]") : ""}</span>`;
-        return `<span class="inline-flex items-center gap-1 h-9 pl-1 pr-1.5 rounded-lg border transition-colors ${on ? "bg-white border-[#d6dbe3] shadow-[0_1px_2px_rgba(16,24,40,.05)]" : "bg-[#fafbfc] border-[#e8ebf0]"}">
-          <button type="button" data-cad="${cad}" data-tstep="${stepKey}" data-tool="${esc(tool)}" ${canEdit ? "" : "disabled"} aria-pressed="${on}" title="${esc(what)}${canEdit ? (on ? " — click to leave it out" : " — click to run it") : ""}"
-            class="inline-flex items-center gap-2 h-full px-2 rounded-md text-[12.5px] ${on ? "text-[#17181c] font-medium" : "text-[#8a919c]"} ${canEdit ? "cursor-pointer hover:bg-[#f5f7fa]" : "cursor-default"}">${box}${logo}<span class="whitespace-nowrap">${esc(label)}</span>${on ? dot(st) : ""}</button>${code}</span>`;
+    /* ---- real status of every tool / source (server: _policy_tool_status) ---- */
+    let TS = d.tool_status || {};
+    const RUN = TS._runner || {};
+    const SD = d.sources_detail || {}, PL = d.port_lists || {}, DP = d.deep_profile || {};
+    const TONE = { ok: ["#1e7f4f", "#e7f5ee", "#22a06b"], warn: ["#9a6200", "#fdf3dc", "#e8a317"], fail: ["#b42318", "#fdecec", "#e5484d"] };
+    const statusKey = (stepKey, tool) => stepKey === "mirror" ? "chromium" : tool;
+    const badge = (st) => { if (!st) return `<span class="text-[12px] text-[#9aa1ab]">—</span>`; const t = TONE[st.state] || TONE.warn;
+      return `<span class="inline-flex items-center gap-1.5 h-6 px-2 rounded-md text-[11.5px] font-medium whitespace-nowrap" style="color:${t[0]};background:${t[1]}"><span class="size-1.5 rounded-full" style="background:${t[2]}"></span>${esc(st.label)}</span>`; };
+    const ago = (iso) => { if (!iso) return ""; const sec = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+      return sec < 60 ? "just now" : sec < 3600 ? `${Math.round(sec / 60)} min ago` : sec < 86400 ? `${Math.round(sec / 3600)} h ago` : `${Math.round(sec / 86400)} d ago`; };
+    /* which tools a stage shows, in order: [stepKey, tool, label, selectable] */
+    const stageTools = (sg) => {
+      const out = [];
+      for (const k of sg.keys) {
+        const step = byKey[k]; if (!step) continue;
+        if (step.type === "tools") step.tools.forEach((t) => out.push([k, t, toolLabel(step, t), true]));
+        else if (k === "verify") out.push([k, "nmap", "nmap", false]);
+        else if (k === "udp") out.push([k, "nmap", "nmap (UDP)", false]);
+        else if (k === "katana") out.push([k, "katana", "katana crawler", false]);
+        else if (k === "nuclei") out.push([k, "nuclei", "nuclei", false]);
+        else if (k === "mirror") out.push([k, "httpx", "httpx + Chromium", false]);
+        else if (k === "identity") out.push([k, "rdap", "RDAP / RIPEstat", false]);
+        else if (k === "bbot") out.push([k, "bbot", "BBOT", false]);
+        else if (k === "deep") String(DP.engine || "nessus").split(",").filter((e) => e && e !== "off").forEach((e) => out.push([k, e, e === "openvas" ? "OpenVAS" : "Nessus", false]));
       }
-      return `<span class="inline-flex items-center gap-2 h-9 pl-3 pr-1.5 rounded-lg border text-[12.5px] ${on ? "bg-white border-[#d6dbe3] text-[#17181c] font-medium" : "bg-[#fafbfc] border-[#e8ebf0] text-[#9aa1ab]"}" title="${esc(what)}">${logo}<span class="whitespace-nowrap">${esc(label)}</span>${on ? dot(st) : ""}${code}</span>`;
+      return out;
+    };
+    const TOOL_WHAT = { internetdb: "Ports, CVEs and names Shodan already recorded", crtsh: "Certificate-transparency names",
+      reputation: "Malware / abuse / exposure reputation of each address", subfinder: "Passive sub-domain enumeration", dnsx: "Resolves the names found",
+      takeover: "Dangling CNAMEs a third party could claim", osint: "More sub-domains from public databases", masscan: "Fast raw SYN port sweep",
+      naabu: "Second sweep engine (halves each engine's rate)", rdap: "Owner, ASN and country of each host", bbot: "Recursive recon (slow)",
+      nessus: "Plugin-based deep vulnerability scan", openvas: "Greenbone deep vulnerability scan" };
+    const stageState = (cad, sg) => {
+      const p = work[cad];
+      const on = sg.keys.some((k) => byKey[k] && isOn(p, k));
+      if (!on) return { on, worst: null, n: 0 };
+      const tools = stageTools(sg).filter(([k, t, , selectable]) => !selectable || (p[k] || []).includes(t));
+      const states = tools.map(([k, t]) => (TS[statusKey(k, t)] || {}).state).filter(Boolean);
+      return { on, worst: states.includes("fail") ? "fail" : states.includes("warn") ? "warn" : states.length ? "ok" : null, n: tools.length,
+               bad: states.filter((x) => x !== "ok").length };
+    };
+    const testBtn = (name) => `<button type="button" data-test="${esc(name)}" class="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-[#e4e6eb] bg-white text-[12px] text-[#3c4048] hover:border-[#2f6bed] hover:text-[#1e4fc2] transition-colors" title="Run a live check now">${ph("pulse", "text-[13px]")}Test</button>`;
+    const cmdBtn = (stepKey, tool) => `<button type="button" data-open="${stepKey}" data-tool="${esc(tool)}" class="inline-grid place-items-center size-7 rounded-md border border-[#e4e6eb] bg-white text-[#6b7280] hover:border-[#2f6bed] hover:text-[#1e4fc2] transition-colors" title="Show the exact command">${ph("code", "text-[13px]")}</button>`;
+    const check = (on) => `<span class="grid place-items-center size-[18px] rounded-[5px] border shrink-0 transition-colors ${on ? "bg-[#2f6bed] border-[#2f6bed] text-white" : "bg-white border-[#c9ced6]"}">${on ? ph("check", "text-[11px]") : ""}</span>`;
+    /* one table row per tool / source: include box (selectable ones), icon + name + what it does, real status, last test, actions */
+    const toolRow = (cad, stepKey, tool, label, selectable, stOn, testName, what, extraCls = "") => {
+      const st = TS[statusKey(stepKey, tool)] || TS[tool];
+      const on = selectable ? stOn : true;
+      const tested = st && st.tested;
+      return `<tr class="border-t border-[#f0f1f4] ${on ? "" : "opacity-60"} ${extraCls}">
+        <td class="pl-4 pr-2 py-3 w-[44px]">${selectable ? `<button type="button" data-cad="${cad}" data-tstep="${stepKey}" data-tool="${esc(tool)}" aria-pressed="${on}" ${canEdit ? "" : "disabled"} title="${on ? "Included — click to leave it out" : "Left out — click to include"}">${check(on)}</button>` : `<span class="grid place-items-center size-[18px] text-[#9aa1ab]" title="Runs whenever this stage is on">${ph("lock-simple", "text-[12px]")}</span>`}</td>
+        <td class="px-2 py-3"><div class="flex items-center gap-3 min-w-0"><span class="size-8 rounded-lg grid place-items-center shrink-0 bg-[#f5f7fa] border border-[#eef0f3]">${engIcon(tool, "16px")}</span>
+          <div class="min-w-0"><div class="text-[13px] font-medium text-[#17181c] truncate">${esc(label)}</div><div class="text-[11.5px] text-[#8a919c] truncate">${esc(what || TOOL_WHAT[tool] || (DOC().tools[tool] || {}).what || "")}</div></div></div></td>
+        <td class="px-2 py-3"><div class="flex flex-col items-start gap-0.5 min-w-0">${badge(st)}${st && st.note ? `<span class="block w-full text-[11px] text-[#8a919c] leading-snug truncate whitespace-nowrap" title="${esc(st.note)}">${esc(st.note)}</span>` : st && st.where ? `<span class="block w-full text-[11px] text-[#8a919c] truncate whitespace-nowrap" title="${esc(st.where)}">${esc(st.where)}</span>` : ""}</div></td>
+        <td class="px-2 py-3 text-[11.5px] text-[#8a919c] truncate whitespace-nowrap">${tested ? `<span title="${esc(tested.detail || "")}">${tested.ok ? "passed" : "failed"} · ${esc(ago(tested.at))}</span>` : "never"}</td>
+        <td class="pl-2 pr-4 py-3"><div class="flex items-center justify-end gap-1.5">${testName ? testBtn(testName) : ""}${stepKey && !["reputation_feeds", "osint_sources"].includes(stepKey) ? cmdBtn(stepKey, tool) : ""}</div></td></tr>`;
+    };
+    const table = (rows, head = true) => `<div class="rounded-xl border border-[#eef0f3] overflow-hidden"><table data-native-filters="1" class="w-full table-fixed text-left">
+      <colgroup><col style="width:44px"><col><col style="width:210px"><col style="width:104px"><col style="width:104px"></colgroup>
+      ${head ? `<thead><tr class="bg-[#fafbfc] text-[11.5px] text-[#8a919c]"><th class="pl-4 pr-2 py-2 font-medium"></th><th class="px-2 py-2 font-medium">Tool</th><th class="px-2 py-2 font-medium">Status</th><th class="px-2 py-2 font-medium">Last test</th><th class="pl-2 pr-4 py-2 font-medium text-right">Actions</th></tr></thead>` : ""}
+      <tbody>${rows}</tbody></table></div>`;
+    const TEST_OF = { reputation: "reputation", osint: "osint", masscan: "masscan", naabu: "naabu", rdap: "rdap" };
+    const SRC_TEST = { virustotal: "virustotal", alienvault: "alienvault", abuseipdb: "abuseipdb", leakix: "leakix", urlhaus: "urlhaus",
+      hackertarget: "osint_hackertarget", wayback: "osint_wayback", certspotter: "osint_certspotter", anubis: "osint_anubis", rapiddns: "osint_rapiddns",
+      urlscan: "urlscan_key", securitytrails: "securitytrails_key", chaos: "chaos_key", gau: "gau" };
+    const sourceTable = (cad, stepKey, title, hint) => {
+      const step = byKey[stepKey]; if (!step) return "";
+      const chosen = new Set(work[cad][stepKey] || []);
+      const rows = step.tools.map((t) => {
+        const statusName = stepKey === "osint_sources" && t === "alienvault" ? "alienvault" : t;
+        return toolRow(cad, stepKey, statusName, toolLabel(step, t), true, chosen.has(t), SRC_TEST[t] || t, "").replace(`data-tool="${esc(statusName)}"`, `data-tool="${esc(t)}"`);
+      }).join("");
+      return `<div class="mt-5"><div class="flex items-end gap-3 mb-2"><div><div class="text-[13px] font-semibold text-[#17181c]">${title} <span class="font-normal text-[#8a919c]">· ${chosen.size} of ${step.tools.length} included</span></div><div class="text-[12px] text-[#8a919c]">${hint}</div></div>
+        <span class="ml-auto flex items-center gap-1.5">${canEdit ? `<button type="button" data-srcall="${stepKey}" data-cad="${cad}" class="h-7 px-2.5 rounded-md border border-[#e4e6eb] bg-white text-[12px] text-[#3c4048] hover:border-[#c4cad3]">Include all</button><button type="button" data-srcnone="${stepKey}" data-cad="${cad}" class="h-7 px-2.5 rounded-md border border-[#e4e6eb] bg-white text-[12px] text-[#3c4048] hover:border-[#c4cad3]">None</button>` : ""}${testBtn(stepKey === "reputation_feeds" ? "reputation" : "osint").replace("Test<", "Test all<")}</span></div>
+        ${table(rows)}</div>`;
+    };
+    const flowBox = (icon, label, text) => `<div class="rounded-xl bg-[#f7f9fc] px-3.5 py-3"><div class="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[#8a919c]">${ph(icon, "text-[12px]")}${label}</div><div class="text-[12.5px] text-[#3c4048] leading-snug mt-1">${esc(text || "—")}</div></div>`;
+    /* the right-hand panel: one stage in full */
+    const stagePanel = (cad, idx) => {
+      const sg = STAGES[idx], p = work[cad];
+      const keys = sg.keys.filter((k) => byKey[k]);
+      const ss = stageState(cad, sg);
+      const edited = keys.some((k) => changed(cad, k)) || (keys.includes("passive") && ["reputation_feeds", "osint_sources"].some((k) => changed(cad, k)));
+      const controls = keys.includes("ports")
+        ? `<span class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#f1f3f6] text-[12px] text-[#3c4048]">${ph("lock-simple", "text-[12px] text-[#9aa1ab]")}All 65,535 ports · one pass up to ${esc(String(st.full_sweep_one_stage_max || 256))} addresses</span>`
+        : keys.map((k) => `<label class="inline-flex items-center gap-2 text-[12.5px] text-[#3c4048]">${keys.length > 1 ? esc({ web: "Web / TLS", katana: "Crawl" }[k] || byKey[k].label) : (isOn(p, k) ? "On" : "Off")}${control(cad, k)}</label>`).join("");
+      const tools = stageTools(sg);
+      const rows = tools.map(([k, t, label, selectable]) => toolRow(cad, k, t, label, selectable, selectable ? (p[k] || []).includes(t) : isOn(p, k), TEST_OF[t] || (k === "mirror" ? "screenshot" : t), "")).join("");
+      let extra = "";
+      if (keys.includes("passive") && ss.on) {
+        const ps = new Set(p.passive || []);
+        if (ps.has("reputation")) extra += sourceTable(cad, "reputation_feeds", "Reputation feeds", "Asked about every address: is it known for malware, abuse or exposure?");
+        if (ps.has("osint")) extra += sourceTable(cad, "osint_sources", "OSINT sources", "Queried for domain seeds to find more sub-domains.");
+      }
+      if (keys.includes("verify") || keys.includes("udp")) {
+        const proto = keys.includes("udp") ? "udp" : "tcp", list = PL[proto] || [];
+        extra += `<div class="mt-5 rounded-xl border border-[#eef0f3] p-4"><div class="flex items-center gap-3"><div><div class="text-[13px] font-semibold text-[#17181c]">${proto.toUpperCase()} ports nmap always checks <span class="font-normal text-[#8a919c]">· ${list.length}${PL[proto + "_custom"] ? " · custom" : " · built-in list"}</span></div>
+          <div class="text-[12px] text-[#8a919c]">${proto === "tcp" ? "Verified on every live host on top of what the sweep found." : "Probed on every live host by the UDP pass."} Shared by both policies.</div></div>
+          <button type="button" data-ports="${proto}" class="ml-auto inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[#e4e6eb] bg-white text-[12.5px] text-[#3c4048] hover:border-[#2f6bed] hover:text-[#1e4fc2]">${ph("pencil-simple", "text-[13px]")}Edit ports</button></div>
+          <div class="mt-3 flex flex-wrap gap-1">${list.slice(0, 60).map((x) => `<span class="h-6 px-1.5 rounded-md bg-[#f5f7fa] text-[11.5px] font-mono text-[#3c4048] grid place-items-center">${x}</span>`).join("")}${list.length > 60 ? `<span class="text-[11.5px] text-[#8a919c] self-center">+${list.length - 60} more</span>` : ""}</div></div>`;
+      }
+      if (keys.includes("deep") && p.deep !== "off") {
+        const eng = String(DP.engine || "").split(",").filter((x) => x && x !== "off");
+        extra += `<div class="mt-5 grid sm:grid-cols-2 gap-3">${eng.map((e) => `<div class="rounded-xl border border-[#eef0f3] p-4"><div class="text-[12px] text-[#8a919c]">${e === "openvas" ? "OpenVAS scan config" : "Nessus template / policy"}</div>
+          <div class="flex items-center gap-2 mt-1"><span class="text-[14px] font-semibold text-[#17181c] truncate">${esc((e === "openvas" ? DP.openvas : DP.nessus) || (e === "openvas" ? "Full and fast" : "Basic Network Scan"))}</span>
+          <button type="button" data-profile="${e}" class="ml-auto inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[#e4e6eb] bg-white text-[12.5px] text-[#3c4048] hover:border-[#2f6bed] hover:text-[#1e4fc2]">${ph("pencil-simple", "text-[13px]")}Change</button></div></div>`).join("")}</div>`;
+      }
+      return `<section class="card overflow-hidden">
+        <div class="px-6 pt-5 pb-4 border-b border-[#eef0f3]">
+          <div class="flex flex-wrap items-start gap-4">
+            <span class="size-11 rounded-2xl grid place-items-center shrink-0" style="background:${sg.tone}14;color:${sg.tone}">${ph(sg.icon, "text-[22px]")}</span>
+            <div class="min-w-0 flex-1"><div class="flex items-center gap-2"><h2 class="text-[17px] font-semibold text-[#17181c]">${esc(sg.title)}</h2>${edited ? `<span class="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium bg-[#fdf3dc] text-[#9a6200]">edited</span>` : ""}</div>
+              <p class="text-[13px] text-[#6b7280] mt-0.5 leading-relaxed">${esc(sg.output)}</p></div>
+            <div class="flex flex-wrap items-center gap-4">${controls}</div></div>
+          <div class="grid sm:grid-cols-3 gap-2.5 mt-4">${flowBox("arrow-square-in", "Takes in", sg.input)}${flowBox("sparkle", "Produces", sg.output)}${flowBox("arrow-square-out", "Hands to", sg.next)}</div></div>
+        <div class="px-6 py-5">${ss.on || keys.includes("ports") ? `${rows ? table(rows) : ""}${extra}` : `<div class="rounded-xl border border-dashed border-[#d9dee6] px-4 py-8 text-center text-[13px] text-[#8a919c]">This stage is off in the ${esc((d.cadences.find((x) => x.key === cad) || {}).label || "")}. Switch it on above to choose its tools.</div>`}</div></section>`;
+    };
+    /* the left-hand list of stages, grouped */
+    const stageNav = (cad) => {
+      let html = "";
+      STAGES.forEach((sg, i) => {
+        if (!sg.keys.some((k) => byKey[k])) return;
+        if (GROUP_AT[i]) html += `<div class="px-3 pt-4 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[#9aa1ab] first:pt-2">${GROUP_AT[i]}</div>`;
+        const ss = stageState(cad, sg), active = i === state.polStage;
+        const t = ss.worst ? TONE[ss.worst] : null;
+        const sub = !ss.on ? "Off" : ss.bad ? `${ss.bad} need${ss.bad === 1 ? "s" : ""} attention` : `${plural(ss.n, "tool")} ready`;
+        html += `<button type="button" data-stage="${i}" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-colors ${active ? "bg-[#eef3fb]" : "hover:bg-[#f5f7fa]"}">
+          <span class="size-8 rounded-lg grid place-items-center shrink-0" style="${ss.on ? `background:${sg.tone}14;color:${sg.tone}` : "background:#f3f4f6;color:#b6bcc5"}">${ph(sg.icon, "text-[16px]")}</span>
+          <span class="min-w-0 flex-1"><span class="block text-[13px] font-medium truncate ${active ? "text-[#1e4fc2]" : ss.on ? "text-[#17181c]" : "text-[#9aa1ab]"}">${esc(sg.title)}</span>
+            <span class="block text-[11.5px] truncate ${ss.on && ss.bad ? "" : "text-[#8a919c]"}" style="${ss.on && ss.bad && t ? `color:${t[0]}` : ""}">${sub}</span></span>
+          ${ss.on && t ? `<span class="size-2 rounded-full shrink-0" style="background:${t[2]}"></span>` : `<span class="size-2 rounded-full shrink-0 bg-[#e4e6eb]"></span>`}</button>`;
+      });
+      return `<nav class="card p-2 lg:sticky lg:top-[72px] self-start">${html}</nav>`;
+    };
+    const runnerBanner = () => {
+      const on = RUN.online || [], off = RUN.offline || [];
+      if (!RUN.remote_only) return `<div class="flex items-center gap-2 text-[12.5px] text-[#3c4048]"><span class="size-2 rounded-full bg-[#22a06b]"></span>Scans run on <b class="font-medium">this server</b>${on.length ? ` and on pinned scanners (${esc(on.join(", "))} online)` : ""}.</div>`;
+      if (on.length) return `<div class="flex items-center gap-2 text-[12.5px] text-[#3c4048]"><span class="size-2 rounded-full bg-[#22a06b]"></span>Scans run on <b class="font-medium">${esc(on.join(", "))}</b>${off.length ? ` · offline: ${esc(off.join(", "))}` : ""}. Status below is what the online scanners report.</div>`;
+      return `<div class="flex items-center gap-2 text-[12.5px] text-[#b42318]"><span class="size-2 rounded-full bg-[#e5484d]"></span>${off.length ? `No scanner is online (${esc(off.join(", "))} offline) — nothing can run until one connects.` : "No scanner registered — add one on the Scanners page; nothing can run until then."}</div>`;
     };
 
     /* the stage controls (switch / select) for the edited policy */
@@ -125,113 +237,12 @@
       return sw(p[key].length > 0, `${data} data-group="1" aria-label="${esc(step.label)}"`, dis);
     };
 
-    const stageCard = (cad, sg, i) => {
-      const p = work[cad];
-      const keys = sg.keys.filter((k) => byKey[k]);
-      if (!keys.length) return "";
-      const on = keys.some((k) => isOn(p, k));
-      const edited = keys.some((k) => changed(cad, k)) || (keys.includes("passive") && ["reputation_feeds", "osint_sources"].some((k) => changed(cad, k)));
-      let tiles = "";
-      for (const k of keys) {
-        const step = byKey[k];
-        if (step.type === "tools") tiles += step.tools.map((t) => tile(cad, k, t, toolLabel(step, t), p[k].includes(t), true)).join("");
-        else if (k === "ports") tiles += cmdsOf(cad, "ports").some((c) => c.tool === "nmap") ? tile(cad, "ports", "nmap", "nmap ping", p.ports !== "off", false) : "";
-        else {
-          const tools = [...new Set(cmdsOf(cad, k).map((c) => c.tool))];
-          const names = tools.length ? tools : [{ verify: "nmap", udp: "nmap", katana: "katana", nuclei: "nuclei", mirror: "httpx", identity: "rdap", bbot: "bbot", deep: st.deep_scan_engine === "openvas" ? "openvas" : "nessus" }[k] || k];
-          tiles += names.map((t) => tile(cad, k, t, k === "katana" ? "katana" : k === "mirror" ? "httpx screenshots" : k === "udp" ? "nmap UDP" : t, isOn(p, k), false)).join("");
-        }
-      }
-      tiles += extraFor(cad, keys);
-      const panels = panelsFor(cad, keys);
-      if (keys.includes("ports")) return stageRow(cad, sg, i, on, edited, tiles, `<span class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#f1f3f6] text-[12px] text-[#3c4048] whitespace-nowrap" title="The sweep is fixed: masscan over all 65,535 ports, then nmap verifies what it found">${ph("lock-simple", "text-[12px] text-[#9aa1ab]")}All 65,535 ports · one pass up to ${esc(String(st.full_sweep_one_stage_max || 256))} addresses</span>`, panels);
-      const controls = keys.map((k) => `<span class="inline-flex items-center gap-2">${keys.length > 1 ? `<span class="text-[11.5px] text-[#8a919c]">${esc({ ports: "Sweep", engines: "Engine", web: "Web/TLS", katana: "Crawl" }[k] || byKey[k].label)}</span>` : ""}${control(cad, k)}</span>`).join("");
-      return stageRow(cad, sg, i, on, edited, tiles, controls, panels);
-    };
-    /* what a stage holds beyond its tools: the reputation feeds and OSINT sources (each selectable, with whether it
-       will return anything), the exact port lists nmap probes, and the Nessus / OpenVAS scan profile */
-    const SD = d.sources_detail || {}, PL = d.port_lists || {}, DP = d.deep_profile || {};
-    const KEYSTATE = { ready: ["Key set", "text-[#1e7f4f] bg-[#e7f5ee]"], keyless: ["No key needed", "text-[#4b5563] bg-[#f1f3f6]"], "needs key": ["Needs API key", "text-[#9a6200] bg-[#fdf3dc]"] };
-    const sourcePanel = (cad, stepKey, title, hint, detail) => {
-      const step = byKey[stepKey]; if (!step) return "";
-      const chosen = new Set(work[cad][stepKey] || []);
-      const info = Object.fromEntries((detail || []).map((x) => [x.key === "otx-dns" ? "alienvault" : x.key, x]));
-      const items = step.tools.map((t) => {
-        const on = chosen.has(t), x = info[t] || {}, ks = KEYSTATE[x.state] || KEYSTATE.keyless;
-        return `<button type="button" data-cad="${cad}" data-tstep="${stepKey}" data-tool="${esc(t)}" ${canEdit ? "" : "disabled"} aria-pressed="${on}"
-          class="flex items-center gap-2.5 w-full text-left px-3 py-2 rounded-lg border transition-colors ${on ? "bg-white border-[#d6dbe3]" : "bg-transparent border-transparent hover:bg-white/70"} ${canEdit ? "cursor-pointer" : "cursor-default"}">
-          <span class="grid place-items-center size-4 rounded-[5px] border shrink-0 ${on ? "bg-[#2f6bed] border-[#2f6bed] text-white" : "bg-white border-[#c9ced6]"}">${on ? ph("check", "text-[11px]") : ""}</span>
-          <span class="flex-1 min-w-0 truncate text-[12.5px] ${on ? "text-[#17181c] font-medium" : "text-[#6b7280]"}">${esc(toolLabel(step, t))}</span>
-          <span class="shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] ${x.on === false ? "text-[#9aa1ab] bg-[#f3f4f6]" : ks[1]}" title="${x.state === "needs key" ? "Returns nothing until its API key is set on Connectors" : ""}">${x.on === false ? "Off in Settings" : ks[0]}</span></button>`;
-      }).join("");
-      return `<div class="rounded-xl bg-[#f7f9fc] border border-[#eef0f3] p-3">
-        <div class="flex items-center gap-2 px-1 pb-2"><span class="text-[12.5px] font-semibold text-[#17181c]">${title}</span><span class="text-[11.5px] text-[#8a919c]">${chosen.size} of ${step.tools.length} selected</span>
-          ${canEdit ? `<span class="ml-auto flex items-center gap-2 text-[11.5px]"><button type="button" data-srcall="${stepKey}" data-cad="${cad}" class="text-[#2f6bed] hover:underline">All</button><span class="text-[#d0d5dd]">·</span><button type="button" data-srcnone="${stepKey}" data-cad="${cad}" class="text-[#6b7280] hover:underline">None</button></span>` : ""}</div>
-        <p class="px-1 pb-2 text-[11.5px] text-[#8a919c]">${hint}</p>
-        <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-1">${items}</div></div>`;
-    };
-    const panelsFor = (cad, keys) => {
-      if (!keys.includes("passive")) return "";
-      const ps = new Set(work[cad].passive || []);
-      const out = [];
-      if (ps.has("reputation")) out.push(sourcePanel(cad, "reputation_feeds", "Reputation feeds", "Asked about every address: is it known for malware, abuse or exposure?", SD.reputation));
-      if (ps.has("osint")) out.push(sourcePanel(cad, "osint_sources", "OSINT sources", "Queried for domain seeds to find more sub-domains.", SD.osint));
-      return out.length ? `<div class="grid gap-3 ${out.length > 1 ? "2xl:grid-cols-2" : ""}">${out.join("")}</div>` : "";
-    };
-    const portBtn = (proto) => { const n = (PL[proto] || []).length;
-      return `<button type="button" data-ports="${proto}" class="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-dashed border-[#c9ced6] bg-white text-[12.5px] text-[#3c4048] hover:border-[#2f6bed] hover:text-[#1e4fc2] transition-colors" title="See and change the ${proto.toUpperCase()} ports nmap always checks">${ph("list-numbers", "text-[13px]")}${n} ${proto.toUpperCase()} ports${PL[proto + "_custom"] ? ' <span class="text-[#9a6200]">· custom</span>' : ""}${ph("pencil-simple", "text-[12px] text-[#9aa1ab]")}</button>`; };
-    const extraFor = (cad, keys) => {
-      const p = work[cad];
-      if (keys.includes("verify") && p.verify) return portBtn("tcp");
-      if (keys.includes("udp") && p.udp) return portBtn("udp");
-      if (keys.includes("deep") && p.deep !== "off") {
-        const eng = String(DP.engine || "").split(",").filter((x) => x && x !== "off");
-        return eng.map((e) => `<button type="button" data-profile="${e}" class="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-dashed border-[#c9ced6] bg-white text-[12.5px] text-[#3c4048] hover:border-[#2f6bed] hover:text-[#1e4fc2] transition-colors" title="The ${e === "openvas" ? "OpenVAS scan config" : "Nessus template / policy"} the deep scan uses">${ph("sliders-horizontal", "text-[13px]")}${e === "openvas" ? "OpenVAS profile" : "Nessus profile"}: <b class="font-medium">${esc((e === "openvas" ? DP.openvas : DP.nessus) || (e === "openvas" ? "Full and fast" : "Basic Network Scan"))}</b>${ph("pencil-simple", "text-[12px] text-[#9aa1ab]")}</button>`).join("");
-      }
-      return "";
-    };
-    const stageRow = (cad, sg, i, on, edited, tiles, controls, panels = "") => `<div class="px-5 py-4 transition-colors ${on ? "" : "bg-[#fcfcfd]"}">
-        <div class="flex items-start gap-3.5">
-          <span class="size-9 rounded-xl grid place-items-center shrink-0 transition-colors" style="${on ? `background:${sg.tone}14;color:${sg.tone}` : "background:#f3f4f6;color:#b6bcc5"}">${ph(sg.icon, "text-[18px]")}</span>
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <span class="text-[14px] font-semibold ${on ? "text-[#17181c]" : "text-[#9aa1ab]"}">${esc(sg.title)}</span>${edited ? `<span class="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium bg-[#fdf3dc] text-[#9a6200]" title="Changed from the default">edited</span>` : ""}
-              <div class="ml-auto flex flex-wrap items-center gap-3">${controls}</div></div>
-            <p class="text-[12.5px] leading-relaxed text-[#6b7280] mt-0.5 max-w-[90ch]">${esc(sg.output)}</p>
-            ${on ? `<div class="flex flex-wrap items-center gap-2 mt-3">${tiles}</div>${panels ? `<div class="mt-3">${panels}</div>` : ""}` : `<p class="text-[12px] text-[#9aa1ab] mt-2">Off in this policy — switch it on to choose its tools.</p>`}
-          </div></div></div>`;
-    /* stages grouped into cards: Discovery, Web & vulnerabilities, Enrichment */
-    const groupsHtml = (cad) => {
-      const p = work[cad], out = [];
-      let cur_ = null;
-      STAGES.forEach((sg, i) => {
-        if (GROUP_AT[i]) { cur_ = { title: GROUP_AT[i], rows: [], on: 0, n: 0 }; out.push(cur_); }
-        const html = stageCard(cad, sg, i); if (!html) return;
-        cur_.rows.push(html); cur_.n += 1; if (sg.keys.some((k) => byKey[k] && isOn(p, k))) cur_.on += 1;
-      });
-      return out.filter((g) => g.rows.length).map((g) => `<section class="card overflow-hidden">
-        <div class="flex items-center gap-2 px-5 py-3 border-b border-[#eef0f3]"><span class="text-[13px] font-semibold text-[#17181c]">${g.title}</span><span class="text-[12px] text-[#8a919c]">${g.on} of ${g.n} on</span></div>
-        <div class="divide-y divide-[#f0f1f4]">${g.rows.join("")}</div></section>`).join("");
-    };
-
     const policyTab = (c) => {
       const cd = d.cadences.find((x) => x.key === c);
       const edited = stepKeys.some((k) => changed(c, k));
       const active = c === cur;
       return `<button data-pol="${c}" class="inline-flex items-center gap-1.5 h-7 px-3 rounded-md text-[12.5px] font-medium transition-all ${active ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}">
         ${ph(ICON[c] || "sliders-horizontal", `text-[15px] ${active ? "text-[#2f6bed]" : ""}`)}${esc(cd.label)}${edited ? `<span class="size-1.5 rounded-full bg-[#e8a317]" title="Custom"></span>` : ""}</button>`;
-    };
-
-    const whereBanner = () => {
-      const nodes = d.scanners || [];
-      const missing = Object.entries(TS).filter(([k, v]) => !v.ok && !["openvas", "nessus", "theharvester", "amass", "asnmap", "mapcidr", "gau", "cdncheck"].includes(k)).map(([k]) => k);
-      const where = d.remote_only
-        ? (nodes.length ? `Every tool runs on your scanners (${nodes.map((n) => `${esc(n.name)}${n.online ? "" : " · offline"}`).join(", ")}); this console only plans the scan and stores the results. The dots show what those scanners report.`
-          : "This console has no scan tools and no scanner is registered yet: nothing can run. Add one on the Scanners page.")
-        : `Tools run on this server${nodes.length ? ", and on the scanner a seed is pinned to" : ""}. The dots show what is installed.`;
-      return `<div class="card px-4 py-3 flex items-start gap-3 text-[12.5px]"><span class="size-8 rounded-lg grid place-items-center shrink-0 ${d.remote_only && !nodes.length ? "bg-[#fdecec] text-[#c4302b]" : "bg-[#eef3fb] text-[#2f6bed]"}">${ph(d.remote_only ? "hard-drives" : "desktop-tower", "text-[16px]")}</span>
-        <div class="min-w-0 flex-1"><div class="text-[#17181c]">${where}</div>
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1.5 text-[11.5px] text-[#6b7280]"><span class="inline-flex items-center gap-1.5"><span class="size-1.5 rounded-full bg-[#22a06b]"></span>available</span><span class="inline-flex items-center gap-1.5"><span class="size-1.5 rounded-full bg-[#e5484d]"></span>missing — the scan skips it and says so</span>${missing.length ? `<span class="text-[#c4302b]">Missing: ${esc(missing.join(", "))}</span>` : ""}</div></div></div>`;
     };
 
     function paint() {
@@ -250,17 +261,22 @@
       const nOn = mainKeys.filter((k) => isOn(p, k)).length;
       const facts = [[`${nOn} of ${mainKeys.length}`, "stages on"], [SWEEP[p.ports] || p.ports, "port sweep"], [DEEP[p.deep] || p.deep, "deep scan"]];
       const cd = d.cadences.find((x) => x.key === cur) || {};
+      if (state.polStage == null || !STAGES[state.polStage]) state.polStage = 0;
       v.innerHTML = `<div class="space-y-4 anim pb-16">
         <section class="card p-5">
           <div class="flex flex-wrap items-center gap-3">
             <div class="inline-flex p-1 rounded-xl bg-[#f1f3f6]">${cads.map(policyTab).join("")}</div>
             ${cur === "weekly" ? `<label class="inline-flex items-center gap-2.5 h-9 px-3 rounded-lg border border-[#e8ebf0] text-[12.5px] text-[#3c4048]">Run every week ${sw(!!d.weekly_enabled, `id="pol-weekly" aria-label="Run the weekly scan"`, !canEdit)}</label>` : ""}
-            <span class="ml-auto flex items-center gap-2">${canEdit ? `<button id="pol-reset" class="h-9 px-3.5 rounded-lg text-[12.5px] text-[#3c4048] border border-[#e8ebf0] hover:bg-[#f5f7fa]">Reset to defaults</button>` : `<span class="text-[12px] text-[#6b7280]">${ph("lock-simple", "text-[13px]")} Admin only</span>`}</span></div>
+            <span class="ml-auto flex items-center gap-2">${canEdit ? `<button type="button" data-testall class="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg text-[12.5px] text-[#3c4048] border border-[#e8ebf0] hover:bg-[#f5f7fa]">${ph("pulse", "text-[14px]")}Test everything</button><button id="pol-reset" class="h-9 px-3.5 rounded-lg text-[12.5px] text-[#3c4048] border border-[#e8ebf0] hover:bg-[#f5f7fa]">Reset to defaults</button>` : `<span class="text-[12px] text-[#6b7280]">${ph("lock-simple", "text-[13px]")} Admin only</span>`}</span></div>
           ${cd.note ? `<p class="mt-3 text-[12.5px] leading-relaxed text-[#6b7280] max-w-[110ch]">${esc(cd.note)}</p>` : ""}
-          <div class="mt-4 grid grid-cols-3 gap-3 max-w-[640px]">${facts.map(([v_, l]) => `<div class="rounded-xl bg-[#f7f9fc] px-3.5 py-2.5"><div class="text-[11.5px] text-[#8a919c]">${l}</div><div class="text-[14px] font-semibold text-[#17181c] mt-0.5">${esc(v_)}</div></div>`).join("")}</div>
+          <div class="mt-4 flex flex-wrap items-center gap-x-6 gap-y-3">
+            ${facts.map(([v_, l]) => `<div><div class="text-[11.5px] text-[#8a919c]">${l}</div><div class="text-[15px] font-semibold text-[#17181c]">${esc(v_)}</div></div>`).join('<span class="h-8 w-px bg-[#eef0f3]"></span>')}
+            <div class="basis-full sm:basis-auto sm:ml-auto">${runnerBanner()}</div></div>
         </section>
-        ${whereBanner()}
-        ${groupsHtml(cur)}
+        <div class="grid lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-start">
+          ${stageNav(cur)}
+          ${stagePanel(cur, state.polStage)}
+        </div>
         <details class="card overflow-hidden"><summary class="px-4 py-3 cursor-pointer text-[12.5px] font-semibold flex items-center gap-2 list-none">${ph("calendar-blank", "text-[15px] text-[#6b7280]")}Schedule <span class="ml-auto text-[12px] font-normal text-[#6b7280]">${d.weekly_enabled ? "Weekly on" : "Weekly off"} · ${plural((d.seeds || []).length, "seed")}</span>${ph("caret-down", "text-[13px] text-[#9aa1ab]")}</summary>
           <table data-native-filters="1" class="w-full text-[12.5px] border-t border-[#eef0f3]"><thead><tr class="text-left text-[11px] text-[#6b7280]"><th class="pl-5 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium">Repeats</th><th class="px-2 pr-5 py-2 text-right font-medium">Next run</th></tr></thead><tbody>${seeds || `<tr><td colspan="3" class="px-5 py-3 text-[#6b7280]">No enabled seeds.</td></tr>`}</tbody></table></details>
       </div>
@@ -365,8 +381,34 @@
       };
     }
 
+    /* live checks: each name is a connector test; a group (reputation / osint) tests every included member */
+    const allTests = () => {
+      const p = work[cur], names = new Set();
+      STAGES.forEach((sg) => { if (!sg.keys.some((k) => byKey[k] && isOn(p, k))) return;
+        stageTools(sg).forEach(([k, t, , selectable]) => { if (!selectable || (p[k] || []).includes(t)) names.add(TEST_OF[t] || (k === "mirror" ? "screenshot" : t)); }); });
+      return [...names];
+    };
+    const expand = (name) => name === "reputation" ? (work[cur].reputation_feeds || []).map((t) => SRC_TEST[t] || t)
+      : name === "osint" ? (work[cur].osint_sources || []).map((t) => SRC_TEST[t] || t) : [name];
+    async function runTests(names, btn) {
+      const list = [...new Set(names.flatMap(expand))].filter((n) => !["reputation", "osint"].includes(n));
+      if (!list.length) { toast("Nothing to test here"); return; }
+      const prev = btn ? btn.innerHTML : ""; if (btn) { btn.disabled = true; btn.innerHTML = `${ph("circle-notch", "spin text-[13px]")}Testing…`; }
+      let ok = 0, bad = [];
+      for (const n of list) {
+        try { const r = await api(`/connectors/test/${encodeURIComponent(n)}`, { method: "POST" }); r.ok ? ok++ : bad.push(n); } catch (_e) { bad.push(n); }
+      }
+      try { const fresh = await api("/policies"); TS = fresh.tool_status || TS; } catch (_e) { /* keep the old status */ }
+      if (btn && btn.isConnected) { btn.disabled = false; btn.innerHTML = prev; }
+      toast(bad.length ? `${ok} passed, ${bad.length} failed: ${bad.slice(0, 4).join(", ")}${bad.length > 4 ? "…" : ""}` : `${plural(ok, "check")} passed`, !!bad.length);
+      paint();
+    }
+
     function bind() {
       v.querySelectorAll("[data-discard]").forEach((b) => b.onclick = () => { work = clone(d.policies); paint(); });
+      v.querySelectorAll("[data-stage]").forEach((b) => b.onclick = () => { state.polStage = +b.dataset.stage; paint(); });
+      v.querySelectorAll("[data-test]").forEach((b) => b.onclick = () => runTests([b.dataset.test], b));
+      v.querySelectorAll("[data-testall]").forEach((b) => b.onclick = () => runTests(allTests(), b));
       v.querySelectorAll("[data-srcall],[data-srcnone]").forEach((b) => b.onclick = () => {
         const k = b.dataset.srcall || b.dataset.srcnone, p = work[b.dataset.cad];
         p[k] = b.dataset.srcall ? clone(byKey[k].tools) : []; paint(); });
