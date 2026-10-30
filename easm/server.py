@@ -3510,8 +3510,13 @@ def _policy_tool_status(s):
             put(k, "ok", "Ready", "", v.get("path") or runner)
         elif v.get("offline_on"):
             put(k, "warn", "Scanner offline", f"installed on {', '.join(v['offline_on'])}, which is offline", v.get("path") or "")
+        elif no_runner:
+            # nothing online has reported its tools yet, so "not installed" would be a guess
+            never = [n["name"] for n in nodes if not n.get("last_seen_at")]
+            put(k, "warn", "Waiting for a scanner", (f"{', '.join(never)} has never connected — tools are reported when it does"
+                                                     if never and len(never) == len(nodes) else offline_note))
         else:
-            put(k, "fail", "Not installed", "not on any online scanner" if remote_only else "not installed on this server")
+            put(k, "fail", "Not installed", "missing on the online scanners" if remote_only else "not installed on this server")
     chrome_on = any(("chromium" in (n.get("tools") or []) or "google-chrome" in (n.get("tools") or [])) for n in nodes if n["online"]) \
         if remote_only else bool(shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
     put("chromium", "ok" if chrome_on else ("warn" if no_runner else "fail"), "Ready" if chrome_on else ("Scanner offline" if no_runner else "Chromium missing"),
@@ -3529,7 +3534,7 @@ def _policy_tool_status(s):
         elif no_runner:
             put(name, "warn", "Scanner offline", offline_note, "", test)
         else:
-            put(name, "ok", "Ready", "API call from the scanner — not tested yet" if remote_only else "API call — not tested yet", runner, test)
+            put(name, "ok", "Ready", "", runner, test)
     # the two grouped passive tiles summarise their chosen members
     for grp, members in (("reputation", ("virustotal", "alienvault", "abuseipdb", "leakix", "urlhaus")),
                          ("osint", ("hackertarget", "wayback", "certspotter", "anubis", "rapiddns", "urlscan", "securitytrails", "chaos"))):
