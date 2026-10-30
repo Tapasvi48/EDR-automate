@@ -90,11 +90,11 @@
     let TS = d.tool_status || {};
     const RUN = TS._runner || {};
     const SD = d.sources_detail || {}, PL = d.port_lists || {}, DP = d.deep_profile || {};
-    const TONE = { ok: ["#1e7f4f", "#e7f5ee", "#22a06b"], warn: ["#9a6200", "#fdf3dc", "#e8a317"], fail: ["#b42318", "#fdecec", "#e5484d"] };
+    // status only — everything else on the page uses the console's neutral palette and its one accent
+    const TONE = { ok: ["#0f9d63", "rgba(15,157,99,.10)", "#0f9d63"], warn: ["#b26a00", "rgba(199,119,0,.10)", "#c77700"], fail: ["#dc2626", "rgba(220,38,38,.08)", "#dc2626"] };
     const statusKey = (stepKey, tool) => stepKey === "mirror" ? "chromium" : tool;
-    const phd = (name, cls = "") => `<i class="ph-duotone ph-${name} ${cls}" aria-hidden="true"></i>`;
     const badge = (st, big) => { if (!st) return ""; const t = TONE[st.state] || TONE.warn;
-      return `<span class="inline-flex items-center gap-1.5 ${big ? "h-7 px-2.5 text-[12px]" : "h-6 px-2 text-[11.5px]"} rounded-full font-medium whitespace-nowrap" style="color:${t[0]};background:${t[1]}"><span class="relative flex size-2"><span class="absolute inline-flex size-full rounded-full opacity-60 ${st.state === "ok" ? "animate-ping" : ""}" style="background:${t[2]}"></span><span class="relative inline-flex size-2 rounded-full" style="background:${t[2]}"></span></span>${esc(st.label)}</span>`; };
+      return `<span class="inline-flex items-center gap-1.5 ${big ? "h-6 px-2.5 text-[12px]" : "h-[22px] px-2 text-[11.5px]"} rounded-full font-medium whitespace-nowrap" style="color:${t[0]};background:${t[1]}"><span class="size-1.5 rounded-full" style="background:${t[2]}"></span>${esc(st.label)}</span>`; };
     const ago = (iso) => { if (!iso) return ""; const sec = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
       return sec < 60 ? "just now" : sec < 3600 ? `${Math.round(sec / 60)} min ago` : sec < 86400 ? `${Math.round(sec / 3600)} h ago` : `${Math.round(sec / 86400)} d ago`; };
     /* which tools a stage shows, in order: [stepKey, tool, label, selectable] */
@@ -132,51 +132,47 @@
     const SRC_TEST = { virustotal: "virustotal", alienvault: "alienvault", abuseipdb: "abuseipdb", leakix: "leakix", urlhaus: "urlhaus",
       hackertarget: "osint_hackertarget", wayback: "osint_wayback", certspotter: "osint_certspotter", anubis: "osint_anubis", rapiddns: "osint_rapiddns",
       urlscan: "urlscan_key", securitytrails: "securitytrails_key", chaos: "chaos_key", gau: "gau" };
-    /* a pill switch for including a tool / source in this policy (the button keeps the data-tstep contract) */
+    /* a switch for including a tool / source in this policy (the button keeps the data-tstep contract) */
     const pill = (cad, stepKey, tool, on, label) => `<button type="button" role="switch" aria-checked="${on}" aria-label="Include ${esc(label)}" data-cad="${cad}" data-tstep="${stepKey}" data-tool="${esc(tool)}" ${canEdit ? "" : "disabled"}
-        class="relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors duration-200 ${on ? "bg-[#2f6bed]" : "bg-[#d5dae1]"} ${canEdit ? "cursor-pointer" : "cursor-not-allowed opacity-60"}" title="${on ? "Included — click to leave it out" : "Left out — click to include"}">
-        <span class="inline-block size-[18px] rounded-full bg-white shadow-[0_1px_3px_rgba(16,24,40,.25)] transition-transform duration-200 ${on ? "translate-x-[18px]" : "translate-x-[2px]"}"></span></button>`;
-    const runBtn = (name, label = "Run check") => `<button type="button" data-test="${esc(name)}" class="group/rb inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[#dfe3ea] bg-white text-[12.5px] font-medium text-[#24292f] hover:border-[#2f6bed] hover:text-[#1e4fc2] hover:bg-[#f5f8ff] transition-colors" title="Run a live check now">${phd("play-circle", "text-[16px] text-[#2f6bed]")}${label}</button>`;
-    const cmdBtn = (stepKey, tool) => `<button type="button" data-open="${stepKey}" data-tool="${esc(tool)}" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[12.5px] font-medium text-[#57606a] hover:bg-[#f1f3f6] hover:text-[#24292f] transition-colors" title="Show the exact command this runs">${phd("terminal-window", "text-[16px]")}Command</button>`;
+        class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ${on ? "bg-accent" : "bg-[#d3d9e2]"} ${canEdit ? "cursor-pointer" : "cursor-not-allowed opacity-60"}" title="${on ? "Included — click to leave it out" : "Left out — click to include"}">
+        <span class="inline-block size-4 rounded-full bg-white shadow-sm transition-transform duration-200 ${on ? "translate-x-[18px]" : "translate-x-[2px]"}"></span></button>`;
+    const runBtn = (name, label = "Run check") => `<button type="button" data-test="${esc(name)}" class="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border bg-surface text-[12.5px] font-medium text-fg2 hover:border-accent/50 hover:text-accent transition-colors" title="Run a live check now">${ph("play", "text-[13px] text-accent")}${label}</button>`;
+    const cmdBtn = (stepKey, tool) => `<button type="button" data-open="${stepKey}" data-tool="${esc(tool)}" class="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-[12.5px] font-medium text-muted hover:bg-surface2 hover:text-fg2 transition-colors" title="Show the exact command this runs">${ph("terminal-window", "text-[14px]")}Command</button>`;
     const lastCheck = (st) => { const t = st && st.tested;
-      if (!t) return `<span class="inline-flex items-center gap-1.5 text-[11.5px] text-[#8a919c]">${phd("clock-counter-clockwise", "text-[14px]")}Not checked yet</span>`;
-      return `<span class="inline-flex items-center gap-1.5 text-[11.5px] ${t.ok ? "text-[#1e7f4f]" : "text-[#b42318]"}" title="${esc(t.detail || "")}">${phd(t.ok ? "check-circle" : "x-circle", "text-[14px]")}${t.ok ? "Check passed" : "Check failed"} · ${esc(ago(t.at))}</span>`; };
-    /* a tool / source card: big logo, what it does, real status with the reason, include switch, last check, actions */
+      if (!t) return `<span class="min-w-0 truncate inline-flex items-center gap-1.5 text-[11.5px] text-muted">${ph("clock", "text-[13px]")}Not checked yet</span>`;
+      return `<span class="min-w-0 truncate inline-flex items-center gap-1.5 text-[11.5px]" style="color:${t.ok ? TONE.ok[0] : TONE.fail[0]}" title="${esc(t.detail || "")}">${ph(t.ok ? "check-circle" : "x-circle", "text-[13px]")}${t.ok ? "Check passed" : "Check failed"} · ${esc(ago(t.at))}</span>`; };
+    /* a tool / source card: logo, what it does, real status with the reason, include switch, last check, actions */
     const toolCard = (cad, stepKey, tool, label, selectable, on, testName, opts = {}) => {
       const st = TS[statusKey(stepKey, tool)] || TS[tool];
       const what = opts.what || TOOL_WHAT[tool] || (DOC().tools[tool] || {}).what || "";
-      const tone = st ? TONE[st.state] : null;
-      return `<div class="group relative flex flex-col rounded-2xl border bg-white transition-all ${on ? "border-[#e3e7ed] hover:border-[#c9d3e3] hover:shadow-[0_6px_18px_-8px_rgba(16,24,40,.18)]" : "border-dashed border-[#dfe3ea] bg-[#fbfcfd]"}">
-        ${on && tone ? `<span class="absolute left-0 top-4 bottom-4 w-[3px] rounded-r-full" style="background:${tone[2]}"></span>` : ""}
-        <div class="flex items-start gap-3.5 p-4 ${opts.compact ? "pb-3" : ""}">
-          <span class="${opts.compact ? "size-10" : "size-12"} rounded-xl grid place-items-center shrink-0 border border-[#eef0f3] bg-gradient-to-b from-white to-[#f4f6f9] ${on ? "" : "grayscale opacity-60"}">${engIcon(tool, opts.compact ? "22px" : "26px")}</span>
+      return `<div class="flex flex-col rounded-xl border bg-surface transition-shadow ${on ? "border-border hover:shadow-[0_4px_14px_-6px_rgba(16,24,40,.14)]" : "border-dashed border-border bg-[#fbfcfe]"}">
+        <div class="flex items-start gap-3 p-4">
+          <span class="${opts.compact ? "size-9" : "size-10"} rounded-lg grid place-items-center shrink-0 border border-border bg-surface2 ${on ? "" : "grayscale opacity-50"}">${engIcon(tool, opts.compact ? "18px" : "22px")}</span>
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2"><span class="text-[14px] font-semibold text-[#17181c] truncate">${esc(label)}</span>
-              ${selectable ? "" : `<span class="inline-flex items-center gap-1 rounded-md bg-[#f1f3f6] px-1.5 py-0.5 text-[10.5px] font-medium text-[#6b7280]" title="Runs whenever this stage is on">${ph("lock-simple", "text-[10px]")}Always on</span>`}</div>
-            <p class="text-[12px] text-[#6b7280] leading-snug mt-0.5 line-clamp-2">${esc(what)}</p>
-            <div class="mt-2.5 flex flex-wrap items-center gap-2">${on ? badge(st) : `<span class="inline-flex h-6 items-center rounded-full bg-[#f1f3f6] px-2 text-[11.5px] font-medium text-[#8a919c]">Not included</span>`}</div>
-            ${on && st && st.note ? `<p class="text-[11.5px] text-[#8a919c] leading-snug mt-1.5 line-clamp-2" title="${esc(st.note)}">${esc(st.note)}</p>` : ""}
+            <div class="flex items-center gap-2 min-w-0"><span class="text-[13.5px] font-semibold truncate ${on ? "text-fg" : "text-muted"}">${esc(label)}</span>
+              ${selectable ? "" : `<span class="shrink-0 inline-flex items-center gap-1 rounded-md bg-surface2 px-1.5 py-0.5 text-[10.5px] font-medium text-muted" title="Runs whenever this stage is on">${ph("lock-simple", "text-[10px]")}Always on</span>`}</div>
+            ${what ? `<p class="text-[12px] text-muted leading-snug mt-0.5 line-clamp-2">${esc(what)}</p>` : ""}
+            <div class="mt-2">${on ? badge(st) : `<span class="inline-flex h-[22px] items-center rounded-full bg-surface2 px-2 text-[11.5px] font-medium text-muted">Not included</span>`}</div>
+            ${on && st && st.note ? `<p class="text-[11.5px] text-muted leading-snug mt-1.5 line-clamp-2" title="${esc(st.note)}">${esc(st.note)}</p>` : ""}
           </div>
           ${selectable ? pill(cad, stepKey, opts.toolKey || tool, on, label) : ""}
         </div>
-        <div class="mt-auto flex items-center gap-2 border-t border-[#f0f2f5] px-4 py-2.5">
+        <div class="mt-auto flex items-center gap-2 border-t border-border/70 px-4 py-2">
           ${lastCheck(st)}
-          <span class="ml-auto flex items-center gap-1">${opts.noCmd ? "" : cmdBtn(stepKey, tool)}${testName ? runBtn(testName, opts.compact ? "Check" : "Run check") : ""}</span></div></div>`;
+          <span class="ml-auto flex shrink-0 items-center gap-1">${opts.noCmd ? "" : cmdBtn(stepKey, tool)}${testName ? runBtn(testName, opts.compact ? "Check" : "Run check") : ""}</span></div></div>`;
     };
     const cardGrid = (cards, cols = "md:grid-cols-2") => `<div class="grid ${cols} gap-3">${cards}</div>`;
-    const sectionHead = (title, sub, right = "") => `<div class="flex flex-wrap items-end gap-3 mb-3"><div><h3 class="text-[14px] font-semibold text-[#17181c]">${title}</h3>${sub ? `<p class="text-[12.5px] text-[#6b7280] mt-0.5">${sub}</p>` : ""}</div><div class="ml-auto flex items-center gap-2">${right}</div></div>`;
+    const count = (n) => `<span class="ml-1.5 rounded-full bg-surface2 px-2 py-0.5 text-[11.5px] font-medium text-fg2 align-middle">${n}</span>`;
+    const sectionHead = (title, sub, right = "") => `<div class="flex flex-wrap items-end gap-3 mb-3"><div><h3 class="text-[13.5px] font-semibold text-fg">${title}</h3>${sub ? `<p class="text-[12.5px] text-muted mt-0.5">${sub}</p>` : ""}</div><div class="ml-auto flex items-center gap-2">${right}</div></div>`;
     const sourceTable = (cad, stepKey, title, hint) => {
       const step = byKey[stepKey]; if (!step) return "";
       const chosen = new Set(work[cad][stepKey] || []);
       const cards = step.tools.map((t) => toolCard(cad, stepKey, t, toolLabel(step, t), true, chosen.has(t), SRC_TEST[t] || t,
         { compact: true, noCmd: true, toolKey: t, what: "" })).join("");
-      const right = `${canEdit ? `<div class="inline-flex rounded-lg border border-[#dfe3ea] bg-white p-0.5"><button type="button" data-srcall="${stepKey}" data-cad="${cad}" class="h-7 px-2.5 rounded-md text-[12px] font-medium text-[#3c4048] hover:bg-[#f1f3f6]">Include all</button><button type="button" data-srcnone="${stepKey}" data-cad="${cad}" class="h-7 px-2.5 rounded-md text-[12px] font-medium text-[#3c4048] hover:bg-[#f1f3f6]">None</button></div>` : ""}${runBtn(stepKey === "reputation_feeds" ? "reputation" : "osint", "Check all")}`;
-      return `<div class="mt-7">${sectionHead(`${title} <span class="ml-1 rounded-full bg-[#eef3fb] px-2 py-0.5 text-[11.5px] font-medium text-[#1e4fc2]">${chosen.size} / ${step.tools.length}</span>`, hint, right)}${cardGrid(cards, "sm:grid-cols-2 xl:grid-cols-3")}</div>`;
+      const right = `${canEdit ? `<div class="inline-flex rounded-lg border border-border bg-surface p-0.5"><button type="button" data-srcall="${stepKey}" data-cad="${cad}" class="h-7 px-2.5 rounded-md text-[12px] font-medium text-fg2 hover:bg-surface2">Include all</button><button type="button" data-srcnone="${stepKey}" data-cad="${cad}" class="h-7 px-2.5 rounded-md text-[12px] font-medium text-fg2 hover:bg-surface2">None</button></div>` : ""}${runBtn(stepKey === "reputation_feeds" ? "reputation" : "osint", "Check all")}`;
+      return `<div class="mt-7 pt-6 border-t border-border/70">${sectionHead(`${title}${count(`${chosen.size} / ${step.tools.length}`)}`, hint, right)}${cardGrid(cards, "sm:grid-cols-2 xl:grid-cols-3")}</div>`;
     };
-    const flowStep = (n, icon, label, text, last) => `<div class="relative flex-1 min-w-[180px]"><div class="flex items-start gap-3 rounded-xl border border-[#eef0f3] bg-white/70 p-3.5 h-full">
-        <span class="size-8 rounded-lg grid place-items-center shrink-0 bg-[#f1f5ff] text-[#2f6bed]">${phd(icon, "text-[17px]")}</span>
-        <div class="min-w-0"><div class="text-[11px] font-semibold uppercase tracking-wide text-[#8a919c]">${n} · ${label}</div><div class="text-[12.5px] text-[#24292f] leading-snug mt-0.5">${esc(text || "—")}</div></div></div>
-        ${last ? "" : `<span class="hidden lg:grid absolute -right-[13px] top-1/2 -translate-y-1/2 z-10 size-6 place-items-center rounded-full border border-[#eef0f3] bg-white text-[#9aa1ab]">${ph("caret-right", "text-[12px]")}</span>`}</div>`;
+    const flowStep = (n, label, text) => `<div class="flex-1 min-w-[180px] rounded-lg bg-surface2 px-3.5 py-3"><div class="text-[11px] font-medium text-muted"><span class="inline-grid place-items-center size-4 rounded-full bg-surface text-[10px] font-semibold text-accent mr-1.5 border border-border">${n}</span>${label}</div><div class="text-[12.5px] text-fg2 leading-snug mt-1">${esc(text || "—")}</div></div>`;
     /* the right-hand panel: one stage in full */
     const stagePanel = (cad, idx) => {
       const sg = STAGES[idx], p = work[cad];
@@ -184,8 +180,8 @@
       const ss = stageState(cad, sg);
       const edited = keys.some((k) => changed(cad, k)) || (keys.includes("passive") && ["reputation_feeds", "osint_sources"].some((k) => changed(cad, k)));
       const controls = keys.includes("ports")
-        ? `<span class="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-white/80 border border-[#e3e7ed] text-[12.5px] text-[#3c4048]">${phd("lock-key", "text-[15px] text-[#8a919c]")}All 65,535 ports · one pass up to ${esc(String(st.full_sweep_one_stage_max || 256))} addresses</span>`
-        : keys.map((k) => `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-xl bg-white/80 border border-[#e3e7ed] text-[12.5px] font-medium text-[#3c4048]">${keys.length > 1 ? esc({ web: "Web / TLS", katana: "Crawl" }[k] || byKey[k].label) : (isOn(p, k) ? "Stage on" : "Stage off")}${control(cad, k)}</label>`).join("");
+        ? `<span class="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-surface2 text-[12.5px] text-fg2">${ph("lock-simple", "text-[13px] text-muted")}All 65,535 ports · one pass up to ${esc(String(st.full_sweep_one_stage_max || 256))} addresses</span>`
+        : keys.map((k) => `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-lg border border-border text-[12.5px] font-medium text-fg2">${keys.length > 1 ? esc({ web: "Web / TLS", katana: "Crawl" }[k] || byKey[k].label) : (isOn(p, k) ? "Enabled" : "Disabled")}${control(cad, k)}</label>`).join("");
       const tools = stageTools(sg);
       const cards = tools.map(([k, t, label, selectable]) => toolCard(cad, k, t, label, selectable, selectable ? (p[k] || []).includes(t) : isOn(p, k), TEST_OF[t] || (k === "mirror" ? "screenshot" : t))).join("");
       const stageTests = tools.filter(([k, t, , sel_]) => !sel_ || (p[k] || []).includes(t)).map(([k, t]) => TEST_OF[t] || (k === "mirror" ? "screenshot" : t));
@@ -197,56 +193,56 @@
       }
       if (keys.includes("verify") || keys.includes("udp")) {
         const proto = keys.includes("udp") ? "udp" : "tcp", list = PL[proto] || [];
-        extra += `<div class="mt-7">${sectionHead(`${proto.toUpperCase()} ports nmap always checks <span class="ml-1 rounded-full bg-[#f1f3f6] px-2 py-0.5 text-[11.5px] font-medium text-[#57606a]">${list.length} · ${PL[proto + "_custom"] ? "custom" : "built-in"}</span>`,
+        extra += `<div class="mt-7 pt-6 border-t border-border/70">${sectionHead(`${proto.toUpperCase()} ports nmap always checks${count(`${list.length} · ${PL[proto + "_custom"] ? "custom" : "built-in"}`)}`,
           proto === "tcp" ? "Verified on every live host on top of what the sweep found. Shared by both policies." : "Probed on every live host by the UDP pass. Shared by both policies.",
-          `<button type="button" data-ports="${proto}" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[#dfe3ea] bg-white text-[12.5px] font-medium text-[#24292f] hover:border-[#2f6bed] hover:text-[#1e4fc2]">${phd("pencil-simple-line", "text-[15px]")}Edit ports</button>`)}
-          <div class="rounded-2xl border border-[#eef0f3] bg-[#fbfcfd] p-4 flex flex-wrap gap-1.5">${list.slice(0, 80).map((x) => `<span class="h-7 min-w-[44px] px-2 rounded-lg border border-[#e7eaef] bg-white text-[12px] font-mono text-[#24292f] grid place-items-center">${x}</span>`).join("")}${list.length > 80 ? `<span class="self-center text-[12px] text-[#8a919c] px-1">+${list.length - 80} more</span>` : ""}</div></div>`;
+          `<button type="button" data-ports="${proto}" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border bg-surface text-[12.5px] font-medium text-fg2 hover:border-accent/50 hover:text-accent">${ph("pencil-simple", "text-[13px]")}Edit ports</button>`)}
+          <div class="flex flex-wrap gap-1.5">${list.slice(0, 80).map((x) => `<span class="h-7 min-w-[44px] px-2 rounded-md bg-surface2 text-[12px] font-mono text-fg2 grid place-items-center">${x}</span>`).join("")}${list.length > 80 ? `<span class="self-center text-[12px] text-muted px-1">+${list.length - 80} more</span>` : ""}</div></div>`;
       }
       if (keys.includes("deep") && p.deep !== "off") {
         const eng = String(DP.engine || "").split(",").filter((x) => x && x !== "off");
-        extra += `<div class="mt-7">${sectionHead("Scan profile", "The template or config the deep scanner runs.")}<div class="grid sm:grid-cols-2 gap-3">${eng.map((e) => `<div class="rounded-2xl border border-[#e3e7ed] bg-white p-4 flex items-center gap-3.5">
-          <span class="size-11 rounded-xl grid place-items-center border border-[#eef0f3] bg-gradient-to-b from-white to-[#f4f6f9]">${engIcon(e, "24px")}</span>
-          <div class="min-w-0"><div class="text-[11.5px] text-[#8a919c]">${e === "openvas" ? "OpenVAS scan config" : "Nessus template / policy"}</div><div class="text-[14px] font-semibold text-[#17181c] truncate">${esc((e === "openvas" ? DP.openvas : DP.nessus) || (e === "openvas" ? "Full and fast" : "Basic Network Scan"))}</div></div>
-          <button type="button" data-profile="${e}" class="ml-auto inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[#dfe3ea] bg-white text-[12.5px] font-medium text-[#24292f] hover:border-[#2f6bed] hover:text-[#1e4fc2]">${phd("swap", "text-[15px]")}Change</button></div>`).join("")}</div></div>`;
+        extra += `<div class="mt-7 pt-6 border-t border-border/70">${sectionHead("Scan profile", "The template or config the deep scanner runs.")}<div class="grid sm:grid-cols-2 gap-3">${eng.map((e) => `<div class="rounded-xl border border-border bg-surface p-4 flex items-center gap-3">
+          <span class="size-10 rounded-lg grid place-items-center border border-border bg-surface2">${engIcon(e, "22px")}</span>
+          <div class="min-w-0"><div class="text-[11.5px] text-muted">${e === "openvas" ? "OpenVAS scan config" : "Nessus template / policy"}</div><div class="text-[13.5px] font-semibold text-fg truncate">${esc((e === "openvas" ? DP.openvas : DP.nessus) || (e === "openvas" ? "Full and fast" : "Basic Network Scan"))}</div></div>
+          <button type="button" data-profile="${e}" class="ml-auto inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border bg-surface text-[12.5px] font-medium text-fg2 hover:border-accent/50 hover:text-accent">${ph("pencil-simple", "text-[13px]")}Change</button></div>`).join("")}</div></div>`;
       }
       const on = ss.on || keys.includes("ports");
       return `<section class="card overflow-hidden">
-        <div class="relative px-6 pt-6 pb-5 border-b border-[#eef0f3]" style="background:linear-gradient(180deg, ${sg.tone}0d 0%, rgba(255,255,255,0) 100%)">
+        <div class="px-6 pt-5 pb-5 border-b border-border">
           <div class="flex flex-wrap items-start gap-4">
-            <span class="size-14 rounded-2xl grid place-items-center shrink-0 shadow-[0_6px_16px_-6px_${sg.tone}66]" style="background:linear-gradient(145deg, ${sg.tone}, ${sg.tone}cc);color:#fff">${phd(sg.icon, "text-[28px]")}</span>
-            <div class="min-w-0 flex-1"><div class="flex flex-wrap items-center gap-2"><h2 class="text-[19px] font-semibold tracking-[-0.01em] text-[#17181c]">${esc(sg.title)}</h2>${edited ? `<span class="rounded-full px-2 py-0.5 text-[11px] font-medium bg-[#fdf3dc] text-[#9a6200]">edited</span>` : ""}${on && ss.worst ? badge({ state: ss.worst, label: ss.bad ? `${ss.bad} need${ss.bad === 1 ? "s" : ""} attention` : "All ready" }, true) : ""}</div>
-              <p class="text-[13px] text-[#57606a] mt-1 leading-relaxed max-w-[80ch]">${esc(sg.output)}</p></div>
+            <span class="size-11 rounded-xl grid place-items-center shrink-0 ${on ? "bg-accent/10 text-accent" : "bg-surface2 text-muted"}">${ph(sg.icon, "text-[22px]")}</span>
+            <div class="min-w-0 flex-1"><div class="flex flex-wrap items-center gap-2"><h2 class="text-[17px] font-semibold tracking-[-0.01em] text-fg">${esc(sg.title)}</h2>${edited ? `<span class="rounded-full px-2 py-0.5 text-[11px] font-medium bg-surface2 text-fg2" title="Changed from the default">edited</span>` : ""}${on && ss.worst && ss.worst !== "ok" ? badge({ state: ss.worst, label: `${ss.bad} need${ss.bad === 1 ? "s" : ""} attention` }, true) : ""}</div>
+              <p class="text-[13px] text-muted mt-1 leading-relaxed max-w-[80ch]">${esc(sg.output)}</p></div>
             <div class="flex flex-wrap items-center gap-2">${controls}</div></div>
-          <div class="flex flex-wrap gap-3 mt-5">${flowStep(1, "arrow-circle-down", "Takes in", sg.input)}${flowStep(2, "sparkle", "Produces", sg.output)}${flowStep(3, "arrow-circle-right", "Hands to", sg.next, true)}</div></div>
-        <div class="px-6 py-6">${on ? `${cards ? sectionHead(`Tools <span class="ml-1 rounded-full bg-[#f1f3f6] px-2 py-0.5 text-[11.5px] font-medium text-[#57606a]">${tools.length}</span>`, tools.some((x) => x[3]) ? "Switch a tool off to leave it out of this policy. Every tool can be checked live." : "These run whenever the stage is on. Check them live.", stageTests.length ? runBtn(stageTests.join(","), "Check stage") : "") + cardGrid(cards) : ""}${extra}`
-          : `<div class="rounded-2xl border border-dashed border-[#d9dee6] bg-[#fbfcfd] px-6 py-12 text-center"><span class="mx-auto size-12 rounded-2xl grid place-items-center bg-white border border-[#eef0f3] text-[#9aa1ab]">${phd("power", "text-[24px]")}</span><div class="mt-3 text-[14px] font-medium text-[#24292f]">This stage is off in the ${esc((d.cadences.find((x) => x.key === cad) || {}).label || "")}</div><div class="text-[12.5px] text-[#8a919c] mt-1">Switch it on above to choose its tools.</div></div>`}</div></section>`;
+          <div class="flex flex-wrap gap-2.5 mt-4">${flowStep(1, "Takes in", sg.input)}${flowStep(2, "Produces", sg.output)}${flowStep(3, "Hands to", sg.next)}</div></div>
+        <div class="px-6 py-6">${on ? `${cards ? sectionHead(`Tools${count(tools.length)}`, tools.some((x) => x[3]) ? "Switch a tool off to leave it out of this policy." : "These run whenever the stage is enabled.", stageTests.length ? runBtn(stageTests.join(","), "Check stage") : "") + cardGrid(cards) : ""}${extra}`
+          : `<div class="rounded-xl border border-dashed border-border px-6 py-12 text-center"><span class="mx-auto size-11 rounded-xl grid place-items-center bg-surface2 text-muted">${ph("power", "text-[20px]")}</span><div class="mt-3 text-[13.5px] font-medium text-fg">This stage is disabled in the ${esc((d.cadences.find((x) => x.key === cad) || {}).label || "")}</div><div class="text-[12.5px] text-muted mt-1">Enable it above to choose its tools.</div></div>`}</div></section>`;
     };
     /* the left-hand list of stages, grouped */
     const stageNav = (cad) => {
       let html = "";
       STAGES.forEach((sg, i) => {
         if (!sg.keys.some((k) => byKey[k])) return;
-        if (GROUP_AT[i]) html += `<div class="px-3 pt-5 pb-2 text-[11px] font-semibold uppercase tracking-[.08em] text-[#9aa1ab] first:pt-2">${GROUP_AT[i]}</div>`;
+        if (GROUP_AT[i]) html += `<div class="px-3 pt-4 pb-1.5 text-[11px] font-semibold uppercase tracking-[.06em] text-muted first:pt-1.5">${GROUP_AT[i]}</div>`;
         const ss = stageState(cad, sg), active = i === state.polStage;
         const t = ss.worst ? TONE[ss.worst] : null;
-        const sub = !ss.on ? "Off" : ss.bad ? `${ss.bad} need${ss.bad === 1 ? "s" : ""} attention` : `${plural(ss.n, "tool")} ready`;
-        html += `<button type="button" data-stage="${i}" class="relative w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-all ${active ? "bg-white shadow-[0_2px_10px_-4px_rgba(16,24,40,.18)] ring-1 ring-[#e3e7ed]" : "hover:bg-white/70"}">
-          ${active ? `<span class="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full" style="background:${sg.tone}"></span>` : ""}
-          <span class="size-9 rounded-xl grid place-items-center shrink-0 transition-colors" style="${ss.on ? `background:${sg.tone}17;color:${sg.tone}` : "background:#eef0f3;color:#b6bcc5"}">${phd(sg.icon, "text-[19px]")}</span>
-          <span class="min-w-0 flex-1"><span class="block text-[13px] font-semibold truncate ${ss.on ? "text-[#17181c]" : "text-[#9aa1ab]"}">${esc(sg.title)}</span>
-            <span class="block text-[11.5px] truncate" style="color:${ss.on && ss.bad && t ? t[0] : "#8a919c"}">${sub}</span></span>
-          <span class="size-2 rounded-full shrink-0" style="background:${ss.on && t ? t[2] : "#dfe3ea"}"></span></button>`;
+        const sub = !ss.on ? "Disabled" : ss.bad ? `${ss.bad} need${ss.bad === 1 ? "s" : ""} attention` : `${plural(ss.n, "tool")} ready`;
+        html += `<button type="button" data-stage="${i}" class="relative w-full flex items-center gap-3 px-2.5 py-2 rounded-lg text-left transition-colors ${active ? "bg-accent/[.08]" : "hover:bg-surface2"}">
+          ${active ? `<span class="absolute -left-2 top-2 bottom-2 w-[3px] rounded-r-full bg-accent"></span>` : ""}
+          <span class="size-8 rounded-lg grid place-items-center shrink-0 ${active ? "bg-accent/15 text-accent" : ss.on ? "bg-surface2 text-fg2" : "bg-surface2 text-muted/60"}">${ph(sg.icon, "text-[16px]")}</span>
+          <span class="min-w-0 flex-1"><span class="block text-[13px] font-medium truncate ${active ? "text-accent" : ss.on ? "text-fg" : "text-muted"}">${esc(sg.title)}</span>
+            <span class="block text-[11.5px] truncate" style="color:${ss.on && ss.bad && t ? t[0] : "#77828f"}">${sub}</span></span>
+          ${ss.on && t && ss.worst !== "ok" ? `<span class="size-1.5 rounded-full shrink-0" style="background:${t[2]}"></span>` : ""}</button>`;
       });
-      return `<nav class="rounded-2xl bg-[#f5f7fa] border border-[#eef0f3] p-2 lg:sticky lg:top-[72px] self-start">${html}</nav>`;
+      return `<nav class="card p-2 lg:sticky lg:top-[72px] self-start">${html}</nav>`;
     };
     const runnerTile = () => {
       const on = RUN.online || [], off = RUN.offline || [];
       const good = !RUN.remote_only || on.length;
       const text = !RUN.remote_only ? `This server${on.length ? ` + ${on.join(", ")}` : ""}` : on.length ? on.join(", ") : "No scanner online";
-      const sub = !RUN.remote_only ? "tools installed here" : on.length ? (off.length ? `offline: ${off.join(", ")}` : "all scanners online") : (off.length ? `${off.join(", ")} offline — nothing can run` : "add one on the Scanners page");
-      return `<div class="rounded-2xl border ${good ? "border-[#e3e7ed] bg-white" : "border-[#f5c2c0] bg-[#fef6f6]"} px-4 py-3 min-w-[220px]"><div class="flex items-center gap-1.5 text-[11.5px] text-[#8a919c]">${phd("hard-drives", "text-[14px]")}Runs on</div>
-        <div class="flex items-center gap-2 mt-0.5"><span class="relative flex size-2.5">${good ? `<span class="absolute inline-flex size-full rounded-full bg-[#22a06b] opacity-60 animate-ping"></span>` : ""}<span class="relative inline-flex size-2.5 rounded-full ${good ? "bg-[#22a06b]" : "bg-[#e5484d]"}"></span></span><span class="text-[15px] font-semibold ${good ? "text-[#17181c]" : "text-[#b42318]"} truncate">${esc(text)}</span></div>
-        <div class="text-[11.5px] ${good ? "text-[#8a919c]" : "text-[#b42318]"} truncate mt-0.5">${esc(sub)}</div></div>`;
+      const sub = !RUN.remote_only ? "tools installed here" : on.length ? (off.length ? `offline: ${off.join(", ")}` : "all scanners online") : (off.length ? `${off.join(", ")} is offline — nothing can run` : "add one on the Scanners page");
+      return `<div class="rounded-lg bg-surface2 px-4 py-3 min-w-[220px]"><div class="text-[11.5px] text-muted">Runs on</div>
+        <div class="flex items-center gap-2 mt-0.5"><span class="size-2 rounded-full" style="background:${good ? TONE.ok[2] : TONE.fail[2]}"></span><span class="text-[14px] font-semibold truncate" style="color:${good ? "#16202c" : TONE.fail[0]}">${esc(text)}</span></div>
+        <div class="text-[11.5px] truncate mt-0.5" style="color:${good ? "#77828f" : TONE.fail[0]}">${esc(sub)}</div></div>`;
     };
 
     /* the stage controls (switch / select) for the edited policy */
@@ -263,8 +259,8 @@
       const cd = d.cadences.find((x) => x.key === c);
       const edited = stepKeys.some((k) => changed(c, k));
       const active = c === cur;
-      return `<button data-pol="${c}" class="inline-flex items-center gap-2 h-9 px-4 rounded-lg text-[13px] font-medium transition-all ${active ? "bg-white text-[#17181c] shadow-[0_1px_3px_rgba(16,24,40,.12)]" : "text-[#6b7280] hover:text-[#17181c]"}">
-        <i class="ph-duotone ph-${ICON[c] || "sliders-horizontal"} text-[17px] ${active ? "text-[#2f6bed]" : ""}"></i>${esc(cd.label)}${edited ? `<span class="size-1.5 rounded-full bg-[#e8a317]" title="Changed from the default"></span>` : ""}</button>`;
+      return `<button data-pol="${c}" class="inline-flex items-center gap-2 h-8 px-3.5 rounded-md text-[13px] font-medium transition-all ${active ? "bg-surface text-fg shadow-[0_1px_2px_rgba(16,24,40,.10)]" : "text-muted hover:text-fg"}">
+        ${ph(ICON[c] || "sliders-horizontal", `text-[15px] ${active ? "text-accent" : ""}`)}${esc(cd.label)}${edited ? `<span class="size-1.5 rounded-full bg-accent/70" title="Changed from the default"></span>` : ""}</button>`;
     };
 
     function paint() {
@@ -284,27 +280,27 @@
       const facts = [[`${nOn} of ${mainKeys.length}`, "stages on"], [SWEEP[p.ports] || p.ports, "port sweep"], [DEEP[p.deep] || p.deep, "deep scan"]];
       const cd = d.cadences.find((x) => x.key === cur) || {};
       if (state.polStage == null || !STAGES[state.polStage]) state.polStage = 0;
-      const kpi = (icon, label, value, sub) => `<div class="rounded-2xl border border-[#e3e7ed] bg-white px-4 py-3 min-w-[150px]"><div class="flex items-center gap-1.5 text-[11.5px] text-[#8a919c]">${phd(icon, "text-[14px]")}${label}</div><div class="text-[15px] font-semibold text-[#17181c] mt-0.5">${esc(value)}</div>${sub ? `<div class="text-[11.5px] text-[#8a919c] mt-0.5">${esc(sub)}</div>` : ""}</div>`;
-      v.innerHTML = `<div class="space-y-5 anim pb-20">
-        <section class="rounded-2xl border border-[#e3e7ed] bg-gradient-to-br from-white via-white to-[#f3f6fd] p-5 shadow-[0_1px_2px_rgba(16,24,40,.04)]">
+      const kpi = (label, value, sub) => `<div class="rounded-lg bg-surface2 px-4 py-3 min-w-[150px]"><div class="text-[11.5px] text-muted">${label}</div><div class="text-[14px] font-semibold text-fg mt-0.5">${esc(value)}</div>${sub ? `<div class="text-[11.5px] text-muted mt-0.5">${esc(sub)}</div>` : ""}</div>`;
+      v.innerHTML = `<div class="space-y-4 anim pb-20">
+        <section class="card p-5">
           <div class="flex flex-wrap items-center gap-3">
-            <div class="inline-flex p-1 rounded-xl bg-[#eef1f6]">${cads.map(policyTab).join("")}</div>
-            ${cur === "weekly" ? `<label class="inline-flex items-center gap-2.5 h-10 px-3.5 rounded-xl border border-[#e3e7ed] bg-white text-[12.5px] font-medium text-[#3c4048]">${phd("calendar-check", "text-[16px] text-[#2f6bed]")}Run every week ${sw(!!d.weekly_enabled, `id="pol-weekly" aria-label="Run the weekly scan"`, !canEdit)}</label>` : ""}
-            <span class="ml-auto flex items-center gap-2">${canEdit ? `<button id="pol-reset" class="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-xl text-[12.5px] font-medium text-[#57606a] hover:bg-white">${phd("arrow-counter-clockwise", "text-[16px]")}Reset to defaults</button><button type="button" data-testall class="inline-flex items-center gap-2 h-10 px-4 rounded-xl bg-[#17181c] text-white text-[13px] font-medium hover:bg-black shadow-[0_6px_16px_-8px_rgba(16,24,40,.6)]">${phd("play-circle", "text-[18px] text-[#8fb3ff]")}Check everything</button>` : `<span class="text-[12px] text-[#6b7280]">${ph("lock-simple", "text-[13px]")} Admin only</span>`}</span></div>
-          ${cd.note ? `<p class="mt-3 text-[13px] leading-relaxed text-[#57606a] max-w-[110ch]">${esc(cd.note)}</p>` : ""}
-          <div class="mt-4 flex flex-wrap gap-3">${kpi("stack", "Stages on", facts[0][0])}${kpi("radar", "Port sweep", facts[1][0], "one pass up to " + (st.full_sweep_one_stage_max || 256) + " addresses")}${kpi("shield-check", "Deep scan", facts[2][0])}${runnerTile()}</div>
+            <div class="inline-flex p-1 rounded-lg bg-surface2">${cads.map(policyTab).join("")}</div>
+            ${cur === "weekly" ? `<label class="inline-flex items-center gap-2.5 h-9 px-3 rounded-lg border border-border text-[12.5px] font-medium text-fg2">Run every week ${sw(!!d.weekly_enabled, `id="pol-weekly" aria-label="Run the weekly scan"`, !canEdit)}</label>` : ""}
+            <span class="ml-auto flex items-center gap-2">${canEdit ? `<button id="pol-reset" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[12.5px]">${ph("arrow-counter-clockwise", "text-[14px]")}Reset to defaults</button><button type="button" data-testall class="btn btn-accent h-9 px-4 inline-flex items-center gap-1.5 text-[12.5px]">${ph("play", "text-[13px]")}Check everything</button>` : `<span class="text-[12px] text-muted">${ph("lock-simple", "text-[13px]")} Admin only</span>`}</span></div>
+          ${cd.note ? `<p class="mt-3 text-[13px] leading-relaxed text-muted max-w-[110ch]">${esc(cd.note)}</p>` : ""}
+          <div class="mt-4 flex flex-wrap gap-2.5">${kpi("Stages enabled", facts[0][0])}${kpi("Port sweep", facts[1][0], "one pass up to " + (st.full_sweep_one_stage_max || 256) + " addresses")}${kpi("Deep scan", facts[2][0])}${runnerTile()}</div>
         </section>
-        <div class="grid lg:grid-cols-[272px_minmax(0,1fr)] gap-5 items-start">
+        <div class="grid lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-start">
           ${stageNav(cur)}
           ${stagePanel(cur, state.polStage)}
         </div>
         <details class="card overflow-hidden"><summary class="px-4 py-3 cursor-pointer text-[12.5px] font-semibold flex items-center gap-2 list-none">${ph("calendar-blank", "text-[15px] text-[#6b7280]")}Schedule <span class="ml-auto text-[12px] font-normal text-[#6b7280]">${d.weekly_enabled ? "Weekly on" : "Weekly off"} · ${plural((d.seeds || []).length, "seed")}</span>${ph("caret-down", "text-[13px] text-[#9aa1ab]")}</summary>
           <table data-native-filters="1" class="w-full text-[12.5px] border-t border-[#eef0f3]"><thead><tr class="text-left text-[11px] text-[#6b7280]"><th class="pl-5 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium">Repeats</th><th class="px-2 pr-5 py-2 text-right font-medium">Next run</th></tr></thead><tbody>${seeds || `<tr><td colspan="3" class="px-5 py-3 text-[#6b7280]">No enabled seeds.</td></tr>`}</tbody></table></details>
       </div>
-      ${canEdit && dirty() ? `<div class="pol-savebar fixed bottom-14 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 rounded-xl bg-[#17181c] text-white pl-4 pr-2 py-2 shadow-[0_12px_32px_-8px_rgba(16,24,40,.45)]">
-        <span class="inline-flex items-center gap-2 text-[12.5px]"><span class="size-2 rounded-full bg-[#f5a524]"></span>Unsaved changes to the ${esc(cd.label || "")}</span>
-        <button type="button" data-discard class="h-8 px-3 rounded-lg text-[12.5px] text-white/80 hover:text-white hover:bg-white/10">Discard</button>
-        <button id="pol-save" type="button" class="h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[#2f6bed] hover:bg-[#245bd6]">Save changes</button></div>` : ""}`;
+      ${canEdit && dirty() ? `<div class="pol-savebar card fixed bottom-14 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 pl-4 pr-2 py-2 shadow-[0_12px_32px_-10px_rgba(16,24,40,.35)]">
+        <span class="inline-flex items-center gap-2 text-[12.5px] text-fg2"><span class="size-2 rounded-full bg-accent"></span>Unsaved changes to the ${esc(cd.label || "")}</span>
+        <button type="button" data-discard class="btn btn-ghost h-8 px-3 text-[12.5px]">Discard</button>
+        <button id="pol-save" type="button" class="btn btn-accent h-8 px-4 text-[12.5px]">Save changes</button></div>` : ""}`;
       bind();
     }
 
