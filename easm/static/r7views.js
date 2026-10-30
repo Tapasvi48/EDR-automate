@@ -2082,33 +2082,46 @@
     v.innerHTML = `<div class="anim max-w-[760px]">
       <div class="card p-6">
         <div class="flex items-center gap-3 mb-1"><span class="size-10 rounded-xl grid place-items-center text-white" style="background:#0b2540">${ph("shield-check", "text-[18px]")}</span>
-          <div><div class="text-[17px] font-semibold text-[#17181c]">Import a Nessus scan</div><div class="text-[13px] text-[#6b7280]">Upload an existing Nessus scan exported as CSV. Findings are added to the attack surface and appear under Vulnerabilities.</div></div></div>
+          <div><div class="text-[17px] font-semibold text-[#17181c]">Import a scan</div><div class="text-[13px] text-[#6b7280]">Upload a vulnerability-scanner export. Findings are added to the attack surface, tagged with the scanner they came from, and appear under Vulnerabilities.</div></div></div>
         <div class="mt-5 space-y-4">
           <div><label class="block text-[12.5px] text-[#3c4048] mb-1.5">Add findings to</label>
             <select id="nf-target" class="h-10 w-full bg-white border border-[#e4e6eb] rounded-lg px-3 text-[14px] outline-none">
               <option value="">External surface (not tied to a seed)</option>
               ${targets.map((t) => `<option value="${t.id}">Current seed · ${esc(t.label || t.value)}</option>`).join("")}</select></div>
-          <div><label class="block text-[12.5px] text-[#3c4048] mb-1.5">Nessus CSV file</label>
-            <input id="nf-file" type="file" accept=".csv,text/csv" class="block w-full text-[13px] text-[#3c4048] file:mr-3 file:h-9 file:px-3 file:rounded-lg file:border-0 file:bg-[#eef3fb] file:text-[#2f6bed] file:font-medium file:cursor-pointer"/></div>
+          <div><label class="block text-[12.5px] text-[#3c4048] mb-1.5">Template</label>
+            <select id="nf-format" class="h-10 w-full bg-white border border-[#e4e6eb] rounded-lg px-3 text-[14px] outline-none">
+              ${[["nessus-csv", "Nessus — CSV export"], ["nessus-xml", "Nessus — .nessus file (XML)"], ["openvas-csv", "OpenVAS / Greenbone — CSV report"], ["qualys-csv", "Qualys — CSV report"], ["generic-csv", "Other scanner — CSV (columns matched by name)"]].map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select>
+            <div id="nf-help" class="text-[12px] text-[#6b7280] mt-1.5"></div></div>
+          <div><label class="block text-[12.5px] text-[#3c4048] mb-1.5">Export file</label>
+            <input id="nf-file" type="file" accept=".csv,text/csv,.nessus,.xml" class="block w-full text-[13px] text-[#3c4048] file:mr-3 file:h-9 file:px-3 file:rounded-lg file:border-0 file:bg-[#eef3fb] file:text-[#2f6bed] file:font-medium file:cursor-pointer"/></div>
           <div class="text-[12px] text-[#6b7280] -mt-1">…or paste the CSV contents:</div>
           <textarea id="nf-csv" rows="6" placeholder="Plugin ID,CVE,CVSS,Risk,Host,Protocol,Port,Name,Synopsis,Description,Solution" class="w-full bg-white border border-[#e4e6eb] rounded-lg px-3 py-2 text-[12px] font-mono outline-none"></textarea>
           <div class="flex items-center gap-3">
             <button id="nf-import" class="inline-flex items-center gap-1.5 h-10 px-5 rounded-lg bg-[#2b4bf2] text-white text-[14px] font-medium hover:brightness-110">${ph("upload-simple", "text-[15px]")}Import scan</button>
             <span id="nf-result" class="text-[13px] text-[#6b7280]"></span></div>
         </div>
-        <div class="mt-5 pt-4 border-t border-[#edeff2] text-[12px] text-[#6b7280]">Export from Nessus: open the scan → <b>Report</b> → <b>CSV</b>. Columns used: Host, Port, Protocol, Risk, CVE, CVSS, Name, Solution.</div>
+        <div class="mt-5 pt-4 border-t border-[#edeff2] text-[12px] text-[#6b7280]">Informational rows (scan information, service and OS detection) are skipped — they are facts about the host, not weaknesses. A finding already reported by another engine is merged into the same row, not duplicated.</div>
       </div></div>`;
-    const file = $("#nf-file", v), csv = $("#nf-csv", v);
-    file.onchange = () => { const f = file.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => { csv.value = r.result; }; r.readAsText(f); };
+    const file = $("#nf-file", v), csv = $("#nf-csv", v), fmtSel = $("#nf-format", v);
+    const HELP = {
+      "nessus-csv": ["Nessus: open the scan → Report → CSV.", "Plugin ID,CVE,CVSS,Risk,Host,Protocol,Port,Name,Synopsis,Description,Solution"],
+      "nessus-xml": ["Nessus: open the scan → Export → Nessus. Keeps every CVE of a plugin and the CVSS v3 score.", "<NessusClientData_v2> …"],
+      "openvas-csv": ["Greenbone: Scans → Reports → open the report → download as CSV Results.", "IP,Hostname,Port,Port Protocol,CVSS,Severity,NVT Name,NVT OID,CVEs,Solution"],
+      "qualys-csv": ["Qualys VM: Reports → Scan Results / Scan Report → download CSV. The lines above the header row are skipped.", "IP,DNS,QID,Title,Severity,Port,Protocol,CVE ID,CVSS Base,Solution"],
+      "generic-csv": ["Any CSV with a header row. Recognised columns: IP / Host / Address, Port, Name / Title / Vulnerability, Severity / Risk (or a CVSS score), CVE, Solution.", "IP,Port,Title,Severity,CVE,CVSS,Solution"],
+    };
+    const paintHelp = () => { const h = HELP[fmtSel.value]; $("#nf-help", v).textContent = h[0]; csv.placeholder = h[1]; };
+    fmtSel.onchange = paintHelp; paintHelp();
+    file.onchange = () => { const f = file.files[0]; if (!f) return; if (/\.(nessus|xml)$/i.test(f.name)) { fmtSel.value = "nessus-xml"; paintHelp(); } const r = new FileReader(); r.onload = () => { csv.value = r.result; }; r.readAsText(f); };
     $("#nf-import", v).onclick = async (e) => {
       const btn = e.currentTarget, text = csv.value.trim();
-      if (!text) { toast("Choose a Nessus CSV file or paste its contents.", true); return; }
+      if (!text) { toast("Choose the exported file or paste its contents.", true); return; }
       btn.disabled = true; const prev = btn.innerHTML; btn.innerHTML = `${ph("circle-notch", "spin text-[15px]")}Importing…`;
       try {
         const tid = $("#nf-target", v).value;
-        const r = await api("/import/nessus", { method: "POST", body: { csv: text, target_id: tid || undefined } });
-        $("#nf-result", v).innerHTML = `<span style="color:#1e7f4f">Imported ${plural(r.findings || 0, "finding")} across ${plural(r.hosts || 0, "host")}. <a href="#vulns" class="underline">View in Vulnerabilities</a></span>`;
-        toast(`Imported ${r.findings} Nessus findings`);
+        const r = await api("/import/nessus", { method: "POST", body: { csv: text, format: fmtSel.value, target_id: tid || undefined } });
+        $("#nf-result", v).innerHTML = `<span style="color:#1e7f4f">Imported ${plural(r.findings || 0, "finding")} across ${plural(r.hosts || 0, "host")}${r.informational_skipped ? ` · ${r.informational_skipped} informational skipped` : ""}${r.unreadable_rows ? ` · ${r.unreadable_rows} rows without an IP or id` : ""}. <a href="#vulns" class="underline">View in Vulnerabilities</a></span>`;
+        toast(`Imported ${r.findings} findings`);
       } catch (err) { toast(err.message, true); }
       btn.disabled = false; btn.innerHTML = prev;
     };

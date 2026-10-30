@@ -124,6 +124,26 @@ UDP_MAJOR_PORTS = sorted(set([53, 67, 68, 69, 88, 111, 123, 137, 138, 139, 161, 
                              + [p for p, v in TELCO.items() if v[0] == "udp"]))
 
 
+
+def port_list(text, cap=4096):
+    """Ports in a comma / space list with optional ranges ("22, 80-90"), deduplicated and sorted; junk is ignored."""
+    out = set()
+    for a, b in re.findall(r"(\d+)(?:\s*-\s*(\d+))?", str(text or "")):
+        lo, hi = int(a), int(b) if b else int(a)
+        if 1 <= lo <= hi <= 65535 and hi - lo <= 2048:
+            out.update(range(lo, hi + 1))
+    return sorted(out)[:cap]
+
+
+def tcp_major_ports(s=None):
+    """The TCP ports nmap always verifies: Settings → tcp_major_ports, or the built-in list when that is empty."""
+    return port_list((s or db.get_settings()).get("tcp_major_ports")) or list(TCP_MAJOR_PORTS)
+
+
+def udp_major_ports(s=None):
+    """The UDP ports the UDP pass probes: Settings → udp_major_ports, or the built-in list when that is empty."""
+    return port_list((s or db.get_settings()).get("udp_major_ports")) or list(UDP_MAJOR_PORTS)
+
 def telco_classify(port, proto="tcp", service=""):
     """Return telecom classification for a port/service, or None. Matches by port first, then by service name."""
     hit = TELCO.get(port)
@@ -185,6 +205,11 @@ def remote_only():
 _REMOTE_REFUSED = {}   # target_id -> why the last remote-only dispatch of it was refused
 
 
+def _bound_node(target_id):
+    """The scanner this seed is pinned to (targets.scanner_id), when that scanner still exists."""
+    return db.one("SELECT n.* FROM targets t JOIN scanner_nodes n ON n.id=t.scanner_id WHERE t.id=?", (target_id,))
+
+
 def _run_remote(target_id, trigger, mode, asset_ips, deep, policy):
     """run_scan on a remote-only console: queue the seed (or every enabled seed) on a scanner. Returns the negative
     remote job id the status view understands, or None (the reason is kept for refusal_reason)."""
@@ -192,7 +217,7 @@ def _run_remote(target_id, trigger, mode, asset_ips, deep, policy):
     tids = [target_id] if target_id else [r["id"] for r in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")]
     first = None
     for tid in tids:
-        node = remote.pick_node()
+        node = _bound_node(tid) or remote.pick_node()
         if not node:
             _REMOTE_REFUSED[target_id] = "No remote scanner is registered — add one on the Scanners page; this console does not scan by itself."
             return None
@@ -1342,7 +1367,7 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     # Always version-verify the major TCP ports on a live host, so a sparse discovery sweep never leaves 22/21/25/…
     # unchecked. This only adds a fixed handful of ports to the already-small live-host run.
     if s.get("verify_major_ports", "1") == "1":
-        want |= set(TCP_MAJOR_PORTS)
+        want |= set(tcp_major_ports(s))
     plist = ",".join(str(p) for p in sorted(want))
     if plist:
         cmd += ["-p", plist]
@@ -1426,7 +1451,7 @@ def _nmap_xml_complete(xml_text):
 def _nmap_udp_cmd(value, s):
     """(nmap UDP command, port list) — shared by the scan and the Scan Policies preview."""
     extra = {int(x) for x in re.findall(r"\d+", s.get("udp_ports") or "")}
-    ports = sorted((set(UDP_MAJOR_PORTS) | extra) & set(range(1, 65536)))
+    ports = sorted((set(udp_major_ports(s)) | extra) & set(range(1, 65536)))
     plist = ",".join(str(p) for p in ports)
     host_to = int(s.get("host_timeout") or 420)
     rate = str(int(s.get("rate_limit") or 1000))
@@ -2231,8 +2256,15 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
     recurring one) narrows a full scan to that policy's steps; None leaves every step Settings switches on.
     Returns the job_id, or None when the concurrency cap is reached (the caller shows 'queue is full').
     On a remote-only console the scan is queued on a scanner instead and the negative remote job id is returned."""
-    if remote_only() and trigger != "remote":
-        return _run_remote(int(target_id) if target_id else None, trigger, mode, asset_ips, deep, policy)
+    if trigger != "remote":
+        tid_ = int(target_id) if target_id else None
+        if remote_only() or (tid_ and _bound_node(tid_)):
+            return _run_remote(tid_, trigger, mode, asset_ips, deep, policy)
+        if tid_ is None and db.one("SELECT 1 FROM targets WHERE enabled=1 AND scanner_id IS NOT NULL"):
+            # "scan all seeds" with some seeds pinned to scanners: one scan per seed, each where it belongs
+            started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy)
+                       for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")]
+            return next((j for j in started if j is not None), None)
     cap = int(db.get_settings().get("max_concurrent_scans") or 3)
     target_id = int(target_id) if target_id else None
     scope = db.one("SELECT label FROM targets WHERE id=?", (target_id,)) if target_id else None
@@ -2744,7 +2776,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 # the warm sweep always includes the ports already known open on this seed: a top-1000 sweep that
                 # skipped a known high port would otherwise read as "that port closed" in a fast-mode scan
                 known = _known_tcp(tid, t["value"])
-                top = sorted(set(top_tcp_ports(int(s.get("warm_top_ports") or 1000))) | set(TCP_MAJOR_PORTS)
+                top = sorted(set(top_tcp_ports(int(s.get("warm_top_ports") or 1000))) | set(tcp_major_ports(s))
                              | {p for ps in known.values() for p in ps})
                 orig_ips = by_target[tid][1]
                 value = _scan_val(t, ips) if (ips is None or ips == orig_ips) else " ".join(ips)

@@ -10,6 +10,8 @@ ACTIVE = {
     "nmap", "masscan", "naabu", "discovery", "active", "httpx", "tlsx", "sslscan", "testssl",
     "nuclei", "nikto", "nessus", "openvas", "greenbone", "osp", "sn1per", "katana", "snapshot",
     "whatweb", "wafw00f", "cdncheck", "telecom",
+    # vulnerability-scanner exports imported on the Import page: someone ran that scanner against the asset
+    "qualys", "import",
     # Nmap's vulners NSE script reads the service banner we just collected and matches it against the CVE
     # database. It is our own probe (not a third-party API), so its version match is active evidence — but it
     # still is a version inference, not an exploit attempt, and the modal says so.

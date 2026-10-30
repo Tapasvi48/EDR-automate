@@ -265,6 +265,8 @@ DEFAULT_SETTINGS = {
     "discovery_shard_ips": "65536",        # split a single range seed larger than this into shards swept in parallel (0 = never shard)
     "udp_enabled": "1",                    # phase 3b: UDP service discovery + version via nmap -sU on the UDP port set
     "udp_ports": "",                       # extra UDP ports to probe (comma list); always probes the built-in major + telecom UDP set
+    "tcp_major_ports": "",                 # TCP ports nmap always verifies on a live host (empty = the built-in major + telecom list)
+    "udp_major_ports": "",                 # UDP ports the UDP pass probes (empty = the built-in major + telecom list)
     "verify_major_ports": "1",             # always version-verify the major TCP ports (22,21,25,…) on a live host even if discovery missed them
     "active_enabled": "1",                 # phase 3: active service/version scan + nuclei templates
     "auto_scan_minutes": "1",              # background scheduler on (1) / off (0): each seed runs when its own repeat is due
@@ -502,6 +504,8 @@ def init_db():
         c.execute("ALTER TABLE targets ADD COLUMN lob TEXT DEFAULT ''")
     if "created_by" not in tcols:  # who added the seed (distinct from `owner`, which is the asset's business owner)
         c.execute("ALTER TABLE targets ADD COLUMN created_by TEXT DEFAULT 'aether.admin'")
+    if "scanner_id" not in tcols:  # the remote scanner every scan of this seed runs on (NULL = the default choice)
+        c.execute("ALTER TABLE targets ADD COLUMN scanner_id INTEGER")
     scols = {r[1] for r in c.execute("PRAGMA table_info(scans)")}
     if "asset_ips" not in scols:
         c.execute("ALTER TABLE scans ADD COLUMN asset_ips TEXT")
