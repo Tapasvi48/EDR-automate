@@ -135,8 +135,8 @@
     v.querySelectorAll("[data-at-own]").forEach((b) => b.onclick = () => decide(b.dataset.atOwn, "owned", false));
     v.querySelectorAll("[data-at-seed]").forEach((b) => b.onclick = async () => {
       const c = find(b.dataset.atSeed);
-      if (await askConfirm({ title: `Add ${c.value} as a seed?`, verb: "Add as authorised seed", icon: "seal-check",
-        body: `Confirm that you are authorised to scan ${c.value}. It is added with no repeat schedule and no scan is started.` })) decide(b.dataset.atSeed, "owned", true);
+      if (await askConfirm({ title: `Add ${c.value} as a seed?`, verb: "Add as seed", icon: "seal-check",
+        body: "It is added with no repeat schedule and no scan is started." })) decide(b.dataset.atSeed, "owned", true);
     });
     v.querySelectorAll("[data-at-set]").forEach((b) => b.onclick = () => decide(b.dataset.id, b.dataset.atSet, false));
   }

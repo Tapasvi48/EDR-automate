@@ -4470,8 +4470,8 @@ const VIEWS = {
           ${toggleRow('mapcidr_enabled', 'Split large ranges', 'Ranges bigger than the discovery shard size are swept as parallel shards.')}
           ${toggleRow('artifacts_enabled', 'Scan artifacts', 'Record every command a scan runs — the exact arguments, exit code, duration and output — for the Scan Artifacts page. Off: nothing is recorded (already stored commands stay until they age out or are deleted).')}</div>
         <div>${selRow('deep_scan_engine', 'Deep vulnerability engine', [['openvas', 'OpenVAS / Greenbone'], ['nessus', 'Nessus'], ['nessus,openvas', 'Both'], ['off', 'Off']], 'Used when a policy runs a deep scan. Credentials are on Connectors.')}
-          ${selRow('bbot_preset', 'BBOT preset', [['aether-free', 'Free modules Aether lacks'], ['subdomain-enum', 'subdomain-enum'], ['subdomain-enum,email-enum', 'subdomain-enum + email-enum'], ['subdomain-enum,cloud-enum', 'subdomain-enum + cloud-enum'], ['email-enum', 'email-enum'], ['web', 'web (authorised seeds only)']], 'Only used when a policy switches BBOT on (off by default).')}
-          ${toggleRow('bbot_active', 'BBOT active modules', 'Lets BBOT send packets — only on seeds marked authorised.')}</div></div>`;
+          ${selRow('bbot_preset', 'BBOT preset', [['aether-free', 'Free modules Aether lacks'], ['subdomain-enum', 'subdomain-enum'], ['subdomain-enum,email-enum', 'subdomain-enum + email-enum'], ['subdomain-enum,cloud-enum', 'subdomain-enum + cloud-enum'], ['email-enum', 'email-enum'], ['web', 'web (needs active modules)']], 'Only used when a policy switches BBOT on (off by default).')}
+          ${toggleRow('bbot_active', 'BBOT active modules', 'Lets BBOT send packets in the recon phase. Off: BBOT stays passive, whatever the preset says.')}</div></div>`;
 
     // Health check: every engine, data source and integration probed in one go. Alert channels are left out on purpose:
     // their test sends a real sample alert, so they are tested one by one on Connectors.

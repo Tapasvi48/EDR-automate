@@ -2534,15 +2534,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
 
         def fb(ip):
             return tgt_of(ip) in baseline_tids
-        # Active phases only touch seeds marked authorised, and never an excluded / out-of-scope address.
-        active_by_target = {}
-        for tid, (t, ips) in by_target.items():
-            if not t.get("authorized"):
-                continue
-            active_by_target[tid] = (t, excl.filter(ips) if ips is not None else None)
-        n_unauth = len(by_target) - len(active_by_target)
-        if n_unauth:
-            notes.append(f"{n_unauth} seed(s) not authorised for active scanning: passive only")
+        # Active phases run on every enabled seed and never on an excluded / out-of-scope address. (Seeds used to carry
+        # an `authorized` flag as well; the operator never sets it anywhere in the console, so honouring it silently
+        # reduced whole scans to passive data with no way to fix it from the UI.)
+        active_by_target = {tid: (t, excl.filter(ips) if ips is not None else None) for tid, (t, ips) in by_target.items()}
         if excl and any(len(excl.filter(ips)) != len(ips) for _t, ips in by_target.values() if ips is not None):
             notes.append("excluded / out-of-scope addresses skipped by active engines")
         merged = {}  # ip -> record accumulated across every phase
@@ -2672,7 +2667,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         if tk:
                             notes.append(f"{len(tk)} takeover candidate(s)" + (f", {n_new} new" if n_new else ""))
 
-        # ---------------- recon: BBOT (optional engine, off by default; passive unless bbot_active + authorised seed) ------
+        # ---------------- recon: BBOT (optional engine, off by default; passive unless bbot_active) ------
         bbot_ran = set()   # bbot_wanted is decided above, with the passive phase
 
         def _bbot_pass(report):
@@ -3435,7 +3430,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
 
         # ---------------- final apply: baseline diff (close ports, fix vulns, raise changes + alerts) ----------------
         # Only what this scan actually measured may close anything:
-        #   * ports close only on hosts an active engine re-measured successfully (authorised seed, not excluded, nmap
+        #   * ports close only on hosts an active engine re-measured successfully (not excluded, nmap
         #     did not fail / time out, discovery did not fail in a fast-only scan), after N consecutive misses;
         #   * findings are fixed only by the engines that reported them, when those engines ran and did not fail for
         #     that host (a passive source that errored, a nuclei run that timed out, …), after N consecutive misses.

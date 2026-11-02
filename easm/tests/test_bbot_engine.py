@@ -192,12 +192,12 @@ class CommandTests(unittest.TestCase):
         cmd = bbot_engine.build_cmd("scanme.nmap.org", {"bbot_preset": "web"}, True, "/tmp/o", "n")
         self.assertNotIn("-rf", cmd)
 
-    def test_curated_profile_passive_for_unauthorised_seed(self):
+    def test_curated_profile_passive_when_active_is_off(self):
         cmd = bbot_engine.build_cmd("x.com", {"bbot_preset": "aether-free"}, False, "/o", "n")
         self.assertNotIn("-p", cmd)                       # the curated profile is a module list, not a BBOT preset
         mods = cmd[cmd.index("-m") + 1:cmd.index("-ef")]
         self.assertIn("azure_tenant", mods)
-        self.assertNotIn("baddns", mods)                  # active modules are not even requested without authorisation
+        self.assertNotIn("baddns", mods)                  # active modules are not even requested without bbot_active
         self.assertEqual(cmd[cmd.index("-rf") + 1], "passive")
         ef = cmd[cmd.index("-ef") + 1:]
         self.assertEqual(cmd.count("-ef"), 1)             # one flag: a second -ef would replace the first

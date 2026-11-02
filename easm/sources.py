@@ -43,7 +43,7 @@ TOOLS = [
     {"key": "nuclei", "label": "nuclei", "bins": ["nuclei"], "cat": "active", "what": "Template web-vuln scan (non-intrusive only)", "wired": "Active phase"},
     {"key": "httpx", "label": "httpx", "bins": ["httpx"], "cat": "web", "what": "Web probe, tech and header fingerprinting", "must_match": "current version", "wired": "Web apps"},
     {"key": "amass", "label": "OWASP Amass", "bins": ["amass"], "cat": "recon", "what": "Passive subdomain enumeration (OWASP)", "wired": "Domain targets"},
-    {"key": "bbot", "label": "BBOT", "bins": ["bbot"], "cat": "recon", "what": "Recursive OSINT/recon engine (blacklanternsecurity); passive modules unless authorised", "wired": "Passive / recon phase"},
+    {"key": "bbot", "label": "BBOT", "bins": ["bbot"], "cat": "recon", "what": "Recursive OSINT/recon engine (blacklanternsecurity); passive modules unless active modules are enabled", "wired": "Passive / recon phase"},
     {"key": "subfinder", "label": "subfinder", "bins": ["subfinder"], "cat": "recon", "what": "Passive subdomain discovery", "wired": "Domain targets"},
     {"key": "theharvester", "label": "theHarvester", "bins": ["theHarvester", "theharvester"], "cat": "recon", "what": "OSINT harvest: mail, domains, hosts", "wired": "Domain targets"},
     {"key": "testssl", "label": "testssl.sh", "bins": ["testssl.sh", "testssl"], "cat": "web", "what": "Fast TLS protocol and cipher checks", "wired": "TLS audit"},

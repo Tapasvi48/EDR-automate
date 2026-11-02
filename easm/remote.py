@@ -171,7 +171,7 @@ def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="o
 
 
 def _target_of(row):
-    t = db.one("SELECT id, label, kind, value, authorized, max_ips, enabled FROM targets WHERE id=?", (row.get("target_id"),))
+    t = db.one("SELECT id, label, kind, value, max_ips, enabled FROM targets WHERE id=?", (row.get("target_id"),))
     return t or {}
 
 
@@ -470,6 +470,9 @@ def ingest(job, payload, cancelled=False):
     elif state == "error":
         base = extra or "The scanner reported an error"
     else:
+        # The worker builds its note from the same diff wording, so its leading summary is ours: say it once.
+        if extra.startswith(summary + " ·"):
+            extra = extra[len(summary):].lstrip(" ·")
         base = summary + (" · scanner: " + extra[:220] if extra else "")
     if offline:
         base += f" · {offline} host(s) offline"

@@ -10,8 +10,8 @@ Rules this module keeps:
   * Domain seeds only. On an address it re-checks what the active engines already measured (see `eligible`).
   * Extra modules only: a curated module is dropped when an enabled Aether engine already does its job
     (`DUPLICATE_OF` / `extra_modules`), so BBOT never spends its budget repeating a lookup the scan already made.
-  * Passive only (`-rf passive -ef active`) unless BOTH the `bbot_active` setting is on AND the seed is marked
-    authorised. An unauthorised seed never gets a BBOT active module, whatever the preset says.
+  * Passive only (`-rf passive -ef active`) unless the `bbot_active` setting is on. With it off, BBOT never gets an
+    active module, whatever the preset says.
   * `scan_exclusions` and hosts / sub-domains attributed `out-of-scope` / `third-party` go to BBOT as its blacklist
     (`-b`), and are filtered again on the way back in.
   * Only in-scope events (scope_distance 0) become assets. An ASN found one hop out is used only to label an
@@ -214,7 +214,7 @@ def attributed_out_hosts():
 
 
 def build_cmd(seed, settings, allow_active, out_dir, name, black=()):
-    """argv for one BBOT run. `allow_active` must already include the authorisation check."""
+    """argv for one BBOT run. `allow_active` is the `bbot_active` setting: off means passive."""
     path = exe() or "bbot"
     presets = _names(settings.get("bbot_preset"), DEFAULT_PRESET) or [DEFAULT_PRESET]
     curated = CURATED_PROFILE in presets
@@ -651,7 +651,7 @@ def pipeline_step(by_target, settings, excl, scan_id, tgt_of, merge_into, apply_
         if not seed:
             notes.append(f"BBOT skipped {why}")
             continue
-        allow_active = want_active and bool(t.get("authorized"))
+        allow_active = want_active
         kept, drop = extra_modules(settings, allow_active)
         dropped.update(drop)
         if not kept and not _names(settings.get("bbot_modules")):

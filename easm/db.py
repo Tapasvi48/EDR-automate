@@ -328,7 +328,7 @@ DEFAULT_SETTINGS = {
     "amass_enabled": "0",                  # OWASP Amass passive sub-domain enumeration for domain targets
     "bbot_enabled": "0",                   # BBOT recursive recon engine in the passive/recon phase (easm/bbot_engine.py)
     "bbot_preset": "aether-free",          # "aether-free" = keyless modules that do what Aether's pipeline does not (bbot_engine); or BBOT preset names
-    "bbot_active": "0",                    # allow BBOT's active modules — and then only on seeds marked authorised
+    "bbot_active": "0",                    # allow BBOT's active modules — off means BBOT stays passive
     "bbot_modules": "",                    # extra BBOT modules to enable (-m)
     "bbot_exclude_modules": "",            # BBOT modules to exclude (-em)
     "bbot_timeout": "180",                 # seconds per seed before BBOT is stopped (partial results are kept). The

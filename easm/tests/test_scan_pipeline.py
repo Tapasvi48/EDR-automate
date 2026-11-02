@@ -894,14 +894,18 @@ class WorkerIntegrationTests(DBTestCase):
         self.assertEqual(self.changes("new_port"), 0)
         self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts")["n"], 0)
 
-    def test_unauthorised_and_excluded_seeds_get_no_packets(self):
+    def test_a_seed_gets_active_phases_whatever_the_retired_authorized_column_says(self):
+        # Nothing in the console sets `targets.authorized`, so honouring it reduced whole scans to passive lookups
+        # with no way to fix it from the UI. Only scan_exclusions hold packets back now.
         tid = self.add_target(self.IP, authorized=0)
-        self.scan(tid)
-        self.assertEqual(scanner._fast_discover.call_count, 0)
-        self.assertEqual(scanner._nmap_detail.call_count, 0)
-        self.c.execute("UPDATE targets SET authorized=1")
-        self.c.commit()
+        r = self.scan(tid)
+        self.assertGreater(scanner._nmap_detail.call_count, 0)
+        self.assertEqual(self.state(self.IP, 22), "open")
+        self.assertNotIn("not authorised", r["message"])
+
+    def test_excluded_seeds_get_no_packets(self):
         db.set_settings({"scan_exclusions": self.IP})
+        tid = self.add_target(self.IP)
         self.scan(tid)
         self.assertEqual(scanner._nmap_detail.call_count, 0)
         self.assertIsNone(self.state(self.IP, 22))

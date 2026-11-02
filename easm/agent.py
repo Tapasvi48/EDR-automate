@@ -152,8 +152,8 @@ def _prepare(job):
         raise RuntimeError("The console sent a job without a target")
     cur = db.get_conn().execute(
         """INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, surface, profile, created_at)
-           VALUES (?,?,?,?,1,0,?, 'external', 'standard', ?)""",
-        (t.get("label") or value, t.get("kind") or "ip", value, 1 if t.get("authorized") else 0,
+           VALUES (?,?,?,1,1,0,?, 'external', 'standard', ?)""",
+        (t.get("label") or value, t.get("kind") or "ip", value,
          int(t.get("max_ips") or 1024), db.iso()))
     db.get_conn().commit()
     return cur.lastrowid, settings
@@ -247,8 +247,10 @@ def _collect(tid, sid):
         "scan": {"status": scan.get("status") or "ok", "message": scan.get("message") or ""},
         "hosts": db.rows("""SELECT ip, hostname, os_guess, os_source, asn, asn_holder, netname, country, org
                               FROM hosts WHERE last_scan_id=? AND up=1""", (sid,)),
+        # 'claimed' rides along too: the console derives a port's state from its source, and dropping the passive
+        # claims here made a remote scan store fewer ports than the same scan run locally.
         "ports": db.rows("""SELECT ip, port, proto, service, product, version, extrainfo, tls, http, source
-                              FROM ports WHERE last_scan_id=? AND state IN ('open','unverified')""", (sid,)),
+                              FROM ports WHERE last_scan_id=? AND state IN ('open','unverified','claimed')""", (sid,)),
         "vulns": db.rows("""SELECT ip, port, vuln_id, name, severity, cvss, source, info, category, kev, epss, remediation
                               FROM vulns WHERE last_scan_id=? AND status IN ('open','in-progress')""", (sid,)),
         "web": db.rows("""SELECT ip, port, scheme, status, title, server, tech, headers, missing_headers, tls_grade,

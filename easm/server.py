@@ -789,7 +789,7 @@ def add_target(request: Request, data: dict = Body(...)):
 def edit_target(tid: int, data: dict = Body(...)):
     if not db.one("SELECT 1 FROM targets WHERE id=?", (tid,)):
         raise HTTPException(404, "No such target")
-    fields = _target_fields(data, ("label", "owner", "tags", "lob", "authorized", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface", "scanner_id"))
+    fields = _target_fields(data, ("label", "owner", "tags", "lob", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface", "scanner_id"))
     if not fields:
         return {"ok": True}
     sets = ", ".join(f"{k}=?" for k in fields)

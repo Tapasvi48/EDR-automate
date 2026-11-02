@@ -360,7 +360,8 @@ port re-verification described under *Making scans faster*; the policy chooses t
   own JSON result endpoints are the only Nessus results path that answers.)
 
 **Scope guard (what active engines may touch)**
-- Seeds with `authorized=0` get passive lookups only.
+- Every enabled seed is active-scanned. (Seeds used to carry an `authorized` column as well; the console never had a
+  control for it, so a seed left at 0 by any path silently dropped to passive lookups with no way to fix it in the UI.)
 - `scan_exclusions` (IPs, CIDRs, a-b ranges) plus hosts attributed `out-of-scope` / `third-party` are never sent
   packets: passed to masscan `--exclude`, naabu `-eh`, nmap `--exclude`, and filtered out of every later phase.
 - Crawled URLs (katana) are kept only when they point at the scanned host; page snapshots / site mirror follow

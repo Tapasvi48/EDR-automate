@@ -147,6 +147,45 @@ class RemoteTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             remote.delete_node(self.node["id"])
 
+    def test_a_passive_claim_arrives_as_a_claim_not_as_an_open_port(self):
+        """A local scan stores an internetdb port as `claimed`. Dropping claims from the upload made the same seed
+        look port-less on a remote scan, and re-labelling them as measurements would invent open ports."""
+        rid, _sid = self.claim()
+        body = self.payload([80])
+        body["ports"].append({"ip": "203.0.113.1", "port": 22, "proto": "tcp", "service": "ssh", "source": "internetdb"})
+        self.finish(rid, {"ok": True, "payload": body})
+        self.assertEqual(db.one("SELECT state FROM ports WHERE port=80")["state"], "open")
+        self.assertEqual(db.one("SELECT state FROM ports WHERE port=22")["state"], "claimed")
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"], 1)
+
+    def test_the_worker_uploads_claims_as_well_as_measurements(self):
+        from easm import agent
+        c = db.get_conn()
+        sid = c.execute("INSERT INTO scans(target_id, scope, kind, status, started_at) VALUES (?,?,'full','ok',?)",
+                        (self.tid, "203.0.113.0/30", db.iso())).lastrowid
+        c.execute("INSERT INTO hosts(ip, target_id, up, last_scan_id) VALUES ('203.0.113.1', ?, 1, ?)", (self.tid, sid))
+        for port, state, src in ((80, "open", "nmap"), (22, "claimed", "internetdb"), (443, "unverified", "masscan"),
+                                 (3306, "closed", "nmap")):
+            c.execute("INSERT INTO ports(ip, port, proto, state, source, last_scan_id) VALUES (?,?,'tcp',?,?,?)",
+                      ("203.0.113.1", port, state, src, sid))
+        c.commit()
+        got = {p["port"] for p in agent._collect(self.tid, sid)["ports"]}
+        self.assertEqual({80, 22, 443}, got)     # a closed port is history, not an observation to re-ingest
+
+    def test_the_dispatched_target_carries_no_scanning_permission(self):
+        rid, _sid = self.claim()
+        row = db.one("SELECT * FROM remote_jobs WHERE id=?", (rid,))
+        self.assertNotIn("authorized", remote._target_of(row))
+
+    def test_the_worker_note_is_appended_once(self):
+        rid, sid = self.claim()
+        p = self.payload([22])
+        p["scan"] = {"status": "ok", "message": "Baseline captured · 3 sub-domains of scanme.nmap.org"}
+        self.finish(rid, {"ok": True, "payload": p})
+        msg = db.one("SELECT message FROM scans WHERE id=?", (sid,))["message"]
+        self.assertEqual(msg.count("Baseline captured"), 1)
+        self.assertIn("3 sub-domains", msg)
+
     # ---- gaps closed on 28 Oct ----
     def test_missing_payload_fails_the_job_cleanly(self):
         rid, sid = self.claim()
