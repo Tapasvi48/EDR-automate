@@ -106,6 +106,8 @@ def seed(c):
         return False
     rng = random.Random(7)
     seed_feasibility_rules(c)
+    seed_splunk_analysts(c)
+    seed_asset_meta(c)
     settings = db.get_settings(c)
     hosts, states, events, removed_meta = [], {}, [], {}
     inv_rows = {}          # lob name -> list of inventory rows
@@ -298,6 +300,7 @@ def seed(c):
             items, warnings = inventory.build_items(_parsed(headers, version_rows, f"{lob.replace(' ', '_')}_inventory.xlsx"), mapping, "ip")
             inventory.commit_version(c, lid, items, filename=f"{lob.replace(' ', '_')}_inventory.xlsx", note=note, uploaded_by=who,
                                      template_id=std, key_field="ip", mapping=mapping, warnings=warnings)
+    seed_multi_nic(c)  # secondary NIC IPs for the EDR-lookup telco matcher demo (hosts must already exist)
     inventory.refresh_matches(c)
 
     # ---- agent tags: half of the "EDR only" agents are tagged to their LOB
@@ -406,6 +409,61 @@ def backfill_scorecards(c, rng):
     c.executemany("""INSERT OR REPLACE INTO msp_daily(day, lob_id, msp_id, nodes, applicable, installed, online, offline, pending, coverage,
                      crit, high, crit_high_no_edr, live_nodes, scanned_recent, never_scanned, risk_critical, risk_high)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+
+
+def seed_multi_nic(c):
+    """Give a few hosts a secondary O&M-plane NIC IP, so the EDR-lookup telco matcher can demonstrate the
+    'hostname + secondary NIC IP → same host' case on sample data."""
+    for conn, nic in {"10.10.0.11": "192.168.10.11", "10.10.0.14": "192.168.10.14", "10.10.0.17": "192.168.10.17"}.items():
+        row = c.execute("SELECT aid FROM hosts WHERE connection_ip=?", (conn,)).fetchone()
+        if row:
+            c.execute("""INSERT OR IGNORE INTO ip_history(aid, ip, ip_num, mac, kind, source, first_seen, last_seen)
+                         VALUES (?,?,?,?,?,?,?,?)""", (row[0], nic, db.ip_to_num(nic), None, "local", "sync", db.now_iso(), db.now_iso()))
+
+
+def seed_asset_meta(c):
+    """Dummy analyst notes, tags and a watchlist for a few sample assets, so the Asset 360 notes/tags/watch UI and the
+    Watchlist have something to show."""
+    from . import asset_meta
+    asset_meta.ensure(c)
+    now = db.now_iso()
+    tags = {
+        "10.10.0.11": ["crown-jewel", "pci-scope", "db-tier"],
+        "10.10.0.14": ["pci-scope", "app-tier"],
+        "10.10.0.16": ["internet-facing", "legacy", "review"],
+        "10.10.0.17": ["internet-facing", "web-tier"],
+        "10.20.0.11": ["payments", "crown-jewel"],
+    }
+    c.executemany("INSERT OR IGNORE INTO asset_tags(asset_key, tag, created_at) VALUES (?,?,?)",
+                  [(ip, t, now) for ip, ts in tags.items() for t in ts])
+    notes = [
+        ("10.10.0.11", "RB-DAT-001", "Primary retail-banking database. Owner confirmed PCI scope — page the on-call lead for any critical detection here.", "Priya Sharma"),
+        ("10.10.0.11", "RB-DAT-001", "Spotlight flagged an old OpenSSL build; change request CR-4821 raised with the DBA team.", "Arjun Mehta"),
+        ("10.10.0.16", "RB-WEB-006", "Internet-facing and running a legacy OS — EDR is Offline. Tracking migration under project Helios.", "Wei Chen"),
+        ("10.20.0.11", "PAY-DB-001", "Do not scan during the settlement window (22:00–02:00 IST).", "Sofia Alvarez"),
+    ]
+    c.executemany("INSERT INTO asset_notes(asset_key, label, body, author, created_at) VALUES (?,?,?,?,?)",
+                  [(ip, lbl, body, who, now) for ip, lbl, body, who in notes])
+    watch = [("10.10.0.11", "RB-DAT-001", "Crown-jewel DB"), ("10.10.0.16", "RB-WEB-006", "Legacy, internet-facing, EDR offline"),
+             ("10.20.0.11", "PAY-DB-001", "Payments core")]
+    c.executemany("INSERT OR IGNORE INTO asset_watch(asset_key, label, note, added_by, added_at) VALUES (?,?,?,?,?)",
+                  [(ip, lbl, note, "Priya Sharma", now) for ip, lbl, note in watch])
+
+
+def seed_splunk_analysts(c):
+    """A small SOC roster whose Splunk owners match the sample notables' owners, so the SOC-ops workload and the SOAR
+    auto-allocation have people to assign to."""
+    from . import splunk_sync
+    splunk_sync.ensure(c)
+    now = db.now_iso()
+    roster = [("Priya Sharma", "priya.sharma@example.com", "Day (IST)", "available", 6),
+              ("Arjun Mehta", "arjun.mehta@example.com", "Day (IST)", "busy", 5),
+              ("Wei Chen", "wei.chen@example.com", "APAC", "available", 5),
+              ("Sofia Alvarez", "sofia.alvarez@example.com", "EMEA", "break", 4),
+              ("Daniel Okoro", "daniel.okoro@example.com", "Night", "offline", 5)]
+    c.executemany("""INSERT OR IGNORE INTO splunk_analysts(name, email, shift, status, status_note, max_load, active, splunk_owner, created_at, status_at)
+                     VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                  [(n, e, sh, st, "", ml, 1, n, now, now) for n, e, sh, st, ml in roster])
 
 
 def seed_feasibility_rules(c):

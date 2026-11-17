@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import asset360, commatrix, config, cs_posture, db, detections, satellite, seceon, splunk, falcon, feasibility, sensor_support, filetemplates, sod, inventory, legacy, niam, posture, queries, registry, sync, threats, passive, surface, alerts, intel, spotlight, subnets, whois, falconmcp, splunkmcp, connectorhub, ai_hunt, fabric, kb, briefs, ioc, chat, vulns, cql, ontology, cqlhub, learn, splunk_sync
+from . import asset360, commatrix, config, cs_posture, db, detections, satellite, seceon, splunk, falcon, feasibility, sensor_support, filetemplates, sod, inventory, legacy, niam, posture, queries, registry, sync, threats, passive, surface, alerts, intel, spotlight, subnets, whois, falconmcp, splunkmcp, connectorhub, ai_hunt, fabric, kb, briefs, ioc, chat, vulns, cql, ontology, cqlhub, learn, splunk_sync, splunk_ops, asset_meta
 from .exporter import xlsx_response
 from .extra import router as extra_router
 
@@ -258,7 +258,9 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
 @app.middleware("http")
 async def basic_auth(request: Request, call_next):
-    if config.APP_USERNAME and config.APP_PASSWORD:
+    # The SOAR integration (/api/soar/*) authenticates with its own X-SOAR-Key header (checked in splunk_ops), so it is
+    # exempt from the console's optional Basic auth — SOAR is a machine and never sends the operator's credentials.
+    if config.APP_USERNAME and config.APP_PASSWORD and not request.url.path.startswith("/api/soar/"):
         hdr = request.headers.get("authorization", "")
         ok = False
         if hdr.lower().startswith("basic "):
@@ -992,10 +994,13 @@ INV_BASE_COLS = [("lob", "LOB"), ("msp", "MSP"), ("ip", "IP"), ("node_name", "No
                  ("live", "Live/Non Live"), ("os", "OS"), ("edr_feasible", "EDR Feasible"),
                  ("edr_installed", "EDR Installed (Inventory)"), ("remarks", "Remarks"), ("niam_integrated", "NIAM Integrated (Inventory)"),
                  ("ne_id", "NE ID (Inventory)")]
-INV_STATUS_COLS = [("coverage_status", "EDR Status"), ("exposed_text", "Internet Exposed"), ("exposure_text", "Exposure Evidence"), ("os_resolved", "OS (resolved)"), ("os_source", "OS Source"),
-                   ("feasible", "EDR Feasible (decided)"), ("feasible_reason", "Feasibility Reason"), ("niam_text", "NIAM Integrated (effective)"), ("niam_ne_ids", "NE ID (effective)"), ("niam_src_text", "NIAM Source"), ("last_scan", "Last Vulnerability Scan"), ("change_tag", "Change Tag"), ("first_version_no", "First Seen in Version"),
+# EDR Feasible / OS in the export are the sheet's own values (in INV_BASE_COLS). The only derived column kept here is
+# "Match by" (how the node was matched to a Falcon agent); the console's computed feasibility / resolved-OS columns are
+# left out so the sheet stays the single source of truth for feasibility. (They remain in the Coverage report / extra.py.)
+INV_STATUS_COLS = [("coverage_status", "EDR Status"), ("exposed_text", "Internet Exposed"), ("exposure_text", "Exposure Evidence"),
+                   ("niam_text", "NIAM Integrated (effective)"), ("niam_ne_ids", "NE ID (effective)"), ("niam_src_text", "NIAM Source"), ("last_scan", "Last Vulnerability Scan"), ("change_tag", "Change Tag"), ("first_version_no", "First Seen in Version"),
                    ("last_changed_version_no", "Last Changed in Version"), ("edr_actual", "EDR Actual Status"),
-                   ("verification", "Verification"), ("match_method", "Match Method"), ("cs_hostname", "Falcon Hostname"),
+                   ("match_method", "Match by"), ("cs_hostname", "Falcon Hostname"),
                    ("cs_last_seen", "Falcon Last Seen"), ("cs_agent_version", "Sensor Version"), ("cs_os", "Falcon OS"),
                    ("matched_aid", "Matched Agent ID"), ("match_count", "Active AIDs Matched"),
                    ("file_dups", "Duplicate Rows in File"), ("dup_ip", "Rows Sharing IP"), ("dup_name", "Rows Sharing Node Name")]
@@ -1731,7 +1736,7 @@ app.include_router(falconmcp.router)
 app.include_router(ai_hunt.router)
 from . import edrlookup, vapublic  # noqa: E402
 for _r in (fabric.router, kb.router, briefs.router, ioc.router, chat.router, cql.router, ontology.router, cqlhub.router, learn.router,
-           vapublic.router, splunk_sync.router, edrlookup.router):
+           vapublic.router, splunk_sync.router, splunk_ops.router, asset_meta.router, edrlookup.router):
     app.include_router(_r)
 
 FRONTEND = config.BASE_DIR / "frontend" / "out"

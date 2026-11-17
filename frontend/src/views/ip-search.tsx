@@ -2,7 +2,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, ArrowUpRight, Network, Radar, RefreshCw, Copy, Crosshair, Download, FileSpreadsheet, Globe2, History, LayoutGrid, Logs, PackageCheck, Printer, Route, Search, Server, ShieldAlert, ShieldCheck, ShieldX, ClipboardCheck, Waypoints } from "lucide-react";
+import { Activity, ArrowUpRight, Network, Radar, RefreshCw, Copy, Crosshair, Download, FileSpreadsheet, Globe2, History, LayoutGrid, Logs, PackageCheck, Printer, Route, Search, Server, ShieldAlert, ShieldCheck, ShieldX, ClipboardCheck, Star, Trash2, Waypoints, X } from "lucide-react";
 import { api, downloadExcel } from "@/lib/api";
 import { useUrlState } from "@/lib/hooks";
 import { fmtDt, fmtN, fmtRel } from "@/lib/format";
@@ -36,12 +36,7 @@ export default function AssetSearch() {
         {r?.mode === "single" && (publicIps(r).length > 0 || (!r.summary.found && isPublicV4(q))) && <RescanButton ips={publicIps(r).length ? publicIps(r) : [q]} />}
         {r?.mode === "single" && <Button className="h-11 print:hidden" onClick={() => window.print()} title="Print or save this page as PDF"><Printer /> PDF</Button>}
       </div>
-      {!q && (
-        <Card className="mt-5 p-8 text-center text-muted">
-          <Search className="mx-auto mb-2 size-8 opacity-60" />
-          Search combines Falcon (live, removed and old EDR imports), every LOB inventory, vulnerability scans and the NIAM dump.
-        </Card>
-      )}
+      {!q && <Landing onPick={(v) => set({ q: v })} />}
       {q && !r && <Loading error={error} retry={() => refetch()} />}
       <div className={cn("transition-opacity", isFetching && "opacity-70")}>
         {r?.mode === "range" && <RangeView r={r} q={q} />}
@@ -79,10 +74,116 @@ const VIEWS: { id: string; label: string; icon: React.ElementType }[] = [
   { id: "exposure", label: "Exposure", icon: Globe2 }, { id: "matrix", label: "Communication matrix", icon: Waypoints },
   { id: "internet", label: "Internet scan", icon: Radar },
   { id: "attack", label: "Attack path", icon: Route }, { id: "detections", label: "Detections", icon: Crosshair },
+  { id: "timeline", label: "Timeline", icon: History },
   { id: "vulns", label: "Vulnerabilities", icon: ShieldAlert }, { id: "patching", label: "Patches & MBSS", icon: PackageCheck },
   { id: "edr", label: "EDR & logging", icon: ShieldCheck }, { id: "related", label: "Related assets", icon: Network },
   { id: "ioc", label: "Threat intel (IOC)", icon: Crosshair },
 ];
+
+/** Landing when no search is active: your watchlist (if any), the tags in use, and what search covers. */
+function Landing({ onPick }: { onPick: (v: string) => void }) {
+  const { data: wl } = useQuery({ queryKey: ["watchlist"], queryFn: () => api<any>("/api/asset/watchlist") });
+  const { data: tg } = useQuery({ queryKey: ["tags-all"], queryFn: () => api<any>("/api/asset/tags/all") });
+  const rows: any[] = wl?.rows || [];
+  return (
+    <div className="mt-5 space-y-4">
+      {rows.length > 0 && (
+        <Card>
+          <CardHeader title={<span className="inline-flex items-center gap-2"><Star className="size-4 fill-current text-warn-fg" /> Your watchlist</span>}
+            hint="assets you are keeping an eye on — click to open" />
+          <div className="divide-y divide-border">
+            {rows.map((a) => (
+              <button key={a.asset_key} onClick={() => onPick(a.asset_key)} className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-surface-2">
+                <Server className="size-4 shrink-0 text-muted" />
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-2 text-[13px] font-medium">{a.label || a.name || a.asset_key}
+                    <Mono>{a.asset_key}</Mono>
+                    {a.edr_status && <EdrBadge s={a.edr_status} />}
+                    {a.exposed ? <Badge tone="crit">Internet exposed</Badge> : null}
+                    {(a.crit || 0) + (a.high || 0) > 0 ? <Badge tone="warn">{(a.crit || 0) + (a.high || 0)} crit/high</Badge> : null}</span>
+                  {a.note ? <span className="block truncate text-[11.5px] text-muted">{a.note}</span> : null}
+                  {(a.tags || []).length ? <span className="mt-0.5 flex flex-wrap gap-1">{a.tags.map((t: string) => <span key={t} className="rounded-full bg-accent-soft px-1.5 text-[10.5px] text-accent-fg">{t}</span>)}</span> : null}
+                </span>
+                {a.notes ? <span className="shrink-0 text-[11px] text-muted">{a.notes} note{a.notes > 1 ? "s" : ""}</span> : null}
+                <ArrowUpRight className="size-4 shrink-0 text-muted" />
+              </button>
+            ))}
+          </div>
+        </Card>
+      )}
+      {tg?.tags?.length > 0 && (
+        <Card className="p-4">
+          <div className="mb-2 text-[12px] font-medium text-muted">Tags in use</div>
+          <div className="flex flex-wrap gap-1.5">
+            {tg.tags.map((t: any) => <span key={t.tag} className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2 py-0.5 text-[12px]">{t.tag}<span className="text-muted">{t.n}</span></span>)}
+          </div>
+        </Card>
+      )}
+      <Card className="p-8 text-center text-muted">
+        <Search className="mx-auto mb-2 size-8 opacity-60" />
+        Search combines Falcon (live, removed and old EDR imports), every LOB inventory, vulnerability scans and the NIAM dump.
+      </Card>
+    </div>
+  );
+}
+
+/* ---------------- Analyst notes, tags & watch (per asset) ---------------- */
+function useAssetMeta(key: string) {
+  return useQuery({ queryKey: ["asset-meta", key], enabled: !!key, queryFn: () => api<any>("/api/asset/meta", { params: { key } }) });
+}
+
+function AssetMetaCard({ s }: { s: any }) {
+  const qc = useQueryClient();
+  const key = s.ips?.[0] || s.hostnames?.[0] || s.query;
+  const label = s.hostnames?.[0] || key;
+  const { data } = useAssetMeta(key);
+  const [tag, setTag] = React.useState("");
+  const [note, setNote] = React.useState("");
+  const set = (d: any) => qc.setQueryData(["asset-meta", key], d);
+  const addTag = async () => { const t = tag.trim(); if (!t) return; setTag(""); set(await api("/api/asset/tags", { method: "POST", body: { key, tag: t } })); };
+  const delTag = async (t: string) => set(await api("/api/asset/tags", { method: "DELETE", params: { key, tag: t } }));
+  const addNote = async () => { const b = note.trim(); if (!b) return; setNote(""); set(await api("/api/asset/notes", { method: "POST", body: { key, label, body: b } })); };
+  const delNote = async (id: number) => set(await api(`/api/asset/notes/${id}`, { method: "DELETE" }));
+  const watch = async (on: boolean) => { set(await api("/api/asset/watch", { method: "PUT", body: { key, label, on } })); if (on) toast.success("Added to your watchlist"); };
+  const watched = !!data?.watched;
+  return (
+    <Card>
+      <CardHeader title={<span className="inline-flex items-center gap-2"><ClipboardCheck className="size-4" /> Analyst notes &amp; tags</span>}
+        hint="context that travels with this asset — stored locally, shown to anyone who opens it"
+        right={<Button size="sm" variant={watched ? "primary" : "default"} onClick={() => watch(!watched)}>
+          <Star className={cn("size-4", watched && "fill-current")} />{watched ? "Watching" : "Watch"}</Button>} />
+      <div className="space-y-3 p-4 pt-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(data?.tags || []).map((t: string) => (
+            <span key={t} className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-[12px] font-medium text-accent-fg">
+              {t}<button onClick={() => delTag(t)} className="opacity-60 hover:opacity-100" title="Remove tag"><X className="size-3" /></button></span>
+          ))}
+          <span className="inline-flex items-center gap-1 rounded-full border border-dashed border-border-strong px-1.5">
+            <input value={tag} onChange={(e) => setTag(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addTag()}
+              placeholder="+ tag" className="w-20 bg-transparent py-0.5 text-[12px] outline-none placeholder:text-muted" />
+          </span>
+          {!(data?.tags || []).length && <span className="text-[12px] text-muted">No tags yet — e.g. crown-jewel, pci-scope, internet-facing</span>}
+        </div>
+        <div className="space-y-2">
+          {(data?.notes || []).map((n: any) => (
+            <div key={n.id} className="group rounded-lg border border-border bg-surface-2/50 p-2.5">
+              <div className="flex items-start gap-2">
+                <p className="min-w-0 flex-1 whitespace-pre-wrap text-[12.5px] leading-relaxed">{n.body}</p>
+                <button onClick={() => delNote(n.id)} className="shrink-0 text-muted opacity-0 transition hover:text-crit-fg group-hover:opacity-100" title="Delete note"><Trash2 className="size-3.5" /></button>
+              </div>
+              <div className="mt-1 text-[11px] text-muted">{n.author || "You"} · {fmtRel(n.created_at)}</div>
+            </div>
+          ))}
+          <div className="flex items-start gap-2">
+            <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} placeholder="Add a note for this asset…"
+              className="min-h-[38px] w-full resize-y rounded-lg border border-border-strong bg-surface px-3 py-2 text-[12.5px] outline-none focus:border-accent" />
+            <Button size="sm" disabled={!note.trim()} onClick={addNote}>Add</Button>
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
 
 function Profile({ r }: { r: any }) {
   const s = r.summary;
@@ -119,7 +220,7 @@ function Profile({ r }: { r: any }) {
           </button>
         ))}
       </nav>
-      {view === "overview" && <PostureTiles s={s} r={r} go={go} />}
+      {view === "overview" && <div className="space-y-4"><PostureTiles s={s} r={r} go={go} /><AssetMetaCard s={s} /></div>}
       {view === "inventory" && <InventoryView s={s} r={r} />}
       {view === "internet" && <InternetScanView s={s} r={r} />}
       {view === "exposure" && <div className="space-y-4"><InternetSection i={r.internet} />
@@ -127,6 +228,7 @@ function Profile({ r }: { r: any }) {
       {view === "matrix" && <MatrixFlows rows={r.flows || []} />}
       {view === "attack" && <AttackCard s={s} r={r} />}
       {view === "detections" && <DetectionsSection agents={r.agents} ips={s.ips} names={s.hostnames} />}
+      {view === "timeline" && <TimelineView q={s.hostnames?.[0] || s.ips?.[0] || s.query} />}
       {view === "vulns" && <div className="space-y-4"><Card><CardHeader title="Vulnerabilities" hint={`${v.Critical} critical · ${v.High} high · ${v.Medium} medium · ${v.Low} low open · ${fmtN(v.fixed)} fixed`} /><VulnTable rows={r.vulns} /></Card>
         <PassiveCves s={s} go={go} /><ExceptionsCard s={s} agents={r.agents} /><ScansCard rows={r.scans} /></div>}
       {view === "patching" && <Card><SatellitePanel ips={s.ips} names={s.hostnames} /></Card>}
@@ -304,6 +406,79 @@ function InternetSection({ i }: { i: any }) {
 /* ---------------- Recent detections with a date filter ---------------- */
 const SEV_TONE: Record<string, any> = { Critical: "crit", High: "serious", Medium: "warn", Low: "info", Informational: "neutral" };
 const dayStr = (d: Date) => d.toISOString().slice(0, 10);
+
+const TL_KIND: Record<string, { icon: React.ElementType; tone: string; label: string }> = {
+  detection: { icon: Crosshair, tone: "crit", label: "Detection" },
+  ndr: { icon: Waypoints, tone: "crit", label: "NDR alert" },
+  vulnerability: { icon: ShieldAlert, tone: "warn", label: "Vulnerability" },
+  scan: { icon: Radar, tone: "info", label: "VA scan" },
+  agent: { icon: Server, tone: "neutral", label: "Agent event" },
+};
+const TL_DOT: Record<string, string> = { crit: "bg-crit", warn: "bg-warn", info: "bg-accent", neutral: "bg-fg-3" };
+
+/** One chronological activity feed for this asset: detections, NDR alerts, Spotlight vulnerabilities, VA scans and
+ * CrowdStrike agent events, newest first and grouped by day. Reads the existing /api/fabric/timeline. */
+function TimelineView({ q }: { q: string }) {
+  const [days, setDays] = React.useState(90);
+  const [kind, setKind] = React.useState<string | null>(null);
+  const { data, isFetching } = useQuery({ queryKey: ["asset-timeline", q, days],
+    queryFn: () => api<any>("/api/fabric/timeline", { params: { q, days } }), enabled: !!q });
+  const all: any[] = data?.rows || [];
+  const rows = kind ? all.filter((e) => e.kind === kind) : all;
+  const groups = React.useMemo(() => {
+    const m = new Map<string, any[]>();
+    for (const e of rows) { const d = String(e.at).slice(0, 10); (m.get(d) || m.set(d, []).get(d))!.push(e); }
+    return [...m.entries()];
+  }, [rows]);
+  const counts = all.reduce((a: Record<string, number>, e) => ((a[e.kind] = (a[e.kind] || 0) + 1), a), {});
+  return (
+    <Card>
+      <CardHeader title={<span className="inline-flex items-center gap-2"><History className="size-4" /> Activity timeline</span>}
+        hint="detections, NDR alerts, Spotlight vulnerabilities, VA scans and agent events for this asset"
+        right={<Segmented value={String(days)} onChange={(v) => setDays(+v)} options={[["30", "30 d"], ["90", "90 d"], ["365", "1 year"]]} />} />
+      {!data ? <Loading /> : all.length === 0 ? (
+        <div className="p-8 text-center text-[13px] text-muted">No recorded activity in the last {days} days.</div>
+      ) : (
+        <div className={cn("px-4 pb-4", isFetching && "opacity-60")}>
+          <div className="mb-3 flex flex-wrap gap-1.5 pt-1">
+            {Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([k, n]) => {
+              const K = TL_KIND[k] || TL_KIND.agent;
+              const on = kind === k;
+              return <button key={k} onClick={() => setKind(on ? null : k)}
+                className={cn("rounded-full px-2 py-0.5 text-[11px] font-medium transition", on ? "ring-2 ring-accent" : "opacity-80 hover:opacity-100",
+                  K.tone === "crit" ? "bg-crit-soft text-crit-fg" : K.tone === "warn" ? "bg-warn-soft text-warn-fg" : K.tone === "info" ? "bg-accent-soft text-accent-fg" : "bg-surface-3 text-fg-2")}>{K.label} · {n}</button>;
+            })}
+            {kind && <button onClick={() => setKind(null)} className="text-[11px] text-accent-fg hover:underline">clear filter</button>}
+          </div>
+          {groups.map(([day, evs]) => (
+            <div key={day} className="relative">
+              <div className="sticky top-13 z-[1] -mx-4 bg-surface/95 px-4 py-1 text-[11.5px] font-semibold uppercase tracking-wide text-muted backdrop-blur">
+                {fmtDt(day).slice(0, 10)} · <span className="font-normal normal-case">{fmtRel(day)}</span></div>
+              <ol className="relative ml-2 border-l border-border">
+                {evs.map((e: any, i: number) => {
+                  const K = TL_KIND[e.kind] || TL_KIND.agent;
+                  const Icon = K.icon;
+                  const what = String(e.what || "").split(/\s+\{/)[0];  // drop raw JSON tails from agent events
+                  return (
+                    <li key={i} className="relative ml-4 py-2">
+                      <span className={cn("absolute -left-[22px] top-3 grid size-3 place-items-center rounded-full ring-4 ring-surface", TL_DOT[K.tone])} />
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <Icon className={cn("size-3.5", K.tone === "crit" ? "text-crit-fg" : K.tone === "warn" ? "text-warn-fg" : K.tone === "info" ? "text-accent-fg" : "text-muted")} />
+                        <span className="text-[13px] font-medium">{what}</span>
+                        <span className="text-[11px] text-muted">· {e.source}</span>
+                        <span className="ml-auto whitespace-nowrap text-[11.5px] text-fg-2" title={fmtDt(e.at)}>{fmtDt(e.at).slice(11, 16)}</span>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
 
 function DetectionsSection({ agents, ips, names }: { agents: any[]; ips: string[]; names: string[] }) {
   const today = React.useMemo(() => new Date(), []);

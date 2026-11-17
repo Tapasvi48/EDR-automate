@@ -10,6 +10,7 @@
 Nothing is copied: the fabric reads the console's tables, so it is always as fresh as the last sync / upload. Splunk and NDR plug in
 by mapping into the same entity and alert shapes."""
 import ipaddress
+import json
 import re
 
 from fastapi import APIRouter, HTTPException, Request
@@ -419,6 +420,25 @@ def local_owner(c, a):
              "edr": s["edr_status"], "os": s.get("os") or "–", "exposed": "yes" if s["exposure"] else "no"}]
 
 
+_AGENT_EVENT_LABEL = {"new": "Agent first seen", "install": "Agent installed", "reinstall": "Agent reinstalled",
+                      "online": "Came online", "offline": "Went offline", "removed": "Removed from console",
+                      "auto_removed": "Auto-removed (inactive)", "deleted": "Deleted from console", "hidden": "Hidden",
+                      "contained": "Network contained", "lifted": "Containment lifted", "rfm": "Reduced functionality mode"}
+
+
+def _agent_event_text(event, details):
+    """A readable one-liner for a CrowdStrike host lifecycle event — never a raw JSON blob."""
+    label = _AGENT_EVENT_LABEL.get((event or "").lower(), (event or "Agent event").replace("_", " ").capitalize())
+    extra = ""
+    if details:
+        try:
+            d = json.loads(details)
+            extra = d.get("hostname") or d.get("reason") or d.get("ip") or ""
+        except (ValueError, TypeError):
+            extra = "" if str(details).lstrip().startswith(("{", "[")) else str(details)[:60]
+    return f"{label} · {extra}" if extra else label
+
+
 def timeline(c, q, days=30):
     ctx = asset_context(c, q)
     if not ctx:
@@ -429,7 +449,7 @@ def timeline(c, q, days=30):
         ph = ",".join("?" * len(aids))
         ev += [{"at": r["created_at"], "kind": "detection", "what": f"{r['severity']} · {r['name']}", "source": "CrowdStrike"}
                for r in db.rows(c, f"SELECT created_at, severity, name FROM detections WHERE aid IN ({ph}) ORDER BY created_at DESC LIMIT 100", aids)]
-        ev += [{"at": r["ts"], "kind": "agent", "what": f"{r['event']} {r['details'] or ''}"[:160], "source": "CrowdStrike sync"}
+        ev += [{"at": r["ts"], "kind": "agent", "what": _agent_event_text(r["event"], r["details"]), "source": "CrowdStrike sync"}
                for r in db.rows(c, f"SELECT ts, event, details FROM host_events WHERE aid IN ({ph}) ORDER BY ts DESC LIMIT 100", aids)]
         ev += [{"at": r["created_at"], "kind": "vulnerability", "what": f"Spotlight {r['cve']} {r['severity']}", "source": "CrowdStrike Spotlight"}
                for r in db.rows(c, f"SELECT created_at, cve, severity FROM spotlight_vulns WHERE aid IN ({ph}) ORDER BY created_at DESC LIMIT 50", aids)]

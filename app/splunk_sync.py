@@ -32,7 +32,8 @@ from .splunk import settings as sp_settings
 router = APIRouter()
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 STEPS = [("connect", "Connect to Splunk", 0), ("hosts", "Hosts: last event (24 h)", 0), ("inventory", "Log sources per host (7 days)", 1440),
-         ("eps", "Events per second (hourly)", 0), ("notables", "Detections (ES notables)", 0), ("indexes", "Indexes: size & retention", 1440),
+         ("eps", "Events per second (hourly)", 0), ("notables", "Detections (ES notables)", 0), ("use_cases", "Detection use cases", 1440),
+         ("indexes", "Indexes: size & retention", 1440),
          ("forwarders", "Forwarders", 1440), ("license", "License usage", 1440), ("coverage", "Match hosts to assets", 0)]
 STATUS = {"running": False, "started_at": None, "finished_at": None, "steps": [], "full": False, "error": None, "message": None}
 _LOCK = threading.Lock()
@@ -67,7 +68,34 @@ def ensure(c):
     CREATE INDEX IF NOT EXISTS ix_spn_asset ON splunk_notables(asset_ip);
     CREATE TABLE IF NOT EXISTS splunk_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT, finished_at TEXT, status TEXT, full INTEGER,
         steps TEXT, message TEXT);
+    -- SOC operations ------------------------------------------------------------------------------------------------
+    -- Detection use cases: ES correlation searches (and other scheduled detections). One row per saved search.
+    CREATE TABLE IF NOT EXISTS splunk_use_cases (name TEXT PRIMARY KEY, app TEXT, enabled INTEGER, cron TEXT, actions TEXT,
+        description TEXT, domain TEXT, severity TEXT, mitre TEXT, scheduled INTEGER, first_seen TEXT, last_seen TEXT,
+        updated_at TEXT);
+    CREATE INDEX IF NOT EXISTS ix_puc_domain ON splunk_use_cases(domain);
+    -- Change feed for use cases (added / removed / enabled / disabled / edited between syncs).
+    CREATE TABLE IF NOT EXISTS splunk_use_case_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, change TEXT, field TEXT,
+        old TEXT, new TEXT, at TEXT);
+    CREATE INDEX IF NOT EXISTS ix_pucc_at ON splunk_use_case_changes(at);
+    -- Analyst roster + live status (exposed to SOAR for auto-allocation).
+    CREATE TABLE IF NOT EXISTS splunk_analysts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, email TEXT, shift TEXT,
+        status TEXT DEFAULT 'offline', status_note TEXT, max_load INTEGER DEFAULT 5, active INTEGER DEFAULT 1,
+        splunk_owner TEXT, created_at TEXT, status_at TEXT);
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_analyst_name ON splunk_analysts(name);
+    -- Audit of auto-allocations handed to SOAR, and status changes.
+    CREATE TABLE IF NOT EXISTS splunk_allocations (id INTEGER PRIMARY KEY AUTOINCREMENT, incident TEXT, analyst_id INTEGER,
+        analyst_name TEXT, urgency TEXT, at TEXT, source TEXT);
+    CREATE INDEX IF NOT EXISTS ix_alloc_at ON splunk_allocations(at);
+    -- Per-step SPL overrides (edited in the UI); earliest/latest stay computed, only the search body is overridden.
+    CREATE TABLE IF NOT EXISTS splunk_query_overrides (step_key TEXT, name TEXT, spl TEXT, updated_at TEXT,
+        PRIMARY KEY (step_key, name));
     """)
+    # additive columns on splunk_notables for the detection lifecycle (MTTD / MTTR). Idempotent.
+    have = {r[1] for r in c.execute("PRAGMA table_info(splunk_notables)")}
+    for col, typ in (("first_fetch_at", "TEXT"), ("closed_at", "TEXT"), ("detect_latency_s", "REAL")):
+        if col not in have:
+            c.execute(f"ALTER TABLE splunk_notables ADD COLUMN {col} {typ}")
 
 
 def cfg():
@@ -146,8 +174,48 @@ def _notable_window(c, full):
     return earliest, redo
 
 
+# Search commands that write, email or run code — never allowed in an override. This module promises Splunk is read
+# only and the searches run unattended on a schedule, so a generating/side-effecting command is rejected outright.
+FORBIDDEN_SPL = ("delete", "outputlookup", "outputcsv", "collect", "tscollect", "sendemail", "sendalert", "runshellscript",
+                 "script", "mcollect", "meventcollect", "summaryindex", "|output", "rest method=post", "rest method=delete")
+
+
+def validate_spl(spl):
+    """Returns None if the SPL is safe to run on a schedule, else a reason string."""
+    s = (spl or "").strip()
+    if not s:
+        return "The search is empty"
+    low = s.lower()
+    for bad in FORBIDDEN_SPL:
+        token = bad.lstrip("|").strip()
+        # match the command as a word (after a pipe or at the start), not inside a field name
+        import re as _re
+        if _re.search(r"(^|\|)\s*" + _re.escape(token) + r"\b", low):
+            return f"The command '{token}' writes or runs code and is not allowed here (searches run unattended, read-only)"
+    return None
+
+
+def _overrides(c=None):
+    try:
+        with db.get_conn() as d:
+            ensure(d)
+            return {(r["step_key"], r["name"]): r["spl"] for r in db.rows(d, "SELECT step_key, name, spl FROM splunk_query_overrides")}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def queries(key, c, full=False):
-    """The Splunk searches of one step: [{name, query, earliest, latest}]. The steps run exactly these."""
+    """The Splunk searches of one step, with any saved UI overrides applied (earliest/latest stay computed)."""
+    ov = _overrides()
+    out = []
+    for q in _base_queries(key, c, full):
+        spl = ov.get((key, q["name"]))
+        out.append({**q, "query": spl, "overridden": True} if spl else {**q, "default_query": q["query"]})
+    return out
+
+
+def _base_queries(key, c, full=False):
+    """The built-in Splunk searches of one step: [{name, query, earliest, latest}]. The steps run exactly these."""
     ix = _idx(c)
     if key == "connect":
         return [{"name": "server info", "query": "| rest /services/server/info splunk_server=local | fields serverName version", "earliest": "-1m", "latest": "now"}]
@@ -167,6 +235,16 @@ def queries(key, c, full=False):
                           "status_label owner", "earliest": earliest, "latest": "now"},
                 {"name": "fallback when ES is not installed", "query": f"search index={c['notable_index']} | eval t=strftime(_time, \"%Y-%m-%dT%H:%M:%SZ\")",
                  "earliest": earliest, "latest": "now", "fallback": True}]
+    if key == "use_cases":
+        # ES correlation searches and other scheduled detections. Field names are ES-specific and unverified against a live
+        # instance — edit this search in Sync → Queries if your ES version names them differently.
+        return [{"name": "saved detections (correlation searches)",
+                 "query": "| rest /servicesNS/-/-/saved/searches count=0 splunk_server=local "
+                          "| search (action.correlationsearch.enabled=1 OR action.notable=1 OR is_scheduled=1) "
+                          "| fields title eai:acl.app disabled is_scheduled cron_schedule actions description "
+                          "action.notable.param.security_domain action.notable.param.severity "
+                          "action.correlationsearch.annotations action.correlationsearch.label",
+                 "earliest": "-1m", "latest": "now"}]
     if key == "indexes":
         return [{"name": "index list", "query": "| rest /services/data/indexes count=0 | fields title currentDBSizeMB totalEventCount maxTime minTime "
                                                 "frozenTimePeriodInSecs disabled", "earliest": "-1m", "latest": "now"}]
@@ -345,7 +423,7 @@ def step_notables(c, full, prog):
             status = "Closed" if age_h > 72 and r.random() < 0.7 else "In Progress" if r.random() < 0.3 else "New"
             rows.append((hashlib.md5(f"{iso(when)}{k}{rule}".encode()).hexdigest(), iso(when), rule, urg, dom, f"10.{r.randrange(256)}.{r.randrange(256)}.{r.randrange(256)}",
                          host, r.choice(["svc_backup", "j.smith", "administrator", "", ""]), host, status,
-                         r.choice(["Priya Sharma", "Arjun Mehta", "unassigned"]) if status != "New" else "unassigned"))
+                         r.choice(["Priya Sharma", "Arjun Mehta", "Wei Chen", "Sofia Alvarez", "unassigned"]) if status != "New" else "unassigned"))
     else:
         try:
             it = _run(c, "notables", full)
@@ -360,11 +438,26 @@ def step_notables(c, full, prog):
             rows.append((eid, r.get("t"), r.get("rule_name") or r.get("search_name"), str(r.get("urgency") or "").lower(), r.get("security_domain"),
                          _mv(r.get("src")), _mv(r.get("dest")), _mv(r.get("user")), _mv(r.get("host")), r.get("status_label") or r.get("status"),
                          r.get("owner")))
+    demo_mode = config.DEMO and not configured()
+    params = []
+    for r in rows:
+        status = str(r[9] or "").lower()
+        closed_at = t if status in ("closed", "resolved") else None
+        # MTTD (detection latency) is not available from the notable macro, so it stays NULL in real mode and the
+        # dashboard shows "–". In sample-data mode it is simulated so the metric has something to render.
+        mttd = _rng("mttd", r[0]).uniform(60, 3 * 3600) if demo_mode else None
+        params.append((*r, t, t, closed_at, mttd))
     with db.get_conn() as d:
         ensure(d)
-        d.executemany("""INSERT INTO splunk_notables(event_id, created_at, rule, urgency, domain, src, dest, user, host, status, owner, fetched_at)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET status=excluded.status, owner=excluded.owner,
-                         fetched_at=excluded.fetched_at""", [(*r, t) for r in rows])
+        # first_fetch_at: when the console first saw the notable. closed_at: stamped the first time status becomes
+        # Closed/Resolved, so MTTR = closed_at - created_at. Both are set once and never moved backwards.
+        d.executemany("""INSERT INTO splunk_notables(event_id, created_at, rule, urgency, domain, src, dest, user, host, status, owner,
+                             fetched_at, first_fetch_at, closed_at, detect_latency_s)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET status=excluded.status,
+                         owner=excluded.owner, fetched_at=excluded.fetched_at,
+                         closed_at=CASE WHEN splunk_notables.closed_at IS NOT NULL THEN splunk_notables.closed_at
+                                        WHEN LOWER(COALESCE(excluded.status,'')) IN ('closed','resolved') THEN excluded.fetched_at END""",
+                      params)
         d.execute("DELETE FROM splunk_notables WHERE created_at < ?", (iso(now() - timedelta(days=180)),))
     upd = {"notables_at": t}
     if redo:
@@ -430,6 +523,84 @@ def step_license(c, full, prog):
     return f"{len({r[0] for r in rows})} day(s) of license usage"
 
 
+DEMO_USE_CASES = [  # (name, domain, severity, enabled) — a stand-in detection catalogue for sample-data mode
+    ("Brute Force Access Behavior Detected", "access", "high", 1), ("Excessive Failed Logins", "access", "medium", 1),
+    ("Unusual Volume of Outbound Traffic", "network", "high", 1), ("Windows Security Log Cleared", "endpoint", "critical", 1),
+    ("New Local Admin Account", "endpoint", "high", 1), ("Suspicious DNS Query to Rare Domain", "network", "medium", 1),
+    ("Host With Multiple Infections", "endpoint", "critical", 1), ("Geographically Improbable Access", "identity", "medium", 1),
+    ("Threat Activity Detected (Threat Intel match)", "threat", "high", 1), ("Abnormally High Number of Endpoint Changes", "endpoint", "low", 1),
+    ("Potential Ransomware Note Written", "endpoint", "critical", 1), ("Disabled Account Authentication", "identity", "medium", 1),
+    ("Cloud IAM Policy Changed", "cloud", "high", 1), ("Lateral Movement - PsExec", "endpoint", "high", 1),
+    ("Data Exfiltration to Personal Storage", "network", "high", 0), ("Impossible Travel - VPN", "identity", "medium", 1),
+    ("Kerberoasting Activity", "identity", "high", 1), ("DNS Tunneling Detected", "network", "medium", 0)]
+
+
+def step_use_cases(c, full, prog):
+    """The detection catalogue (ES correlation searches / scheduled saved searches). Each sync records what changed —
+    detections added, removed, enabled, disabled or edited — so the SOC can see its coverage drift over time."""
+    t = iso(now())
+    if config.DEMO and not configured():
+        wk = int(now().strftime("%W"))  # let the catalogue drift a little week to week so the change feed is non-empty
+        rows = []
+        for i, (name, dom, sev, en) in enumerate(DEMO_USE_CASES):
+            if i == len(DEMO_USE_CASES) - 1 and wk % 2:  # one detection toggles every other week
+                en = 1 - en
+            rows.append({"name": name, "app": "DA-ESS-ContentUpdate" if i % 3 else "SA-Custom", "enabled": en, "cron": "*/5 * * * *",
+                         "actions": "notable" + (",email" if sev in ("critical", "high") else ""), "description": "",
+                         "domain": dom, "severity": sev, "mitre": "", "scheduled": 1})
+    else:
+        rows = []
+        for r in _run(c, "use_cases", full):
+            ann = r.get("action.correlationsearch.annotations") or ""
+            mitre = ""
+            if ann:
+                try:
+                    mi = json.loads(ann).get("mitre_attack") or []
+                    mitre = ", ".join(mi) if isinstance(mi, list) else str(mi)
+                except ValueError:
+                    pass
+            rows.append({"name": r.get("action.correlationsearch.label") or r.get("title"), "app": r.get("eai:acl.app"),
+                         "enabled": 0 if str(r.get("disabled")) in ("1", "true") else 1, "cron": r.get("cron_schedule"),
+                         "actions": _mv(r.get("actions")), "description": (r.get("description") or "")[:500],
+                         "domain": r.get("action.notable.param.security_domain") or "", "severity": (r.get("action.notable.param.severity") or "").lower(),
+                         "mitre": mitre, "scheduled": 1 if str(r.get("is_scheduled")) in ("1", "true") else 0})
+    rows = [r for r in rows if r["name"]]
+    changes, nown = [], len(rows)
+    with db.get_conn() as d:
+        ensure(d)
+        prev = {r["name"]: r for r in db.rows(d, "SELECT * FROM splunk_use_cases")}
+        seen = set()
+        for r in rows:
+            seen.add(r["name"])
+            old = prev.get(r["name"])
+            if not old:
+                changes.append((r["name"], "added", None, None, r["severity"], t))
+            else:
+                for f in ("enabled", "severity", "domain", "cron"):
+                    if str(old[f] if old[f] is not None else "") != str(r[f] if r[f] is not None else ""):
+                        kind = ("enabled" if r["enabled"] else "disabled") if f == "enabled" else "edited"
+                        changes.append((r["name"], kind, f, str(old[f]), str(r[f]), t))
+        for name in prev:
+            if name not in seen:
+                changes.append((name, "removed", None, prev[name]["severity"], None, t))
+        d.executemany("""INSERT INTO splunk_use_cases(name, app, enabled, cron, actions, description, domain, severity, mitre,
+                             scheduled, first_seen, last_seen, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET app=excluded.app, enabled=excluded.enabled,
+                         cron=excluded.cron, actions=excluded.actions, description=excluded.description, domain=excluded.domain,
+                         severity=excluded.severity, mitre=excluded.mitre, scheduled=excluded.scheduled, last_seen=excluded.last_seen,
+                         updated_at=excluded.updated_at""",
+                      [(r["name"], r["app"], r["enabled"], r["cron"], r["actions"], r["description"], r["domain"], r["severity"],
+                        r["mitre"], r["scheduled"], t, t, t) for r in rows])
+        # a detection missing from this sync is retired, not deleted (keep its history); mark it disabled + not scheduled
+        if seen:
+            ph = ",".join("?" * len(seen))
+            d.execute(f"UPDATE splunk_use_cases SET enabled=0, scheduled=0, updated_at=? WHERE name NOT IN ({ph})", [t, *seen])
+        if changes:
+            d.executemany("INSERT INTO splunk_use_case_changes(name, change, field, old, new, at) VALUES (?,?,?,?,?,?)", changes)
+            d.execute("DELETE FROM splunk_use_case_changes WHERE at < ?", (iso(now() - timedelta(days=180)),))
+    return f"{nown:,} detections · {len(changes)} change(s) since last sync"
+
+
 def step_coverage(c, full, prog):
     """Match every Splunk host (host name, FQDN or IP) to an asset of the registry, for coverage."""
     with db.get_conn() as d:
@@ -458,8 +629,9 @@ def step_coverage(c, full, prog):
 
 
 FNS = {"connect": step_connect, "hosts": step_hosts, "inventory": step_inventory, "eps": step_eps, "notables": step_notables,
-       "indexes": step_indexes, "forwarders": step_forwarders, "license": step_license, "coverage": step_coverage}
-OPTIONAL = {"notables", "forwarders", "license"}  # need ES / _internal access: a denial skips the step, not the sync
+       "use_cases": step_use_cases, "indexes": step_indexes, "forwarders": step_forwarders, "license": step_license,
+       "coverage": step_coverage}
+OPTIONAL = {"notables", "use_cases", "forwarders", "license"}  # need ES / _internal access: a denial skips the step, not the sync
 
 
 def _remember(upd):

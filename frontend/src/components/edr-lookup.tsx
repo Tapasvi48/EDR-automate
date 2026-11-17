@@ -9,7 +9,8 @@ import { Badge, Button, Callout, Field, Input, Modal, Select, Spinner } from "./
 import { SimpleTable } from "./data-table";
 
 const TONE: Record<string, any> = { Online: "good", Offline: "warn", Inactive: "warn", "Removed from console": "serious", "Old EDR import": "violet",
-  "IP used by another host": "neutral", "Not found": "crit" };
+  "IP used by another host": "neutral", "Duplicate (same host)": "neutral", "IP duplicate (already matched)": "neutral",
+  "Exact duplicate (removed)": "neutral", "No hostname or O&M IP": "neutral", "Not found": "crit" };
 
 /** EDR lookup: any Excel / CSV with an IP and / or hostname column, matched to every CrowdStrike asset (console, removed,
  *  old EDR import) the same way LOB inventories are; the same file comes back with EDR columns appended. Nothing is saved. */
@@ -44,10 +45,10 @@ export function EdrLookup({ open, onOpenChange }: { open: boolean; onOpenChange:
         {p && <Button loading={busy} disabled={!ready} onClick={() => run(async () => setPreview(await api("/api/edr-lookup/preview", { method: "POST", body: params() })))}>Check</Button>}
         {p && <Button variant="primary" disabled={!ready || busy} onClick={() => { downloadExcel("/api/edr-lookup/export", params()); toast.message("Preparing the Excel file…"); }}><Download /> Download Excel with EDR status</Button>}
       </>}>
-      <Callout className="mb-4">Upload any Excel / CSV with an <b>IP</b> and / or a <b>hostname</b> column. Each row is matched to every CrowdStrike asset —
-        agents in the console, agents removed from it and the old EDR inventory import — the same way LOB inventories are matched, and the same file
-        comes back with <b>EDR Status, match method, CrowdStrike hostname, AID, OS, platform, sensor version, last seen</b> and the agent's IPs appended.
-        Nothing is saved; inventories are not changed.</Callout>
+      <Callout className="mb-4">Upload any Excel / CSV with a <b>hostname</b> and / or an <b>IP (O&amp;M IP)</b> column. Each row is matched to every CrowdStrike asset —
+        agents in the console, agents removed from it and the old EDR inventory import — and the same file comes back with <b>EDR Status, Match by,
+        CrowdStrike hostname, AID, OS, platform, sensor version, last seen</b> and the agent's IPs appended, plus a <b>Removed duplicates</b> sheet and a
+        summary. Nothing is saved; inventories are not changed.</Callout>
       {!p ? (
         <div onClick={() => fileRef.current?.click()} onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)}
           onDrop={(e) => { e.preventDefault(); setDrag(false); onFile(e.dataTransfer.files[0]); }}
@@ -70,17 +71,24 @@ export function EdrLookup({ open, onOpenChange }: { open: boolean; onOpenChange:
             {mode !== "hostname" && <Field label="IP column" hint={sample(ipCol)}><Select className="max-w-none" value={ipCol} onChange={(v) => { setIpCol(v); setPreview(null); }} options={colOpts} /></Field>}
             {mode !== "ip" && <Field label="Hostname column" hint={sample(hnCol)}><Select className="max-w-none" value={hnCol} onChange={(v) => { setHnCol(v); setPreview(null); }} options={colOpts} /></Field>}
           </div>
+          {mode === "both" && (
+            <Callout tone="info" className="text-[12px]">Telco <b>Hostname + O&M IP</b> match: exact duplicate rows (same hostname and IP) are
+              removed first, then each remaining row is matched in order — connection IP + hostname, then a secondary NIC IP of the
+              same host, then hostname-only, then IP-only — and rows that point at an already-matched host or a reused IP are flagged as
+              duplicates. Every row gets a <b>Match by</b> remark.</Callout>
+          )}
           {preview && (
             <div className="space-y-3">
-              <div className="flex flex-wrap gap-2 text-[13px]">
-                <span className="text-muted">{fmtN(preview.rows)} rows:</span>
+              <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                <span className="text-muted">{fmtN(preview.rows)} rows{preview.removed ? ` · ${fmtN(preview.removed)} exact duplicates removed` : ""}{preview.distinct_agents != null ? ` · ${fmtN(preview.distinct_agents)} distinct agents matched` : ""}:</span>
                 {preview.counts.map(([k, n]: [string, number]) => <Badge key={k} tone={TONE[k] || "neutral"}>{k} {fmtN(n)}</Badge>)}
               </div>
               <div className="overflow-hidden rounded-xl border border-border">
                 <SimpleTable rows={preview.sample} maxHeight="34vh" columns={[
                   { key: "ip", label: "IP (file)" }, { key: "hostname", label: "Hostname (file)" },
                   { key: "edr_status", label: "EDR status", render: (r: any) => <Badge tone={TONE[r.edr_status] || "neutral"}>{r.edr_status}</Badge> },
-                  { key: "edr_match", label: "Matched by" }, { key: "cs_hostname", label: "CrowdStrike host" }, { key: "cs_os", label: "OS" },
+                  { key: "edr_match", label: "Match by", wrap: true, render: (r: any) => <span className="text-[12px] text-fg-2">{r.edr_match || "–"}</span> },
+                  { key: "cs_hostname", label: "CrowdStrike host" }, { key: "cs_os", label: "OS" },
                   { key: "cs_last_seen", label: "Last seen" }]} />
               </div>
               <div className="text-[12px] text-muted">First 30 rows shown; the download has every row.</div>

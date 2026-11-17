@@ -91,6 +91,8 @@ DEFAULT_SETTINGS = {
     "splunk_silent_hours": "24",    # a host / log source with no event for this long is Silent
     "splunk_notable_index": "notable",
     "splunk_last": "{}",
+    # SOAR integration key for /api/soar/* (auto-generated on first use; rotate from the SOC operations page)
+    "soar_api_key": "",
     # Seceon NDR webhook token (generated on the Integrations page)
     "seceon_webhook_token": "",
     # ServiceNow CMDB inventory source - configured on the Connectors page (API)

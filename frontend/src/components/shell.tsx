@@ -29,8 +29,10 @@ const NAV: { section?: string; items: { href: string; label: string; icon: React
   ] },
   { section: "SIEM & logging", items: [
     { href: "/splunk/", label: "Splunk overview", icon: Database },
+    { href: "/splunk/?tab=socops", label: "SOC operations", icon: UsersRound },
     { href: "/splunk/?tab=coverage", label: "Logging coverage", icon: ShieldAlert },
     { href: "/splunk/?tab=notables", label: "Splunk detections", icon: Siren },
+    { href: "/splunk/?tab=usecases", label: "Detection use cases", icon: ClipboardCheck },
     { href: "/splunk/?tab=sync", label: "Splunk sync", icon: RefreshCw },
   ] },
   { section: "Attack surface", items: [

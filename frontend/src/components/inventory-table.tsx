@@ -44,13 +44,15 @@ export function inventoryColumns(showLob: boolean, historical: boolean): Column[
     { key: "node_type", label: "Node type" },
     { key: "domain", label: "Domain", hidden: true },
     { key: "live", label: "Live / Non Live", render: (r: any) => historical ? <Live v={r.live} /> : <EditCell r={r} field="live" options={["Live", "Non Live"]} /> },
+    // EDR feasible and OS come straight from the uploaded sheet — no logically derived value in the table. The console's
+    // computed verdict (feasible / os_resolved / os_source) stays available as hidden, opt-in columns.
     ...(historical
       ? [{ key: "os", label: "OS" }, { key: "edr_feasible", label: "EDR feasible", render: (r: any) => <YN v={r.edr_feasible} /> }]
-      : [{ key: "os_resolved", label: "OS", render: (r: any) => <OsCell os={r.os_resolved} src={r.os_source} /> },
-         { key: "feasible", label: "EDR feasible", render: (r: any) => <span className="inline-flex items-center gap-1.5"><FeasibleBadge v={r.feasible} reason={r.feasible_reason} />
-           {r.feasible_reason && !/^(No rule matched|EDR installed)/.test(r.feasible_reason) && <span className="text-[11px] text-muted">{r.feasible_reason.replace(/ rule:/, ":")}</span>}</span> },
-         { key: "edr_feasible", label: "EDR feasible (sheet)", hidden: true, render: (r: any) => <EditCell r={r} field="edr_feasible" options={["Yes", "No"]} /> },
-         { key: "os", label: "OS (sheet)", hidden: true }]),
+      : [{ key: "os", label: "OS", render: (r: any) => r.os || <span className="text-muted">–</span> },
+         { key: "edr_feasible", label: "EDR feasible", render: (r: any) => <EditCell r={r} field="edr_feasible" options={["Yes", "No"]} /> },
+         { key: "os_resolved", label: "OS (console-resolved)", hidden: true, render: (r: any) => <OsCell os={r.os_resolved} src={r.os_source} /> },
+         { key: "feasible", label: "EDR feasible (console rules)", hidden: true, render: (r: any) => <span className="inline-flex items-center gap-1.5"><FeasibleBadge v={r.feasible} reason={r.feasible_reason} />
+           {r.feasible_reason && !/^(No rule matched|EDR installed)/.test(r.feasible_reason) && <span className="text-[11px] text-muted">{r.feasible_reason.replace(/ rule:/, ":")}</span>}</span> }]),
     { key: "edr_installed", label: "EDR installed (inventory)", render: (r: any) => historical ? <YN v={r.edr_installed} /> : <EditCell r={r} field="edr_installed" options={["Yes", "No"]} /> },
     { key: "remarks", label: "Remarks", wrap: true, hidden: true },
   ];
@@ -62,7 +64,7 @@ export function inventoryColumns(showLob: boolean, historical: boolean): Column[
       { key: "cs_last_seen", label: "Falcon last seen", render: (r: any) => r.cs_last_seen ? <When ts={r.cs_last_seen} /> : "–" },
       { key: "cs_agent_version", label: "Sensor", hidden: true, sort: false, render: (r: any) => <Mono>{r.cs_agent_version}</Mono> },
       { key: "cs_os", label: "Falcon OS", hidden: true, sort: false },
-      { key: "match_method", label: "Matched by", hidden: true, sort: false, render: (r: any) => r.match_method ? <Badge>{r.match_method}</Badge> : null },
+      { key: "match_method", label: "Match by", sort: false, render: (r: any) => r.match_method ? <Badge>{r.match_method}</Badge> : <span className="text-muted">–</span> },
       { key: "first_version_no", label: "Since version", hidden: true, sort: false, render: (r: any) => `v${r.first_version_no}` },
       { key: "last_changed_version_no", label: "Last changed", hidden: true, sort: false, render: (r: any) => `v${r.last_changed_version_no}` },
     );
@@ -88,7 +90,7 @@ const DUPS: [string, string, string][] = [
 const PILL: Record<string, string> = {
   coverage_status: "EDR status", node_type: "Node type", os: "OS", os_resolved: "OS", feasible: "EDR feasible", os_source: "OS from", domain: "Domain", live: "Live / Non Live", edr_feasible: "EDR feasible",
   edr_installed: "EDR installed (inventory)", dup: "Duplicates", change_tag: "Change", verification: "Claim check", edr_actual: "Falcon detail",
-  match_method: "Matched by", edr_state: "Agent state", applicable: "EDR applicable only", installed: "Installed", pending: "Not installed or removed",
+  match_method: "Match by", edr_state: "Agent state", applicable: "EDR applicable only", installed: "Installed", pending: "Not installed or removed",
   claimed_missing: "Inventory says Yes · no agent", marked_no: "Inventory says No · agent running", installed_na: "Not applicable · agent running",
   cross_msp_dup: "IP in more than one MSP", in_scope: "Applicable only", mismatch: "Inventory claim mismatch",
   niam: "NIAM integrated", scanned: "Scanned", gap: "Coverage gap", exposed: "Internet exposed",
