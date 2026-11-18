@@ -306,7 +306,8 @@ def _ipv6_formats(ip):
 
 
 CS_COLS = [("aid", "Agent ID"), ("hostname", "Hostname"), ("connection_ip", "Connection IP"), ("local_ip", "Local IP"),
-           ("external_ip", "External IP"), ("conn_v6_compressed", "Connection IPv6 (compressed)"),
+           ("external_ip", "External IP"), ("all_nic_ips", "All NIC IPs"), ("all_nic_ips_typed", "All NIC IPs (with type)"),
+           ("conn_v6_compressed", "Connection IPv6 (compressed)"),
            ("conn_v6_exploded", "Connection IPv6 (exploded)"), ("conn_v6_uncompressed", "Connection IPv6 (uncompressed)"),
            ("dup_hostname", "Duplicate Hostname"), ("dup_hostname_aids", "Other AIDs (same hostname)"),
            ("dup_conn_ip", "Duplicate Connection IP"), ("dup_conn_ip_aids", "Other AIDs (same connection IP)"),
@@ -328,17 +329,31 @@ def cs_inventory_export():
                                FROM hosts""")
         iph = db.rows(c, "SELECT aid, ip, kind FROM ip_history")
     by_hn, by_conn = {}, {}
+    nics = {}  # aid -> ordered list of (ip, type): connection, local, external, then history (earlier connection / NIC)
     for a in agents:
         if a["hostname_norm"]:
             by_hn.setdefault(a["hostname_norm"], []).append(a["aid"])
         if a["connection_ip"]:
             by_conn.setdefault(a["connection_ip"], []).append(a["aid"])
+        lst, seen_ip = [], set()
+        for ip, typ in ((a["connection_ip"], "connection IP"), (a["local_ip"], "local IP"), (a["external_ip"], "external IP")):
+            if ip and ip not in seen_ip:
+                seen_ip.add(ip)
+                lst.append((ip, typ))
+        nics[a["aid"]] = [lst, seen_ip]
+    for r in iph:  # add every NIC / earlier-connection IP from ip_history
+        if r["aid"] in nics and r["ip"] and r["ip"] not in nics[r["aid"]][1]:
+            nics[r["aid"]][1].add(r["ip"])
+            nics[r["aid"]][0].append((r["ip"], "earlier connection IP" if r["kind"] == "connection" else "NIC IP"))
     rows = []
     for a in agents:
         hn_dupes = [x for x in by_hn.get(a["hostname_norm"], []) if x != a["aid"]]
         ip_dupes = [x for x in by_conn.get(a["connection_ip"], []) if x != a["aid"]] if a["connection_ip"] else []
         comp, expl, unc = _ipv6_formats(a["connection_ip"] or "")
-        rows.append({**a, "conn_v6_compressed": comp, "conn_v6_exploded": expl, "conn_v6_uncompressed": unc,
+        agent_ips = nics[a["aid"]][0]
+        rows.append({**a, "all_nic_ips": ", ".join(ip for ip, _ in agent_ips),
+                     "all_nic_ips_typed": ", ".join(f"{ip} ({typ})" for ip, typ in agent_ips),
+                     "conn_v6_compressed": comp, "conn_v6_exploded": expl, "conn_v6_uncompressed": unc,
                      "dup_hostname": "Yes" if hn_dupes else "No", "dup_hostname_aids": ", ".join(hn_dupes[:20]),
                      "dup_conn_ip": "Yes" if ip_dupes else "No", "dup_conn_ip_aids": ", ".join(ip_dupes[:20])})
     # per-IP sheet: connection / local / external from hosts + every ip_history row
