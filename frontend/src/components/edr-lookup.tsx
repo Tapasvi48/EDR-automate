@@ -43,8 +43,8 @@ export function EdrLookup({ open, onOpenChange }: { open: boolean; onOpenChange:
         <Button onClick={() => onOpenChange(false)}>Close</Button>
         <Button onClick={() => { downloadExcel("/api/edr-lookup/cs-inventory", {}); toast.message("Preparing the CrowdStrike inventory…"); }}
           title="Every CrowdStrike agent, duplicate hostnames / connection IPs flagged, IPv6 in all formats"><Database /> Download CrowdStrike inventory</Button>
-        {p && ipCol && <Button onClick={() => { downloadExcel("/api/edr-lookup/ipv6-convert", { token: p.token, sheet: p.sheet, header_row: String(p.header_row), ip_col: ipCol }); toast.message("Converting the IP column…"); }}
-          title="Convert the selected IP column to the CrowdStrike form (canonical) and every IPv6 spelling"><Binary /> Convert IP column → IPv6 formats</Button>}
+        {p && <Button disabled={!ipCol} onClick={() => { downloadExcel("/api/edr-lookup/ipv6-convert", { token: p.token, sheet: p.sheet, header_row: String(p.header_row), ip_col: ipCol }); toast.message("Converting the IP column…"); }}
+          title={ipCol ? "Convert the selected IP column to the CrowdStrike form (canonical) and every IPv6 spelling" : "Pick an IP column above first"}><Binary /> Convert IP column → IPv6 formats</Button>}
         {p && <Button loading={busy} disabled={!ready} onClick={() => run(async () => setPreview(await api("/api/edr-lookup/preview", { method: "POST", body: params() })))}>Check</Button>}
         {p && <Button variant="primary" disabled={!ready || busy} onClick={() => { downloadExcel("/api/edr-lookup/export", params()); toast.message("Preparing the Excel file…"); }}><Download /> Download matched Excel</Button>}
       </>}>
