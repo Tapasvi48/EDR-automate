@@ -305,6 +305,13 @@ def _ipv6_formats(ip):
     return a.compressed, a.exploded, uncompressed
 
 
+def _ip_version(ip):
+    try:
+        return ipaddress.ip_address((ip or "").strip()).version
+    except ValueError:
+        return None
+
+
 CS_COLS = [("aid", "Agent ID"), ("hostname", "Hostname"), ("connection_ip", "Connection IP"), ("local_ip", "Local IP"),
            ("external_ip", "External IP"), ("all_nic_ips", "All NIC IPs"), ("all_nic_ips_typed", "All NIC IPs (with type)"),
            ("conn_v6_compressed", "Connection IPv6 (compressed)"),
@@ -379,6 +386,62 @@ def cs_inventory_export():
                {"k": "Total IP rows", "v": len(ip_rows)}]
     return xlsx_response([("CrowdStrike agents", CS_COLS, rows), ("Agent IPs", CS_IP_COLS, ip_rows),
                           ("Summary", [("k", "Item"), ("v", "Value")], summary)], "crowdstrike_inventory")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Convert one IP column to the CrowdStrike IP format. The operator picks the IP column of an uploaded inventory and gets
+# the same file back with that IP normalised the way CrowdStrike stores it (canonical, lower-case, compressed IPv6) plus
+# every IPv6 spelling — compressed, fully exploded, and uncompressed-without-leading-zeros — so an inventory that writes
+# IPv6 differently can be matched against the CrowdStrike download by eye. Read-only; nothing is stored.
+IPV6_COLS = [("conv_value", "IP (from column)"), ("conv_canon", "CrowdStrike form (canonical)"), ("conv_version", "IP version"),
+             ("conv_v6_compressed", "IPv6 (compressed)"), ("conv_v6_exploded", "IPv6 (exploded)"),
+             ("conv_v6_uncompressed", "IPv6 (uncompressed)")]
+
+
+def _convert_ip_cell(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return {"conv_value": "", "conv_canon": "", "conv_version": "", "conv_v6_compressed": "", "conv_v6_exploded": "", "conv_v6_uncompressed": ""}
+    canon = db.canon_ip(raw)
+    ver = _ip_version(canon)
+    comp, expl, unc = _ipv6_formats(canon)
+    return {"conv_value": raw, "conv_canon": canon if ver else "", "conv_version": {4: "IPv4", 6: "IPv6"}.get(ver, "not an IP"),
+            "conv_v6_compressed": comp, "conv_v6_exploded": expl, "conv_v6_uncompressed": unc}
+
+
+@router.get("/api/edr-lookup/ipv6-convert")
+def ipv6_convert(request: Request):
+    """Convert the selected IP column of an uploaded inventory to the CrowdStrike IP format (canonical) and every IPv6
+    spelling, so IPv6 written one way can be matched against the CrowdStrike inventory download by eye. Nothing is stored."""
+    p = dict(request.query_params)
+    if not (p.get("token") or "").strip():
+        raise HTTPException(400, "No uploaded file to convert — upload one first")
+    if p.get("header_row"):
+        p["header_row"] = int(p["header_row"])
+    parsed = inventory.parse_upload(p["token"], p.get("sheet"), p.get("header_row"))
+    headers = parsed["headers"]
+    ip_col = p.get("ip_col") or ""
+    if not ip_col or ip_col not in headers:
+        raise HTTPException(400, "Pick the IP column to convert")
+    ii = headers.index(ip_col)
+    rows, n_v6, n_v4, n_bad = [], 0, 0, 0
+    for r in parsed["rows"]:
+        orig = {f"c{i}": (r[i] if i < len(r) else "") for i in range(len(headers))}
+        conv = _convert_ip_cell(str(r[ii]) if ii < len(r) and r[ii] is not None else "")
+        if conv["conv_version"] == "IPv6":
+            n_v6 += 1
+        elif conv["conv_version"] == "IPv4":
+            n_v4 += 1
+        elif conv["conv_value"]:
+            n_bad += 1
+        rows.append({**orig, **conv})
+    cols = [(f"c{i}", h or f"Column {i + 1}") for i, h in enumerate(headers)] + IPV6_COLS
+    summary = [{"k": "File", "v": parsed["filename"]}, {"k": "IP column", "v": ip_col}, {"k": "Rows", "v": len(rows)},
+               {"k": "IPv6 addresses", "v": n_v6}, {"k": "IPv4 addresses", "v": n_v4}, {"k": "Blank / not an IP", "v": n_bad + sum(1 for x in rows if not x["conv_value"])},
+               {"k": "CrowdStrike form", "v": "canonical: lower-case, zero-compressed IPv6 — the value CrowdStrike stores and the inventory download shows"}]
+    base = (parsed["filename"].rsplit(".", 1)[0] or "inventory")[:40]
+    return xlsx_response([((parsed["sheet"] or "Converted")[:31], cols, rows),
+                          ("Summary", [("k", "Item"), ("v", "Value")], summary)], f"{base}_ip_converted")
 
 
 def _guess(headers):

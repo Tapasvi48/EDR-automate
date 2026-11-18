@@ -1,7 +1,7 @@
 "use client";
 import * as React from "react";
 import { toast } from "sonner";
-import { Database, Download, FileSearch, UploadCloud } from "lucide-react";
+import { Binary, Database, Download, FileSearch, UploadCloud } from "lucide-react";
 import { api, downloadExcel } from "@/lib/api";
 import { fmtN } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -43,13 +43,16 @@ export function EdrLookup({ open, onOpenChange }: { open: boolean; onOpenChange:
         <Button onClick={() => onOpenChange(false)}>Close</Button>
         <Button onClick={() => { downloadExcel("/api/edr-lookup/cs-inventory", {}); toast.message("Preparing the CrowdStrike inventory…"); }}
           title="Every CrowdStrike agent, duplicate hostnames / connection IPs flagged, IPv6 in all formats"><Database /> Download CrowdStrike inventory</Button>
+        {p && ipCol && <Button onClick={() => { downloadExcel("/api/edr-lookup/ipv6-convert", { token: p.token, sheet: p.sheet, header_row: String(p.header_row), ip_col: ipCol }); toast.message("Converting the IP column…"); }}
+          title="Convert the selected IP column to the CrowdStrike form (canonical) and every IPv6 spelling"><Binary /> Convert IP column → IPv6 formats</Button>}
         {p && <Button loading={busy} disabled={!ready} onClick={() => run(async () => setPreview(await api("/api/edr-lookup/preview", { method: "POST", body: params() })))}>Check</Button>}
         {p && <Button variant="primary" disabled={!ready || busy} onClick={() => { downloadExcel("/api/edr-lookup/export", params()); toast.message("Preparing the Excel file…"); }}><Download /> Download matched Excel</Button>}
       </>}>
       <Callout className="mb-4">Upload any Excel / CSV with a <b>hostname</b> and / or an <b>IP (O&amp;M IP)</b> column. Each row is matched to every CrowdStrike asset —
         agents in the console, agents removed from it and the old EDR inventory import — and the same file comes back with <b>EDR Status, Match by, Matched AID,
         CrowdStrike hostname, IP matched + type, last seen, all matching AIDs</b> and a <b>Duplicate</b> flag appended. Every row is kept. You can also
-        <b> download the full CrowdStrike inventory</b> (duplicates flagged, IPv6 in all formats) for manual matching. Nothing is saved.</Callout>
+        <b> download the full CrowdStrike inventory</b> (duplicates flagged, IPv6 in all formats) for manual matching, or pick an IP column and
+        <b> convert it to the CrowdStrike IP format</b> (canonical + every IPv6 spelling). Nothing is saved.</Callout>
       {!p ? (
         <div onClick={() => fileRef.current?.click()} onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)}
           onDrop={(e) => { e.preventDefault(); setDrag(false); onFile(e.dataTransfer.files[0]); }}
