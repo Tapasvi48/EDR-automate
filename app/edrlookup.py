@@ -21,7 +21,7 @@ router = APIRouter()
 MODES = {"both": "IP and hostname", "ip": "IP only", "hostname": "Hostname only"}
 OUT = [("duplicate", "Duplicate"), ("edr_status", "EDR Status"), ("edr_match", "Match by"), ("matched_aid", "Matched AID"),
        ("cs_hostname", "CrowdStrike Hostname"), ("ip_matched", "IP Matched"), ("ip_type", "IP Type"), ("cs_last_seen", "EDR Last Seen"),
-       ("all_aids", "All Matching AIDs"), ("cs_os", "OS (CrowdStrike)"), ("cs_agent", "Sensor Version"),
+       ("all_aids", "All Matching Agents (single, or [a, b, …])"), ("cs_os", "OS (CrowdStrike)"), ("cs_agent", "Sensor Version"),
        ("cs_first_seen", "EDR First Seen"), ("cs_conn_ip", "Connection IP"), ("cs_agents", "Agents Matching")]
 # Columns for the IP-only / hostname-only modes keep the older per-row matcher's field names.
 OUT_SIMPLE = [("edr_status", "EDR Status"), ("edr_match", "Match by"), ("cs_hostname", "CrowdStrike Hostname"), ("cs_aid", "CrowdStrike AID"),
@@ -108,22 +108,23 @@ class Matcher:
 # ---------------------------------------------------------------------------------------------------------------------
 # Telco Hostname + O&M IP matcher. Built for networks where the same hostname and the same private IP both repeat
 # (multi-NIC O&M / signalling planes, IP reuse across VRFs) and CrowdStrike itself carries duplicate agents. Every
-# uploaded row is kept (exact duplicates are flagged, not dropped) and annotated. Ordered passes:
+# uploaded row is kept (exact duplicates are flagged, not dropped) and matched on its own — rows do not subtract agents
+# from one another, so two inventory rows for the same host both show the full match. The first tier that hits wins and
+# every CrowdStrike agent at that tier is listed in one cell: a single match is written plainly, several as [a, b, …].
+# Ordered tiers:
 #
-#   1. connection IP + hostname                         strong, unique  -> subtract: these AIDs leave the pool
-#   2. hostname + another IP of the agent               (local / external / earlier-connection / NIC history, the IP
-#                                                        type is named)  -> subtract
-#   3. connection IP only (hostname differs)            ambiguous        -> list every AID at that IP, do not subtract
-#   4. hostname only (IP not on the agent)              ambiguous        -> list every AID of that name, do not subtract
-#   5. another IP only (hostname differs)               ambiguous        -> list every AID with that IP, do not subtract
+#   1. connection IP + hostname                         strongest        -> list every agent with that IP + name
+#   2. hostname + another IP of the agent               (local / external / earlier-connection / NIC history, type named)
+#   3. connection IP only (hostname differs / absent)   -> list every agent at that connection IP
+#   4. hostname only (IP not on the agent)              -> list every agent of that name
+#   5. another IP only (hostname differs / absent)      -> list every agent with that IP
 #   6. neither                                          Not found
 #
-# Primary AID in each result is the one with the latest last-seen (the newest reporting agent); every candidate AID is
-# listed too, with its last seen. IPs in the dup_ip_exclude setting are ignored; external IP is matched but labelled so
-# a shared-egress hit is obvious.
-STATUS_PRESENT = ("Online", "Offline", "Inactive")
-IP_ORDER = {"connection IP": 0, "local IP": 1, "external IP": 2, "earlier connection IP": 3, "NIC IP": 4}
-MAX_AIDS = 12  # cap the all-AIDs cell (a shared external IP can touch hundreds)
+# Primary AID (the scalar matched_aid / hostname columns) is the listed agent with the latest last-seen. Old EDR import
+# records that are twins of a listed live / removed agent (same hostname or connection IP) are dropped from the list and
+# counted in Match by, so one physical host is never shown twice. IPs in dup_ip_exclude are ignored; external IP is
+# matched but labelled so a shared-egress hit is obvious.
+CELL_CAP = 32000  # Excel's per-cell ceiling is ~32,767 chars; the exact agent count lives in the Agents-Matching column
 
 
 def _excluder(patterns):
@@ -188,97 +189,107 @@ def _latest(idx, aids):
     return sorted(aids, key=lambda a: (-_ts_num(idx["agents"][a]["last_seen"]), 0 if idx["agents"][a]["console_state"] == "active" else 1))
 
 
-def _aid_list(idx, aids, matched_ip=None):
-    """A readable 'all AIDs' cell: aid (hostname · status · last seen · which IP), newest first, capped."""
-    ordered = _latest(idx, aids)
-    out = []
-    for aid in ordered[:MAX_AIDS]:
+def _is_import(a):
+    return a["console_state"] == "removed" and a["removal_type"] == "imported"
+
+
+def _dedup_imports(idx, aids):
+    """Drop old-EDR-import agents that are twins of a listed live / removed agent, so one physical host is never shown
+    twice. An import is a twin when it shares the hostname of a listed non-import agent (a sensor re-install keeps the
+    hostname but gets a new AID) — or, when the import carries no hostname, when it shares that agent's connection IP.
+    It is NOT keyed on IP alone: in a telco network a different host can reuse an IP, and that host must still be listed.
+    Returns (kept_aids, hidden_import_count); imports with no twin stay. If every candidate is an import, all are kept."""
+    A = idx["agents"]
+    non_imp = [x for x in aids if not _is_import(A[x])]
+    imports = [x for x in aids if _is_import(A[x])]
+    if not imports or not non_imp:
+        return list(aids), 0
+    hns = {A[x]["hostname_norm"] for x in non_imp if A[x]["hostname_norm"]}
+    ips = {A[x]["connection_ip"] for x in non_imp if A[x]["connection_ip"]}
+    kept, hidden = list(non_imp), 0
+    for x in imports:
+        a = A[x]
+        twin = a["hostname_norm"] in hns if a["hostname_norm"] else (bool(a["connection_ip"]) and a["connection_ip"] in ips)
+        if twin:
+            hidden += 1          # same host as a listed agent -> not shown, but counted in Match by
+        else:
+            kept.append(x)       # a genuinely different host (e.g. IP reused under another name) -> listed
+    return kept, hidden
+
+
+def _pick(idx, candidates):
+    """Dedup import twins, then order newest-first. Returns (ordered_aids, hidden_import_count); ordered[0] is primary."""
+    kept, hidden = _dedup_imports(idx, candidates)
+    return _latest(idx, kept), hidden
+
+
+def _aid_cell(idx, ordered, matched_ip=None):
+    """One cell for the whole match: a single agent written plainly, several as [a, b, …]. Each entry is
+    aid (hostname · status · last seen · matched IP + type). Capped at the Excel cell limit; the exact count is in the
+    Agents-Matching column, never truncated."""
+    def entry(aid):
         a = idx["agents"][aid]
-        ipt = f" · {matched_ip} {a['nics'].get(matched_ip, '')}" if matched_ip and matched_ip in a["nics"] else ""
-        out.append(f"{aid} ({a['hostname']} · {_status(idx, a)} · {(a['last_seen'] or '')[:10]}{ipt})")
-    if len(ordered) > MAX_AIDS:
-        out.append(f"+{len(ordered) - MAX_AIDS} more")
-    return "; ".join(out)
+        ipt = f" · {matched_ip} {a['nics'].get(matched_ip, '')}".rstrip() if matched_ip and matched_ip in a["nics"] else ""
+        return f"{aid} ({a['hostname']} · {_status(idx, a)} · {(a['last_seen'] or '')[:10]}{ipt})"
+    entries = [entry(x) for x in ordered]
+    if len(entries) <= 1:
+        return entries[0] if entries else ""
+    out, shown = "", 0
+    for i, e in enumerate(entries):
+        piece = ("" if shown == 0 else ", ") + e
+        if len(out) + len(piece) > CELL_CAP - 24:
+            out += f", … +{len(entries) - shown} more"
+            break
+        out += piece
+        shown += 1
+    return "[" + out + "]"
 
 
-def _result(idx, primary, candidates, method, ip_matched="", ip_type="", status=None):
+def _result(idx, ordered, hidden, method, ip_matched="", ip_type="", status=None):
+    primary = ordered[0]
     a = idx["agents"][primary]
-    return {"edr_status": status or _status(idx, a), "edr_match": method, "matched_aid": primary,
+    note = method + (f" · +{hidden} old EDR import record(s) for the same host not listed" if hidden else "")
+    return {"edr_status": status or _status(idx, a), "edr_match": note, "matched_aid": primary,
             "cs_hostname": a["hostname"], "ip_matched": ip_matched, "ip_type": ip_type,
             "cs_os": a["os_version"], "cs_agent": a["agent_version"], "cs_last_seen": a["last_seen"] or "",
             "cs_first_seen": a["first_seen"] or "", "cs_conn_ip": a["connection_ip"],
-            "cs_agents": len(candidates), "all_aids": _aid_list(idx, candidates, ip_matched or None)}
+            "cs_agents": len(ordered), "all_aids": _aid_cell(idx, ordered, ip_matched or None)}
 
 
 def match_inventory(rows, idx):
-    """Pure, order-independent telco match. rows = [{row_no, hn, ip}]. Returns {row_no: result}. Passes 1-2 subtract
-    their AIDs from the pool; passes 3-5 list every candidate AID and subtract nothing. Within a pass every row is
-    evaluated against the pool as it stood at the start of the pass, so the result never depends on row order."""
-    res, claimed = {}, {}   # claimed: aid -> row_no that matched it (passes 1-2 only)
+    """Pure, order-independent telco match. rows = [{row_no, hn, ip}]. Returns {row_no: result}. Every row is matched
+    independently: the first tier that hits wins and every CrowdStrike agent at that tier is listed (single plainly,
+    several as [a, b, …]). No subtraction between rows — duplicate inventory rows for the same host both show the full
+    match. Old-EDR-import twins of a listed agent are dropped and counted (see _dedup_imports)."""
+    res = {}
     A, by_conn, by_any, by_hn = idx["agents"], idx["by_conn"], idx["by_any"], idx["by_hn"]
-
-    def ev(r):
-        conn = by_conn.get(r["ip"], set()) if r["ip"] else set()
-        anyip = by_any.get(r["ip"], set()) if r["ip"] else set()
-        hn = by_hn.get(r["hn"], set()) if r["hn"] else set()
-        return conn, (anyip - conn), hn   # conn (current connection IP), other IPs, hostname
-
-    def itype(aids, ip):  # the IP type as the primary (newest) matching agent sees it
-        return A[_latest(idx, aids)[0]]["nics"].get(ip, "")
-
-    # ---- passes 1-2 subtract. Evaluate against `claimed` at pass start, collect, then subtract. ----
-    for rank in (1, 2):
-        newly = {}
-        for r in rows:
-            if r["row_no"] in res:
-                continue
-            conn, other, hn = ev(r)
-            cand = (conn if rank == 1 else other) & hn
-            if not cand:
-                continue
-            free = cand - claimed.keys()
-            typ = "connection IP" if rank == 1 else itype(cand, r["ip"])
-            label = "Connection IP + hostname" if rank == 1 else f"Hostname + {typ}"
-            if free:
-                primary = _latest(idx, free)[0]
-                res[r["row_no"]] = _result(idx, primary, free, label, r["ip"], typ)
-                for x in free:
-                    newly[x] = r["row_no"]
-            else:  # every agent that fits is already matched -> same host, not a new match
-                primary = _latest(idx, cand)[0]
-                where = sorted({claimed[x] + 1 for x in cand if x in claimed})
-                res[r["row_no"]] = _result(idx, primary, cand, f"{label} — already matched by row {', '.join(map(str, where))} (same host)",
-                                           r["ip"], typ, status="Already matched (same host)")
-        claimed.update(newly)
-
-    # ---- passes 3-5 do not subtract: list every candidate AID still in the pool (minus what 1-2 took) ----
-    pool = lambda aids: aids - claimed.keys()  # noqa: E731
     for r in rows:
-        if r["row_no"] in res:
-            continue
-        conn, other, hn = ev(r)
-        c3, c4, c5 = pool(conn), pool(hn), pool(other)
-        if c3:   # pass 3 — connection IP only, hostname differs
-            primary = _latest(idx, c3)[0]
-            clash = f"; file hostname also matches {len(c4)} other agent(s)" if c4 else ""
-            res[r["row_no"]] = _result(idx, primary, c3, f"Connection IP only — hostname differs (console: {A[primary]['hostname']}){clash}",
-                                       r["ip"], "connection IP")
-        elif c4:  # pass 4 — hostname only, O&M IP not on the agent
-            primary = _latest(idx, c4)[0]
-            nic_note = "O&M IP not on any CrowdStrike NIC" if primary in idx["nic_fetched"] else "no NIC list fetched for this agent"
-            res[r["row_no"]] = _result(idx, primary, c4, f"Hostname only — {nic_note}" + (f" · {len(c4)} agents share this name" if len(c4) > 1 else ""))
-        elif c5:  # pass 5 — another IP only, hostname differs
-            primary = _latest(idx, c5)[0]
-            typ = itype(c5, r["ip"])
-            res[r["row_no"]] = _result(idx, primary, c5, f"{typ} only — hostname differs (console: {A[primary]['hostname']})", r["ip"], typ)
-        elif conn or hn or other:  # evidence existed, but every matching agent was already taken in passes 1-2
-            cand = conn | hn | other
-            primary = _latest(idx, cand)[0]
-            where = sorted({claimed[x] + 1 for x in cand if x in claimed})
-            res[r["row_no"]] = _result(idx, primary, cand, "Already matched (same host) — this hostname / IP belongs to the agent matched by row "
-                                       + ", ".join(map(str, where)), r["ip"], itype(cand, r["ip"]) if r["ip"] in by_any else "",
-                                       status="Already matched (same host)")
-        else:     # pass 6 — nothing
+        conn = by_conn.get(r["ip"], set()) if r["ip"] else set()      # agents whose current connection IP is this IP
+        other = (by_any.get(r["ip"], set()) - conn) if r["ip"] else set()  # agents with this IP as a local/ext/NIC/earlier IP
+        hn = by_hn.get(r["hn"], set()) if r["hn"] else set()          # agents of this hostname
+        c1, c2 = conn & hn, other & hn
+        if c1:                                   # tier 1 — connection IP + hostname
+            ordered, hidden = _pick(idx, c1)
+            res[r["row_no"]] = _result(idx, ordered, hidden, "Connection IP + hostname", r["ip"], "connection IP")
+        elif c2:                                 # tier 2 — hostname + another IP of the agent (type named)
+            ordered, hidden = _pick(idx, c2)
+            typ = A[ordered[0]]["nics"].get(r["ip"], "")
+            res[r["row_no"]] = _result(idx, ordered, hidden, f"Hostname + {typ}", r["ip"], typ)
+        elif conn:                               # tier 3 — connection IP only, hostname differs / absent
+            ordered, hidden = _pick(idx, conn)
+            clash = f"; file hostname also matches {len(hn)} other agent(s)" if hn else ""
+            res[r["row_no"]] = _result(idx, ordered, hidden,
+                                       f"Connection IP only — hostname differs (primary: {A[ordered[0]]['hostname']}){clash}", r["ip"], "connection IP")
+        elif hn:                                 # tier 4 — hostname only, O&M IP not on the agent
+            ordered, hidden = _pick(idx, hn)
+            nic_note = "O&M IP not on any CrowdStrike NIC" if ordered[0] in idx["nic_fetched"] else "no NIC list fetched for this agent"
+            extra = f" · {len(ordered)} agents share this name" if len(ordered) > 1 else ""
+            res[r["row_no"]] = _result(idx, ordered, hidden, f"Hostname only — {nic_note}{extra}")
+        elif other:                              # tier 5 — another IP only, hostname differs / absent
+            ordered, hidden = _pick(idx, other)
+            typ = A[ordered[0]]["nics"].get(r["ip"], "")
+            res[r["row_no"]] = _result(idx, ordered, hidden, f"{typ} only — hostname differs (primary: {A[ordered[0]]['hostname']})", r["ip"], typ)
+        else:                                    # tier 6 — nothing
             status = "No hostname or O&M IP" if not r["hn"] and not r["ip"] else "Not found"
             res[r["row_no"]] = {"edr_status": status, "edr_match": "", "matched_aid": None, "cs_agents": 0, "all_aids": "",
                                 "cs_hostname": "", "ip_matched": "", "ip_type": "", "cs_last_seen": ""}

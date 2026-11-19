@@ -76,10 +76,11 @@ export function EdrLookup({ open, onOpenChange }: { open: boolean; onOpenChange:
             {mode !== "ip" && <Field label="Hostname column" hint={sample(hnCol)}><Select className="max-w-none" value={hnCol} onChange={(v) => { setHnCol(v); setPreview(null); }} options={colOpts} /></Field>}
           </div>
           {mode === "both" && (
-            <Callout tone="info" className="text-[12px]">Telco <b>Hostname + O&M IP</b> match (every row kept): matched in order —
+            <Callout tone="info" className="text-[12px]">Telco <b>Hostname + O&M IP</b> match (every row kept): each row is matched on its own, in order —
               1&nbsp;connection&nbsp;IP + hostname, 2&nbsp;hostname + another IP of the agent (type named), 3&nbsp;connection&nbsp;IP only,
-              4&nbsp;hostname only, 5&nbsp;other&nbsp;IP only. Steps 1–2 claim the agent so it is not re-matched; steps 3–5 list <b>every</b> candidate
-              AID for you to review. Exact duplicates are flagged (<b>Duplicate</b> column), not removed.</Callout>
+              4&nbsp;hostname only, 5&nbsp;other&nbsp;IP only. The first tier that hits wins and <b>every</b> CrowdStrike agent at that tier is listed in
+              <b> All Matching Agents</b> — a single match plainly, several as <b>[a, b, …]</b>. Old-EDR-import twins of a listed host are not shown twice.
+              Exact duplicate rows are flagged (<b>Duplicate</b> column), not removed.</Callout>
           )}
           {preview && (
             <div className="space-y-3">

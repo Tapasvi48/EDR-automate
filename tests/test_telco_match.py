@@ -95,31 +95,69 @@ class DecisionTable(unittest.TestCase):
         self.assertEqual(r["edr_status"], "Old EDR import")
 
 
-class Subtraction(unittest.TestCase):
-    def test_steps_1_2_subtract_but_3_5_do_not(self):
-        idx = build([agent("a", "hosta", "10.0.0.1"), agent("b", "hostb", "10.0.0.2")])
-        # row0 claims agent a in step 1; row1 (different name, same connection IP) can't re-match a -> already matched
-        res = match(idx, row(0, "hosta", "10.0.0.1"), row(1, "other", "10.0.0.1"))
-        self.assertEqual(res[0]["matched_aid"], "a")
-        self.assertEqual(res[1]["edr_status"], "Already matched (same host)")
-        self.assertIn("matched by row 1", res[1]["edr_match"])
+class Independence(unittest.TestCase):
+    """Rows are matched on their own — no agent is subtracted because an earlier row matched it."""
 
-    def test_step3_lists_every_candidate_aid_without_subtracting(self):
-        # two agents share one connection IP, neither matched by name -> both AIDs listed, both rows keep them
+    def test_duplicate_rows_get_identical_results(self):
+        idx = build([agent("a", "hosta", "10.0.0.1"), agent("b", "hostb", "10.0.0.2")])
+        res = match(idx, row(0, "hosta", "10.0.0.1"), row(1, "hosta", "10.0.0.1"))
+        self.assertEqual(res[0]["matched_aid"], "a")
+        self.assertEqual(res[1]["matched_aid"], "a")            # the second row is NOT "already matched"
+        self.assertEqual(res[0]["all_aids"], res[1]["all_aids"])
+        self.assertNotIn("Already matched", res[1]["edr_match"])
+
+    def test_second_row_same_ip_other_name_matches_by_connection_ip(self):
+        idx = build([agent("a", "hosta", "10.0.0.1"), agent("b", "hostb", "10.0.0.2")])
+        res = match(idx, row(0, "hosta", "10.0.0.1"), row(1, "other", "10.0.0.1"))
+        self.assertEqual(res[1]["matched_aid"], "a")            # still matches agent a (tier 3), not "already matched"
+        self.assertTrue(res[1]["edr_match"].startswith("Connection IP only"))
+
+
+class ArrayCell(unittest.TestCase):
+    def test_single_match_has_no_brackets(self):
+        idx = build([agent("a", "hosta", "10.0.0.1")])
+        r = match(idx, row(0, "hosta", "10.0.0.1"))[0]
+        self.assertEqual(r["cs_agents"], 1)
+        self.assertNotIn("[", r["all_aids"])
+        self.assertTrue(r["all_aids"].startswith("a ("))
+
+    def test_multiple_matches_are_a_bracketed_array(self):
         idx = build([agent("x", "hx", "10.0.0.5", last="2026-11-09T00:00:00Z"),
                      agent("y", "hy", "10.0.0.5", last="2026-11-11T00:00:00Z")])
-        res = match(idx, row(0, "inv-name-1", "10.0.0.5"), row(1, "inv-name-2", "10.0.0.5"))
-        for rn in (0, 1):
-            self.assertEqual(res[rn]["matched_aid"], "y")       # primary = latest last-seen
-            self.assertEqual(res[rn]["cs_agents"], 2)            # both AIDs listed
-            self.assertIn("x", res[rn]["all_aids"])
-            self.assertIn("y", res[rn]["all_aids"])
+        r = match(idx, row(0, "inv-name", "10.0.0.5"))[0]       # connection IP only, two agents
+        self.assertEqual(r["matched_aid"], "y")                 # primary = latest last-seen
+        self.assertEqual(r["cs_agents"], 2)
+        self.assertTrue(r["all_aids"].startswith("[") and r["all_aids"].endswith("]"))
+        self.assertIn("x", r["all_aids"])
+        self.assertIn("y", r["all_aids"])
 
-    def test_latest_last_seen_is_primary_including_removed(self):
-        idx = build([agent("old", "dup", "10.0.0.7", last="2026-01-01T00:00:00Z"),
-                     agent("new", "dup", "10.0.0.8", state="removed", removal="imported", last="2026-11-12T00:00:00Z")])
-        r = match(idx, row(0, "dup", "172.16.0.0"))[0]   # hostname-only, two agents of that name
-        self.assertEqual(r["matched_aid"], "new")         # newest last-seen wins even though it is a removed import
+
+class ImportDedup(unittest.TestCase):
+    """Old EDR import records that are twins of a listed live/removed agent are not shown twice."""
+
+    def test_import_twin_of_live_agent_is_dropped_and_counted(self):
+        idx = build([agent("live", "dup", "10.0.0.7", last="2026-01-01T00:00:00Z"),
+                     agent("imp", "dup", "10.0.0.8", state="removed", removal="imported", last="2026-11-12T00:00:00Z")])
+        r = match(idx, row(0, "dup", "172.16.0.0"))[0]          # hostname-only; both agents share the name
+        self.assertEqual(r["matched_aid"], "live")              # live agent wins; the import twin is NOT newest-wins
+        self.assertEqual(r["cs_agents"], 1)
+        self.assertNotIn("[", r["all_aids"])                    # single -> no brackets
+        self.assertIn("old EDR import record", r["edr_match"])  # but the hidden twin is noted, not silently gone
+
+    def test_import_reusing_an_ip_under_another_name_is_still_listed(self):
+        idx = build([agent("live", "hosta", "10.0.0.1"),
+                     agent("imp", "hostb", "10.0.0.1", state="removed", removal="imported")])
+        r = match(idx, row(0, "zzz", "10.0.0.1"))[0]            # connection IP only; a different host reused the IP
+        self.assertEqual(r["cs_agents"], 2)
+        self.assertIn("imp", r["all_aids"])
+        self.assertIn("live", r["all_aids"])
+
+    def test_only_imports_match_listed_normally(self):
+        idx = build([agent("imp", "hostc", "10.0.0.9", state="removed", removal="imported")])
+        r = match(idx, row(0, "hostc", "10.0.0.9"))[0]
+        self.assertEqual(r["matched_aid"], "imp")
+        self.assertEqual(r["edr_status"], "Old EDR import")
+        self.assertNotIn("not listed", r["edr_match"])
 
 
 class OrderIndependence(unittest.TestCase):
