@@ -18,7 +18,7 @@ from app import edrlookup as el  # noqa: E402
 
 def agent(aid, hn, conn, ips=None, state="active", online="online", last="2026-11-10T00:00:00Z", removal=None):
     nics = {conn: "connection IP", **(ips or {})}
-    return {"aid": aid, "hostname": hn.upper(), "hostname_norm": hn, "connection_ip": conn, "local_ip": conn,
+    return {"aid": aid, "hostname": hn.upper(), "hostname_norm": hn.split(".")[0], "hostname_full": hn, "connection_ip": conn, "local_ip": conn,
             "external_ip": None, "console_state": state, "online_state": online, "last_seen": last,
             "first_seen": "2026-01-01T00:00:00Z", "agent_version": "7.0", "os_version": "RHEL 9",
             "platform_name": "Linux", "removal_type": removal, "nics": nics}
@@ -30,7 +30,7 @@ def build(agents, nic_fetched=None):
     for aid, a in ags.items():
         if a["connection_ip"]:
             by_conn.setdefault(a["connection_ip"], set()).add(aid)
-        by_hn.setdefault(a["hostname_norm"], set()).add(aid)
+        by_hn.setdefault(a["hostname_full"], set()).add(aid)
         for ip in a["nics"]:
             by_any.setdefault(ip, set()).add(aid)
     return {"agents": ags, "by_conn": by_conn, "by_any": by_any, "by_hn": by_hn,
@@ -38,7 +38,8 @@ def build(agents, nic_fetched=None):
 
 
 def row(n, hn, ip):
-    return {"row_no": n, "hn": hn, "ip": ip}
+    # mirror _norm_rows: the inventory hostname is normalised with _full_hn (full name, lower-cased) before matching
+    return {"row_no": n, "hn": el._full_hn(hn), "ip": ip}
 
 
 def match(idx, *rows):
@@ -158,6 +159,41 @@ class ImportDedup(unittest.TestCase):
         self.assertEqual(r["matched_aid"], "imp")
         self.assertEqual(r["edr_status"], "Old EDR import")
         self.assertNotIn("not listed", r["edr_match"])
+
+
+class FullHostname(unittest.TestCase):
+    """Hostname is matched in full — the domain is not dropped, so a short label can't collide with every agent."""
+
+    def test_fqdn_matches_only_the_exact_host(self):
+        idx = build([agent("a", "node-01.site-a.net", "10.0.0.1"),
+                     agent("b", "node-01.site-b.net", "10.0.0.2"),
+                     agent("c", "node-01.site-c.net", "10.0.0.3")])
+        r = match(idx, row(0, "node-01.site-a.net", "172.16.0.9"))[0]   # hostname-only
+        self.assertEqual(r["matched_aid"], "a")
+        self.assertEqual(r["cs_agents"], 1)          # NOT all three agents that share the first label "node-01"
+
+    def test_hostname_match_is_case_insensitive(self):
+        idx = build([agent("a", "node-01.site-a.net", "10.0.0.1")])
+        r = match(idx, row(0, "NODE-01.SITE-A.NET", "172.16.0.9"))[0]
+        self.assertEqual(r["matched_aid"], "a")
+
+
+class IpOnlyPriority(unittest.TestCase):
+    """IP-only matches (no hostname) are tiered by IP type: local IP before NIC IP, done after hostname tiers."""
+
+    def test_local_ip_wins_over_nic_ip_for_the_same_ip(self):
+        idx = build([agent("L", "hostl", "10.0.0.1", ips={"192.168.5.5": "local IP"}),
+                     agent("N", "hostn", "10.0.0.2", ips={"192.168.5.5": "NIC IP"})])
+        r = match(idx, row(0, "no-such-name", "192.168.5.5"))[0]   # name matches neither
+        self.assertEqual(r["matched_aid"], "L")                     # local-IP agent wins over the NIC-IP agent
+        self.assertEqual(r["ip_type"], "local IP")
+        self.assertTrue(r["edr_match"].startswith("local IP only"))
+
+    def test_nic_ip_only_when_no_stronger_type(self):
+        idx = build([agent("N", "hostn", "10.0.0.2", ips={"100.64.0.1": "NIC IP"})])
+        r = match(idx, row(0, "nobody", "100.64.0.1"))[0]
+        self.assertEqual(r["matched_aid"], "N")
+        self.assertTrue(r["edr_match"].startswith("NIC IP only"))
 
 
 class OrderIndependence(unittest.TestCase):

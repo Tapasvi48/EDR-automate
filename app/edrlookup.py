@@ -116,15 +116,29 @@ class Matcher:
 #   1. connection IP + hostname                         strongest        -> list every agent with that IP + name
 #   2. hostname + another IP of the agent               (local / external / earlier-connection / NIC history, type named)
 #   3. connection IP only (hostname differs / absent)   -> list every agent at that connection IP
-#   4. hostname only (IP not on the agent)              -> list every agent of that name
-#   5. another IP only (hostname differs / absent)      -> list every agent with that IP
+#   4. hostname only (IP not on the agent)              -> list every agent of that (full) name
+#   5. IP only, no hostname match — by IP type, strongest first: local IP, earlier connection IP, external IP, NIC IP last
 #   6. neither                                          Not found
+# Hostnames are matched in FULL (see _full_hn): the domain is kept so a short label does not match every agent that
+# shares its first label.
 #
 # Primary AID (the scalar matched_aid / hostname columns) is the listed agent with the latest last-seen. Old EDR import
 # records that are twins of a listed live / removed agent (same hostname or connection IP) are dropped from the list and
 # counted in Match by, so one physical host is never shown twice. IPs in dup_ip_exclude are ignored; external IP is
 # matched but labelled so a shared-egress hit is obvious.
 CELL_CAP = 32000  # Excel's per-cell ceiling is ~32,767 chars; the exact agent count lives in the Agents-Matching column
+# When a row matches by IP alone (no hostname match), the IP type decides the tier — strongest first, NIC IP last. An
+# IP that is an agent's own local NIC is a far better signal than a secondary NIC seen once in history or a shared NAT
+# egress, so those are tried in order and the first type with any agent wins.
+IPONLY_PRIORITY = ["local IP", "earlier connection IP", "external IP", "NIC IP"]
+
+
+def _full_hn(name):
+    """Full-hostname match key: lower-cased and trimmed, but the WHOLE name — the domain and everything after the first
+    dot are kept. So rb-dat-001.site-a.net and rb-dat-001.site-b.net stay distinct hosts and a short name no longer
+    matches every agent that merely shares its first label. (db.norm_hostname drops the domain; it drives LOB inventory
+    matching elsewhere and is deliberately left untouched.)"""
+    return str(name or "").strip().lower().rstrip(".")
 
 
 def _excluder(patterns):
@@ -152,11 +166,12 @@ def build_index(c):
         for ip, typ in ((r["external_ip"], "external IP"), (r["local_ip"], "local IP"), (r["connection_ip"], "connection IP")):
             if ip and not excluded(ip):
                 nics[ip] = typ   # connection wins over local wins over external for the same value
-        agents[aid] = {**dict(r), "nics": nics}
+        hn_full = _full_hn(r["hostname"])
+        agents[aid] = {**dict(r), "nics": nics, "hostname_full": hn_full}
         if r["connection_ip"] and not excluded(r["connection_ip"]):
             by_conn.setdefault(r["connection_ip"], set()).add(aid)
-        if r["hostname_norm"]:
-            by_hn.setdefault(r["hostname_norm"], set()).add(aid)
+        if hn_full:
+            by_hn.setdefault(hn_full, set()).add(aid)   # full hostname, not the domain-stripped hostname_norm
     for r in c.execute("""SELECT ih.aid, ih.ip, ih.kind FROM ip_history ih JOIN hosts h ON h.aid=ih.aid
                           WHERE h.console_state<>'hidden' AND ih.kind IN ('local','connection')"""):
         if r["aid"] in agents:
@@ -204,12 +219,12 @@ def _dedup_imports(idx, aids):
     imports = [x for x in aids if _is_import(A[x])]
     if not imports or not non_imp:
         return list(aids), 0
-    hns = {A[x]["hostname_norm"] for x in non_imp if A[x]["hostname_norm"]}
+    hns = {A[x]["hostname_full"] for x in non_imp if A[x]["hostname_full"]}
     ips = {A[x]["connection_ip"] for x in non_imp if A[x]["connection_ip"]}
     kept, hidden = list(non_imp), 0
     for x in imports:
         a = A[x]
-        twin = a["hostname_norm"] in hns if a["hostname_norm"] else (bool(a["connection_ip"]) and a["connection_ip"] in ips)
+        twin = a["hostname_full"] in hns if a["hostname_full"] else (bool(a["connection_ip"]) and a["connection_ip"] in ips)
         if twin:
             hidden += 1          # same host as a listed agent -> not shown, but counted in Match by
         else:
@@ -259,8 +274,9 @@ def _result(idx, ordered, hidden, method, ip_matched="", ip_type="", status=None
 def match_inventory(rows, idx):
     """Pure, order-independent telco match. rows = [{row_no, hn, ip}]. Returns {row_no: result}. Every row is matched
     independently: the first tier that hits wins and every CrowdStrike agent at that tier is listed (single plainly,
-    several as [a, b, …]). No subtraction between rows — duplicate inventory rows for the same host both show the full
-    match. Old-EDR-import twins of a listed agent are dropped and counted (see _dedup_imports)."""
+    several as [a, b, …]). Tiers: 1 connection IP + hostname, 2 hostname + another IP (type named), 3 connection IP only,
+    4 hostname only, 5 IP only with no hostname match — by IP type, local IP first and NIC IP last. Hostnames match in
+    full (domain kept). No subtraction between rows. Old-EDR-import twins of a listed agent are dropped and counted."""
     res = {}
     A, by_conn, by_any, by_hn = idx["agents"], idx["by_conn"], idx["by_any"], idx["by_hn"]
     for r in rows:
@@ -285,10 +301,14 @@ def match_inventory(rows, idx):
             nic_note = "O&M IP not on any CrowdStrike NIC" if ordered[0] in idx["nic_fetched"] else "no NIC list fetched for this agent"
             extra = f" · {len(ordered)} agents share this name" if len(ordered) > 1 else ""
             res[r["row_no"]] = _result(idx, ordered, hidden, f"Hostname only — {nic_note}{extra}")
-        elif other:                              # tier 5 — another IP only, hostname differs / absent
-            ordered, hidden = _pick(idx, other)
-            typ = A[ordered[0]]["nics"].get(r["ip"], "")
-            res[r["row_no"]] = _result(idx, ordered, hidden, f"{typ} only — hostname differs (primary: {A[ordered[0]]['hostname']})", r["ip"], typ)
+        elif other:                              # tiers 5+ — IP only (no hostname match): by IP type, local first, NIC last
+            typed = {}
+            for aid in other:
+                typed.setdefault(A[aid]["nics"].get(r["ip"], "NIC IP"), set()).add(aid)
+            chosen = next((t for t in IPONLY_PRIORITY if typed.get(t)), None) or next(iter(typed))
+            ordered, hidden = _pick(idx, typed[chosen])
+            where = f"hostname differs (primary: {A[ordered[0]]['hostname']})" if r["hn"] else "no hostname in file"
+            res[r["row_no"]] = _result(idx, ordered, hidden, f"{chosen} only — {where}", r["ip"], chosen)
         else:                                    # tier 6 — nothing
             status = "No hostname or O&M IP" if not r["hn"] and not r["ip"] else "Not found"
             res[r["row_no"]] = {"edr_status": status, "edr_match": "", "matched_aid": None, "cs_agents": 0, "all_aids": "",
@@ -472,7 +492,7 @@ def _norm_rows(parsed, headers, ip_col, hn_col):
         def cell(i):
             return str(r[i] if i is not None and i < len(r) and r[i] is not None else "").strip()
         rows.append({"row_no": idx, "raw_ip": cell(ii), "raw_hn": cell(hi),
-                     "ip": db.canon_ip(cell(ii)) if cell(ii) else "", "hn": db.norm_hostname(cell(hi)) if cell(hi) else "",
+                     "ip": db.canon_ip(cell(ii)) if cell(ii) else "", "hn": _full_hn(cell(hi)) if cell(hi) else "",
                      "orig": {f"c{i}": (r[i] if i < len(r) else "") for i in range(len(headers))}})
     return rows
 
