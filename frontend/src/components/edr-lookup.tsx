@@ -79,7 +79,8 @@ export function EdrLookup({ open, onOpenChange }: { open: boolean; onOpenChange:
             <Callout tone="info" className="text-[12px]">Telco <b>Hostname + O&M IP</b> match (every row kept): each row is matched on its own, in order —
               1&nbsp;connection&nbsp;IP + hostname, 2&nbsp;hostname + another IP of the agent (type named), 3&nbsp;connection&nbsp;IP only,
               4&nbsp;hostname only, then 5&nbsp;IP&nbsp;only with no hostname match — by IP type, <b>local&nbsp;IP first, NIC&nbsp;IP last</b>.
-              Hostnames match in <b>full</b> (domain kept). The first tier that hits wins and <b>every</b> CrowdStrike agent at that tier is listed in
+              Hostnames match on the <b>full</b> name first, falling back to the short name if needed (flagged <i>matched ignoring domain</i>).
+              The first tier that hits wins and <b>every</b> CrowdStrike agent at that tier is listed in
               <b> All Matching Agents</b> — a single match plainly, several as <b>[a, b, …]</b>. Old-EDR-import twins of a listed host are not shown twice.
               Exact duplicate rows are flagged (<b>Duplicate</b> column), not removed.</Callout>
           )}

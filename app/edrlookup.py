@@ -157,7 +157,7 @@ def build_index(c):
     st = db.get_settings(c)
     stale_cut = (datetime.now(timezone.utc) - timedelta(days=float(st.get("inventory_stale_days") or 7))).strftime("%Y-%m-%dT%H:%M:%SZ")
     excluded = _excluder(st.get("dup_ip_exclude"))
-    agents, by_conn, by_any, by_hn, nic_fetched = {}, {}, {}, {}, set()
+    agents, by_conn, by_any, by_hn, by_hn_short, nic_fetched = {}, {}, {}, {}, {}, set()
     for r in db.rows(c, """SELECT aid, hostname, hostname_norm, local_ip, connection_ip, external_ip, console_state,
                            online_state, last_seen, first_seen, agent_version, os_version, platform_name, removal_type
                            FROM hosts WHERE console_state<>'hidden'"""):
@@ -167,11 +167,13 @@ def build_index(c):
             if ip and not excluded(ip):
                 nics[ip] = typ   # connection wins over local wins over external for the same value
         hn_full = _full_hn(r["hostname"])
-        agents[aid] = {**dict(r), "nics": nics, "hostname_full": hn_full}
+        hn_short = hn_full.split(".")[0]
+        agents[aid] = {**dict(r), "nics": nics, "hostname_full": hn_full, "hostname_short": hn_short}
         if r["connection_ip"] and not excluded(r["connection_ip"]):
             by_conn.setdefault(r["connection_ip"], set()).add(aid)
         if hn_full:
-            by_hn.setdefault(hn_full, set()).add(aid)   # full hostname, not the domain-stripped hostname_norm
+            by_hn.setdefault(hn_full, set()).add(aid)          # exact full hostname (domain kept)
+            by_hn_short.setdefault(hn_short, set()).add(aid)   # first label only — the fallback when the full name differs
     for r in c.execute("""SELECT ih.aid, ih.ip, ih.kind FROM ip_history ih JOIN hosts h ON h.aid=ih.aid
                           WHERE h.console_state<>'hidden' AND ih.kind IN ('local','connection')"""):
         if r["aid"] in agents:
@@ -181,7 +183,8 @@ def build_index(c):
     for aid, a in agents.items():
         for ip in a["nics"]:
             by_any.setdefault(ip, set()).add(aid)
-    return {"agents": agents, "by_conn": by_conn, "by_any": by_any, "by_hn": by_hn, "nic_fetched": nic_fetched, "stale_cut": stale_cut}
+    return {"agents": agents, "by_conn": by_conn, "by_any": by_any, "by_hn": by_hn, "by_hn_short": by_hn_short,
+            "nic_fetched": nic_fetched, "stale_cut": stale_cut}
 
 
 def _status(idx, a):
@@ -275,22 +278,27 @@ def match_inventory(rows, idx):
     """Pure, order-independent telco match. rows = [{row_no, hn, ip}]. Returns {row_no: result}. Every row is matched
     independently: the first tier that hits wins and every CrowdStrike agent at that tier is listed (single plainly,
     several as [a, b, …]). Tiers: 1 connection IP + hostname, 2 hostname + another IP (type named), 3 connection IP only,
-    4 hostname only, 5 IP only with no hostname match — by IP type, local IP first and NIC IP last. Hostnames match in
-    full (domain kept). No subtraction between rows. Old-EDR-import twins of a listed agent are dropped and counted."""
+    4 hostname only, 5 IP only with no hostname match — by IP type, local IP first and NIC IP last. Hostnames match on
+    the full name first; when that finds nothing the first label is a fall-back (flagged "matched ignoring domain") so an
+    FQDN still matches a short name. No subtraction between rows. Old-EDR-import twins of a listed agent are dropped."""
     res = {}
     A, by_conn, by_any, by_hn = idx["agents"], idx["by_conn"], idx["by_any"], idx["by_hn"]
     for r in rows:
         conn = by_conn.get(r["ip"], set()) if r["ip"] else set()      # agents whose current connection IP is this IP
         other = (by_any.get(r["ip"], set()) - conn) if r["ip"] else set()  # agents with this IP as a local/ext/NIC/earlier IP
-        hn = by_hn.get(r["hn"], set()) if r["hn"] else set()          # agents of this hostname
+        # Hostname: exact full name first; if nothing, fall back to the first label (so an FQDN still matches a short
+        # CrowdStrike name and vice versa). `dom` flags the looser fall-back so the operator can see it.
+        hf = by_hn.get(r["hn"], set()) if r["hn"] else set()
+        hn = hf if hf else (idx["by_hn_short"].get(r["hn"].split(".")[0], set()) if r["hn"] else set())
+        dom = "" if (hf or not hn) else " (matched ignoring domain)"
         c1, c2 = conn & hn, other & hn
         if c1:                                   # tier 1 — connection IP + hostname
             ordered, hidden = _pick(idx, c1)
-            res[r["row_no"]] = _result(idx, ordered, hidden, "Connection IP + hostname", r["ip"], "connection IP")
+            res[r["row_no"]] = _result(idx, ordered, hidden, f"Connection IP + hostname{dom}", r["ip"], "connection IP")
         elif c2:                                 # tier 2 — hostname + another IP of the agent (type named)
             ordered, hidden = _pick(idx, c2)
             typ = A[ordered[0]]["nics"].get(r["ip"], "")
-            res[r["row_no"]] = _result(idx, ordered, hidden, f"Hostname + {typ}", r["ip"], typ)
+            res[r["row_no"]] = _result(idx, ordered, hidden, f"Hostname + {typ}{dom}", r["ip"], typ)
         elif conn:                               # tier 3 — connection IP only, hostname differs / absent
             ordered, hidden = _pick(idx, conn)
             clash = f"; file hostname also matches {len(hn)} other agent(s)" if hn else ""
@@ -300,7 +308,7 @@ def match_inventory(rows, idx):
             ordered, hidden = _pick(idx, hn)
             nic_note = "O&M IP not on any CrowdStrike NIC" if ordered[0] in idx["nic_fetched"] else "no NIC list fetched for this agent"
             extra = f" · {len(ordered)} agents share this name" if len(ordered) > 1 else ""
-            res[r["row_no"]] = _result(idx, ordered, hidden, f"Hostname only — {nic_note}{extra}")
+            res[r["row_no"]] = _result(idx, ordered, hidden, f"Hostname only{dom} — {nic_note}{extra}")
         elif other:                              # tiers 5+ — IP only (no hostname match): by IP type, local first, NIC last
             typed = {}
             for aid in other:

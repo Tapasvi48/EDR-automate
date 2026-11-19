@@ -25,15 +25,16 @@ def agent(aid, hn, conn, ips=None, state="active", online="online", last="2026-1
 
 
 def build(agents, nic_fetched=None):
-    by_conn, by_any, by_hn = {}, {}, {}
+    by_conn, by_any, by_hn, by_hn_short = {}, {}, {}, {}
     ags = {a["aid"]: a for a in agents}
     for aid, a in ags.items():
         if a["connection_ip"]:
             by_conn.setdefault(a["connection_ip"], set()).add(aid)
         by_hn.setdefault(a["hostname_full"], set()).add(aid)
+        by_hn_short.setdefault(a["hostname_full"].split(".")[0], set()).add(aid)
         for ip in a["nics"]:
             by_any.setdefault(ip, set()).add(aid)
-    return {"agents": ags, "by_conn": by_conn, "by_any": by_any, "by_hn": by_hn,
+    return {"agents": ags, "by_conn": by_conn, "by_any": by_any, "by_hn": by_hn, "by_hn_short": by_hn_short,
             "nic_fetched": set(ags) if nic_fetched is None else set(nic_fetched), "stale_cut": "2026-11-01T00:00:00Z"}
 
 
@@ -176,6 +177,30 @@ class FullHostname(unittest.TestCase):
         idx = build([agent("a", "node-01.site-a.net", "10.0.0.1")])
         r = match(idx, row(0, "NODE-01.SITE-A.NET", "172.16.0.9"))[0]
         self.assertEqual(r["matched_aid"], "a")
+
+
+class HostnameFallback(unittest.TestCase):
+    """Full name matches first; when it doesn't, the first label is a fall-back so FQDN<->short still matches."""
+
+    def test_short_inventory_name_matches_fqdn_agent(self):
+        idx = build([agent("a", "node-07.oam.telco.net", "10.0.0.1")])   # CrowdStrike stores the FQDN
+        r = match(idx, row(0, "node-07", "172.16.0.9"))[0]               # inventory has the short name only
+        self.assertEqual(r["matched_aid"], "a")
+        self.assertIn("ignoring domain", r["edr_match"])
+
+    def test_fqdn_inventory_name_matches_short_agent(self):
+        idx = build([agent("a", "node-07", "10.0.0.1")])                 # CrowdStrike stores the short name
+        r = match(idx, row(0, "node-07.oam.telco.net", "172.16.0.9"))[0]  # inventory has the FQDN
+        self.assertEqual(r["matched_aid"], "a")
+        self.assertIn("ignoring domain", r["edr_match"])
+
+    def test_exact_full_match_has_no_ignoring_domain_note(self):
+        idx = build([agent("a", "node-07.site-a.net", "10.0.0.1"),
+                     agent("b", "node-07.site-b.net", "10.0.0.2")])
+        r = match(idx, row(0, "node-07.site-a.net", "172.16.0.9"))[0]
+        self.assertEqual(r["matched_aid"], "a")
+        self.assertEqual(r["cs_agents"], 1)                              # exact full match -> only the one host
+        self.assertNotIn("ignoring domain", r["edr_match"])
 
 
 class IpOnlyPriority(unittest.TestCase):
