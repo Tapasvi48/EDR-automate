@@ -34,3 +34,7 @@ python -m unittest -q easm.tests.test_auth easm.tests.test_installed_read_contra
 ### Saved inventory views
 
 Saved Views on inventory tables are browser-local to the signed-in account. Viewers may apply existing presets; only administrators may create or delete them. A token sign-in or missing account identity cannot open local presets. Older origin-wide presets have no known owner: they remain untouched and are not listed or migrated. The synthetic preview has a read-only sample and never consults account presets. These controls separate accounts in the UI; they do not encrypt browser storage.
+
+### IP inventory CSV
+
+Export uses the visible data columns from the loaded page or checked rows, not the whole inventory. It includes recorded attribution, tags, and owner source without copying control labels or unselected options. Refresh after editing a row to load any newly stored values before exporting. Blank cells mean a value was not loaded; scope and global-address classification can explicitly be unknown.

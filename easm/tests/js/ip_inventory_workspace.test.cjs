@@ -5,6 +5,12 @@ const app = fs.readFileSync(path.join(__dirname, "../../static/app.js"), "utf8")
 const start = app.indexOf("  async qips(v) {"), end = app.indexOf("  async qservices(v) {", start);
 assert.ok(start > 0 && end > start);
 const renderer = new vm.Script(`({${app.slice(start, end)}}).qips`);
+const csvStart = app.indexOf("function qsCsv("), csvEnd = app.indexOf("function qsDownload(", csvStart);
+const { inventoryIpCsvValues, inventoryCsvCell, qsCsv } = vm.runInNewContext(app.slice(csvStart, csvEnd)
+  + ";({inventoryIpCsvValues, inventoryCsvCell, qsCsv})", {
+  cloudOf: org => org === "Example Cloud" ? "Cloud hint" : "",
+  ATTRS: [["owned", "Owned"], ["third-party", "Third-party"]],
+});
 const escape = value => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g,"&quot;");
 async function exercise(query, stale = false) {
   const out = { filterBar: "", render: { _t: 1 } };
@@ -16,13 +22,13 @@ async function exercise(query, stale = false) {
   const table = { closest(sel) { assert.equal(sel, ".card"); return card; }, setAttribute(key, val) { this[key] = val; } };
   const view = { querySelector(sel) { assert.equal(sel, "#qtqips"); return table; } };
   const model = { routeQuery: { ...query } };
-  const env = { render: out.render, state: model, URLSearchParams, viewStale: () => false, esc: escape,
+  const env = { render: out.render, state: model, URLSearchParams, viewStale: () => false, esc: escape, inventoryIpCsvValues,
     ph: () => "", vtPill: () => "", osCell: () => "", wfMenu: () => "", tagsCell: () => "", attrSelect: () => "", cloudOf: () => "",
     api: async url => { out.url = new URL(url, "https://fixture.invalid"); return { rows: [], total: 0 }; },
     asIpPanel: ip => { out.panel = ip; },
     qpage: async (v, key, title, type, heads, sortCol, fetch, row, empty) => {
       assert.equal(key, "qips"); assert.equal(type, "IPADDRESS");
-      out.heads = heads; out.filters = fetch.colParams; out.row = row; out.empty = empty;
+      out.heads = heads; out.filters = fetch.colParams; out.row = row; out.empty = empty; out.csv = fetch.csvValues;
       await fetch({page: 3, size: 25, q: "edge", sort: { i: 3, dir: -1 }, serverFilters: { tag: "edge|core" }});
       if (stale) out.render._t++;
     } };
@@ -57,4 +63,27 @@ test("Inventory row keeps 13 fields and controls, escapes owner name, and distin
 test("A late inventory render cannot reopen an IP drawer after navigation", async () => {
   const old = await exercise({ip:"192.0.2.1",domain:"example.net"},true);
   assert.equal(old.style, undefined); assert.equal(old.panel, undefined); assert.equal(old.filterBar,"");
+});
+
+test("Inventory CSV projects the recorded row rather than exporting UI controls or hints", async () => {
+  const x = await exercise({});
+  const row = Array.from(x.csv({ ip: "2001:db8::1", netname: "Example", asn: "AS64500", org: "Example Cloud", country: "IN",
+    os_guess: "Linux", os_source: "banner", vt: { malicious: 1, suspicious: 2, harmless: 21, undetected: 17 },
+    global_address: false, attribution: "third-party", tags: " voice,   core", scope: "internal",
+    business_owner: 'Access, "West"', owner_basis: "scope" }));
+  assert.equal(row.length, x.heads.length);
+  assert.deepEqual(row,["2001:db8::1", "V6", "Example", "AS64500", "Example Cloud, IN", "Linux (inferred)",
+    "3/41", "False", "Cloud hint", "Third-party", "voice, core", "Internal", 'Access, "West" (scope)']);
+  assert.match(qsCsv([row.map(inventoryCsvCell)]), /Third-party,"voice, core",Internal,"Access, ""West"" \(scope\)"/);
+  const sparse = x.csv({ ip:"192.0.2.42", netname:"—" });
+  assert.equal(sparse[2], ""); assert.equal(sparse[7], "Unknown");
+  assert.equal(sparse[9], "Unverified"); assert.equal(sparse[12], "Unassigned");
+});
+
+test("Inventory spreadsheet cells keep recorded text literal and CSV-safe", () => {
+  assert.equal(inventoryCsvCell("  =label"), "'  =label");
+  assert.equal(inventoryCsvCell("+tag"), "'+tag");
+  assert.equal(inventoryCsvCell("\tlabel"), "'\tlabel");
+  assert.equal(inventoryCsvCell("2001:db8::1"), "2001:db8::1");
+  assert.equal(qsCsv([["two\rlines"]]), '"two\rlines"');
 });

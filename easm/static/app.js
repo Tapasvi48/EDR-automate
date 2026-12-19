@@ -2421,7 +2421,28 @@ function qsFilterVals(trHtml) { const tpl = document.createElement("template"); 
 const qsVals = (x) => Array.isArray(x) ? x : (x == null || x === "" ? [] : [x]);
 /* per-column sort values: a cell may carry data-sv="<numeric>" to sort on the underlying value even when the label is non-numeric (e.g. "Expired") */
 function qsSortVals(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map((td) => { const sv = td.getAttribute("data-sv"); return sv != null ? sv : qsCellText(td); }); }
-function qsCsv(rows) { const q = (x) => { x = String(x == null ? "" : x); return /[",\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; }; return rows.map((r) => r.map(q).join(",")).join("\n"); }
+function qsCsv(rows) { const q = (x) => { x = String(x == null ? "" : x); return /[",\r\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; }; return rows.map((r) => r.map(q).join(",")).join("\n"); }
+// Inventory field values are data, not spreadsheet instructions. Keep other
+// qpage exporters unchanged and neutralize text only at this download boundary.
+function inventoryCsvCell(value) {
+  const text = String(value ?? "");
+  return /^[\t\r\n]|^[\s\ufeff]*[=+\-@]/u.test(text) ? "'" + text : text;
+}
+function inventoryIpCsvValues(r) {
+  const vt = r.vt;
+  const flagged = vt ? (vt.malicious || 0) + (vt.suspicious || 0) : 0;
+  const total = vt ? flagged + (vt.harmless || 0) + (vt.undetected || 0) : 0;
+  const present = value => value == null || value === "—" ? "" : value;
+  const os = r.os_guess || r.asset?.os;
+  const org = [present(r.org || r.asn_holder), present(r.country)].filter(Boolean).join(", ");
+  return [r.ip, r.ip.includes(":") ? "V6" : "V4", present(r.netname), present(r.asn),
+    org, os ? `${os}${r.os_source === "banner" ? " (inferred)" : ""}` : "",
+    vt ? `${flagged}/${total}` : "", r.global_address == null ? "Unknown" : r.global_address ? "True" : "False",
+    cloudOf(r.org || r.asn_holder), ATTRS.find(([key]) => key === r.attribution)?.[1] ?? "Unverified",
+    String(r.tags || "").split(",").map(t => t.trim()).filter(Boolean).join(", "),
+    r.scope === "external" ? "External" : r.scope === "internal" ? "Internal" : "Unknown",
+    r.business_owner ? `${r.business_owner}${r.owner_basis === "scope" ? " (scope)" : ""}` : "Unassigned"];
+}
 function qsDownload(name, text) { const blob = new Blob(["\ufeff" + text], { type: "text/csv;charset=utf-8" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1500); }
 function qsMenu(anchor, html) { document.querySelectorAll(".qs-menu-pop").forEach((m) => m.remove());
   const pop = el(`<div class="qs-menu-pop card p-1.5 text-[13px] bg-white z-[95]" style="width:270px">${html}</div>`); pop.style.position = "fixed"; document.body.appendChild(pop); const r = anchor.getBoundingClientRect(); // open below the anchor when there is room; otherwise flip above it, so a menu on a bottom bar is never off-screen
@@ -2697,7 +2718,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
       <div class="text-[15px] font-semibold truncate">${title}</div>
       <div id="q-chip" class="hidden"></div>
       <div class="ml-auto flex items-center gap-1.5 text-[12.5px] text-fg2 shrink-0">${stamp}
-        <button id="q-export" class="btn btn-ghost h-8 px-2.5 text-[12.5px] inline-flex items-center gap-1.5 rounded-[14px]" title="Export current result set to CSV">${ph("download-simple", "text-[14px]")}Export</button>
+        <button id="q-export" class="btn btn-ghost h-8 px-2.5 text-[12.5px] inline-flex items-center gap-1.5 rounded-[14px]" ${fetch_.csvValues ? 'aria-label="Export loaded IP inventory page to CSV" title="Export visible columns from the loaded page. Refresh after editing a record."' : 'title="Export current result set to CSV"'}>${ph("download-simple", "text-[14px]")}Export</button>
         <button type="button" id="q-save" data-read-only-control class="btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1 rounded-[14px]">Saved views ${ph("caret-down", "text-[11px]")}</button>
         <button id="q-ref" class="btn btn-ghost size-8 grid place-items-center text-muted" title="Refresh">${ph("arrows-clockwise", "text-[14px]")}</button></div></div>
     <div class="px-5 pt-3 pb-1 flex items-center gap-2 flex-wrap">
@@ -2719,7 +2740,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   const applyHide = () => { const s = $("#" + tid + "-hide", v); if (s) s.textContent = heads.map((_, i) => st.hidden[plainHeads[i]] ? `#${tid} th:nth-child(${i + 2}),#${tid} td:nth-child(${i + 2}){display:none!important}` : "").join(""); };
   const selBuilt = () => { const ids = new Set([...v.querySelectorAll("#q-body input[type=checkbox]:checked")].map((c) => c.dataset.rid)); return allBuilt.filter((b) => ids.has(b.rid)); };
   const syncBulk = () => { const n = exportReady ? selBuilt().length : 0; if (n) { bulk.classList.remove("hidden"); bulk.querySelector("[data-bsel]").textContent = `${n} selected`; } else bulk.classList.add("hidden"); };
-  const exportCsv = (rows) => { const idx = visIdx(); const out = [idx.map((i) => plainHeads[i]), ...rows.map((b) => idx.map((i) => b.cells[i] || ""))]; qsDownload(title.replace(/\s+/g, "_") + ".csv", qsCsv(out)); toast(`Exported ${rows.length} row${rows.length === 1 ? "" : "s"} to CSV`); };
+  const exportCsv = (rows) => { const idx = visIdx(); const out = [idx.map((i) => plainHeads[i]), ...rows.map((b) => idx.map((i) => b.csv ? inventoryCsvCell(b.csv[i]) : b.cells[i] || ""))]; qsDownload(title.replace(/\s+/g, "_") + ".csv", qsCsv(out)); toast(`Exported ${rows.length} row${rows.length === 1 ? "" : "s"} to CSV`); };
   const updateChip = () => { const chip = $("#q-chip", v); if (st.q) { chip.classList.remove("hidden"); chip.innerHTML = `<span class="inline-flex items-center gap-1 rounded-full bg-accent/10 text-accent px-2.5 py-0.5 text-[12px]">${esc(st.q)}<button id="q-chipx" class="hover:opacity-70">${ph("x", "text-[12px]")}</button></span>`; $("#q-chipx", v).onclick = clearQ; } else chip.classList.add("hidden"); };
   const clearQ = () => { st.q = ""; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); st.page = 1; updateChip(); load(); };
   const wireRows = () => {
@@ -2848,7 +2869,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
     if (!current()) return;
     setPending();
     let built, dispTotal, serverPaged;
-    const mk = (r) => { const html = rowHtml(r); const km = /data-qrow="([^"]*)"/.exec(html); const qm = /data-qkind="([^"]*)"/.exec(html); return { html, cells: qsCells(html), fv: qsFilterVals(html), svals: qsSortVals(html), key: km ? km[1] : "", kind: qm ? qm[1] : "ip", rid: "x" + (++seq) }; };
+    const mk = (r) => { const html = rowHtml(r); const km = /data-qrow="([^"]*)"/.exec(html); const qm = /data-qkind="([^"]*)"/.exec(html); return { html, cells: qsCells(html), csv: fetch_.csvValues?.(r), fv: qsFilterVals(html), svals: qsSortVals(html), key: km ? km[1] : "", kind: qm ? qm[1] : "ip", rid: "x" + (++seq) }; };
     try {
       if (fetch_.client) { let all = ((await fetch_(st)) || {}).all || []; if (!current()) return; const t = (st.q || "").trim().toLowerCase(); if (t) all = all.filter((r) => String(r._s || "").toLowerCase().includes(t)); built = all.map(mk); serverPaged = false; }
       else {
@@ -4172,6 +4193,7 @@ const VIEWS = {
       return api(`/hosts?${q.toString()}`);
     };
     ipsFetch.colParams = { "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" };
+    ipsFetch.csvValues = inventoryIpCsvValues;
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
       ["IP Address", "IP Version", "Network", "ASN", "Reported Network Org", "Operating System", "VirusTotal", "Global Address?", "Cloud Hint", "Attribution", "Tags", "Scope", "Business Owner"], "IP Address",
       ipsFetch,
