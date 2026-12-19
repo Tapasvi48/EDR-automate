@@ -170,6 +170,14 @@ def summary(rows):
     return c
 
 
+def summarize_counts(rows):
+    """Same evidence semantics as summary(), for rows grouped by raw source in SQLite."""
+    counts = {"active": 0, "passive": 0, "unverified": 0}
+    for row in rows:
+        counts[classify(row["source"])] += row["n"]
+    return counts
+
+
 def counted_sql(col="source"):
     """SQL predicate for findings we count as CONFIRMED: at least one active engine measured them. Passive-only
     claims (InternetDB, OSINT) are shown but kept out of risk scores and severity counts. Engine names are the

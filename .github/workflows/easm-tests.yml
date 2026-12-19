@@ -24,3 +24,21 @@ jobs:
         run: python -m pyflakes easm/*.py easm/tests/*.py
       - name: Unit tests
         run: python -m unittest discover -s easm/tests -t . -v
+
+  telecom-ui:
+    name: EASM UI regression tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Check EASM JavaScript syntax
+        run: node --check easm/static/app.js
+      - name: Verify EASM renderers
+        run: node --test easm/tests/js/*.test.cjs

@@ -186,6 +186,31 @@ class LoginTests(ApiAuthBase):
         self.assertEqual((me["username"], me["role"]), ("alice", "admin"))
         self.assertEqual(c.get("/api/easm/overview").status_code, 200)
 
+    def test_dashboard_reads_keep_cookie_role_boundaries(self):
+        viewer, admin = self.login("victor"), self.login("alice")
+        anon = self.client()
+        self.addCleanup(viewer.close)
+        self.addCleanup(admin.close)
+        self.addCleanup(anon.close)
+        self.assertEqual(viewer.get("/api/easm/auth/me").json()["role"], "viewer")
+        self.assertEqual(admin.get("/api/easm/auth/me").json()["role"], "admin")
+
+        for path, key in (("hosts?size=1", "rows"), ("telecom", "rows"),
+                          ("scan/history", "rows"), ("posture", "scope")):
+            with self.subTest(path=path):
+                url = "/api/easm/" + path
+                self.assertEqual(anon.get(url).status_code, 401)
+                v, a = viewer.get(url), admin.get(url)
+                self.assertEqual((v.status_code, a.status_code), (200, 200))
+                self.assertIn(key, v.json())
+                self.assertEqual(v.json(), a.json())
+        for path in ("auth/users", "audit"):
+            self.assertEqual(viewer.get("/api/easm/" + path).status_code, 403)
+            self.assertEqual(admin.get("/api/easm/" + path).status_code, 200)
+        self.assertEqual(viewer.post("/api/easm/auth/logout").status_code, 200)
+        self.assertEqual(viewer.get("/api/easm/scan/history").status_code, 401)
+        self.assertEqual(admin.get("/api/easm/scan/history").status_code, 200)
+
     def test_wrong_password_and_unknown_user(self):
         c = self.client()
         self.assertEqual(c.post("/api/easm/auth/login", json={"username": "alice", "password": "nope-nope-nope"}).status_code, 401)

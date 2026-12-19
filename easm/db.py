@@ -122,6 +122,7 @@ CREATE INDEX IF NOT EXISTS ix_hosts_num ON hosts(ip_num);
 CREATE INDEX IF NOT EXISTS ix_hosts_tgt ON hosts(target_id);
 CREATE INDEX IF NOT EXISTS ix_hosts_scan ON hosts(last_scan_id);
 CREATE INDEX IF NOT EXISTS ix_hosts_up ON hosts(up, target_id);
+CREATE INDEX IF NOT EXISTS ix_hosts_up_risk_address ON hosts(up, risk DESC, ip_num ASC, ip ASC);
 
 CREATE TABLE IF NOT EXISTS ports (
   ip TEXT, port INTEGER, proto TEXT, service TEXT, product TEXT, version TEXT, extrainfo TEXT,
@@ -161,6 +162,9 @@ CREATE INDEX IF NOT EXISTS ix_changes_ip ON changes(ip);
 CREATE INDEX IF NOT EXISTS ix_changes_ip_at ON changes(ip, at);
 CREATE INDEX IF NOT EXISTS ix_changes_scan ON changes(scan_id);
 CREATE INDEX IF NOT EXISTS ix_scans_target ON scans(target_id, id);
+-- Date-prefixed values only: special SQLite literals such as 'now' are not deterministic.
+CREATE INDEX IF NOT EXISTS ix_scans_terminal_finished ON scans(julianday(finished_at) DESC, id DESC)
+  WHERE status IN ('ok','error','cancelled') AND finished_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*';
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, severity TEXT, ip TEXT, port INTEGER, title TEXT, detail TEXT,

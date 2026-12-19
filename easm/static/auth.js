@@ -93,7 +93,7 @@ function takeSsoError() {
   const m = q.get("sso_error");
   if (!m) return "";
   q.delete("sso_error");
-  history.replaceState(null, "", location.pathname + (q.toString() ? "?" + q.toString() : ""));
+  history.replaceState(null, "", location.pathname + (q.toString() ? "?" + q.toString() : "") + location.hash);
   return m;
 }
 
@@ -223,7 +223,7 @@ function applyRoleGuard() {
   if (role !== "viewer") return;
   const rb = document.getElementById("rescan-btn"); if (rb) roDisable(rb, why);
   document.querySelectorAll("#view button, .easm-drawer button, .evdrawer button, .assetpage button, #qs-bulk button, .qs-menu-pop button, [role=dialog] button[type=submit]")
-    .forEach((b) => { if (b.closest("#um-pop")) return; if (WRITE_VERB.test(label(b)) || b.matches("[data-seed-scan],[type=submit]")) roDisable(b, why); });
+    .forEach((b) => { if (b.closest("#um-pop") || b.matches("[data-read-only-control]")) return; if (WRITE_VERB.test(label(b)) || b.matches("[data-seed-scan],[type=submit]")) roDisable(b, why); });
 }
 function installRoleGuard() {
   if (!AUTH.user || AUTH.user.role === "admin") return;

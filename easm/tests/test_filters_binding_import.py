@@ -140,6 +140,34 @@ class ImportTemplates(Base):
         self.assertEqual(self.imp("nessus-xml", x)["findings"], 1)
         self.assertEqual(db.one("SELECT severity FROM vulns WHERE vuln_id='CVE-2022-0001'")["severity"], "critical")
 
+    def test_report_reimport_preserves_operator_triage(self):
+        rows = [("203.0.113.5", 440+i, f"CVE-2099-000{i}", status)
+                for i, status in enumerate(("accepted", "in-progress", "fixed"), 1)]
+        conn = db.get_conn()
+        for ip, port, vid, status in rows:
+            conn.execute("""INSERT INTO vulns(ip,port,vuln_id,name,severity,status,source,first_seen,last_seen)
+                            VALUES(?,?,?,?, 'medium',?, 'nmap',?,?)""", (ip,port,vid,vid,status,db.iso(),db.iso()))
+        conn.commit()
+        new = ("203.0.113.5",444,"CVE-2099-0004","open")
+        xml = '<NessusClientData_v2><Report><ReportHost name="203.0.113.5">' + "".join(
+            f'<ReportItem port="{port}" severity="3" pluginID="{port}" pluginName="Updated evidence"><cve>{vid}</cve>'
+            '<cvss3_base_score>7.5</cvss3_base_score></ReportItem>' for _,port,vid,_ in rows+[new]
+        ) + '</ReportHost></Report></NessusClientData_v2>'
+        self.assertEqual(self.imp("nessus-xml", xml)["findings"], 4)
+        for _,_,vid,status in rows+[new]:
+            r = db.one("SELECT status,source,severity FROM vulns WHERE vuln_id=?", (vid,))
+            self.assertEqual(r["status"], status)
+            self.assertIn("nessus", r["source"])
+            self.assertEqual(r["severity"], "high")
+        result = {"203.0.113.5": {"vulns": [{"port": port, "vuln_id": vid, "name": "Refreshed",
+                    "severity": "medium"} for _,port,vid,_ in rows+[new]]}}
+        with mock.patch.object(scanner, "deep_engine_blockers", return_value={}), \
+             mock.patch.object(server.sources, "nessus_import_all", return_value=(result,None)):
+            self.assertEqual(server.import_nessus_results({})["findings"], 4)
+        for _,_,vid,status in rows+[new]:
+            self.assertEqual(db.one("SELECT status,name FROM vulns WHERE vuln_id=?", (vid,)),
+                             {"status":status,"name":"Refreshed"})
+
     def test_openvas_csv_and_a_mismatched_template(self):
         o = "IP,Port,CVSS,Severity,NVT Name,NVT OID,CVEs\n198.51.100.9,22,5.3,Medium,Weak SSH,1.3.6.1.4.1.25623.1.0.1,\n"
         self.assertEqual(self.imp("openvas-csv", o)["findings"], 1)
