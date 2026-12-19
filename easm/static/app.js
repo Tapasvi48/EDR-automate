@@ -2444,13 +2444,27 @@ function inventoryIpCsvValues(r) {
     r.business_owner ? `${r.business_owner}${r.owner_basis === "scope" ? " (scope)" : ""}` : "Unassigned"];
 }
 function qsDownload(name, text) { const blob = new Blob(["\ufeff" + text], { type: "text/csv;charset=utf-8" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1500); }
-function qsMenu(anchor, html) { document.querySelectorAll(".qs-menu-pop").forEach((m) => m.remove());
+function qsMenu(anchor, html, restoreFocus = () => anchor.focus()) { document.querySelectorAll(".qs-menu-pop").forEach((m) => m.remove());
   const pop = el(`<div class="qs-menu-pop card p-1.5 text-[13px] bg-white z-[95]" style="width:270px">${html}</div>`); pop.style.position = "fixed"; document.body.appendChild(pop); const r = anchor.getBoundingClientRect(); // open below the anchor when there is room; otherwise flip above it, so a menu on a bottom bar is never off-screen
   const ph_ = pop.offsetHeight || 240, below = r.bottom + 6, above = r.top - ph_ - 6;
   pop.style.top = (below + ph_ > window.innerHeight - 8 && above >= 8 ? above : Math.min(below, window.innerHeight - ph_ - 8)) + "px";
   pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 282)) + "px"; const off = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) { pop.remove(); document.removeEventListener("mousedown", off, true); } }; setTimeout(() => document.addEventListener("mousedown", off, true), 0);
-  escClose(pop, () => { pop.remove(); document.removeEventListener("mousedown", off, true); if (anchor.isConnected) anchor.focus(); });
+  escClose(pop, () => { pop.remove(); document.removeEventListener("mousedown", off, true); if (anchor.isConnected) restoreFocus(); });
   return pop; }
+// Columns can grow after first paint as utility styles load. Size the list against the
+// available side of the viewport, not the initially measured menu height.
+function qsFitColumnsMenu(pop, anchor) {
+  const edge = 8, gap = 6, height = window.innerHeight, r = anchor.getBoundingClientRect();
+  const clamp = y => Math.max(edge, Math.min(y, height - edge));
+  const below = clamp(r.bottom + gap), above = clamp(r.top - gap);
+  const downRoom = height - edge - below, upRoom = above - edge;
+  const openDown = downRoom >= pop.offsetHeight || downRoom >= upRoom;
+  const inset = openDown ? below : height - above;
+  Object.assign(pop.style, { display: "flex", flexDirection: "column", boxSizing: "border-box",
+    maxWidth: "calc(100% - 16px)", maxHeight: `calc(100% - ${inset + edge}px)`,
+    top: openDown ? inset + "px" : "auto", bottom: openDown ? "auto" : inset + "px",
+    overflowY: "auto", overscrollBehavior: "contain" });
+}
 const qsNum = (s) => { const x = String(s == null ? "" : s).replace(/[,%\s]/g, ""); return /^-?\d+(\.\d+)?$/.test(x) ? parseFloat(x) : NaN; };
 function qsCmp(a, b) { const na = qsNum(a), nb = qsNum(b); if (!isNaN(na) && !isNaN(nb)) return na - nb; return String(a == null ? "" : a).localeCompare(String(b == null ? "" : b), undefined, { numeric: true, sensitivity: "base" }); }
 /* scrape a rendered <table> into a CSV download — used by the r7 card tables (Assets/Vector/etc.) */
@@ -2751,9 +2765,12 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   };
   const cellText = (b, i) => (b.cells[i] == null ? "" : String(b.cells[i])).replace(/\s+/g, " ").trim();
   const openColFilter = (anchor, i) => {
-    const values = [...new Set([...allBuilt.flatMap((b) => qsVals(b.fv && b.fv[i] != null ? b.fv[i] : cellText(b, i))), ...(st.colFilters[i] || [])].filter(Boolean))].sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" }));
+    // Closed server-side vocabularies must stay available even when this page shows a single value.
+    const choices = fetch_.filterChoices?.[plainHeads[i]];
+    const labels = new Map(choices || []);
+    const values = choices ? [...labels.keys()] : [...new Set([...allBuilt.flatMap((b) => qsVals(b.fv && b.fv[i] != null ? b.fv[i] : cellText(b, i))), ...(st.colFilters[i] || [])].filter(Boolean))].sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" }));
     const sel = st.colFilters[i] || [];
-    const opts = values.map((val) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-cv value="${esc(val)}" ${sel.includes(val) ? "checked" : ""}/><span class="truncate">${esc(val)}</span></label>`).join("");
+    const opts = values.map((val) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-cv value="${esc(val)}" ${sel.includes(val) ? "checked" : ""}/><span class="truncate">${esc(labels.get(val) ?? val)}</span></label>`).join("");
     const pop = qsMenu(anchor, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(plainHeads[i])}</div><div class="flex gap-3 px-2 py-1 text-[11px]"><button type="button" data-ca class="text-accent">Select all</button><button type="button" data-cn class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${opts || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-cd data-read-only-control class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
     const applyNow = () => { if (tableServerPaged && !(fetch_.colParams || {})[plainHeads[i]]) { toast(`${plainHeads[i]} cannot be filtered on this table — use the search box.`, true); return; } const checked = [...pop.querySelectorAll("[data-cv]:checked")].map((x) => x.value); if (!checked.length || checked.length === values.length) delete st.colFilters[i]; else st.colFilters[i] = checked; st.page = 1; paintHead(); load(); };
     pop.querySelector("[data-ca]").onclick = () => pop.querySelectorAll("[data-cv]").forEach((x) => x.checked = true);
@@ -2761,7 +2778,22 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
     pop.querySelector("[data-cd]").onclick = () => { applyNow(); pop.remove(); };
   };
   const paintHead = () => { v.querySelector("thead").innerHTML = headRow(); $("#q-all", v).onchange = (e) => { v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => { c.checked = e.target.checked; }); syncBulk(); }; v.querySelectorAll("[data-sort]").forEach((th) => th.onclick = () => { const i = +th.dataset.sort; st.sort = (st.sort && st.sort.i === i) ? { i, dir: -st.sort.dir } : { i, dir: 1 }; paintHead(); applyHide(); load(); }); v.querySelectorAll("[data-qfilter]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openColFilter(b, +b.dataset.qfilter); }); $("#q-cols", v).onclick = (e) => { e.stopPropagation(); openCols(e.currentTarget); }; };
-  const openCols = (anchor) => { const html = `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Manage columns</div>` + heads.map((h, i) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-surface2 cursor-pointer"><input type="checkbox" data-hc="${i}" ${st.hidden[plainHeads[i]] ? "" : "checked"} class="size-3.5 accent-[#2b4bf2]"/><span class="truncate">${esc(plainHeads[i])}</span></label>`).join("") + `<div class="mt-1 border-t border-border pt-1"><button data-hreset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 text-accent">Show all columns</button></div>`; const pop = qsMenu(anchor, html); pop.querySelectorAll("[data-hc]").forEach((cb) => cb.onchange = () => { const i = +cb.dataset.hc; if (cb.checked) delete st.hidden[plainHeads[i]]; else st.hidden[plainHeads[i]] = true; applyHide(); }); pop.querySelector("[data-hreset]").onclick = () => { st.hidden = {}; applyHide(); pop.remove(); }; };
+  const openCols = (anchor) => {
+    const restoreFocus = () => anchor.focus({ preventScroll: true });
+    const rows = plainHeads.map((name, i) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-surface2 cursor-pointer"><input type="checkbox" data-hc="${i}" ${st.hidden[name] ? "" : "checked"} class="size-3.5 accent-[#2b4bf2]"/><span class="truncate">${esc(name)}</span></label>`).join("");
+    const pop = qsMenu(anchor, `<div aria-hidden="true" class="shrink-0 px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Manage columns</div>
+      <div role="group" aria-label="Manage columns" data-columns-list style="min-height:0;overflow-y:auto;overscroll-behavior:contain">${rows}</div>
+      <div class="shrink-0 mt-1 border-t border-border pt-1"><button type="button" data-hreset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 text-accent">Show all columns</button></div>`, restoreFocus);
+    qsFitColumnsMenu(pop, anchor);
+    const reset = pop.querySelector("[data-hreset]");
+    pop.querySelectorAll("[data-hc]").forEach((cb) => cb.onchange = () => {
+      const name = plainHeads[+cb.dataset.hc];
+      if (cb.checked) delete st.hidden[name]; else st.hidden[name] = true;
+      applyHide();
+    });
+    reset.onclick = () => { st.hidden = {}; applyHide(); pop.remove(); if (anchor.isConnected) restoreFocus(); };
+    (pop.querySelector("[data-hc]") || reset).focus({ preventScroll: true });
+  };
   // The origin-wide legacy views have no proven account owner. Leave them untouched.
   // A browser preference is not a permission boundary; the API still authorizes every request.
   const savedViewContext = () => {
@@ -2918,7 +2950,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   $("#q-clear", v).onclick = clearQ;
   $("#q-export", v).onclick = () => { if (exportReady) exportCsv(allBuilt); };
   $("#q-save", v).onclick = (e) => { e.stopPropagation(); openSv(e.currentTarget); };
-  $("#q-builder", v).onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const pop = qsMenu(anchor, `<button data-bcols class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[14px]")}Manage columns</button><button data-bexp class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("download-simple", "text-[14px]")}Export CSV</button><button data-breset data-read-only-control class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("arrows-clockwise", "text-[14px]")}Reset view</button>`); pop.querySelector("[data-bcols]").onclick = () => { pop.remove(); openCols($("#q-cols", v)); }; pop.querySelector("[data-bexp]").onclick = () => { pop.remove(); if (exportReady) exportCsv(allBuilt); }; pop.querySelector("[data-breset]").onclick = () => { pop.remove(); st.q = ""; st.sort = null; st.hidden = {}; st.colFilters = {}; st.page = 1; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); paintHead(); applyHide(); updateChip(); load(); }; };
+  $("#q-builder", v).onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const pop = qsMenu(anchor, `<button data-bcols class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[14px]")}Manage columns</button><button data-bexp class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("download-simple", "text-[14px]")}Export CSV</button><button data-breset data-read-only-control class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("arrows-clockwise", "text-[14px]")}Reset view</button>`); const columns = pop.querySelector("[data-bcols]"); columns.onclick = () => { pop.remove(); openCols(anchor); }; if (e.detail === 0) columns.focus({ preventScroll: true }); pop.querySelector("[data-bexp]").onclick = () => { pop.remove(); if (exportReady) exportCsv(allBuilt); }; pop.querySelector("[data-breset]").onclick = () => { pop.remove(); st.q = ""; st.sort = null; st.hidden = {}; st.colFilters = {}; st.page = 1; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); paintHead(); applyHide(); updateChip(); load(); }; };
   bulk.querySelector("[data-bexp]").onclick = () => { if (exportReady) exportCsv(selBuilt()); };
   bulk.querySelector("[data-bclear]").onclick = () => { v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => { c.checked = false; }); const all = $("#q-all", v); if (all) all.checked = false; syncBulk(); };
   const scanSelectedNow = () => scanIpsNow(selBuilt().map((b) => b.key));
@@ -4193,6 +4225,7 @@ const VIEWS = {
       return api(`/hosts?${q.toString()}`);
     };
     ipsFetch.colParams = { "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" };
+    ipsFetch.filterChoices = { Attribution: ATTRS };
     ipsFetch.csvValues = inventoryIpCsvValues;
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
       ["IP Address", "IP Version", "Network", "ASN", "Reported Network Org", "Operating System", "VirusTotal", "Global Address?", "Cloud Hint", "Attribution", "Tags", "Scope", "Business Owner"], "IP Address",
@@ -4207,7 +4240,7 @@ const VIEWS = {
         <td class="px-2 py-3.5">${vtPill(r.vt)}</td>
         <td class="px-2 py-3.5"><span class="qips-value" title="Address classification, not a reachability test">${pub == null ? "Unknown" : pub ? "True" : "False"}</span></td>
         <td class="px-2 py-3.5 text-fg2">${cp || "—"}</td>
-        <td class="px-2 py-3.5">${attrSelect(r.ip, attr, cp)}</td>
+        <td class="px-2 py-3.5" data-fv="${esc(attr)}">${attrSelect(r.ip, attr, cp)}</td>
         <td class="px-2 py-3.5">${tagsCell(r.ip, r.tags)}</td>
         <td class="px-2 py-3.5"><span class="qips-scope">${r.scope === "external" ? "External" : r.scope === "internal" ? "Internal" : "Unknown"}</span></td>
         <td class="px-2 py-3.5"><span class="qips-owner">${esc(r.business_owner || "Unassigned")}</span>${r.business_owner && r.owner_basis === "scope" ? ' <small class="qips-owner-basis" title="Inherited from the inventory scope">(scope)</small>' : ""}</td>
@@ -4885,10 +4918,16 @@ const VIEWS = {
       });
     const renewalTable = renewalReady && renewal.rows.length ? `<details class="telecom-guide mt-3">
       <summary>Review ${esc(plural(renewal.count,"asset declaration"))}</summary>
-      <div class="overflow-x-auto"><table class="w-full text-left text-sm">
+      <fieldset class="mt-3 text-sm"><legend class="font-medium">Narrow the calendar</legend>
+        <div class="flex flex-wrap gap-x-5 gap-y-2 mt-1">
+          <label class="inline-flex items-center gap-2 cursor-pointer"><input type="checkbox" id="telco-renewal-today" aria-controls="telco-renewal-body">Due today (UTC)</label>
+          <label class="inline-flex items-center gap-2 cursor-pointer"><input type="checkbox" id="telco-renewal-unlinked" aria-controls="telco-renewal-body">No matching observations</label>
+        </div></fieldset>
+      <p class="posture-muted mt-2" id="telco-renewal-count" role="status"></p>
+      <div class="overflow-x-auto"><table class="w-full text-left text-sm" aria-describedby="telco-renewal-count">
         <caption class="sr-only">Current inventory declarations due for review</caption>
         <thead><tr><th scope="col" class="p-2">Inventory IP</th><th scope="col" class="p-2">Review by (UTC)</th><th scope="col" class="p-2">Time remaining</th><th scope="col" class="p-2">Matching observations</th></tr></thead>
-        <tbody>${renewal.rows.map(r => `<tr class="border-t border-border"><th scope="row" class="p-2 font-medium">${esc(r.ip)}</th>
+        <tbody id="telco-renewal-body">${renewal.rows.map(r => `<tr class="border-t border-border"><th scope="row" class="p-2 font-medium">${esc(r.ip)}</th>
           <td class="p-2">${esc(r.review_by)}</td><td class="p-2">${r.days_until_review === 0 ? "Due today" : esc(plural(r.days_until_review,"day"))}</td>
           <td class="p-2">${esc(fmt(r.matching_observations))}</td></tr>`).join("")}</tbody>
       </table></div></details>` : "";
@@ -4944,6 +4983,30 @@ const VIEWS = {
         <div class="posture-page"><button type="button" id="telco-prev" aria-label="Previous page of observations" aria-controls="telco-rows">Previous</button><span id="telco-page" class="posture-muted"></span>
           <button type="button" id="telco-next" aria-label="Next page of observations" aria-controls="telco-rows">Next</button><button type="button" id="telco-clear">Clear filters</button></div>
       </section></main>`;
+    if (renewalTable) {
+      const body = $("#telco-renewal-body",v), today = $("#telco-renewal-today",v);
+      const unlinked = $("#telco-renewal-unlinked",v), count = $("#telco-renewal-count",v);
+      const records = Array.from(body.rows, (tr,i) => ({tr, declaration:renewal.rows[i]}));
+      const updateCount = () => {
+        const visible = records.reduce((n,{tr}) => n + (!tr.hidden && tr.style.display !== "none" ? 1 : 0),0);
+        const text = `${fmt(visible)} of ${plural(renewal.count,"declaration")} shown.`
+          + (visible === 0 ? " No declarations match these filters." : "");
+        if (count.textContent !== text) count.textContent = text;
+      };
+      const applyCalendarFilters = () => {
+        for (const {tr,declaration} of records) {
+          const match = (!today.checked || declaration.days_until_review === 0)
+            && (!unlinked.checked || declaration.matching_observations === 0);
+          // Shared column filters own the hidden attribute. Keep their selection independent.
+          tr.style.display = match ? "" : "none";
+        }
+        updateCount();
+      };
+      // A shared header facet can hide rows without a calendar control changing.
+      new MutationObserver(updateCount).observe(body,{attributes:true,attributeFilter:["hidden"],subtree:true});
+      today.onchange = unlinked.onchange = applyCalendarFilters;
+      applyCalendarFilters();
+    }
     const search = $("#telco-search", v), plane = $("#telco-plane", v), scope = $("#telco-scope", v);
     const ownerFilter = $("#telco-owner",v), audienceFilter = $("#telco-audience",v);
     const prev = $("#telco-prev", v), next = $("#telco-next", v);

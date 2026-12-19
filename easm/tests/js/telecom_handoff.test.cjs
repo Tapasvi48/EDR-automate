@@ -18,6 +18,12 @@ async function openView(rows, routeQuery = {}, config = "ready", renewal) {
     if (!els.has(key)) els.set(key, { value: "", focusCalls:0, scrollCalls:0, focus() { this.focusCalls++; }, scrollIntoView() { this.scrollCalls++; } });
     return els.get(key);
   };
+  const bodyStub = get("#telco-renewal-body");
+  bodyStub.rows = Array.from(renewal?.rows || [],() => ({style:{},hidden:false}));
+  class MutationObserver {
+    constructor(callback) { this.callback = callback; }
+    observe(el,options) { el.notifyHeaderChanges = this.callback; el.observerOptions = options; }
+  }
   const modal = {};
   const copy = {};
   const links = [], requests = [];
@@ -28,7 +34,7 @@ async function openView(rows, routeQuery = {}, config = "ready", renewal) {
       requests.push(path);
       return { rows, totals: { exposures: rows.length }, attestation_config: config, declaration_renewals: renewal };
     },
-    window: {}, URLSearchParams, history: { replaceState(_, __, url) { links.push(url); } },
+    window: {}, URLSearchParams, MutationObserver, history: { replaceState(_, __, url) { links.push(url); } },
     $: get, fmt: String, esc: String, ipLink: String, dshort: String,
     postureIllustration: "", plural,
     dialogShell(options) {
@@ -355,4 +361,38 @@ test("contradictory or malformed calendars withhold the whole worklist but not o
     assert.equal(get("#telco-count").textContent,"1 matching observation");
     assert.match(get("#telco-rows").innerHTML,/192\.0\.2\.2/);
   }
+});
+
+test("calendar quick filters compose with each other and header facets, not the observation queue", async () => {
+  const report = {status:"ready",as_of_utc:"2026-12-19T23:59:59Z",window_days:30,count:4,rows:[
+    {ip:"192.0.2.1",review_by:"2026-12-19",days_until_review:0,matching_observations:2},
+    {ip:"192.0.2.2",review_by:"2026-12-19",days_until_review:0,matching_observations:0},
+    {ip:"192.0.2.3",review_by:"2026-12-22",days_until_review:3,matching_observations:0},
+    {ip:"192.0.2.4",review_by:"2027-01-18",days_until_review:30,matching_observations:4}
+  ]};
+  const {get,view,requests,links} = await openView([make(1,"Core","asset")],{scope:"external"},"ready",report);
+  const body=get("#telco-renewal-body"), count=get("#telco-renewal-count");
+  const today=get("#telco-renewal-today"), unlinked=get("#telco-renewal-unlinked");
+  assert.match(view.innerHTML,/id="telco-renewal-today" aria-controls="telco-renewal-body">Due today \(UTC\)/);
+  assert.match(view.innerHTML,/id="telco-renewal-unlinked" aria-controls="telco-renewal-body">No matching observations/);
+  assert.match(view.innerHTML,/id="telco-renewal-count" role="status"/);
+  const ids=() => body.rows.flatMap((tr,i)=>tr.hidden || tr.style.display === "none" ? [] : [i+1]);
+  assert.deepEqual(ids(),[1,2,3,4]); assert.equal(count.textContent,"4 of 4 declarations shown.");
+  today.checked=true; today.onchange();
+  assert.deepEqual(ids(),[1,2]);
+  unlinked.checked=true; unlinked.onchange();
+  assert.deepEqual(ids(),[2]); assert.equal(count.textContent,"1 of 4 declarations shown.");
+  assert.deepEqual(Array.from(body.observerOptions.attributeFilter),["hidden"]);
+  body.rows[1].hidden=true; body.notifyHeaderChanges();
+  assert.deepEqual(ids(),[]); assert.equal(count.textContent,"0 of 4 declarations shown. No declarations match these filters.");
+  today.checked=false; today.onchange();
+  assert.deepEqual(ids(),[3]);
+  body.rows[1].hidden=false; body.notifyHeaderChanges();
+  assert.deepEqual(ids(),[2,3]); assert.equal(count.textContent,"2 of 4 declarations shown.");
+  get("#telco-clear").onclick();
+  assert.equal(unlinked.checked,true); assert.deepEqual(ids(),[2,3]);
+  unlinked.checked=false; unlinked.onchange(); assert.deepEqual(ids(),[1,2,3,4]);
+  assert.equal(get("#telco-count").textContent,"1 matching observation");
+  assert.deepEqual(links,["#telecom"]); assert.deepEqual(requests,["/telecom"]);
+  assert.equal(count.focusCalls,0);
 });

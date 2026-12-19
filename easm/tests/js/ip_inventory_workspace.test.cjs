@@ -12,6 +12,7 @@ const { inventoryIpCsvValues, inventoryCsvCell, qsCsv } = vm.runInNewContext(app
   ATTRS: [["owned", "Owned"], ["third-party", "Third-party"]],
 });
 const escape = value => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g,"&quot;");
+const attributionChoices = vm.runInNewContext(app.slice(app.indexOf("const ATTRS = "), app.indexOf("const ATTR_COLOR")) + "; ATTRS");
 async function exercise(query, stale = false) {
   const out = { filterBar: "", render: { _t: 1 } };
   const search = { setAttribute(key, value) { this[key] = value; }, closest(selector) {
@@ -22,13 +23,13 @@ async function exercise(query, stale = false) {
   const table = { closest(sel) { assert.equal(sel, ".card"); return card; }, setAttribute(key, val) { this[key] = val; } };
   const view = { querySelector(sel) { assert.equal(sel, "#qtqips"); return table; } };
   const model = { routeQuery: { ...query } };
-  const env = { render: out.render, state: model, URLSearchParams, viewStale: () => false, esc: escape, inventoryIpCsvValues,
+  const env = { ATTRS: attributionChoices, render: out.render, state: model, URLSearchParams, viewStale: () => false, esc: escape, inventoryIpCsvValues,
     ph: () => "", vtPill: () => "", osCell: () => "", wfMenu: () => "", tagsCell: () => "", attrSelect: () => "", cloudOf: () => "",
     api: async url => { out.url = new URL(url, "https://fixture.invalid"); return { rows: [], total: 0 }; },
     asIpPanel: ip => { out.panel = ip; },
     qpage: async (v, key, title, type, heads, sortCol, fetch, row, empty) => {
       assert.equal(key, "qips"); assert.equal(type, "IPADDRESS");
-      out.heads = heads; out.filters = fetch.colParams; out.row = row; out.empty = empty; out.csv = fetch.csvValues;
+      out.heads = heads; out.choices = fetch.filterChoices; out.filters = fetch.colParams; out.row = row; out.empty = empty; out.csv = fetch.csvValues;
       await fetch({page: 3, size: 25, q: "edge", sort: { i: 3, dir: -1 }, serverFilters: { tag: "edge|core" }});
       if (stale) out.render._t++;
     } };
@@ -86,4 +87,31 @@ test("Inventory spreadsheet cells keep recorded text literal and CSV-safe", () =
   assert.equal(inventoryCsvCell("\tlabel"), "'\tlabel");
   assert.equal(inventoryCsvCell("2001:db8::1"), "2001:db8::1");
   assert.equal(qsCsv([["two\rlines"]]), '"two\rlines"');
+});
+
+test("Attribution offers distinct API keys even for absent categories, independent of selector text", async () => {
+  const x = await exercise({});
+  assert.equal(x.filters.Attribution, "attribution");
+  const choices = Array.from(x.choices.Attribution, pair => Array.from(pair));
+  assert.deepEqual(choices, [["unverified","Unverified"], ["owned","Owned"], ["third-party","Third-party"], ["out-of-scope","Out of scope"]]);
+  for (const [key] of choices) assert.match(x.row({ip:"192.0.2.22",attribution:key}),new RegExp('data-fv="' + key + '"'));
+  assert.match(x.row({ip:"192.0.2.22"}),/data-fv="unverified"/);
+  // Exercise the actual menu callbacks with a page that contains only an unverified row.
+  const from = app.indexOf("  const openColFilter = "), to = app.indexOf("  const paintHead = ", from);
+  const env = { fetch_: {filterChoices:x.choices, colParams:x.filters}, plainHeads:x.heads, allBuilt:[{fv:{9:"unverified"}}],
+    st:{colFilters:{},page:2}, esc:escape, tableServerPaged:true, paintHead(){}, load(){}, checked:[], controls:{}, html:"" };
+  env.qsMenu = (_anchor, html) => {
+    env.html = html;
+    return { querySelector:key => (env.controls[key] = {}), querySelectorAll:() => env.checked, remove(){} };
+  };
+  vm.runInNewContext(app.slice(from,to) + ";openColFilter({},9)", env);
+  assert.equal((env.html.match(/data-cv value="/g)||[]).length,4);
+  for (const [key,label] of choices) {
+    assert.ok(env.html.includes('value="' + key + '"'));
+    assert.ok(env.html.includes('>' + label + '</span>'));
+  }
+  env.checked=[{value:"owned"},{value:"out-of-scope"}]; env.controls["[data-cd]"].onclick();
+  assert.deepEqual(Array.from(env.st.colFilters[9]), ["owned","out-of-scope"]);
+  assert.equal(env.st.page,1);
+  env.checked=[]; env.controls["[data-cd]"].onclick(); assert.equal(env.st.colFilters[9],undefined);
 });
