@@ -130,6 +130,22 @@
 .qips-identity a { font:600 .8rem/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:nowrap; }
 .qips-identity a:hover { text-decoration:underline; }
 .qips-workspace #q-q:focus-visible,.qips-workspace :is(a,button):focus-visible { outline:2px solid #275eb1; outline-offset:2px; }
+/* In short desktop Inventory windows, keep notifications away from the right-hand
+   Columns panel. Use a stable dock: that panel closes on outside mousedown,
+   which would otherwise move a toast before its Dismiss click completes. */
+@media screen and (min-width: 62rem) and (max-height: 44rem) {
+  body:has(#qtqips) > #toasts {
+    --qips-toast-left: max(250px, 15.75rem);
+    left: var(--qips-toast-left);
+    right: auto;
+    width: max-content;
+    max-width: calc(50vw - var(--qips-toast-left) - 1rem);
+    align-items: flex-start;
+  }
+  body:has(#qtqips) > #toasts > .toast { max-width: 100%; }
+  body:has(#qtqips):has(> #qs-bulk:not(.hidden)) > #toasts { bottom: 8rem; }
+}
+
 .qips-owner { font-weight:600; color:#2e405b; }
 .qips-owner-basis { font-size:.7rem; white-space:nowrap; color:#526680; }
 .qips-value { color:#495d73; }
