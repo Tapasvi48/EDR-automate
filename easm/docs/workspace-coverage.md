@@ -82,3 +82,9 @@ The desktop toolbar and compact navigation group existing pages without changing
 In Telecom, **View evidence** opens a searchable read-only properties drawer. Observation details, linked evidence, and ownership are separate. Missing, ambiguous and cross-scope evidence cannot supply a corroborating date or transport. Press Escape to return to the matching row without changing the queue.
 
 Visual and interaction references: [Rapid7 external attack surface dashboard](https://docs.rapid7.com/surface-command/explore-attack-surface/) and [external asset properties](https://docs.rapid7.com/surface-command/manage-external-assets/#view-properties).
+
+### Overview comparison and sample-only views
+
+Overview follows the [published Rapid7 dashboard reference](https://docs.rapid7.com/images/surface-command/ext-attack-surface-dash.png) more closely in its palette, stacked metrics, and chart-and-table layout. It uses recorded service counts; when optional analytics are unavailable, the inventory and triage links still render. The elevated-risk comparison and high-risk queue have different documented thresholds.
+
+The hosted sample can display restricted versions of Scan Artifacts, Attribution Review, Saved Queries, Reference Lists, Connectors, Scan Policies, and Scanners. These pages show sample records or catalog details only. They do not expose raw scan artifacts, credentials, target lookup, or operational controls. The installed EASM views remain independently role-gated. Preview viewers can run a query over the bundled inventory without saving it or contacting a target.

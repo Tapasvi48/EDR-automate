@@ -2837,7 +2837,9 @@ const VIEWS = {
 
   async overview(v) {
     const token = render._t;
-    const d = await api("/posture");
+    // Both reports read stored inventory only. Missing optional analytics must not take down triage.
+    const [d, charts] = await Promise.all([api("/posture"), api("/dashboards").catch(() => null)]);
+    const risk = charts?.risky || {}, summary = charts?.summary || {};
     if (token !== render._t || viewStale(v)) return;
     const scope = d.scope || {}, services = d.services || {}, edr = d.edr || {}, tls = d.tls || {};
     const isCount = n => Number.isSafeInteger(n) && n >= 0;
@@ -2851,12 +2853,42 @@ const VIEWS = {
         ${count == null ? "" : `<strong class="posture-number">${fmt(count)}</strong>`}`;
       return routeAvailable(href.slice(1).split("?")[0]) ? `<li><a class="posture-row" href="${href}">${body}</a></li>` : `<li><div class="posture-row">${body}</div></li>`;
     };
-    const metric = (icon, title, number, caption, href) => {
-      const body = `<span class="overview-metric-label"><i aria-hidden="true">${ph(icon)}</i>${title}</span>
-        <strong>${isCount(number) ? fmt(number) : '<span class="overview-unavailable">Not recorded</span>'}</strong><small>${caption}</small>`;
-      return routeAvailable(href.slice(1).split("?")[0]) ? `<a class="posture-metric overview-metric" href="${href}">${body}</a>`
-        : `<div class="posture-metric overview-metric">${body}</div>`;
+    const metric = (title, number, caption, href, warm = false) => {
+      const body = `<span class="overview-metric-label">${title}</span><strong>${isCount(number) ? fmt(number) : '<span class="overview-unavailable">Not recorded</span>'}</strong>`;
+      const attrs = `class="posture-metric overview-metric${warm ? " overview-metric-warm" : ""}" title="${esc(caption)}"`;
+      return routeAvailable(href.slice(1).split("?")[0]) ? `<a ${attrs} href="${href}">${body}</a>` : `<div ${attrs}>${body}</div>`;
     };
+    const chartCard = (title, content, foot = "") => `<section class="posture-card surface-card"><h3>${title}</h3>${content}${foot ? `<p class="surface-foot">${foot}</p>` : ""}</section>`;
+    const blankChart = text => `<p class="surface-empty">${text}</p>`;
+    // These are cumulative *first observations* of records still matching the filter.
+    // They are not daily scans, distinct live exposures or a historical risk balance.
+    const trend = (series, label) => {
+      const vals = series?.values, days = series?.labels;
+      if (!Array.isArray(vals) || !Array.isArray(days) || vals.length < 2 || vals.length > 31 ||
+          vals.length !== days.length || !vals.every(isCount) || !days.every(s => typeof s === "string") ||
+          !vals.every((n,i) => !i || n >= vals[i-1])) return blankChart("Dated observations unavailable.");
+      const left=32, right=270, top=13, bottom=151, max=Math.max(1,...vals);
+      const power=10 ** Math.floor(Math.log10(Math.max(1,max/4))), step=([1,2,5,10].find(n=>n*power>=max/4)||10)*power;
+      const ticks=Math.ceil(max/step), ceiling=ticks*step, x=i=>left+i*(right-left)/(vals.length-1), y=n=>bottom-(bottom-top)*n/ceiling;
+      const prettyDay = day => { const [m,d] = day.split("/").map(Number);
+        return m>=1 && m<=12 && d>=1 && d<=31 ? ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][m-1]+" "+d : day; };
+      const grid=Array.from({length:ticks+1},(_,i)=>`<line x1="${left}" y1="${y(i*step)}" x2="${right}" y2="${y(i*step)}"/><text x="${left-6}" y="${y(i*step)+3}" text-anchor="end">${fmt(i*step)}</text>`).join("");
+      const dates=Array.from(new Set([0,Math.round((days.length-1)/3),Math.round(2*(days.length-1)/3),days.length-1]));
+      const points=vals.map((n,i)=>`${x(i)},${y(n)}`).join(" ");
+      return `<svg class="surface-line" viewBox="0 0 284 177" role="img" aria-label="${esc(label)}">
+        <title>${esc(label)}</title><desc>${vals.map((n,i)=>esc(prettyDay(days[i]))+": "+fmt(n)).join("; ")}</desc>
+        <g class="surface-axis">${grid}${dates.map(i=>`<text x="${x(i)}" y="170" text-anchor="${i===0?"start":i===days.length-1?"end":"middle"}">${esc(prettyDay(days[i]))}</text>`).join("")}</g>
+        <polyline fill="none" points="${points}"/>${vals.map((n,i)=>`<circle cx="${x(i)}" cy="${y(n)}" r="2.7"><title>${esc(prettyDay(days[i]))}: ${fmt(n)}</title></circle>`).join("")}</svg>`;
+    };
+    const riskyBars = () => {
+      if (!Array.isArray(risk.by_port)) return blankChart("Port breakdown unavailable.");
+      if (!risk.by_port.length) return blankChart("No elevated-risk port records to chart.");
+      const ports = risk.by_port.filter(p=>p && isCount(p.n) && Number.isInteger(p.port) && p.port>=0 && p.port<=65535)
+        .sort((a,b)=>b.n-a.n || a.port-b.port).slice(0,5);
+      if (!ports.length || ports[0].n===0) return blankChart("No usable port counts to chart.");
+      return `<ol class="surface-bars">${ports.map(p=>`<li><span>Port ${p.port}</span><span class="surface-bar-track"><i style="width:${100*p.n/ports[0].n}%"></i></span><strong>${fmt(p.n)}</strong></li>`).join("")}</ol>`;
+    };
+    const queueRow = (title,n,href) => `<tr><th scope="row">${routeAvailable(href.slice(1).split("?")[0]) ? `<a href="${href}">${title}</a>` : title}</th><td>${isCount(n)?fmt(n):"Not recorded"}</td></tr>`;
     // Scope labels form mutually exclusive buckets; missing values must not look like zero assets.
     const scopeRows = [["external", "External"], ["internal", "Internal"], ["unknown", "Unknown"]];
     const scopeTotal = scopeRows.every(([key]) => isCount(scope[key])) ? scopeRows.reduce((n,[key]) => n + scope[key], 0) : null;
@@ -2886,50 +2918,55 @@ const VIEWS = {
       else if (!edr.evaluated) coverage = "Matched records have no EDR status";
       else coverage = `${fmt(edr.protected)}/${fmt(edr.evaluated)} with active EDR · ${fmt(edr.matched)} matched of ${fmt(edr.total)} checked`;
     }
-    v.innerHTML = `<main class="posture overview-hub">
-      <header class="overview-titlebar"><div><p class="overview-eyebrow">Aether / Exposure management</p><h1>External attack surface</h1>
-        <p class="overview-asof"><span aria-hidden="true">${ph("clock")}</span>${d.inventory_last_seen ? `Latest inventory observation: ${esc(dshort(d.inventory_last_seen))}` : "No usable inventory observation date."}</p></div>
+    let degrees = 0;
+    const pieColors = ["#5d6fc6","#ec855a","#51b4c2"];
+    const slices = evidenceTotal > 0 ? evidence.map(([k],i) => {
+      const from = degrees; degrees += 360*services[k]/evidenceTotal;
+      return `${pieColors[i]} ${from}deg ${degrees}deg`;
+    }).join(",") : "";
+    const evidenceCaption = evidenceTotal == null ? "Service evidence breakdown unavailable." : evidenceTotal===0 ?
+      "No service evidence records to chart." : `${fmt(evidenceTotal)} service record${evidenceTotal===1?"":"s"}, grouped by evidence type.`;
+    const kev = d.vulns?.kev ?? (d.vulns?.total===0 ? 0 : null);
+    v.innerHTML = `<main class="posture overview-hub surface-overview">
+      <header class="overview-titlebar"><h1>External Attack Surface Overview</h1>
         <nav class="posture-hero-actions" aria-label="Primary actions">${routeAvailable("scan-history") ? '<a class="posture-action" href="#scan-history">Scan history</a>' : ""}
           ${routeAvailable("vulns") ? '<a class="posture-action primary" href="#vulns">Review findings</a>' : ""}</nav></header>
-      <div class="posture-metrics overview-indicators" role="group" aria-label="Exposure indicators">
-        ${metric("stack", "Assets in inventory", d.hosts_up, "Current inventory records", "#qips")}
-        ${metric("globe", "External-scope assets", scope.external, "Scope label, not proof of public access", "#qips?scope=external")}
-        ${metric("shield-warning", "Known-exploited matches", d.vulns?.kev ?? (d.vulns?.total === 0 ? 0 : null), "Open findings matched to CISA KEV", "#vulns?kev=1&status=open&evidence=all")}
-        ${metric("certificate", "TLS renewals due", expires, "Expired or due within 30 days", "#certificates")}
-      </div>
-      <div class="overview-analysis">
-        <section class="posture-card overview-panel overview-scope-chart" aria-labelledby="overview-scope"><header class="overview-panel-head">
-          <p class="overview-eyebrow">Inventory composition</p><h2 id="overview-scope">Assets by scope</h2>
-          <p class="posture-muted">Share of inventory by assigned scope, not a measure of reachability.</p></header>
-          ${scopeBars}</section>
-        <section class="posture-card overview-panel" aria-labelledby="overview-evidence"><header class="overview-panel-head">
-          <p class="overview-eyebrow">Evidence</p><h2 id="overview-evidence">Evidence &amp; coverage</h2>
-          <p class="posture-muted">${evidenceTotal == null ? "Service evidence breakdown unavailable." : evidenceTotal === 0
-            ? "No service evidence records to chart." : `${fmt(evidenceTotal)} service record${evidenceTotal === 1 ? "" : "s"}, grouped by evidence type.`}</p>
-          ${evidenceBar}</header><ul class="posture-list overview-legend">
-          ${evidence.map(([k,label,desc]) => row(label, desc, services[k], "#ports?posture=1&evidence=" + k,
-            `<span class="overview-key overview-tone-${k}" aria-hidden="true"></span>`)).join("")}
-          ${row("Endpoint coverage", coverage, null, "#connectors")}
-        </ul></section>
-      </div>
-      <div class="overview-decisions">
-        <section class="posture-card overview-panel" aria-labelledby="overview-queue"><header class="overview-panel-head">
-          <p class="overview-eyebrow">Triage</p><h2 id="overview-queue">What needs attention</h2>
-          <p class="posture-muted">Open a queue to review the matching records.</p></header><ul class="posture-list overview-worklist">
-          ${row("High-risk service records", "Review service identity and whether access is expected.", d.high_risk, "#ports?risky=1")}
-          ${Number.isFinite(scope.external_unassigned) ? row("External-scope assets without an owner", "Assign a team to review these assets. Scope alone does not confirm public access.", scope.external_unassigned, "#qips?scope=external&owner_basis=unassigned") : ""}
-          ${row("All assets without an owner", "No owner assigned directly or through a scope.", scope.unassigned, "#qips?owner_basis=unassigned")}
-          ${row("Assets with unknown scope", "Confirm where imported or unassigned inventory belongs.", scope.unknown, "#qips?scope=unknown")}
-          ${row("Changes in the past 7 days", "Review newly recorded inventory changes.", d.changes_7d, "#changes")}
-        </ul></section>
-      ${showFreshness ? `<section class="posture-card overview-freshness" aria-labelledby="posture-freshness"><div><h2 id="posture-freshness">Asset observation age</h2>
-        <p class="posture-muted">Based on stored timestamps for assets in current inventory, not current reachability.</p></div>
-        <ul class="overview-age-values">
-          ${freshnessRow(`Recorded within ${fmt(freshness.window_days)} days`, freshness.recent)}
-          ${freshnessRow(`Last recorded over ${fmt(freshness.window_days)} days ago`, freshness.stale)}
-          ${freshnessRow("No usable observation date", freshness.unknown)}
-        </ul></section>` : ""}
-      </div>
+      <section class="surface-band" aria-labelledby="section-risk"><header><h2 id="section-risk">Risky Network Services</h2>
+        <p>Review recorded open services with a risk score of 75 or higher. A service observation does not, by itself, establish public access.</p></header>
+        <div class="surface-band-grid"><div class="surface-metric-pair" role="group" aria-label="Service indicators">
+          ${metric("Network services",d.open_ports,"Service records marked open","#qservices")}
+          ${metric("Elevated-risk services",risk.total,"Open service records with a risk score of 75 or higher","#ports?dashboard_filter=risky",true)}</div>
+          ${chartCard("Elevated-risk services trend",trend(risk.trend,"Cumulative first observations of current elevated-risk services"),"First recorded within 30 days · cumulative")}
+          ${chartCard("Elevated-risk services by port",riskyBars(),"Up to five ports, ranked by recorded service count")}
+          ${chartCard("Risk review queues",`<table class="surface-table"><thead><tr><th scope="col">Review queue</th><th scope="col">Records</th></tr></thead><tbody>
+            ${queueRow("High-risk service records (80+)",d.high_risk,"#ports?risky=1")}
+            ${queueRow("Known-exploited matches",kev,"#vulns?kev=1&status=open&evidence=all")}
+            ${queueRow("TLS renewals due",expires,"#certificates")}
+            ${queueRow("Changes in the past 7 days",d.changes_7d,"#changes")}</tbody></table>`,"Queues use different criteria and may overlap.")}
+        </div></section>
+      <section class="surface-band" aria-labelledby="section-services"><header><h2 id="section-services">Network Services Overview</h2>
+        <p>Compare first observations with the evidence behind service records. Scope labels describe inventory, not internet reachability.</p></header>
+        <div class="surface-band-grid surface-band-grid-secondary"><div class="surface-metric-pair" role="group" aria-label="Inventory indicators">
+          ${metric("Assets in inventory",d.hosts_up,"Current inventory records","#qips")}
+          ${metric("External-scope assets",scope.external,"Assigned external scope","#qips?scope=external")}</div>
+          ${chartCard("Open services trend",trend(summary.trend_network_services,"Cumulative first observations of current open services"),"First recorded within 30 days · cumulative")}
+          ${chartCard("Service evidence mix",slices ? `<div class="surface-pie" style="background:conic-gradient(${slices})" aria-hidden="true"></div>` : blankChart(evidenceCaption),slices?evidenceCaption:"")}
+          ${chartCard("Evidence &amp; coverage",`<ul class="posture-list overview-legend">${evidence.map(([k,label,desc]) => row(label,desc,services[k],"#ports?posture=1&evidence="+k,`<span class="overview-key overview-tone-${k}" aria-hidden="true"></span>`)).join("")}
+            ${row("Endpoint coverage",coverage,null,"#connectors")}</ul>${evidenceBar}`)}
+        </div></section>
+      <section class="surface-band" aria-labelledby="section-ownership"><header><h2 id="section-ownership">Asset Ownership &amp; Observation Age</h2>
+        <p>${d.inventory_last_seen ? `Latest inventory observation: ${esc(dshort(d.inventory_last_seen))}.` : "No usable inventory observation date."}</p></header>
+        <div class="surface-detail-grid">
+          ${chartCard("Assets by scope",scopeBars,"Share of current inventory by assigned scope.")}
+          ${chartCard("Ownership review queues",`<table class="surface-table"><thead><tr><th scope="col">Inventory queue</th><th scope="col">Assets</th></tr></thead><tbody>
+            ${isCount(scope.external_unassigned) ? queueRow("External-scope assets without an owner",scope.external_unassigned,"#qips?scope=external&owner_basis=unassigned") : ""}
+            ${queueRow("All assets without an owner",scope.unassigned,"#qips?owner_basis=unassigned")}
+            ${queueRow("Assets with unknown scope",scope.unknown,"#qips?scope=unknown")}</tbody></table>`)}
+          ${showFreshness ? `<section class="posture-card surface-card overview-freshness" aria-labelledby="posture-freshness"><h3 id="posture-freshness">Asset observation age</h3>
+            <ul class="overview-age-values">${freshnessRow(`Recorded within ${fmt(freshness.window_days)} days`,freshness.recent)}
+              ${freshnessRow(`Last recorded over ${fmt(freshness.window_days)} days ago`,freshness.stale)}
+              ${freshnessRow("No usable observation date",freshness.unknown)}</ul><p class="surface-foot">Based on stored timestamps, not current reachability.</p></section>` : ""}
+        </div></section>
       <nav class="posture-inventory" aria-label="Inventory shortcuts">
         <a class="posture-metric" href="#qips"><span>Asset inventory</span><small>Filter by scope or open an asset to review its context.</small></a>
         <a class="posture-metric" href="#telecom"><span>Telecom triage</span><small>Review network roles, evidence and owners.</small></a>

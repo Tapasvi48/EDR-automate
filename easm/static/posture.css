@@ -226,3 +226,84 @@
 @media(max-width:1000px) { .overview-hub .overview-indicators { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:760px) { .overview-hub .overview-analysis,.overview-hub .overview-decisions { grid-template-columns:1fr; } }
 @media(max-width:480px) { .overview-hub .overview-indicators { grid-template-columns:1fr; } .overview-hub .overview-metric { grid-template-columns:1fr; } }
+
+/* External Surface Overview: two compact report bands rather than a KPI landing page. */
+.surface-overview {
+  --surface:#f4f6f7; --line:#dbdedf; --ink:#242b2e; --muted:#48555e;
+  --chart:#5d6fc6; --grid:#c4d2dd; --accent:#40549e;
+  gap:1.25rem; container-type:inline-size; background:var(--surface); color:var(--ink);
+}
+.surface-overview .overview-titlebar { padding:0; gap:.45rem; }
+.surface-overview .overview-titlebar h1 { font-size:clamp(1.2rem,1.5vw,1.45rem); line-height:1.22; font-weight:650; letter-spacing:-.015em; }
+.surface-overview .overview-titlebar .posture-action { min-height:1.95rem; padding:.3rem .7rem; border:1px solid #b9c0c3; border-radius:4px; background:transparent; color:var(--ink); font-weight:600; font-size:.8rem; line-height:1.25; }
+.surface-overview .overview-titlebar .posture-action.primary { background:var(--ink); border-color:var(--ink); color:white; }
+.surface-overview .overview-titlebar .posture-action:hover { box-shadow:0 0 0 1px currentColor; }
+.surface-overview .surface-band { min-width:0; }
+.surface-overview .surface-band > header { padding:0 .25rem .75rem; }
+.surface-overview .surface-band > header h2 { font-size:1.02rem; font-weight:620; letter-spacing:-.008em; }
+.surface-overview .surface-band > header p { margin:.22rem 0 0; font-size:.8rem; line-height:1.45; color:var(--muted); }
+.surface-overview .surface-band-grid,.surface-overview .surface-detail-grid,.surface-overview .surface-metric-pair { display:grid; gap:.7rem; min-width:0; }
+.surface-overview .surface-band-grid { grid-template-columns:minmax(0,.66fr) minmax(0,1.45fr) minmax(0,1.85fr) minmax(0,1.72fr); align-items:stretch; }
+.surface-overview .surface-band-grid-secondary { grid-template-columns:minmax(0,.66fr) minmax(0,1.62fr) minmax(0,1.48fr) minmax(0,1.92fr); }
+.surface-overview .surface-metric-pair { grid-template-rows:1fr 1fr; }
+.surface-overview :is(.surface-card,.overview-metric,.posture-inventory .posture-metric) {
+  border:1px solid var(--line); border-radius:5px; box-shadow:0 2px 7px #202d3a0f; color:var(--ink);
+}
+.surface-overview .surface-card { display:flex; flex-direction:column; min-width:0; min-height:15.25rem; padding:.75rem; background:var(--surface); }
+.surface-overview .surface-card h3 { margin:0 0 .7rem; font-size:.87rem; font-weight:560; letter-spacing:0; line-height:1.35; }
+.surface-overview .overview-metric {
+  grid-template-columns:1fr; grid-template-rows:auto 1fr; align-content:stretch; gap:.25rem; padding:.65rem .7rem; background:#f8fafa;
+}
+.surface-overview .overview-metric .overview-metric-label { color:var(--ink); font-size:.8rem; font-weight:500; line-height:1.3; }
+.surface-overview .overview-metric strong { place-self:center; padding:.15rem 0; color:#202d3a; font-size:clamp(1.75rem,3vw,2.7rem); font-weight:680; letter-spacing:-.04em; }
+.surface-overview .overview-metric .overview-unavailable { font-size:.82rem; letter-spacing:0; }
+.surface-overview .overview-metric-warm { background:#edbd8f; }
+.surface-overview .overview-metric:hover { box-shadow:0 0 0 1px var(--accent); border-color:var(--accent); background:#f8fafa; }
+.surface-overview .overview-metric-warm:hover { background:#edbd8f; }
+.surface-overview .surface-foot,.surface-overview .surface-empty { color:var(--muted); font-size:.7rem; line-height:1.4; }
+.surface-overview .surface-foot { margin:auto 0 0; padding-top:.75rem; }
+.surface-overview .surface-empty { margin:auto; padding:1.5rem .5rem; text-align:center; }
+.surface-overview .surface-line { display:block; flex:1 1 auto; width:100%; height:auto; min-height:8rem; overflow:visible; }
+.surface-overview .surface-axis line { stroke:var(--grid); stroke-width:1; }
+.surface-overview .surface-axis text { fill:var(--muted); font:10px system-ui,sans-serif; font-variant-numeric:tabular-nums; }
+.surface-overview .surface-line polyline { stroke:var(--chart); stroke-width:2; stroke-linejoin:round; }
+.surface-overview .surface-line circle { fill:var(--chart); }
+.surface-overview .surface-bars { padding:0; margin:.4rem 0; flex:1; list-style:none; display:grid; align-content:space-around; gap:.3rem; }
+.surface-overview .surface-bars li { display:grid; grid-template-columns:auto minmax(0,1fr) 1.9em; gap:.45rem; align-items:center; font-size:.72rem; color:var(--ink); font-variant-numeric:tabular-nums; }
+.surface-overview .surface-bars li > span:first-child { min-width:5.8em; text-align:right; }
+.surface-overview .surface-bars strong { font-weight:600; text-align:right; }
+.surface-overview .surface-bar-track { height:1.25rem; border-inline-start:1px solid var(--grid); display:block; background:repeating-linear-gradient(to right,transparent 0,transparent calc(25% - 1px),var(--grid) calc(25% - 1px),var(--grid) 25%); }
+.surface-overview .surface-bar-track i { display:block; height:100%; background:var(--chart); }
+.surface-overview .surface-table { width:100%; border-collapse:collapse; font-size:.76rem; line-height:1.4; color:var(--ink); table-layout:auto; }
+.surface-overview .surface-table :is(th,td) { padding:.36rem .4rem; border:1px solid var(--line); overflow-wrap:anywhere; }
+.surface-overview .surface-table thead th { text-align:center; font-weight:640; }
+.surface-overview .surface-table tbody th { text-align:left; font-weight:450; }
+.surface-overview .surface-table td { text-align:center; font-variant-numeric:tabular-nums; }
+.surface-overview .surface-table a:hover,.surface-overview .surface-table a:focus-visible { text-decoration:underline; }
+.surface-overview .surface-table a { text-decoration:underline; text-decoration-color:#a4adb3; text-underline-offset:.17em; }
+.surface-overview .surface-pie { flex:none; width:min(75%,10rem); aspect-ratio:1; margin:auto; border-radius:50%; }
+.surface-overview .overview-legend { margin:0; }
+.surface-overview .overview-legend .posture-row { padding:.4rem .1rem; gap:.4rem; min-height:0; }
+.surface-overview .overview-legend .overview-row-copy .posture-row-title { font-size:.78rem; font-weight:550; line-height:1.3; }
+.surface-overview .overview-legend .overview-row-copy .posture-muted { font-size:.7rem; line-height:1.35; }
+.surface-overview .overview-legend .posture-number { font-size:.82rem; color:var(--ink); background:transparent; min-width:1rem; padding:0; }
+.surface-overview .overview-meter { height:.28rem; margin-top:.55rem; }
+.surface-overview .overview-tone-active,.surface-overview .overview-scope-external,.surface-overview .overview-scope-internal,.surface-overview .overview-scope-unknown { background:#5d6fc6; }
+.surface-overview .overview-tone-passive { background:#ec855a; }
+.surface-overview .overview-tone-unverified { background:#51b4c2; }
+.surface-overview .surface-detail-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,14.5rem),1fr)); }
+.surface-overview .surface-detail-grid .surface-card { min-height:10rem; }
+.surface-overview .overview-rank-list { padding:.25rem 0; border:0; gap:.25rem; }
+.surface-overview .overview-rank-list li { font-size:.8rem; padding:.3rem 0; gap:.4rem; grid-template-columns:3.4rem 1fr auto; }
+.surface-overview .overview-rank-track { background:#e4e9ec; border-radius:0; }
+.surface-overview .overview-age-values li { padding:.33rem 0; font-size:.78rem; }
+.surface-overview .overview-age-values strong { font-size:.9rem; }
+.surface-overview .overview-freshness .overview-age-values { margin:0; }
+.surface-overview .posture-inventory .posture-metric { background:#f8fafa; padding:.6rem .8rem; }
+@container(max-width:49rem) { .surface-overview .surface-band-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@container(max-width:31rem) { .surface-overview .surface-band-grid { grid-template-columns:minmax(0,1fr); } .surface-overview .surface-metric-pair { grid-template-rows:none; grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media(forced-colors:active) {
+  .surface-overview .surface-line polyline,.surface-overview .surface-axis line { stroke:CanvasText; }
+  .surface-overview .surface-line circle { fill:CanvasText; }
+  .surface-overview .surface-bar-track i { background:Highlight; forced-color-adjust:none; }
+}

@@ -1,7 +1,7 @@
 "use strict";
 
 // Run with node --test easm/tests/js/overview_evidence.test.cjs.
-// Exercise the shipped Overview renderer with synthetic /posture data only.
+// Exercise the shipped Overview renderer with synthetic read-only report data.
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
@@ -14,13 +14,14 @@ const end = source.indexOf('\n  async "scan-history"(v) {', start);
 assert.ok(start >= 0 && end > start, "Overview renderer was not found in app.js");
 const renderer = new vm.Script(`({${source.slice(start, end).trimEnd()}}).overview`);
 
-async function renderOverview(posture, routes) {
+async function renderOverview(posture, routes, dashboards = null) {
   const view = {};
   await renderer.runInNewContext({
     render: { _t: 1 },
     api: async path => {
-      assert.equal(path, "/posture");
-      return posture;
+      if (path === "/posture") return posture;
+      assert.equal(path, "/dashboards");
+      return typeof dashboards === "function" ? dashboards() : dashboards;
     },
     window: { AETHER_PREVIEW_ROUTES: routes }, viewStale: () => false,
     fmt: String, dshort: String, esc: String, ph: () => "",
@@ -31,6 +32,7 @@ async function renderOverview(posture, routes) {
 
 const posture = {
   scope: { external: 6, external_unassigned: 1, unassigned: 2, unknown: 1 },
+  open_ports: 10,
   services: { active: 10, passive: 2, unverified: 3 },
   vulns: { kev: 1 }, tls: { month: 2 }, high_risk: 1, changes_7d: 3,
   inventory_freshness: { window_days: 30, recent: 7, stale: 1, unknown: 2 },
@@ -85,5 +87,52 @@ test("Overview keeps existing drill-downs and respects read-only preview routes"
   for (const link of ["#scan-history", "#connectors"]) {
     assert.ok(installed.has(link), `Missing installed link ${link}`);
     assert.ok(!preview.has(link), `Unexpected link ${link} in the read-only preview`);
+  }
+});
+
+test("Overview shows recorded first observations and keeps the two risk thresholds separate", async () => {
+  const days = Array.from({ length: 30 }, (_, i) => `11/${i + 1}`);
+  const html = await renderOverview(posture, undefined, {
+    summary: { trend_network_services: { labels: days, values: days.map((_, i) => Math.floor(i / 4)) } },
+    risky: {
+      total: 4,
+      trend: { labels: days, values: days.map((_, i) => Math.floor(i / 10)) },
+      by_port: [{ port: 443, n: 1 }, { port: 8443, n: 3 }],
+    },
+  });
+  const charts = Array.from(html.matchAll(/<svg class="surface-line"[^>]*>([\s\S]*?)<\/svg>/g), m => m[1]);
+  assert.equal(charts.length, 2);
+  for (const [i, total] of [2, 7].entries()) {
+    assert.equal((charts[i].match(/<circle\b/g) || []).length, 30);
+    assert.match(charts[i], /Nov 1: 0/);
+    assert.match(charts[i], new RegExp(`Nov 30: ${total}`));
+  }
+  assert.match(html, /First recorded within 30 days · cumulative/);
+  assert.match(html, /class="surface-bars">[\s\S]*?Port 8443[\s\S]*?Port 443/);
+  assert.match(html, /risk score of 75 or higher/);
+  assert.match(html, /href="#ports\?dashboard_filter=risky"><span[^>]*>Elevated-risk services<\/span><strong>4<\/strong>/);
+  assert.match(html, /href="#ports\?risky=1">High-risk service records \(80\+\)<\/a><\/th><td>1<\/td>/);
+});
+
+test("Unavailable or malformed analytics do not hide stored triage data", async () => {
+  for (const dashboards of [
+    () => { throw new Error("Synthetic 503"); },
+    null,
+    {
+      summary: { trend_network_services: { labels: ["11/1"], values: [0, 1] } },
+      risky: {
+        trend: { labels: ["11/1", "11/2"], values: [2, 1] },
+        by_port: [{ port: "443", n: 3 }, null],
+      },
+    },
+  ]) {
+    const html = await renderOverview(posture, undefined, dashboards);
+    const links = hrefs(html);
+    assert.ok(links.has("#ports?risky=1"));
+    assert.ok(links.has("#qips?scope=external&owner_basis=unassigned"));
+    assert.match(html, /15 service records, grouped by evidence type/);
+    assert.equal((html.match(/Dated observations unavailable\./g) || []).length, 2);
+    assert.match(html, /Port breakdown unavailable\.|No usable port counts to chart\./);
+    assert.doesNotMatch(html, /class="surface-line"|class="surface-bars"/);
   }
 });

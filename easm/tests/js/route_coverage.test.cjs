@@ -1,0 +1,272 @@
+"use strict";
+
+// No server, scanner, browser, or network. The installed shell's auth-start
+// callback is intentionally not invoked; this checks registration and routing,
+// not installed-page rendering. Also test the actual preview build locally via:
+// EASM_PREVIEW_DIR=/path/to/preview/dist node --test easm/tests/js/route_coverage.test.cjs
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const staticDir = join(__dirname, "../../static");
+const previewDir = process.env.EASM_PREVIEW_DIR;
+const previewRoutes = [
+  "overview", "modules-directory", "dashboards", "scan-history", "assets", "qips",
+  "qservices", "telecom", "domains", "certificates", "screenshots", "technologies",
+  "identities", "hosts", "ports", "web", "assetgraph", "vulns", "events",
+  "findings", "changes", "alerts", "workspace",
+];
+const installedOnlyAtBaseline = [
+  "dashboard", "artifacts", "policies", "attribution", "recon", "takeover", "savedqueries",
+  "referencelists", "workflows", "importfeeds", "connectors", "scanners", "settings",
+  "ai", "vector", "anomaly",
+];
+const installedOffDirectory = ["targets", "attacksurface", "map", "pentest", "nlquery", "surface"];
+const adminRoutes = ["users", "sso", "audit"];
+
+function runtime() {
+  const listeners = new Map(), styles = [];
+  const noop = () => {};
+  const element = () => ({
+    addEventListener: noop, append: noop, classList: { add: noop, remove: noop },
+    setAttribute: noop, style: {}, dataset: {},
+  });
+  const location = { hash: "", href: "https://preview.example.invalid/", protocol: "https:" };
+  const document = {
+    body: element(),
+    cookie: "",
+    head: { append: noop, appendChild: node => styles.push(node.textContent) },
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (name, listener, options) => {
+      const group = listeners.get(name) || [];
+      group.push({ listener, options });
+      listeners.set(name, group);
+    },
+    createElement: () => ({ ...element(), content: { firstChild: element() } }),
+  };
+  class StubElement {
+    constructor(selector) { this.selector = selector; }
+    closest(selectors) { return selectors.split(",").includes(this.selector) ? this : null; }
+  }
+  const context = vm.createContext({
+    document, location, Element: StubElement, HTMLSelectElement: class {}, URL, URLSearchParams, Request, Response,
+    MutationObserver: class { observe() {} }, addEventListener: noop,
+    history: { replaceState: (_state, _title, hash) => { location.hash = hash; } },
+    // Catch a regression that tries to fall through to a backing server.
+    fetch: () => { throw new Error("No external fetch is permitted in route coverage tests"); },
+    authBoot: noop, setTimeout: noop,
+  });
+  context.window = context;
+  const run = (source, filename = "test expression") => vm.runInContext(source, context, { filename, timeout: 1000 });
+  const load = (dir, script) => run(readFileSync(join(dir, script), "utf8"), script);
+  return { context, run, load, location, listeners, styles };
+}
+
+function loadInstalled() {
+  const env = runtime();
+  const index = readFileSync(join(staticDir, "index.html"), "utf8");
+  const scripts = Array.from(index.matchAll(/<script\b[^>]*src="\/static\/([\w-]+\.js)"/g), m => m[1]);
+  assert.ok(scripts.includes("app.js"));
+  for (const script of scripts) {
+    env.load(staticDir, script);
+    if (script === "auth.js") env.run("authBoot = () => {}", "disable installed app startup");
+  }
+  return env;
+}
+
+function route(env, hash) {
+  env.location.hash = hash;
+  env.run("parseHash()");
+  return [env.run("state.route"), env.location.hash];
+}
+
+function directory(env, readyOnly = false) {
+  const filters = ["", "ready", "Inventory", "Risk"].map(key => ({
+    dataset: { moduleFilter: key }, setAttribute() {},
+  }));
+  const search = { value: "", addEventListener() {} }, groups = {}, count = {};
+  const view = {
+    querySelector(sel) { return { "#module-search": search, "#module-groups": groups, "#module-count": count }[sel]; },
+    querySelectorAll() { return filters; },
+  };
+  env.context.directoryView = view;
+  env.run('VIEWS["modules-directory"](directoryView)');
+  if (readyOnly) filters[1].onclick();
+  const links = Array.from(groups.innerHTML.matchAll(/<a class="module-card" href="#([\w-]+)"/g), m => m[1]).sort();
+  const appOnly = [...groups.innerHTML.matchAll(/>App only</g)].length;
+  return { links, appOnly, count: count.textContent };
+}
+
+test("installed shell registers and routes every advertised EASM view", () => {
+  const env = loadInstalled();
+  const advertised = Array.from(env.run("NAV.filter(n => !n[5]).map(n => n[0])"));
+  for (const id of [...new Set([...advertised, ...previewRoutes, ...installedOnlyAtBaseline, ...installedOffDirectory])]) {
+    assert.equal(env.run(`typeof VIEWS[${JSON.stringify(id)}]`), "function", `Missing renderer: ${id}`);
+    assert.deepEqual(route(env, "#" + id), [id, "#" + id]);
+  }
+  const installedDirectory = directory(env);
+  for (const id of [...previewRoutes.filter(id => id !== "modules-directory"), ...installedOnlyAtBaseline]) {
+    assert.ok(installedDirectory.links.includes(id), `Missing installed directory link: ${id}`);
+  }
+  assert.equal(installedDirectory.appOnly, 0);
+  assert.deepEqual(route(env, "#remediation?status=open&kev=1"), ["vulns", "#vulns?status=open&kev=1"]);
+  assert.equal(env.run("state.routeQuery.kev"), "1");
+  for (const id of adminRoutes) assert.equal(env.run(`typeof VIEWS[${JSON.stringify(id)}]`), "undefined");
+  env.run('AUTH.user = { role: "admin" }; addAdminPages()');
+  for (const id of adminRoutes) {
+    assert.equal(env.run(`typeof VIEWS[${JSON.stringify(id)}]`), "function", `Missing admin renderer: ${id}`);
+    assert.deepEqual(route(env, "#" + id), [id, "#" + id]);
+  }
+});
+
+test("read-only route contract lists every preview page and redirects installed-only hashes", () => {
+  const env = loadInstalled();
+  env.context.AETHER_PREVIEW_ROUTES = Object.freeze(previewRoutes);
+  const expectedLinks = previewRoutes.filter(id => id !== "modules-directory").sort();
+  assert.deepEqual(directory(env), { links: expectedLinks, appOnly: 16, count: "38 matching pages" });
+  assert.deepEqual(directory(env, true), { links: expectedLinks, appOnly: 0, count: "22 matching pages" });
+  for (const id of previewRoutes) assert.deepEqual(route(env, "#" + id), [id, "#" + id]);
+  for (const id of [...installedOnlyAtBaseline, ...installedOffDirectory, ...adminRoutes, "unknown-route"]) {
+    assert.deepEqual(route(env, "#" + id + "?ignored=1"), ["overview", "#overview"]);
+    assert.equal(env.run("Object.keys(state.routeQuery).length"), 0);
+  }
+});
+
+test("workspace viewer can query recorded inventory but cannot save a query", async () => {
+  const env = loadInstalled();
+  const nodes = new Map();
+  const view = {
+    dataset: { rt: "1" },
+    querySelector: selector => nodes.get(selector) || null,
+    querySelectorAll: () => [],
+    set innerHTML(value) {
+      this.markup = value;
+      nodes.clear();
+      for (const id of ["out", "meta", "kind", "q", "run", "save", "builder", "types", "model"]) {
+        const selector = "#ws-" + id, tag = value.match(new RegExp(`<[^>]+id="ws-${id}"[^>]*>`))?.[0];
+        if (tag) nodes.set(selector, {
+          matches: sel => sel === "[data-read-only-control]" && tag.includes("data-read-only-control"),
+          closest: () => null, dataset: {}, classList: { add() {} }, setAttribute() {},
+          textContent: id === "run" ? "Run query" : id === "save" ? "Save" : "",
+        });
+      }
+    },
+  };
+  env.context.document.getElementById = id => id === "view" ? view : null;
+  env.context.document.querySelectorAll = selector => selector.includes("#view button")
+    ? [...nodes.entries()].filter(([id]) => ["#ws-run", "#ws-save"].includes(id)).map(([, node]) => node)
+    : [];
+  env.context.fixtureView = view;
+  const requests = [];
+  env.context.fetch = async (path, init) => {
+    assert.equal(init.method ?? "GET", "GET");
+    requests.push(path);
+    const records = {
+      "/api/easm/hosts?size=500": { total: 3, rows: [{ ip: "192.0.2.1", risk: 1 }, { ip: "192.0.2.2", risk: 5 }] },
+      "/api/easm/vulns?status=open&size=2000": { rows: [] },
+    };
+    assert.ok(Object.hasOwn(records, path), `Unexpected query request: ${path}`);
+    return Response.json(records[path]);
+  };
+  env.run('AUTH.user = { role: "viewer" }; render._t = 1; state.route = "workspace"');
+  await env.run("VIEWS.workspace(fixtureView)");
+  env.run("applyRoleGuard()");
+  assert.equal(nodes.get("#ws-run").disabled, undefined);
+  assert.equal(nodes.get("#ws-save").disabled, true);
+  nodes.get("#ws-q").oninput({ target: { value: "MATCH (m:IpAddress) RETURN m.value ORDER BY m.risk DESC LIMIT 1" } });
+  await nodes.get("#ws-run").onclick();
+  assert.doesNotMatch(nodes.get("#ws-out").innerHTML, /Query failed/);
+  assert.deepEqual(requests.sort(), ["/api/easm/hosts?size=500", "/api/easm/vulns?status=open&size=2000"]);
+  assert.match(nodes.get("#ws-out").innerHTML, /192\.0\.2\.2/);
+  assert.doesNotMatch(nodes.get("#ws-out").innerHTML, /192\.0\.2\.1|every property shown is measured/);
+  assert.match(nodes.get("#ws-out").innerHTML, /recorded inventory and available evidence, not a live check/);
+  assert.match(nodes.get("#ws-out").innerHTML, /filters apply to the 2 loaded records/);
+  env.context.AETHER_PREVIEW_ROUTES = previewRoutes;
+  await env.run("VIEWS.workspace(fixtureView)");
+  assert.ok(nodes.has("#ws-run"));
+  assert.equal(nodes.has("#ws-save"), false, "Save is not rendered and has no handler in the preview");
+});
+
+test("the built preview registers the read-only routes and guards writes", {
+  skip: previewDir ? false : "Set EASM_PREVIEW_DIR to a generated preview dist directory",
+}, async () => {
+  const env = runtime();
+  const previewStatic = join(previewDir, "static");
+  env.load(previewStatic, "preview-data-v4.js");
+  env.load(previewStatic, "preview-adapter-v4.js");
+  assert.equal(env.context.AETHER_PREVIEW_DATA, undefined, "Snapshot should not remain on Window after startup");
+  const [style] = env.listeners.get("DOMContentLoaded");
+  style.listener();
+  const [guard] = env.listeners.get("click");
+  assert.equal(guard.options, true, "Write-control guard must run in capture phase");
+  assert.match(env.styles[0], /\{display:none!important;pointer-events:none!important\}/);
+  for (const selector of ["[data-seed-scan]", "[data-seed-del]", "#seed-add", "#ack-all", "#ws-save",
+    "[data-vuln]", "[data-ev-save]", "[data-watch]", '[href="#settings"]', '[href="#dashboard"]']) {
+    assert.ok(env.styles[0].split("{")[0].split(",").includes(selector), `Control not hidden: ${selector}`);
+    const calls = [];
+    guard.listener({
+      target: new env.context.Element(selector), preventDefault: () => calls.push("prevent"),
+      stopImmediatePropagation: () => calls.push("stop"),
+    });
+    assert.deepEqual(calls, ["prevent", "stop"], `Control not intercepted: ${selector}`);
+  }
+
+  env.load(previewStatic, "app.js");
+  env.load(previewStatic, "r7views.js");
+  const exposed = Array.from(env.context.AETHER_PREVIEW_ROUTES);
+  const sampleRoutes = ["artifacts", "attribution", "savedqueries", "referencelists", "connectors", "policies", "scanners"];
+  assert.deepEqual([...exposed].sort(), [...previewRoutes, ...sampleRoutes].sort(), "Unexpected preview route inventory");
+  for (const id of exposed) {
+    assert.equal(env.run(`typeof VIEWS[${JSON.stringify(id)}]`), "function", `Missing preview renderer: ${id}`);
+    assert.deepEqual(route(env, "#" + id), [id, "#" + id]);
+  }
+  assert.deepEqual(directory(env, true).links, exposed.filter(id => id !== "modules-directory").sort());
+  for (const id of [...installedOnlyAtBaseline, ...installedOffDirectory, ...adminRoutes].filter(id => !exposed.includes(id))) {
+    assert.deepEqual(route(env, "#" + id), ["overview", "#overview"]);
+  }
+  const sampleHeadings = {
+    artifacts: "Stored artifact metadata", attribution: "Stored attribution reviews",
+    savedqueries: "Saved Queries", referencelists: "Reference Lists", connectors: "Connectors",
+    policies: "Policy reviews", scanners: "Worker availability",
+  };
+  const fetch = env.context.fetch;
+  const sampleCalls = [];
+  env.context.fetch = (...args) => {
+    sampleCalls.push(args[0]);
+    throw new Error("Sample catalogs must not access any endpoint");
+  };
+  env.context.localStorage = {
+    getItem: (...args) => { sampleCalls.push(["storage read", ...args]); },
+    setItem: (...args) => { sampleCalls.push(["storage write", ...args]); },
+  };
+  for (const id of sampleRoutes) {
+    const nodes = new Map();
+    const view = { querySelector(name) {
+      if (!nodes.has(name)) nodes.set(name, { value: "", addEventListener() {} });
+      return nodes.get(name);
+    } };
+    env.context.sampleView = view;
+    await env.run(`VIEWS[${JSON.stringify(id)}](sampleView)`);
+    const markup = [view.innerHTML, ...Array.from(nodes.values(), node => node.innerHTML)].join(" ");
+    assert.ok(markup.includes(sampleHeadings[id]), `Expected a sample projection, not the installed renderer: ${id}`);
+    assert.match(markup, /read-only|sample|preview/i);
+    assert.doesNotMatch(markup, /<form\b|<button\b|\bhref=["'](?:https?:|\/)/i);
+    if (id === "artifacts") assert.doesNotMatch(markup, /<pre\b|<code\b|data-(?:download|raw|delete)/i);
+  }
+  assert.deepEqual(sampleCalls, [], "Sample catalogs must not access APIs or private browser storage");
+  const me = await fetch("/api/easm/auth/me");
+  assert.equal(me.status, 200);
+  assert.equal((await me.json()).role, "viewer");
+  const posture = await fetch("/api/easm/posture");
+  assert.equal(posture.status, 200);
+  assert.ok(Number.isInteger((await posture.json()).hosts_up));
+  for (const [path, init] of [
+    ["/api/easm/posture", { method: "POST" }], ["/api/easm/posture", { method: "PUT" }],
+    ["/api/easm/posture", { method: "PATCH" }], ["/api/easm/posture", { method: "DELETE" }],
+    ["/api/easm/settings"], ["/api/easm/unknown"], ["https://outside.example.invalid/api/easm/posture"],
+  ]) assert.equal((await fetch(path, init)).status, 403, `Unexpected preview request allowed: ${path}`);
+});

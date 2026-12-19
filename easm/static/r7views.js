@@ -94,7 +94,7 @@
       <div class="px-5 py-4 border-b border-[#e4e6eb] flex items-center gap-2.5">${ph(o.icon || "sliders-horizontal", "text-[18px] text-[#3c4048]")}<div class="text-[15px] font-semibold text-[#17181c]">${esc(o.title)}</div>
         <button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7] text-[#6b7280]">${ph("x", "text-[16px]")}</button></div>
       <form data-form class="p-5 space-y-3 overflow-y-auto" style="max-height:78vh">${o.body}
-        <div class="flex justify-end gap-2 pt-1 sticky bottom-0" style="background:#fff"><button type="button" data-x class="r7btn h-10 px-4">${esc(o.cancelLabel || "Cancel")}</button>${o.readonly ? "" : `<button type="submit" class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">${esc(o.submitLabel || "Save")}</button>`}</div></form></div>`);
+        <div class="flex justify-end gap-2 pt-1 sticky bottom-0" style="background:#fff"><button type="button" data-x class="r7btn h-10 px-4">${esc(o.cancelLabel || "Cancel")}</button>${o.readonly ? "" : `<button type="submit"${o.readOnlySubmit ? " data-read-only-control" : ""} class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">${esc(o.submitLabel || "Save")}</button>`}</div></form></div>`);
     document.body.append(back, panel);
     const close = () => { back.remove(); panel.remove(); };
     back.onclick = close; panel.querySelectorAll("[data-x]").forEach((b) => b.onclick = close); escClose(panel, close);
@@ -1011,7 +1011,7 @@
       fs = props[pick].length ? props[pick] : fieldsOf(cur.q);
       render();
     };
-    const m = r7modal({ title: "Query Builder", icon: "stack", submitLabel: "Build query", wide: true,
+    const m = r7modal({ title: "Query Builder", icon: "stack", submitLabel: "Build query", readOnlySubmit: true, wide: true,
       body: `<div class="text-[12.5px] text-[#6b7280]">Compose a query across the unified model. The fields listed are the properties this deployment has on ${esc((R7_QUERIES.find((x) => x.k === pick) || {}).label || "objects")} rows. The generated openCypher loads into the editor.</div>
         <label class="block"><span class="text-[12px] text-[#3c4048]">Object type</span><select data-type class="${r7inp} mt-1.5 cursor-pointer">${opts}</select></label>
         <div data-fields class="space-y-3"></div>`,
@@ -1032,6 +1032,7 @@
   }
 
   async function r7workspace(v) {
+    const preview = Array.isArray(window.AETHER_PREVIEW_ROUTES);
     const st = state.r7ws = Object.assign({ sel: "identity", q: "", ran: false }, state.r7ws || {});
     const cur = () => R7_QUERIES.find((x) => x.k === st.sel) || R7_QUERIES[5];
     if (!st.q) st.q = cur().q;
@@ -1052,8 +1053,8 @@
         <div style="background:#1c1f24" class="px-4 py-4">
           <textarea id="ws-q" spellcheck="false" rows="8" class="w-full rounded-lg p-4 outline-none tnum-none" style="background:#12141a;color:#e8edf5;border:1px solid #2a2f38;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:13.5px;line-height:1.6;min-height:170px;resize:vertical">${esc(st.q)}</textarea>
           <div class="flex flex-wrap items-center gap-2 mt-3">
-            <button id="ws-run" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("play-circle", "text-[15px]")}Run query</button>
-            <button id="ws-save" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("bookmark-simple", "text-[14px]")}Save</button>
+            <button type="button" id="ws-run" data-read-only-control class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("play-circle", "text-[15px]")}Run query</button>
+            ${preview ? "" : `<button type="button" id="ws-save" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("bookmark-simple", "text-[14px]")}Save</button>`}
             <span id="ws-meta" class="ml-auto text-[12.5px] tnum" style="color:#8b94a3">No results yet</span></div></div>
         <div id="ws-out" class="border-t border-[#e4e6eb]"></div></div></div>`;
     const out = $("#ws-out", v), meta = $("#ws-meta", v);
@@ -1084,7 +1085,8 @@
           + `${p.distinct ? " · DISTINCT" : ""}${p.where ? ` · WHERE ${p.where}` : ""}${p.limit ? ` · LIMIT ${fmt(p.limit)}` : ""}`
           + (allCols.length > cols.length ? ` · table shows the first ${cols.length} of ${allCols.length} returned properties` : "")
           + (p.key === "identity" ? " · identities come from reconnaissance and imported breach data; there is no directory source, so MFA state is not known" : "")
-          + (["machine", "ipaddress", "networkservice"].includes(p.key) ? " · every property shown is measured by this deployment's scans" : ""));
+          + (["machine", "ipaddress", "networkservice"].includes(p.key) ? " · results use recorded inventory and available evidence, not a live check" : "")
+          + (loaded.total > loaded.rows.length ? ` · filters apply to the ${fmt(loaded.rows.length)} loaded records` : ""));
         st.ran = true;
         meta.textContent = `${fmt(shown.length)} result${shown.length === 1 ? "" : "s"} · ${Date.now() - t0} ms`;
       } catch (e) { fail("Query failed: " + (e && e.message ? e.message : "unreachable")); meta.textContent = "Error"; }
@@ -1097,7 +1099,8 @@
     });
     $("#ws-q", v).oninput = (e) => { st.q = e.target.value; };
     $("#ws-run", v).onclick = run;
-    $("#ws-save", v).onclick = async () => {
+    const save = $("#ws-save", v);
+    if (save) save.onclick = async () => {
       const label = (R7_QUERIES.find((x) => x.k === st.sel) || {}).label || "Assets";
       const name = await askText({ title: "Save this query", label: "Query name", value: `${label} query`, verb: "Save query", icon: "bookmark-simple", hint: "Saved queries are kept in this browser and listed under Saved Queries." }); if (!name) return;
       const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type: label, q: st.q, by: "aether.admin", vis: "Private", last: new Date().toISOString() }); store.set(SQ_KEY, c.slice(0, 100));
