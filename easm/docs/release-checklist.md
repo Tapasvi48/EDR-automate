@@ -38,3 +38,20 @@ every packaged script, in order, to the reviewed shell and staged sources, and v
 source marker. Generic CI does not supply a preview directory and skips the packaged-route
 test; the prepublish run above must report no skips. This verification does not prove the staged files came from that commit, test styling or confirm
 hosted bytes; review any preview-only overrides and verify the published artifact separately.
+
+To check that the delivered CSS, fonts and scripts match the reviewed staging inputs,
+rebuild in a temporary directory and compare the result to the actual publish archive:
+
+```sh
+set -eu
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+cp "$PREVIEW/build_preview.py" "$PREVIEW/preview-shell.html" "$scratch/"
+cp -R "$PREVIEW/dist" "$scratch/dist"
+python "$scratch/build_preview.py"
+tar -xOf "$ARCHIVE" dist/index.html > "$scratch/packed.html"
+cmp "$scratch/dist/index.html" "$scratch/packed.html"
+```
+
+This confirms the local package, not which bytes the hosted service returned or how
+the installed app behaves with real inventory.

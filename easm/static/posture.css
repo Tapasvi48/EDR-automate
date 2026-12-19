@@ -265,6 +265,12 @@
 .surface-overview .surface-foot { margin:auto 0 0; padding-top:.75rem; }
 .surface-overview .surface-empty { margin:auto; padding:1.5rem .5rem; text-align:center; }
 .surface-overview .surface-line { display:block; flex:1 1 auto; width:100%; height:auto; min-height:8rem; overflow:visible; }
+.surface-overview .surface-trend-details { margin-top:.45rem; font-size:.73rem; line-height:1.4; }
+.surface-overview .surface-trend-details summary { width:fit-content; max-width:100%; padding:.18rem .1rem; cursor:pointer; font-weight:600; color:var(--ink); }
+.surface-overview .surface-trend-details p { margin:.32rem 0; color:var(--muted); }
+.surface-overview .surface-trend-scroll { max-height:11rem; overflow:auto; overscroll-behavior:contain; }
+.surface-overview .surface-trend-scroll thead th { position:sticky; top:0; background:var(--surface); }
+.surface-overview .surface-trend-details :is(summary,.surface-trend-scroll):focus-visible { outline:2px solid var(--chart); outline-offset:1px; }
 .surface-overview .surface-axis line { stroke:var(--grid); stroke-width:1; }
 .surface-overview .surface-axis text { fill:var(--muted); font:10px system-ui,sans-serif; font-variant-numeric:tabular-nums; }
 .surface-overview .surface-line polyline { stroke:var(--chart); stroke-width:2; stroke-linejoin:round; }

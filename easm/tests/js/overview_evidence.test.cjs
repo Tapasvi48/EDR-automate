@@ -14,10 +14,13 @@ const end = source.indexOf('\n  async "scan-history"(v) {', start);
 assert.ok(start >= 0 && end > start, "Overview renderer was not found in app.js");
 const renderer = new vm.Script(`({${source.slice(start, end).trimEnd()}}).overview`);
 
-async function renderOverview(posture, routes, dashboards = null) {
-  const view = {};
+async function renderOverview(posture, routes, dashboards = null, inventory = {}) {
+  const view = { querySelectorAll(selector) {
+    assert.equal(selector,'a[href="#qips"],a[href^="#qips?"]');
+    return inventory.anchor ? [inventory.anchor] : [];
+  }};
   await renderer.runInNewContext({
-    render: { _t: 1 },
+    render: { _t: 1 }, state: inventory.state || {},
     api: async path => {
       if (path === "/posture") return posture;
       assert.equal(path, "/dashboards");
@@ -146,4 +149,49 @@ test("Unavailable or malformed analytics do not hide stored triage data", async 
     assert.match(html, /Port breakdown unavailable\.|No usable port counts to chart\./);
     assert.doesNotMatch(html, /class="surface-line"|class="surface-bars"/);
   }
+});
+
+test("Overview exact-count disclosures agree with both charts without mixing their populations", async () => {
+  const labels = ["12/30", "12/31", "1/1"];
+  const data = await renderOverview(posture, undefined, {
+    risky: { trend: { labels, values: [2,2,3] } },
+    summary: { trend_network_services: { labels, values: [5,7,7] } },
+  });
+  const tables = [...data.matchAll(/<details class="surface-trend-details">([\s\S]*?)<\/details>/g)].map(m => m[1]);
+  assert.equal(tables.length,2);
+  for (const [i, [seriesName, expected]] of [
+    ["elevated-risk services", [["Dec 30","2","2"],["Dec 31","0","2"],["Jan 1","1","3"]]],
+    ["open services", [["Dec 30","5","5"],["Dec 31","2","7"],["Jan 1","0","7"]]],
+  ].entries()) {
+    const html = tables[i];
+    assert.ok(html.includes("View exact counts") && html.includes(seriesName));
+    assert.ok(html.includes('tabindex="0"') && html.includes('scope="col">Cumulative'));
+    const rows = [...html.matchAll(/<tr><th scope="row">([^<]*)<\/th><td>([0-9]+)<\/td><td>([0-9]+)<\/td><\/tr>/g)].map(m=>m.slice(1));
+    assert.deepEqual(rows,expected);
+  }
+  const zeroAndMissing = await renderOverview(posture, undefined, {
+    risky: { trend: { labels, values: [0,0,0] } },
+    summary: { trend_network_services: { labels, values: [2,1,2] } },
+  });
+  assert.equal((zeroAndMissing.match(/<details class="surface-trend-details">/g) || []).length,1);
+  assert.ok(zeroAndMissing.includes("<tr><th scope=\"row\">Jan 1</th><td>0</td><td>0</td></tr>"));
+  assert.ok(zeroAndMissing.includes("Dated observations unavailable."));
+});
+
+test("fresh Overview inventory drilldowns discard stale narrowing without changing saved preferences", async () => {
+  const model = {qips:{q:"partner", page:3, colFilters:{3:["AS64500"]}, serverFilters:{asn:"AS64500"},
+    size:25, sort:{i:0, dir:-1}, hidden:{Network:true}}};
+  let click;
+  const anchor = {addEventListener(type, fn) { assert.equal(type,"click"); click = fn; }};
+  await renderOverview(posture, undefined, null, {state:model,anchor});
+  assert.equal(model.qips.q,"partner"); // Rendering Overview (or returning with Back) does not clear Inventory.
+  for (const event of [{button:1},{button:0,ctrlKey:true},{button:0,metaKey:true},{button:0,shiftKey:true},
+                       {button:0,altKey:true},{button:0,defaultPrevented:true}]) {
+    click(event);
+    assert.equal(model.qips.q,"partner");
+  }
+  click({button:0});
+  assert.deepEqual(JSON.parse(JSON.stringify(model.qips)),{
+    q:"",page:1,colFilters:{},serverFilters:{},size:25,sort:{i:0,dir:-1},hidden:{Network:true},
+  });
 });

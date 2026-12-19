@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from easm import auth, db
@@ -194,6 +195,7 @@ class LoginTests(ApiAuthBase):
         self.addCleanup(anon.close)
         self.assertEqual(viewer.get("/api/easm/auth/me").json()["role"], "viewer")
         self.assertEqual(admin.get("/api/easm/auth/me").json()["role"], "admin")
+        self.enterContext(mock.patch.object(db, "now", return_value=datetime(2026, 12, 19, tzinfo=timezone.utc)))
 
         for path, key in (("hosts?size=1", "rows"), ("telecom", "rows"),
                           ("scan/history", "rows"), ("posture", "scope")):

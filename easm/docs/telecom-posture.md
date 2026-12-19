@@ -63,3 +63,16 @@ A deployment operator can set `EASM_TELECOM_ATTESTATIONS` in the **EASM server p
 - Optional `asset_audience` values: `operator-infrastructure`, `customer-premises`, or `partner-managed`. Omit it if the asset owner has not declared one or the classification is ambiguous. It is not inferred from observations or used for scope approval or review-queue decisions. The observation must be linked to a recorded run in the asset's current scope and have a valid last-seen timestamp within the current inventory record's lifetime. If the inventory declaration exists but the observation lacks that provenance, its attestation status is `unbound`: the observation, evidence drawer and handoff do not inherit role, intended boundary, review date, audience, or a renewal/boundary action. This says nothing about other observations on the current asset. Expired, future, and unmatched declarations do not provide an audience.
 - The review queue requires a recent, singly attributable active observation and linked service record from the same recorded run on the current external-labeled scope, with evidence recorded after the UTC day of the declaration. This asks the operator to compare evidence with intended private or partner access; it does **not** prove where the measurement was taken, public access, a policy violation, or compliance. An absent cue is not a clearance. Current scope labels are not historical snapshots.
 - Unset the variable to turn it off. Malformed configurations, duplicate JSON fields or identity keys, and oversized input (more than 500 records or 65,536 characters) are rejected as a whole. The UI does not show the raw config, but existing authorized inventory viewers can read matched role, boundary, dates, and any declared asset audience. Keep contacts, customer identifiers, partner details and credentials out.
+
+
+### Inventory declaration renewals
+
+The authenticated Telecom report also includes `declaration_renewals`, a read-only inventory
+worklist separate from the observation queues. A row means **one exact current host declaration**
+is due today or within 30 calendar days in UTC. The asset can have zero matching observations;
+the last recorded up/down state is not a retirement decision. `matching_observations` counts only
+open Telecom observations bound to the same inventory generation and scope. Multiple observations
+do not duplicate a declaration. Rows are ordered by review date and then address. This report does
+not find assets, confirm ownership at observation time, grant access, renew declarations or send
+notifications. Disabled or malformed configuration returns a null count; a valid configuration
+with no eligible inventory records returns zero.

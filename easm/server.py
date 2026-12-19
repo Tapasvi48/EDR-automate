@@ -3007,6 +3007,7 @@ def telecom():
     queues = {}
     as_of = db.now()
     config_status, attestations = telecom_attestations.parse(os.environ.get("EASM_TELECOM_ATTESTATIONS"))
+    renewal_observations = {}
     for r in rows:
         try:
             info = json.loads(r.get("info") or "{}")
@@ -3051,6 +3052,8 @@ def telecom():
             observation_scope_matched=(observation_scan is not None and key is not None),
             finding_observed_at=r["last_seen"],
         )
+        if r["attestation"].get("renewal_due_soon"):
+            renewal_observations[key] = renewal_observations.get(key, 0) + 1
         r["review_reasons"] = telecom_posture.review_reasons(r)
         if r["attestation"]["status"] == "compare-boundary":
             r["review_reasons"].append("declared-boundary-review")
@@ -3069,7 +3072,17 @@ def telecom():
         observed += is_observed
         external += is_observed and r["surface"] == "external"
     by_plane = sorted(({**v, "hosts": len(v["hosts"])} for v in planes.values()), key=lambda x: (-x["n"], x["plane"]))
+    # The parser permits at most 500 declarations. Fetch only the associated host keys,
+    # without exposing unbound config values, assuming every host has a finding, or
+    # treating its last up/down observation as a retirement or ownership decision.
+    addresses = sorted({k[0] for k in attestations})
+    hosts = db.rows("""SELECT h.ip,h.first_seen,t.id AS scope_id,t.value AS scope_value
+                       FROM hosts h JOIN targets t ON t.id=h.target_id
+                       WHERE h.ip IN (""" + ",".join("?" for _ in addresses) + ")", addresses) if addresses else []
+    renewals = telecom_attestations.renewal_report(
+        config_status, attestations, hosts, renewal_observations, as_of=as_of)
     return {"rows": rows, "by_plane": by_plane, "review_queues": queues, "attestation_config": config_status,
+            "declaration_renewals": renewals,
             "totals": {"exposures": len(rows), "hosts": len({r["ip"] for r in rows}),
                        "critical": sum(p["critical"] for p in by_plane), "observed": observed,
                        "external_observed": external, "needs_evidence": len(rows) - observed,

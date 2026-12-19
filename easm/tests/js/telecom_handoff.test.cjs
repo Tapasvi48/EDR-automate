@@ -12,7 +12,7 @@ const source = readFileSync(join(__dirname, "../../static/app.js"), "utf8");
 const body = source.slice(source.indexOf("  async telecom(v) {"), source.indexOf("\n  async scanners(v) {")).trimEnd();
 const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
 
-async function openView(rows, routeQuery = {}, config = "ready") {
+async function openView(rows, routeQuery = {}, config = "ready", renewal) {
   const els = new Map();
   const get = key => {
     if (!els.has(key)) els.set(key, { value: "", focusCalls:0, scrollCalls:0, focus() { this.focusCalls++; }, scrollIntoView() { this.scrollCalls++; } });
@@ -26,7 +26,7 @@ async function openView(rows, routeQuery = {}, config = "ready") {
     api: async path => {
       assert.equal(path, "/telecom");
       requests.push(path);
-      return { rows, totals: { exposures: rows.length }, attestation_config: config };
+      return { rows, totals: { exposures: rows.length }, attestation_config: config, declaration_renewals: renewal };
     },
     window: {}, URLSearchParams, history: { replaceState(_, __, url) { links.push(url); } },
     $: get, fmt: String, esc: String, ipLink: String, dshort: String,
@@ -250,11 +250,11 @@ test("upcoming declarations count matching observations without changing overdue
   assert.deepEqual(requests,["/telecom"]);
 });
 
-test("a saved upcoming-declarations link displays an honest zero with unavailable configuration", async () => {
+test("a saved upcoming-declarations link withholds the count when configuration is unavailable", async () => {
   const row = {...make(1,"Core","asset"),attestation:{status:"declared",renewal_due_soon:true}};
   const {get,view} = await openView([row],{queue:"upcoming-declarations"},"invalid");
   assert.match(view.innerHTML,/data-telco-filter="upcoming-declarations"[\s\S]*?telecom-queue-count">0<span/);
-  assert.equal(get("#telco-count").textContent,"0 matching observations");
+  assert.equal(get("#telco-count").textContent,"Observation count unavailable");
   assert.match(get("#telco-rows").innerHTML,/Current declarations are unavailable, so review dates cannot be evaluated/);
   assert.equal(get("#telco-handoff").disabled,true);
 });
@@ -300,4 +300,36 @@ test("unbound observations show why a declaration is unavailable without enterin
   assert.doesNotMatch(draft,/review by |Upcoming renewal:|undefined/);
   buttons.get("upcoming-declarations").onclick();
   assert.equal(get("#telco-count").textContent,"0 matching observations");
+});
+
+test("inventory renewal calendar includes due assets that have no observation", async () => {
+  const report = {status:"ready",window_days:30,count:2,rows:[
+    {ip:"192.0.2.11",review_by:"2026-12-19",days_until_review:0,matching_observations:2},
+    {ip:"192.0.2.33",review_by:"2027-01-18",days_until_review:30,matching_observations:0},
+  ]};
+  const rows = [1,2].map(n => ({...make(n,"Core","asset","192.0.2.11"),
+    attestation:{status:"declared",role:"core",boundary:"private",review_by:"2026-12-19",renewal_due_soon:true}}));
+  const {view,get,requests} = await openView(rows,{queue:"upcoming-declarations"},"ready",report);
+  assert.match(view.innerHTML,/Review 2 asset declarations/);
+  assert.match(view.innerHTML,/192\.0\.2\.11[\s\S]*?Due today<\/td>\s*<td class="p-2">2/);
+  assert.match(view.innerHTML,/192\.0\.2\.33[\s\S]*?30 days<\/td>\s*<td class="p-2">0/);
+  assert.doesNotMatch(get("#telco-rows").innerHTML,/192\.0\.2\.33/);
+  assert.equal(get("#telco-count").textContent,"2 matching observations");
+  assert.deepEqual(requests,["/telecom"]);
+});
+
+test("calendar distinguishes a verified empty result from missing, disabled and invalid reports", async () => {
+  const views = await Promise.all([
+    openView([],{}, "ready",{status:"ready",count:0,rows:[]}),
+    openView([],{}, "disabled",{status:"disabled",count:null,rows:[]}),
+    openView([],{}, "invalid",{status:"invalid",count:null,rows:[]}),
+    openView([],{}, "ready"),
+    openView([],{}, "ready",{status:"ready",count:1,rows:[]}),
+  ]);
+  assert.match(views[0].view.innerHTML,/No current asset declarations are due/);
+  assert.match(views[1].view.innerHTML,/calendar is not configured/);
+  for (const item of views.slice(2)) {
+    assert.match(item.view.innerHTML,/calendar is unavailable/);
+    assert.doesNotMatch(item.view.innerHTML,/No current asset declarations are due/);
+  }
 });

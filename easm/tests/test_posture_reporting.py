@@ -175,6 +175,60 @@ class PostureReportingTests(unittest.TestCase):
         self.assertNotIn("renew-declaration", invalid["review_queues"])
         self.assertTrue(all("renewal_due_soon" not in r["attestation"] for r in invalid["rows"]))
 
+    def test_asset_declaration_renewals_include_unobserved_inventory_and_count_only_bound_observations(self):
+        first = "2026-12-04T08:00:00Z"
+        self.conn.executemany("INSERT INTO targets(id,value,surface) VALUES(?,?,'external')",
+                              [(1, "core.example"), (2, "other.example")])
+        self.conn.executemany("INSERT INTO scans(id,target_id) VALUES(?,?)", [(7, 1), (8, 2)])
+        # .2 and .10 tie on date: sorting is numeric. .2 is marked down and has no finding.
+        specs = [(2, "2026-12-31"), (10, "2026-12-31"), (30, "2027-01-30"), (31, "2027-01-31"),
+                 (32, "2026-12-30"), (33, "2027-01-05"), (34, "2027-01-05"),
+                 (35, "2027-01-05"), (36, "2027-01-05"), (37, "2027-01-05")]
+        entries = []
+        for i, due in specs:
+            ip = f"192.0.2.{i}"
+            if i != 37:  # never disclose a declaration that did not match an inventory record
+                self.conn.execute("INSERT INTO hosts(ip,target_id,first_seen,up) VALUES(?,?,?,?)",
+                                  (ip, 2 if i == 35 else 1, "2026-12-07T08:00:00Z" if i == 34 else first, int(i != 2)))
+            entries.append(dict(ip=ip, first_seen=first, scope_id=1,
+                                scope_value="renamed.example" if i == 36 else "core.example",
+                                role="core", boundary="private", attested_on="2027-01-02" if i == 33 else "2026-12-06",
+                                review_by=due))
+        for vid, scan, state in [("one", 7, "open"), ("two", 7, "open"), ("old", 7, "open"),
+                                 ("legacy", None, "open"), ("moved", 8, "open"), ("fixed", 7, "fixed")]:
+            self.finding("192.0.2.10", 179, vid, category="Telecom exposure", scan=scan, status=state)
+        self.conn.execute("UPDATE vulns SET last_seen='2026-12-28T08:00:00Z'")
+        self.conn.execute("UPDATE vulns SET last_seen='2026-12-01T08:00:00Z' WHERE vuln_id='old'")
+        # 00:59:59 in +01:00 is still the preceding UTC date.
+        before = datetime.fromisoformat("2027-01-01T00:59:59+01:00")
+        with patch.dict(os.environ, {"EASM_TELECOM_ATTESTATIONS": json.dumps(entries), "EASM_API_TOKEN_ROLE": "viewer"}):
+            with patch.object(db, "now", return_value=before):
+                payload = self.get("telecom")
+            with patch.object(db, "now", return_value=before + timedelta(seconds=1)):
+                tomorrow = self.get("telecom")["declaration_renewals"]
+        report = payload["declaration_renewals"]
+        self.assertEqual(report, {
+            "as_of_utc": "2026-12-31T23:59:59+00:00", "status": "ready", "window_days": 30, "count": 3,
+            "rows": [{"ip": "192.0.2.2", "review_by": "2026-12-31", "days_until_review": 0, "matching_observations": 0},
+                     {"ip": "192.0.2.10", "review_by": "2026-12-31", "days_until_review": 0, "matching_observations": 2},
+                     {"ip": "192.0.2.30", "review_by": "2027-01-30", "days_until_review": 30, "matching_observations": 0}]})
+        self.assertEqual(sum(bool(r["attestation"].get("renewal_due_soon")) for r in payload["rows"]), 2)
+        self.assertEqual([r["ip"] for r in tomorrow["rows"]], ["192.0.2.30", "192.0.2.31"])
+        self.assertEqual([r["days_until_review"] for r in tomorrow["rows"]], [29, 30])
+        self.assertEqual(tomorrow["count"], len(tomorrow["rows"]))
+        self.assertNotIn("renamed.example", json.dumps(report))
+        guest = TestClient(server.app)
+        try:
+            self.assertEqual(guest.get("/api/easm/telecom").status_code, 401)
+        finally:
+            guest.close()
+
+    def test_asset_declaration_renewals_unavailable_is_not_a_verified_zero(self):
+        for raw, status, count in [("", "disabled", None), ("{", "invalid", None), ("[]", "ready", 0)]:
+            with self.subTest(raw=raw), patch.dict(os.environ, {"EASM_TELECOM_ATTESTATIONS": raw}):
+                report = self.get("telecom")["declaration_renewals"]
+                self.assertEqual((report["status"], report["count"], report["rows"]), (status, count, []))
+
     def test_attestation_is_bound_to_current_inventory_and_comparable_evidence(self):
         ip = "192.0.2.42"
         first = db.iso(db.now() - timedelta(days=10))
@@ -297,6 +351,8 @@ class PostureReportingTests(unittest.TestCase):
                              ["2001:db8::1", "2001:db8::2", "2001:db8::3"])
 
     def test_read_only_views_and_admin_boundary(self):
+        # Compare the two roles at one instant: Telecom includes a UTC report timestamp.
+        self.enterContext(patch.object(db, "now", return_value=datetime(2026, 12, 19, tzinfo=timezone.utc)))
         endpoints = ("hosts", "telecom", "scan/history")
         expected = {name: self.get(name) for name in endpoints}
         with patch.dict(os.environ, {"EASM_API_TOKEN_ROLE": "viewer"}):

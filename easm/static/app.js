@@ -2875,7 +2875,7 @@ const VIEWS = {
     const blankChart = text => `<p class="surface-empty">${text}</p>`;
     // These are cumulative *first observations* of records still matching the filter.
     // They are not daily scans, distinct live exposures or a historical risk balance.
-    const trend = (series, label) => {
+    const trend = (series, label, seriesName) => {
       const vals = series?.values, days = series?.labels;
       if (!Array.isArray(vals) || !Array.isArray(days) || vals.length < 2 || vals.length > 31 ||
           vals.length !== days.length || !vals.every(isCount) || !days.every(s => typeof s === "string") ||
@@ -2888,10 +2888,18 @@ const VIEWS = {
       const grid=Array.from({length:ticks+1},(_,i)=>`<line x1="${left}" y1="${y(i*step)}" x2="${right}" y2="${y(i*step)}"/><text x="${left-6}" y="${y(i*step)+3}" text-anchor="end">${fmt(i*step)}</text>`).join("");
       const dates=Array.from(new Set([0,Math.round((days.length-1)/3),Math.round(2*(days.length-1)/3),days.length-1]));
       const points=vals.map((n,i)=>`${x(i)},${y(n)}`).join(" ");
+      // The API starts each cumulative series at zero before its first reported day.
+      // A delta is the change between reported points, not a historical open/closed balance.
+      const exactRows = vals.map((n,i) => `<tr><th scope="row">${esc(prettyDay(days[i]))}</th><td>${fmt(n-(i ? vals[i-1] : 0))}</td><td>${fmt(n)}</td></tr>`).join("");
       return `<svg class="surface-line" viewBox="0 0 284 177" role="img" aria-label="${esc(label)}">
         <title>${esc(label)}</title><desc>${vals.map((n,i)=>esc(prettyDay(days[i]))+": "+fmt(n)).join("; ")}</desc>
         <g class="surface-axis">${grid}${dates.map(i=>`<text x="${x(i)}" y="170" text-anchor="${i===0?"start":i===days.length-1?"end":"middle"}">${esc(prettyDay(days[i]))}</text>`).join("")}</g>
-        <polyline fill="none" points="${points}"/>${vals.map((n,i)=>`<circle cx="${x(i)}" cy="${y(n)}" r="2.7"><title>${esc(prettyDay(days[i]))}: ${fmt(n)}</title></circle>`).join("")}</svg>`;
+        <polyline fill="none" points="${points}"/>${vals.map((n,i)=>`<circle cx="${x(i)}" cy="${y(n)}" r="2.7"><title>${esc(prettyDay(days[i]))}: ${fmt(n)}</title></circle>`).join("")}</svg>
+        <details class="surface-trend-details"><summary>View exact counts<span class="sr-only"> for ${esc(seriesName)}</span></summary>
+          <p>First observations of currently matching records. Added is the change since the prior point, or since the window began for the first row.</p>
+          <div class="surface-trend-scroll" role="region" aria-label="${esc(seriesName)} trend data" tabindex="0"><table class="surface-table">
+          <caption class="sr-only">${esc(label)}</caption><thead><tr><th scope="col">Date</th><th scope="col">Added</th><th scope="col">Cumulative</th></tr></thead>
+          <tbody>${exactRows}</tbody></table></div></details>`;
     };
     const riskyBars = () => {
       if (!Array.isArray(risk.by_port)) return blankChart("Port breakdown unavailable.");
@@ -2953,7 +2961,7 @@ const VIEWS = {
         <div class="surface-band-grid"><div class="surface-metric-pair" role="group" aria-label="Service indicators">
           ${metric("Network services",d.open_ports,"Service records marked open","#qservices")}
           ${metric("Elevated-risk services",risk.total,"Open service records with a risk score of 75 or higher","#ports?dashboard_filter=risky",true)}</div>
-          ${chartCard("Elevated-risk services trend",trend(risk.trend,"Cumulative first observations of current elevated-risk services"),"First recorded within 30 days · cumulative")}
+          ${chartCard("Elevated-risk services trend",trend(risk.trend,"Cumulative first observations of current elevated-risk services","elevated-risk services"),"First recorded within 30 days · cumulative")}
           ${chartCard("Elevated-risk services by port",riskyBars(),"Up to five ports, ranked by recorded service count")}
           ${chartCard("Risk review queues and indicators",`<table class="surface-table"><thead><tr><th scope="col">Queue or indicator</th><th scope="col">Records</th></tr></thead><tbody>
             ${queueRow("High-risk service records (80+)",d.high_risk,"#ports?risky=1")}
@@ -2966,7 +2974,7 @@ const VIEWS = {
         <div class="surface-band-grid surface-band-grid-secondary"><div class="surface-metric-pair" role="group" aria-label="Inventory indicators">
           ${metric("Assets in inventory",d.hosts_up,"Current inventory records","#qips")}
           ${metric("External-scope assets",scope.external,"Assigned external scope","#qips?scope=external")}</div>
-          ${chartCard("Open services trend",trend(summary.trend_network_services,"Cumulative first observations of current open services"),"First recorded within 30 days · cumulative")}
+          ${chartCard("Open services trend",trend(summary.trend_network_services,"Cumulative first observations of current open services","open services"),"First recorded within 30 days · cumulative")}
           ${chartCard("Service evidence mix",slices ? `<div class="surface-pie" style="background:conic-gradient(${slices})" aria-hidden="true"></div>` : blankChart(evidenceCaption),slices?evidenceCaption:"")}
           ${chartCard("Evidence &amp; coverage",`<ul class="posture-list overview-legend">${evidence.map(([k,label,desc]) => row(label,desc,services[k],"#ports?posture=1&evidence="+k,`<span class="overview-key overview-tone-${k}" aria-hidden="true"></span>`)).join("")}
             ${row("Endpoint coverage",coverage,null,"#connectors")}</ul>${evidenceBar}`)}
@@ -2989,6 +2997,12 @@ const VIEWS = {
         <a class="posture-metric" href="#telecom"><span>Telecom triage</span><small>Review network roles, evidence and owners.</small></a>
         <a class="posture-metric" href="#dashboards"><span>Reporting</span><small>Review certificate, service and CVE trends.</small></a>
       </nav></main>`;
+    // Overview counts describe their linked cohort, not a previous ad hoc Inventory search.
+    // Reset only on explicit same-tab activation; Back/Forward and opening a new tab leave this tab alone.
+    v.querySelectorAll('a[href="#qips"],a[href^="#qips?"]').forEach(a => a.addEventListener("click", e => {
+      if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !state.qips) return;
+      Object.assign(state.qips, { q:"", colFilters:{}, serverFilters:{}, page:1 });
+    }));
   },
 
   async "scan-history"(v) {
@@ -4274,7 +4288,11 @@ const VIEWS = {
     };
     const fetchSection = async (evidence, page, size) => {
       try { return await api("/events?" + qsFor(evidence, page, size)); }
-      catch (e) { return { rows: [], total: 0, counts: {}, evidence: {}, type_counts: [], timeline: { weeks: [], series: {} }, error: e.message }; }
+      catch (e) {
+        const status = Number(e?.status) || 0, denied = status === 401 || status === 403;
+        return { rows: [], failed: denied ? "denied" : "unavailable",
+          retryable: !status || status === 408 || status === 429 || status >= 500 };
+      }
     };
 
     const evPillS = (r) => r.evidence === "active" ? `<span class="inline-flex items-center gap-1 text-[11px] text-good">${ph("check-circle", "text-[12px]")}measured</span>`
@@ -4322,13 +4340,17 @@ const VIEWS = {
         <div class="flex flex-wrap items-center gap-2 px-4 py-2.5">
           <span class="text-[11px] uppercase tracking-wide font-semibold text-muted mr-1">Filters</span>
           ${SEVS.map((s) => `<button data-sev="${s}" class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors border-transparent hover:bg-[#f3f4f6]">
-            <span class="size-2 rounded-full" style="background:${SEVC[s]}"></span><span class="capitalize text-[#3c4048]">${s}</span><b data-sevn="${s}" class="tnum text-[#b0b6bf]">0</b></button>`).join("")}
+            <span class="size-2 rounded-full" style="background:${SEVC[s]}"></span><span class="capitalize text-[#3c4048]">${s}</span><b data-sevn="${s}" class="tnum text-[#b0b6bf]">—</b></button>`).join("")}
           <span class="h-5 w-px bg-[#e4e6eb] mx-1"></span>
           <div class="inline-flex p-0.5 rounded-lg bg-[#f1f3f6]">${[["", "All"], ["open", "Open"], ["closed", "Closed"]].map(([k, l]) => `<button data-state="${k}" class="h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${(F.status || "") === k ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}">${l}</button>`).join("")}</div>
           <select id="ev-type" class="h-7 rounded-md border border-[#e4e6eb] bg-white pl-2 pr-7 text-[12px] text-[#3c4048]"><option value="">All types</option></select>
           <select id="ev-source" title="Only events backed by a record this engine observed" class="h-7 rounded-md border border-[#e4e6eb] bg-white pl-2 pr-7 text-[12px] text-[#3c4048]"><option value="">All sources</option></select>
           <div class="relative ml-auto">${ph("magnifying-glass", "text-[14px] text-[#9aa1ab] absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="ev-q" value="${esc(F.q)}" placeholder="Search events" class="h-7 w-[220px] rounded-md border border-[#e4e6eb] bg-white pl-8 pr-2 text-[12.5px] outline-none focus:border-[#2f6bed]"/></div>
           <button id="ev-clear" class="${F.sev.length || F.type || F.status || F.q ? "" : "hidden"} h-7 px-2 text-[12px] text-[#6b7280] hover:text-[#17181c]">Clear</button>
+        </div>
+        <div id="ev-read-state" class="px-4 pb-2 text-[12px] text-fg2" hidden>
+          <span id="ev-read-note" role="status"></span>
+          <button type="button" id="ev-retry" data-read-only-control class="ml-2 text-accent font-medium" hidden>Retry event lists</button>
         </div>
         <details id="ev-tl-box" class="border-t border-[#eef0f3]" ${state.evTimeline ? "open" : ""}><summary class="list-none cursor-pointer px-4 py-2 flex items-center gap-2 text-[12px] text-[#6b7280] hover:text-[#17181c]">${ph("chart-bar", "text-[14px]")}Active evidence timeline<span class="ml-auto">${ph("caret-down", "text-[12px]")}</span></summary>
           <div class="px-4 pb-3"><div class="flex justify-end mb-1"><div class="inline-flex p-0.5 rounded-lg bg-[#f1f3f6]">${[["delta", "Delta"], ["cumulative", "Cumulative"], ["unique", "Unique"]].map(([k, l]) => `<button data-mode="${k}" class="h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${F.mode === k ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}">${l}</button>`).join("")}</div></div>
@@ -4350,11 +4372,22 @@ const VIEWS = {
         <div id="ev-passive-pager" class="flex items-center justify-between gap-3 px-4 py-2 border-t border-[#eef0f3] text-[12px] text-[#6b7280]"></div></section></div>`;
 
     const paint = (a, p) => {
-      // severity chip state + active counts
+      const partial = Boolean(a.failed || p.failed);
+      const notice = $("#ev-read-state", v), retry = $("#ev-retry", v);
+      const canRetry = Boolean(a.retryable || p.retryable);
+      const restoreFocus = document.activeElement === retry && !canRetry;
+      notice.hidden = !partial;
+      retry.hidden = !canRetry;
+      $("#ev-read-note", v).textContent = !partial ? "" : a.failed && p.failed
+        ? "Neither event list is available. Counts and filter options are unavailable."
+        : "One event list is unavailable. Type and source options show only the available list; combined counts are withheld.";
+      if (restoreFocus) $("#ev-q", v).focus({ preventScroll: true });
+      const facetLabel = n => partial ? "" : " (" + fmt(n) + ")";
+      // Severity counts belong to active evidence, not to the combined lists.
       v.querySelectorAll("[data-sev]").forEach((b) => {
         const on = F.sev.includes(b.dataset.sev), n = (a.counts || {})[b.dataset.sev] || 0;
         b.className = `inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors ${on ? "border-[#2f6bed] bg-[#f4f8ff]" : "border-transparent hover:bg-[#f3f4f6]"}`;
-        const nEl = b.querySelector("[data-sevn]"); if (nEl) { nEl.textContent = fmt(n); nEl.className = `tnum ${n ? "text-[#17181c]" : "text-[#b0b6bf]"}`; }
+        const nEl = b.querySelector("[data-sevn]"); if (nEl) { nEl.textContent = a.failed ? "—" : fmt(n); nEl.title = a.failed ? "Active count unavailable" : "Active event count"; nEl.className = `tnum ${n ? "text-[#17181c]" : "text-[#b0b6bf]"}`; }
       });
       v.querySelectorAll("[data-state]").forEach((b) => { const on = (F.status || "") === b.dataset.state; b.className = `h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${on ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}`; });
       // Both visible evidence sections feed the shared selectors, without double-counting either.
@@ -4367,19 +4400,21 @@ const VIEWS = {
         return Array.from(tally).sort((a,b) => b[1] - a[1] || a[0].localeCompare(b[0]));
       };
       const ty = $("#ev-type", v);
-      if (ty) ty.innerHTML = `<option value="">All types</option>${mergePicker(a.type_counts,p.type_counts,"event_type",F.type).map(([key,n]) => `<option value="${esc(key)}" ${F.type === key ? "selected" : ""}>${esc(key)} (${fmt(n)})</option>`).join("")}`;
+      if (ty) ty.innerHTML = `<option value="">All types</option>${mergePicker(a.type_counts,p.type_counts,"event_type",F.type).map(([key,n]) => `<option value="${esc(key)}" ${F.type === key ? "selected" : ""}>${esc(key)}${facetLabel(n)}</option>`).join("")}`;
       const srcSel = $("#ev-source", v);
-      if (srcSel) srcSel.innerHTML = `<option value="">All sources</option>${mergePicker(a.source_counts,p.source_counts,"source",F.source).map(([key,n]) => `<option value="${esc(key)}" ${F.source === key ? "selected" : ""}>${esc(engMeta(key)[0])} (${fmt(n)})</option>`).join("")}`;
+      if (srcSel) srcSel.innerHTML = `<option value="">All sources</option>${mergePicker(a.source_counts,p.source_counts,"source",F.source).map(([key,n]) => `<option value="${esc(key)}" ${F.source === key ? "selected" : ""}>${esc(engMeta(key)[0])}${facetLabel(n)}</option>`).join("")}`;
       const filtered = F.sev.length || F.type || F.source || F.status || F.q;
       $("#ev-clear", v)?.classList.toggle("hidden", !filtered);
 
+      const sectionError = (d, name) => d.failed === "denied"
+        ? "Access to " + name + " was denied." : "Could not load " + name + ".";
       const activeList = $("#ev-active-list", v), passiveList = $("#ev-passive-list", v);
-      activeList.innerHTML = a.rows.map(rowHtml).join("") || `<div class="px-4 py-10 text-center text-[12.5px] text-[#6b7280]">${a.error ? esc(a.error) : (filtered ? "No active events match these filters." : "No active events yet — measured deviations appear here after each scan.")}</div>`;
-      $("#ev-active-n", v).textContent = `${fmt(a.total)} event${a.total === 1 ? "" : "s"}`;
-      $("#ev-active-pager", v).innerHTML = pager(a, F.page, 25, "active");
-      passiveList.innerHTML = p.rows.map(rowHtml).join("") || `<div class="px-4 py-8 text-center text-[12.5px] text-[#6b7280]">${p.error ? esc(p.error) : (filtered ? "No passive-only deltas match these filters." : "No passive-only deltas — nothing here is claimed without a supporting active observation.")}</div>`;
-      $("#ev-passive-n", v).textContent = `${fmt(p.total)} event${p.total === 1 ? "" : "s"}`;
-      $("#ev-passive-pager", v).innerHTML = pager(p, F.ppage, 10, "passive");
+      activeList.innerHTML = a.rows.map(rowHtml).join("") || `<div class="px-4 py-10 text-center text-[12.5px] text-[#6b7280]">${a.failed ? sectionError(a, "active events") : (filtered ? "No active events match these filters." : "No active events yet — measured deviations appear here after each scan.")}</div>`;
+      $("#ev-active-n", v).textContent = a.failed ? "Count unavailable" : `${fmt(a.total)} event${a.total === 1 ? "" : "s"}`;
+      $("#ev-active-pager", v).innerHTML = a.failed ? "" : pager(a, F.page, 25, "active");
+      passiveList.innerHTML = p.rows.map(rowHtml).join("") || `<div class="px-4 py-8 text-center text-[12.5px] text-[#6b7280]">${p.failed ? sectionError(p, "passive events") : (filtered ? "No passive-only deltas match these filters." : "No passive-only deltas — nothing here is claimed without a supporting active observation.")}</div>`;
+      $("#ev-passive-n", v).textContent = p.failed ? "Count unavailable" : `${fmt(p.total)} event${p.total === 1 ? "" : "s"}`;
+      $("#ev-passive-pager", v).innerHTML = p.failed ? "" : pager(p, F.ppage, 10, "passive");
 
       // timeline (active only) — delta = per-week counts (bars), cumulative = running totals (area), unique = non-stacked
       const weeks = (a.timeline || {}).weeks || [], series = (a.timeline || {}).series || {};
@@ -4408,6 +4443,7 @@ const VIEWS = {
       paint(a, p);
       if (state.routeQuery && state.routeQuery.evidence === "passive") { delete state.routeQuery.evidence; $("#ev-passive-list", v)?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
     };
+    $("#ev-retry", v).onclick = load;
     state.evRefresh = () => { if (location.hash.startsWith("#events")) load(); };
 
     v.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { const k = b.dataset.sev; F.sev = F.sev.includes(k) ? F.sev.filter((x) => x !== k) : [...F.sev, k]; F.page = F.ppage = 1; load(); });
@@ -4667,6 +4703,20 @@ const VIEWS = {
     let key = own(labels,rq.queue) ? rq.queue : "all", page = 0, filtered = [];
     const rowCap = 50;
     const size = 25;
+    const renewal = d.declaration_renewals;
+    const renewalReady = renewal?.status === "ready" && Array.isArray(renewal.rows) && renewal.count === renewal.rows.length;
+    const declarationQueueUnavailable = k => (k === upcomingQueue || k === "renew-declaration") && d.attestation_config !== "ready";
+    const renewalWindow = Number.isSafeInteger(renewal?.window_days) && renewal.window_days > 0 ? renewal.window_days : 30;
+    const renewalDate = typeof renewal?.as_of_utc === "string" ? renewal.as_of_utc.match(/^\d{4}-\d{2}-\d{2}(?=T|$)/)?.[0] : null;
+    const renewalTable = renewalReady && renewal.rows.length ? `<details class="telecom-guide mt-3">
+      <summary>Review ${esc(plural(renewal.count,"asset declaration"))}</summary>
+      <div class="overflow-x-auto"><table class="w-full text-left text-sm">
+        <caption class="sr-only">Current inventory declarations due for review</caption>
+        <thead><tr><th scope="col" class="p-2">Inventory IP</th><th scope="col" class="p-2">Review by (UTC)</th><th scope="col" class="p-2">Time remaining</th><th scope="col" class="p-2">Matching observations</th></tr></thead>
+        <tbody>${renewal.rows.map(r => `<tr class="border-t border-border"><th scope="row" class="p-2 font-medium">${esc(r.ip)}</th>
+          <td class="p-2">${esc(r.review_by)}</td><td class="p-2">${r.days_until_review === 0 ? "Due today" : esc(plural(r.days_until_review,"day"))}</td>
+          <td class="p-2">${esc(fmt(r.matching_observations))}</td></tr>`).join("")}</tbody>
+      </table></div></details>` : "";
     v.innerHTML = `<main class="posture telecom-workspace">
       <header class="posture-hero"><div><p class="posture-kicker">Aether · Network operations</p><h1>Telecom exposure triage</h1>
         <p>Check what was observed, who owns it, and whether access matches the intended network design. A port alone does not identify a telecom function or prove a vulnerability.</p>
@@ -4680,10 +4730,16 @@ const VIEWS = {
         ${d.attestation_config === "invalid" ? '<p class="telecom-notice" role="status">Owner declarations failed validation and were not applied. Ask the deployment operator to review the configuration.</p>' : ""}
         <ul class="telecom-queue-grid">${Object.entries(queueNames).map(([k,label]) => `<li><button type="button" class="telecom-queue"
           data-telco-filter="${k}" aria-pressed="${k === key}" aria-controls="telco-results">
-          <span class="telecom-queue-line"><span>${label}</span><span class="telecom-queue-count">${fmt(k === upcomingQueue ? upcomingCount : d.review_queues?.[k] || 0)}<span class="sr-only"> observations</span></span></span>
+          <span class="telecom-queue-line"><span>${label}</span><span class="telecom-queue-count">${declarationQueueUnavailable(k) ? "Unavailable" : `${fmt(k === upcomingQueue ? upcomingCount : d.review_queues?.[k] || 0)}<span class="sr-only"> observations</span>`}</span></span>
           <span class="telecom-queue-help">${queueContext[k]}</span>
           <span class="telecom-queue-selected" aria-hidden="true">Selected</span>
         </button></li>`).join("")}</ul>
+      </section>
+      <section class="posture-card" aria-labelledby="telco-renewal-assets"><h2 id="telco-renewal-assets">Inventory declaration calendar</h2>
+        <p class="posture-muted">One row per current asset declaration due today or within ${fmt(renewalWindow)} UTC calendar days. Assets without observations can appear here. Observation filters do not change this calendar.</p>
+        ${renewalReady && renewalDate ? `<p class="posture-muted mt-2">Dates evaluated on <time datetime="${esc(renewalDate)}">${esc(renewalDate)}</time> (UTC).</p>` : ""}
+        ${renewalReady ? (renewalTable || '<p class="posture-muted mt-2">No current asset declarations are due in this window.</p>') :
+          `<p class="posture-muted mt-2">${renewal?.status === "disabled" ? "The declaration calendar is not configured." : "The declaration calendar is unavailable."}</p>`}
       </section>
       <details class="posture-card telecom-guide"><summary>What to verify with the telecom owner</summary>
         <dl><dt>Roaming and interconnect</dt><dd>Confirm the operator-declared role, partner boundary and policy owner. A 5G Security Edge Protection Proxy (SEPP) protects signalling between operators; a service hint cannot identify one.</dd>
@@ -4839,10 +4895,10 @@ const VIEWS = {
       };
     };
     handoff.onclick = () => prepare(filtered);
-    const inQueue = r => key === upcomingQueue ? dueSoon(r)
+    const inQueue = r => !declarationQueueUnavailable(key) && (key === upcomingQueue ? dueSoon(r)
       : key === "all" || (key === "external" && r.basis === "observed" && r.surface === "external")
         || (key === "review" && r.basis !== "observed") || (key === "followup" && (r.review_reasons || []).length > 0)
-        || (r.review_actions || []).includes(key);
+        || (r.review_actions || []).includes(key));
     const paint = () => {
       const q = search.value.trim().toLowerCase();
       const activeOwner = ownerFilter.value === "" ? null : ownerOptions[ownerFilter.value]?.[0];
@@ -4854,7 +4910,7 @@ const VIEWS = {
         && (!q || [r.ip, r.port, assetName(r), hint(r), r.business_owner, r.element, attestation(r), basis[r.basis]].some((x) => String(x || "").toLowerCase().includes(q))));
       filtered = rows;
       handoff.disabled = !rows.length || rows.length > rowCap;
-      handoff.textContent = `Prepare handoff (${fmt(rows.length)})`;
+      handoff.textContent = declarationQueueUnavailable(key) ? "Prepare handoff" : `Prepare handoff (${fmt(rows.length)})`;
       $("#telco-handoff-note",v).textContent = rows.length > rowCap ? "Narrow filters to 50 observations or fewer." : "Draft only · covers all matching pages";
       const pages = Math.max(1, Math.ceil(rows.length / size));
       page = Math.min(page, pages - 1);
@@ -4862,11 +4918,11 @@ const VIEWS = {
       $("#telco-result-kind", v).textContent = own(queueNames,key) ? "Operator queue" : "Observation filter";
       $("#telco-context", v).textContent = resultContext[key];
       const range = pages > 1 ? ` · Showing ${fmt(page * size + 1)}–${fmt(Math.min((page + 1) * size, rows.length))}` : "";
-      $("#telco-count", v).textContent = plural(rows.length, "matching observation") + range;
+      $("#telco-count", v).textContent = declarationQueueUnavailable(key) ? "Observation count unavailable" : plural(rows.length, "matching observation") + range;
       $("#telco-page", v).textContent = rows.length ? `Page ${page + 1} of ${pages}` : "";
       prev.disabled = page === 0; next.disabled = page + 1 >= pages;
       v.querySelectorAll("[data-telco-filter]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.telcoFilter === key)));
-      const emptyRows = key === upcomingQueue && d.attestation_config !== "ready"
+      const emptyRows = declarationQueueUnavailable(key)
         ? "Current declarations are unavailable, so review dates cannot be evaluated."
         : d.rows.length ? "No observations match those filters."
           : "No telecom observations recorded. This does not establish that the surface has no exposures.";

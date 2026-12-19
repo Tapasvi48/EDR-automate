@@ -115,3 +115,31 @@ def review(entries, key, *, as_of, basis, surface, observed_at, same_scan,
     if status == "expired":
         result.pop("asset_audience", None)
     return result
+
+
+def renewal_report(config_status, entries, inventory, observation_counts, *, as_of):
+    """Upcoming inventory declarations, including bound assets without open service hints."""
+    utc = as_of.astimezone(timezone.utc)
+    today = utc.date()
+    rows = []
+    report = {"status": config_status, "as_of_utc": utc.isoformat(),
+              "window_days": RENEWAL_DUE_SOON_DAYS, "count": None, "rows": rows}
+    if config_status != "ready":
+        return report
+    for host in inventory:
+        key = (host["ip"], host["first_seen"], host["scope_id"], host["scope_value"])
+        entry = entries.get(key)
+        if not entry or _timestamp(key[1]) > utc or _iso_date(entry["attested_on"]) > today:
+            continue
+        days = (_iso_date(entry["review_by"]) - today).days
+        if 0 <= days <= RENEWAL_DUE_SOON_DAYS:
+            rows.append({"ip": key[0], "review_by": entry["review_by"], "days_until_review": days,
+                         "matching_observations": observation_counts.get(key, 0)})
+    # IPs can span IPv4 and IPv6; preserve a deterministic tie-break for scoped IPv6.
+    def sort_key(row):
+        address = ipaddress.ip_address(row["ip"])
+        return row["review_by"], address.version, int(address), row["ip"]
+
+    rows.sort(key=sort_key)
+    report["count"] = len(rows)
+    return report

@@ -292,11 +292,45 @@ test("workspace viewer can query recorded inventory but cannot save a query", as
   nodes.get("#ws-q").oninput({ target: { value: "MATCH (m:IpAddress) RETURN m.value ORDER BY m.risk DESC LIMIT 1" } });
   await nodes.get("#ws-run").onclick();
   assert.doesNotMatch(nodes.get("#ws-out").innerHTML, /Query failed/);
-  assert.deepEqual(requests.sort(), ["/api/easm/hosts?size=500", "/api/easm/vulns?status=open&size=2000"]);
+  assert.deepEqual(requests, ["/api/easm/hosts?size=500"]);
   assert.match(nodes.get("#ws-out").innerHTML, /192\.0\.2\.2/);
   assert.doesNotMatch(nodes.get("#ws-out").innerHTML, /192\.0\.2\.1|every property shown is measured/);
   assert.match(nodes.get("#ws-out").innerHTML, /recorded inventory and available evidence, not a live check/);
   assert.match(nodes.get("#ws-out").innerHTML, /filters apply to the 2 loaded records/);
+  // Counts are calculated on the server for each inventory row, not reconstructed
+  // from the first page of findings. Detailed fields require a complete response.
+  let source = "partial", hostOk = true, count = 1;
+  requests.length = 0;
+  env.context.fetch = async (path, init) => {
+    assert.equal(init.method ?? "GET", "GET");
+    requests.push(path);
+    if (path === "/api/easm/hosts?size=500") return hostOk ? Response.json({total: 2, rows: [
+      {ip:"192.0.2.1", vulns:0}, {ip:"192.0.2.2", vulns:count},
+    ]}) : new Response(null,{status:503});
+    assert.equal(path, "/api/easm/vulns?status=open&size=2000");
+    if (source === "down") return new Response(null,{status:503});
+    return Response.json({total:source === "complete" ? 1 : 2001, rows:[{ip:"192.0.2.2",port:443,kev:1,cvss:9.1}]});
+  };
+  const runQuery = async q => {
+    nodes.get("#ws-q").oninput({target:{value:q}});
+    await nodes.get("#ws-run").onclick();
+    return nodes.get("#ws-out").innerHTML;
+  };
+  const zero = await runQuery("MATCH (m:IpAddress) WHERE m.vuln_count = 0 RETURN m.value");
+  assert.match(zero, /192\.0\.2\.1/); assert.doesNotMatch(zero, /192\.0\.2\.2/);
+  assert.deepEqual(requests, ["/api/easm/hosts?size=500"]);
+  count = null;
+  assert.match(await runQuery("MATCH (m:IpAddress) WHERE m.vuln_count = 0 RETURN m.value"),/counts are unavailable/);
+  count = 1;
+  const detailed = "MATCH (m:IpAddress) WHERE m.kev = true RETURN m.value ORDER BY m.max_cvss DESC";
+  for (const state of ["partial","down","complete"]) {
+    source = state;
+    const html = await runQuery(detailed);
+    if (state === "complete") { assert.match(html,/192\.0\.2\.2/); assert.doesNotMatch(html,/192\.0\.2\.1/); }
+    else { assert.match(html,/not evaluated/); assert.doesNotMatch(html,/No records match|192\.0\.2/); }
+  }
+  hostOk = false;
+  assert.match(await runQuery("MATCH (m:IpAddress) RETURN m.value"),/Stored inventory is unavailable/);
   env.context.AETHER_PREVIEW_ROUTES = previewRoutes;
   await env.run("VIEWS.workspace(fixtureView)");
   assert.ok(nodes.has("#ws-run"));

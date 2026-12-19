@@ -825,7 +825,9 @@
   const R7_WS_LAB = { IpAddress: "ipaddress", NetworkService: "networkservice", Domain: "domain", Certificate: "certificate", Machine: "machine", Identity: "identity", User: "identity" };
 
   async function r7wsVulnIndex() {
-    const d = await api("/vulns?status=open&size=2000").catch(() => ({ rows: [] }));
+    const d = await api("/vulns?status=open&size=2000").catch(() => null);
+    if (!d || !Array.isArray(d.rows) || !Number.isSafeInteger(d.total) || d.total !== d.rows.length)
+      throw new Error("Open finding details could not be loaded completely. This query was not evaluated. Use the Vulnerabilities page to review all open findings.");
     const byIp = {}, bySvc = {};
     const add = (m, k, v) => { const s = m[k] || (m[k] = { count: 0, max_cvss: 0, kev: false }); s.count++; s.max_cvss = Math.max(s.max_cvss, Number(v.cvss) || 0); s.kev = s.kev || !!v.kev; };
     (d.rows || []).forEach((v) => { if (!v.ip) return; add(byIp, v.ip, v); if (v.port != null) add(bySvc, v.ip + ":" + v.port, v); });
@@ -833,37 +835,47 @@
   }
   const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 864e5)));
 
-  async function r7wsRows(key) {
+  const wsFindingCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  async function r7wsRows(key, fields = new Set()) {
+    const needsDetails = fields.has("max_cvss") || fields.has("kev");
+    const details = () => needsDetails ? r7wsVulnIndex() : {byIp:{}, bySvc:{}};
+    const inventory = async (url) => {
+      const d = await api(url).catch(() => null);
+      if (!d || !Array.isArray(d.rows)) throw new Error("Stored inventory is unavailable. This query was not evaluated.");
+      if (fields.has("vuln_count") && d.rows.some(r => wsFindingCount(key === "networkservice" ? r.findings : r.vulns) === null))
+        throw new Error("Open finding counts are unavailable. This query was not evaluated.");
+      return d;
+    };
     if (key === "identity") {
       const ids = await r7identityRows();
       return { total: ids.length, rows: ids.map((x) => ({ name: x.name, type: x.type, source: x.src, target: x.scope || "",
         privileged: !!x.adm, first_seen: x.first, last_seen: x.last, _r: x })) };
     }
     if (key === "machine") {
-      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const [d, vi] = await Promise.all([inventory("/hosts?size=500"), details()]);
       const rows = (d.rows || []).map((r) => { const a = r7assetRow(r), s = vi.byIp[a.ip] || { count: 0, max_cvss: 0, kev: false };
         return { name: a.name, ip: a.ip, os_family: r7osGuess(r), class: "Machine", asset_type: a.pub ? "Internet-facing host" : "Private-range host",
           network: a.network, public: a.pub, organization: a.org, risk: a.risk, open_ports: (r.ports || []).length || r.open_ports || 0,
           first_seen: r.first_seen, last_seen: a.last, seen_days: ageDays(r.first_seen), idle_days: ageDays(a.last),
-          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+          vuln_count: wsFindingCount(r.vulns), max_cvss: needsDetails ? s.max_cvss : null, kev: needsDetails ? s.kev : null, _r: r }; });
       return { total: d.total ?? rows.length, rows };
     }
     if (key === "ipaddress") {
-      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const [d, vi] = await Promise.all([inventory("/hosts?size=500"), details()]);
       const rows = (d.rows || []).map((r) => { const s = vi.byIp[r.ip] || { count: 0, max_cvss: 0, kev: false };
         return { value: r.ip, ip_version: String(r.ip).includes(":") ? "V6" : "V4", network: r.netname || "—", public: isPublicIp(r.ip),
           hostname: r.hostname || "", organization: r.org || r.asn_holder || "—", country: r.country || "", risk: r.risk || 0,
           first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
-          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+          vuln_count: wsFindingCount(r.vulns), max_cvss: needsDetails ? s.max_cvss : null, kev: needsDetails ? s.kev : null, _r: r }; });
       return { total: d.total ?? rows.length, rows };
     }
     if (key === "networkservice") {
-      const [d, vi] = await Promise.all([api("/ports?state=open&size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const [d, vi] = await Promise.all([inventory("/ports?state=open&size=500"), details()]);
       const rows = (d.rows || []).map((r) => { const s = vi.bySvc[r.ip + ":" + r.port] || { count: 0, max_cvss: 0, kev: false };
         return { ip: r.ip, port: r.port, protocol: r.proto || "tcp", service: r.service || "", application_protocol: r.http || "",
           product: [r.product, r.version].filter(Boolean).join(" ") || "", tls: !!r.tls, risk: r.risk || 0, evidence: r.evidence || "",
           first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
-          vuln_count: r.findings || s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+          vuln_count: wsFindingCount(r.findings), max_cvss: needsDetails ? s.max_cvss : null, kev: needsDetails ? s.kev : null, _r: r }; });
       return { total: d.total ?? rows.length, rows };
     }
     if (key === "domain") {
@@ -1071,7 +1083,9 @@
       const t0 = Date.now();
       try {
         const p = r7wsParse(st.q);
-        const loaded = await r7wsRows(p.key);
+        const fields = new Set([...p.fields, ...r7wsConds(p.where).map(c => c.field),
+          ...p.order.split(",").map(t => t.trim().split(/\s+/)[0].split(".").pop())]);
+        const loaded = await r7wsRows(p.key, fields);
         if (viewStale(v)) return;
         const res = r7wsApply(loaded.rows, p);
         const allCols = p.fields.length ? p.fields : r7wsFieldsOf((R7_QUERIES.find((x) => x.k === p.key) || {}).q);
@@ -1126,7 +1140,7 @@
      so a saved query's name describes what its WHERE clause actually selects. */
   const sqDefault = (type) => { const w = R7_QUERIES.find((q) => q.k === SQ_TYPE_WS[type]); return w ? w.q : "MATCH (m:Machine) RETURN m.name, m.ip, m.asset_type, m.risk, m.last_seen ORDER BY m.risk DESC"; };
   const R7_SHIPPED = [
-    ["Assets with no vulnerability findings", "Assets", "MATCH (m:Machine) WHERE m.vuln_count = 0 RETURN m.name, m.ip, m.asset_type, m.open_ports, m.last_seen ORDER BY m.last_seen DESC LIMIT 50"],
+    ["Assets with no open vulnerability findings", "Assets", "MATCH (m:Machine) WHERE m.vuln_count = 0 RETURN m.name, m.ip, m.asset_type, m.open_ports, m.last_seen ORDER BY m.last_seen DESC LIMIT 50"],
     ["Assets with a CVSS 9 or higher finding", "Assets", "MATCH (m:Machine) WHERE m.max_cvss >= 9 RETURN m.name, m.ip, m.vuln_count, m.max_cvss, m.risk ORDER BY m.max_cvss DESC LIMIT 50"],
     ["Internet-facing assets with a high-risk service", "Assets", "MATCH (m:Machine) WHERE m.public = true AND m.risk >= 80 RETURN m.name, m.ip, m.risk, m.open_ports, m.last_seen ORDER BY m.risk DESC LIMIT 50"],
     ["Discovered in the last 30 days", "IP Addresses", "MATCH (m:IpAddress) WHERE m.seen_days <= 30 RETURN m.value, m.hostname, m.network, m.public, m.first_seen ORDER BY m.first_seen DESC LIMIT 50"],

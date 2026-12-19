@@ -3,7 +3,7 @@ import json
 import unittest
 from datetime import datetime, timezone
 
-from easm.telecom_attestations import parse, review
+from easm.telecom_attestations import parse, renewal_report, review
 
 
 class AttestationTests(unittest.TestCase):
@@ -118,3 +118,15 @@ class AttestationTests(unittest.TestCase):
         self.assertEqual(parse(json.dumps([row | {"other_property": "do not allow"}])), ("invalid", {}))
         duplicate = json.dumps([row])[:-2] + ', "asset_audience": "customer-premises"}]'
         self.assertEqual(parse(duplicate), ("invalid", {}))
+
+    def test_renewal_counts_only_current_generation_even_if_an_address_was_reused(self):
+        old_key = (self.key[0], "2026-10-01T00:00:00Z", *self.key[2:])
+        pending_key = ("2001:db8::1", "2026-12-17T01:00:00Z", *self.key[2:])
+        keys = [old_key, self.key, pending_key]
+        entries = parse(json.dumps([self.row | dict(zip(("ip", "first_seen", "scope_id", "scope_value"), key))
+                                    | {"attested_on": "2026-12-17"} for key in keys]))[1]
+        inventory = [dict(zip(("ip", "first_seen", "scope_id", "scope_value"), key)) for key in keys[1:]]
+        report = renewal_report("ready", entries, inventory, {old_key: 4, self.key: 1}, as_of=self.args["as_of"])
+        self.assertEqual(report["rows"], [{"ip": self.key[0], "review_by": "2026-12-31",
+                                         "days_until_review": 14, "matching_observations": 1}])
+        self.assertEqual(report["count"], 1)
