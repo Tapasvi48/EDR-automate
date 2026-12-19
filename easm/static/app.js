@@ -1559,7 +1559,7 @@ function ptModal(d, tg, presetTech) {
 }
 
 /* ---------- External Attack Surface — IP slide-over panel (General / DNS and Whois RDAP) ---------- */
-async function asIpPanel(ip) {
+async function asIpPanel(ip, inventoryAddressClass) {
   document.querySelectorAll(".easm-drawer").forEach((e) => e.remove());
   const back = el(`<div class="easm-drawer fixed inset-0 z-[70]" style="background:rgba(23,24,28,.35)"></div>`);
   const panel = el(`<div class="easm-drawer fixed z-[75] top-0 right-0 bottom-0 flex flex-col bg-white" style="width:38vw;min-width:360px;max-width:100vw;box-shadow:4px 0 24px rgba(16,24,40,.12)">
@@ -1611,6 +1611,8 @@ async function asIpPanel(ip) {
       const ownerText = value => typeof value === "string" ? value.replace(/^ +| +$/g, "") : "";
       const businessOwner = ownerText(h.owner) || ownerText(h.seed?.owner) || "Unassigned";
       const cp = cloudOf(org);
+      // The detail endpoint does not classify IPs; reuse the clicked Inventory row, never guess.
+      const addressClass = inventoryAddressClass === "True" || inventoryAddressClass === "False" ? inventoryAddressClass : "Unknown";
       const open = (h.ports || []).filter((p) => p.state === "open");
       const claimedP = (h.ports || []).filter((p) => p.state === "claimed" || p.state === "unverified");
       const openConfirmed = open.filter((p) => (p.evidence || engClass(p.source)) === "active").length;
@@ -1629,7 +1631,7 @@ async function asIpPanel(ip) {
         ${prop("ASN", nb(h.asn, [srt.origin, srt.holder].filter(Boolean).join(" ")) === "—" ? "—" : linkVal(nb(h.asn, [srt.origin, srt.holder].filter(Boolean).join(" "))))}
         ${prop("Country", nb(h.country, sw.country))}
         ${prop("Operating system", osVal)}
-        ${prop("Public?", isPublicIp(h.ip) ? "True" : "False")}
+        ${prop("Global Address?", `${addressClass}<small class="block text-[12px] text-muted">Address classification only; not scope approval or a reachability test.</small>`)}
         ${prop("Cloud Provider", cp ? linkVal(cp) : "—")}
         ${prop("Cloud Account", `None <span class="italic" style="font-size:13px;color:#6b7280">(reference currently not resolved)</span>`)}
         ${prop("Nessus scan", `<span class="capitalize">${esc(String(h.nessus_status || "unknown").replaceAll("_", " "))}</span>${h.nessus_last_scan?.started_at ? ` <span class="text-muted text-[12px]">· ${esc(rel(h.nessus_last_scan.started_at))}</span>` : ""}`)}
@@ -1779,7 +1781,7 @@ function openQRow(a) {
   if (kind === "subnet") return openSubnetPanel(rec || { name: val });
   if (kind === "cert") return openCertPanel(rec || { name: val });
   if (kind === "service") return openServicePanel(rec?.ip, rec?.proto, rec?.port);
-  return asIpPanel(val);
+  return asIpPanel(val, a.dataset.qipGlobal);
 }
 function openIdentityPanel(r) {
   const recon = "Identities come from external reconnaissance only — e-mail addresses harvested from public sources during a scan, and accounts from imported breach data. This deployment has no directory (AD), agent or endpoint integration, so it never reports a local account, an MFA state or a department.";
@@ -2467,7 +2469,7 @@ function inventoryIpCsvValues(r) {
   const org = [present(r.org || r.asn_holder), present(r.country)].filter(Boolean).join(", ");
   return [r.ip, r.ip.includes(":") ? "V6" : "V4", present(r.netname), present(r.asn),
     org, os ? `${os}${r.os_source === "banner" ? " (inferred)" : ""}` : "",
-    vt ? `${flagged}/${total}` : "", r.global_address == null ? "Unknown" : r.global_address ? "True" : "False",
+    vt ? `${flagged}/${total}` : "", r.global_address === true ? "True" : r.global_address === false ? "False" : "Unknown",
     cloudOf(r.org || r.asn_holder), ATTRS.find(([key]) => key === r.attribution)?.[1] ?? "Unverified",
     String(r.tags || "").split(",").map(t => t.trim()).filter(Boolean).join(", "),
     r.scope === "external" ? "External" : r.scope === "internal" ? "Internal" : "Unknown",
@@ -4268,15 +4270,15 @@ const VIEWS = {
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
       ["IP Address", "IP Version", "Network", "ASN", "Reported Network Org", "Operating System", "VirusTotal", "Global Address?", "Cloud Hint", "Attribution", "Tags", "Scope", "Business Owner"], "IP Address",
       ipsFetch,
-      (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = r.global_address; const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="qips-record border-b border-border/50 last:border-0 hover:bg-surface2/40">
-        <td class="qips-identity pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
+      (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = r.global_address === true ? "True" : r.global_address === false ? "False" : "Unknown"; const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="qips-record border-b border-border/50 last:border-0 hover:bg-surface2/40">
+        <td class="qips-identity pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" data-qip-global="${pub}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
         <td class="px-2 py-3.5 text-fg2"><span class="qips-version">${r.ip.includes(":") ? "V6" : "V4"}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || '')}">${esc(r.netname || "—")}</span></td>
         <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[220px]" title="${esc(own)}">${esc(own)}${r.country && r.country !== "—" ? ` <span class="text-muted">· ${esc(r.country)}</span>` : ""}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: r.asset && r.asset.os })}</span></td>
         <td class="px-2 py-3.5">${vtPill(r.vt)}</td>
-        <td class="px-2 py-3.5"><span class="qips-value" title="Address classification, not a reachability test">${pub == null ? "Unknown" : pub ? "True" : "False"}</span></td>
+        <td class="px-2 py-3.5"><span class="qips-value" title="Address classification, not a reachability test">${pub}</span></td>
         <td class="px-2 py-3.5 text-fg2">${cp || "—"}</td>
         <td class="px-2 py-3.5" data-fv="${esc(attr)}">${attrSelect(r.ip, attr, cp)}</td>
         <td class="px-2 py-3.5">${tagsCell(r.ip, r.tags)}</td>
