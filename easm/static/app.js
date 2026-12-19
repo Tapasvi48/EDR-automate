@@ -3739,6 +3739,7 @@ const VIEWS = {
     const f = await api("/findings"), T = f.totals;
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const maxCat = Math.max(1, ...f.by_category.map((c) => c.n));
+    const noQualifiedRemediation = "No critical or high findings meet this remediation list’s evidence criteria.";
     const tile = (n, label, tone, sub) => `<div class="px-5 py-4"><div class="text-[12px] text-muted">${label}</div><div class="text-[26px] leading-none font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div>${sub ? `<div class="text-[11.5px] text-muted mt-1.5">${sub}</div>` : ""}</div>`;
     const cvssLabel = n => Number.isFinite(n) && n >= 0 && n <= 10 ? String(n) : "not recorded";
     const epssLabel = n => !Number.isFinite(n) || n < 0 || n > 1 ? "not recorded"
@@ -3758,9 +3759,16 @@ const VIEWS = {
           <table class="text-[12.5px]"><tbody>${f.exposed_services.map((p) => `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5">${riskPill(p.risk)}</td><td class="px-2 py-2.5">${ipLink(p.ip)}</td><td class="px-2 py-2.5 font-medium tnum">${p.port}</td><td class="pl-2 pr-5 py-2.5 text-fg2"><span class="block truncate max-w-[130px]">${esc(p.service || "")}</span></td></tr>`).join("") || emptyRow(4, "No open service records meet this risk threshold.")}</tbody></table></div></div>
       <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Prioritised remediation <span class="text-muted font-normal">· critical and high, with qualifying evidence</span></span><button id="copy-sum" class="btn btn-ghost h-8 px-3 flex items-center gap-1.5 text-[12px]">${ph("copy", "text-[14px]")}Copy summary</button></div>
         <ol class="divide-y divide-border/60">${f.remediation.map((r, i) => `<li class="flex items-start gap-4 px-5 py-3.5"><span class="size-6 rounded-lg bg-surface2 border border-border grid place-items-center text-[11.5px] text-muted tnum shrink-0">${i + 1}</span>
-          <div class="min-w-0 flex-1"><div class="text-[13.5px]">${esc(r.remediation)}</div><div class="text-[11.5px] text-muted font-mono mt-1 truncate">${esc((r.ids || "").split(",").slice(0, 4).join(" · "))}</div></div>${badge(r.severity)}<span class="text-[12.5px] tnum text-fg2 w-16 text-right shrink-0">${r.hosts} host${r.hosts > 1 ? "s" : ""}</span></li>`).join("") || `<li class="px-5 py-12 text-center text-muted text-[13px]">${ph("info", "text-[24px] text-muted block mb-2")}No critical or high findings meet this remediation list’s evidence criteria.</li>`}</ol></div></div>`;
+          <div class="min-w-0 flex-1"><div class="text-[13.5px]">${esc(r.remediation)}</div><div class="text-[11.5px] text-muted font-mono mt-1 truncate">${esc((r.ids || "").split(",").slice(0, 4).join(" · "))}</div></div>${badge(r.severity)}<span class="text-[12.5px] tnum text-fg2 w-16 text-right shrink-0">${r.hosts} host${r.hosts > 1 ? "s" : ""}</span></li>`).join("") || `<li class="px-5 py-12 text-center text-muted text-[13px]">${ph("info", "text-[24px] text-muted block mb-2")}${noQualifiedRemediation}</li>`}</ol></div></div>`;
     $("#copy-sum")?.addEventListener("click", async () => {
-      const t = `External attack surface — ${plural(T.hosts,"host")} last recorded up, ${plural(T.ports,"service record")} marked open, ${plural(T.vulns,"open finding")} (${fmt(T.kev)} KEV ${T.kev === 1 ? "match" : "matches"}).\n` + f.remediation.map((r, i) => `${i + 1}. [${r.severity}] ${r.remediation} — ${r.hosts} host(s)`).join("\n");
+      const t = [
+        `Stored inventory findings summary — ${plural(T.hosts,"host")} last recorded up, ${plural(T.ports,"service record")} marked open, ${plural(T.vulns,"open finding")} (${fmt(T.kev)} KEV ${T.kev === 1 ? "match" : "matches"}).`,
+        "Counts cover stored records across scopes, not verified public reachability.",
+        "KEV catalog matches do not establish exploitation on these hosts.",
+        "",
+        "Prioritised remediation (up to 20 groups of critical or high findings with qualifying evidence):",
+        ...(f.remediation.length ? f.remediation.map((r, i) => `${i + 1}. ${r.remediation} — ${plural(r.hosts, "host")}; highest severity: ${r.severity}`) : [noQualifiedRemediation]),
+      ].join("\n");
       try { await navigator.clipboard.writeText(t); toast("Summary copied to the clipboard"); } catch { toast("The browser blocked clipboard access — allow it for this site and try again.", true); }
     });
   },
