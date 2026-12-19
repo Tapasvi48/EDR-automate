@@ -14,7 +14,7 @@ const sample = (n,more) => Object.assign({id:n,ip:"192.0.2.88",port:179,name:"Ro
   evidence_age:"recent",service_last_seen:"2026-12-17T02:00:00+00:00",transport:"tcp"},more);
 async function open(rows,routeQuery = {}) {
   const nodes = new Map(), requests = [], revisions = [], drawer = {}, buttons = new Map();
-  const get = key => { if (!nodes.has(key)) nodes.set(key,{value:"",focus() {}}); return nodes.get(key); };
+  const get = key => { if (!nodes.has(key)) nodes.set(key,{value:"",focus() {},scrollIntoView() {}}); return nodes.get(key); };
   const v = { querySelectorAll(sel) {
     if (sel !== "[data-telco-evidence]") return [];
     const ids = [...get("#telco-rows").innerHTML.matchAll(/data-telco-evidence="(\d+)"/g)].map(x => x[1]);

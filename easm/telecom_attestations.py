@@ -88,6 +88,12 @@ def review(entries, key, *, as_of, basis, surface, observed_at, same_scan,
     entry = entries.get(key)
     if not entry:
         return {"status": "undeclared"}
+    # A declaration describes a specific generation of the inventory asset. A legacy
+    # row without recorded scope, or an observation outside that generation, is not
+    # evidence that the same declaration applies. Do not copy its fields or trigger
+    # boundary/renewal actions on the historic observation.
+    if not observation_scope_matched or not _within_inventory_lifetime(key[1], finding_observed_at, as_of):
+        return {"status": "unbound"}
     today = as_of.astimezone(timezone.utc).date()
     signed, due = _iso_date(entry["attested_on"]), _iso_date(entry["review_by"])
     status = "declared"
@@ -105,11 +111,7 @@ def review(entries, key, *, as_of, basis, surface, observed_at, same_scan,
     # overflowing at the end of the calendar supported by the declaration format.
     if 0 <= (due - today).days <= RENEWAL_DUE_SOON_DAYS:
         result["renewal_due_soon"] = True
-    # Audience has a stricter binding than the legacy role/boundary context: an old finding on a
-    # reused IP (or a legacy finding without recorded scope) cannot inherit the newer classification.
-    if "asset_audience" in result and not (
-        status != "expired" and observation_scope_matched
-        and _within_inventory_lifetime(key[1], finding_observed_at, as_of)
-    ):
-        del result["asset_audience"]
+    # Keep an expired declaration only for its review workflow, not audience classification.
+    if status == "expired":
+        result.pop("asset_audience", None)
     return result

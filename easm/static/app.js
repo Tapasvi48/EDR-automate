@@ -4633,6 +4633,7 @@ const VIEWS = {
       const category = audienceClass(r);
       if (category !== "unknown") return audiences[category];
       if (d.attestation_config === "invalid") return "Unknown · declaration configuration unavailable";
+      if (r.attestation?.status === "unbound") return "Unknown · observation not linked to declaration";
       if (r.attestation?.status === "expired") return "Unknown · declaration overdue for review";
       if (r.attestation?.status === "future") return "Unknown · declaration not yet in effect";
       return "Unknown · no current audience recorded";
@@ -4669,7 +4670,8 @@ const VIEWS = {
     v.innerHTML = `<main class="posture telecom-workspace">
       <header class="posture-hero"><div><p class="posture-kicker">Aether · Network operations</p><h1>Telecom exposure triage</h1>
         <p>Check what was observed, who owns it, and whether access matches the intended network design. A port alone does not identify a telecom function or prove a vulnerability.</p>
-        <div class="posture-hero-actions"><a class="posture-action" href="#overview">Back to overview</a></div></div>${postureIllustration}</header>
+        <div class="posture-hero-actions"><button type="button" id="telco-jump" class="posture-action" aria-controls="telco-rows">Jump to matching observations</button>
+          <a class="posture-action" href="#overview">Back to overview</a></div></div>${postureIllustration}</header>
       <div class="posture-metrics" role="group" aria-label="Filter telecom observations">${metrics.map(([k, count, caption]) =>
         `<button type="button" data-telco-filter="${k}" aria-pressed="${k === key}" aria-controls="telco-results" class="posture-metric">
           <span>${labels[k]}</span><strong>${fmt(count || 0)}</strong><small>${caption}</small></button>`).join("")}</div>
@@ -4704,12 +4706,12 @@ const VIEWS = {
             ${Object.entries(audiences).map(([k,label]) => `<option value="${k}">${label}</option>`).join("")}<option value="unknown">Unknown / needs review</option></select></label>
         </div>
         <p class="posture-muted" id="telco-audience-help">Asset audience describes current inventory as declared by the owner. It is not inferred from ports or network identifiers and does not establish reachability or scope approval.</p>
-        <p class="posture-muted" id="telco-owner-help">Search, owner and audience filters stay on this page and are not included in shared links.</p>
+        <p class="posture-muted" id="telco-owner-help">Ownership reflects the current asset or scope assignment, not ownership at observation time. Search, owner and audience filters stay on this page and are not included in shared links.</p>
         <div class="posture-page"><button id="telco-handoff" type="button">Prepare handoff</button><span id="telco-handoff-note" class="posture-muted"></span></div>
-        <p id="telco-count" class="posture-muted" role="status"></p>
+        <p id="telco-count" class="posture-muted" role="status" tabindex="-1"></p>
         <ul id="telco-rows" class="posture-records" aria-labelledby="telco-heading"></ul>
-        <div class="posture-page"><button type="button" id="telco-prev">Previous</button><span id="telco-page" class="posture-muted"></span>
-          <button type="button" id="telco-next">Next</button><button type="button" id="telco-clear">Clear filters</button></div>
+        <div class="posture-page"><button type="button" id="telco-prev" aria-label="Previous page of observations" aria-controls="telco-rows">Previous</button><span id="telco-page" class="posture-muted"></span>
+          <button type="button" id="telco-next" aria-label="Next page of observations" aria-controls="telco-rows">Next</button><button type="button" id="telco-clear">Clear filters</button></div>
       </section></main>`;
     const search = $("#telco-search", v), plane = $("#telco-plane", v), scope = $("#telco-scope", v);
     const ownerFilter = $("#telco-owner",v), audienceFilter = $("#telco-audience",v);
@@ -4724,8 +4726,9 @@ const VIEWS = {
     const attestation = (r) => {
       const a = r.attestation || {};
       if (d.attestation_config === "invalid") return "Declaration configuration unavailable";
+      if (a.status === "unbound") return "Declaration not linked to this observation: recorded scope or inventory lifetime could not be verified";
       if (a.status === "future") return "Declaration not yet in effect";
-      if (a.status === "undeclared" || !a.status) return "No owner declaration on record";
+      if (a.status === "undeclared" || !a.status) return "No matching owner declaration on record for this observation";
       const detail = `${roleLabels[a.role] || "Unknown role"} · ${boundaryLabels[a.boundary] || "Unknown boundary"}`;
       return `${detail} · ${a.status === "expired" ? "review overdue since" : "review by"} ${a.review_by}${dueSoon(r) ? " (due soon)" : ""}`;
     };
@@ -4765,7 +4768,7 @@ const VIEWS = {
       const { panel } = slideOver({ eyebrow:"Telecom / Observation", icon:"identification-card",
         title:`Evidence · ${r.ip || "Unknown asset"}`,
         body:`<div class="telecom-evidence-panel">
-          <p class="telecom-evidence-intro">Saved properties only. Service and role hints are not an owner declaration or proof of public access. Declared audience is inventory context, not evidence about the service.</p>
+          <p class="telecom-evidence-intro">Saved properties only. Service and role hints are not an owner declaration or proof of public access. Business owner reflects the current asset or scope assignment, not ownership at observation time. Declared audience is inventory context, not evidence about the service.</p>
           ${sections}<p class="telecom-evidence-empty" data-evidence-empty role="status" hidden>No matching properties.</p></div>` });
       const input = panel.querySelector("[data-sq]");
       input.setAttribute("aria-label","Search observation properties");
@@ -4815,7 +4818,7 @@ const VIEWS = {
       ].join("\n"));
       const draft = ["Telecom evidence handoff", `${plural(rows.length,"observation")} · draft, not sent`,
         "Service hints do not confirm a telecom role or vulnerability. External scope does not prove public access.",
-        ["Owner workload in this draft", "An IP can appear in more than one group. The groups are not recipients.", ...workload].join("\n"),
+        ["Owner workload in this draft", "Groups reflect the current asset or scope assignment, not ownership at observation time. An IP can appear in more than one group. The groups are not recipients.", ...workload].join("\n"),
         "Observation details", ...lines].join("\n\n");
       const dialog = dialogShell({title:"Telecom handoff draft",icon:"clipboard-text",verb:"Copy draft",cancel:"Done",
         body:`<p class="posture-muted">${groups.size > 1
@@ -4858,7 +4861,8 @@ const VIEWS = {
       $("#telco-heading", v).textContent = labels[key];
       $("#telco-result-kind", v).textContent = own(queueNames,key) ? "Operator queue" : "Observation filter";
       $("#telco-context", v).textContent = resultContext[key];
-      $("#telco-count", v).textContent = plural(rows.length, "matching observation");
+      const range = pages > 1 ? ` · Showing ${fmt(page * size + 1)}–${fmt(Math.min((page + 1) * size, rows.length))}` : "";
+      $("#telco-count", v).textContent = plural(rows.length, "matching observation") + range;
       $("#telco-page", v).textContent = rows.length ? `Page ${page + 1} of ${pages}` : "";
       prev.disabled = page === 0; next.disabled = page + 1 >= pages;
       v.querySelectorAll("[data-telco-filter]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.telcoFilter === key)));
@@ -4907,8 +4911,15 @@ const VIEWS = {
       resetPage();
     });
     search.oninput = plane.onchange = scope.onchange = ownerFilter.onchange = audienceFilter.onchange = resetPage;
-    prev.onclick = () => { page = Math.max(0, page - 1); paint(); };
-    next.onclick = () => { page += 1; paint(); };
+    // Put the next Tab on the first visible record, even when the pager button just became disabled.
+    const focusResults = () => {
+      const count = $("#telco-count", v);
+      count.focus({preventScroll:true});
+      count.scrollIntoView({behavior:"instant",block:"center",inline:"nearest"});
+    };
+    $("#telco-jump", v).onclick = focusResults;
+    prev.onclick = () => { if (!prev.disabled) { page--; paint(); focusResults(); } };
+    next.onclick = () => { if (!next.disabled) { page++; paint(); focusResults(); } };
     $("#telco-clear", v).onclick = () => {
       key = "all"; search.value = plane.value = scope.value = ownerFilter.value = audienceFilter.value = ""; resetPage(); search.focus();
     };

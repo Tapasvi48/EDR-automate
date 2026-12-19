@@ -107,6 +107,7 @@
 
 /* Local inventory workbench: keep the address in view while comparing properties. */
 #view .qips-workspace { border:1px solid #cbd6e5; border-radius:9px; background:#fff; }
+.qips-workspace .overflow-x-auto { position:relative; }
 .qips-workspace #q-wrap { min-width:18rem; }
 .qips-workspace #q-q { width:100%; min-width:18rem; border-radius:5px; }
 .qips-workspace #q-count:not(:empty),.qips-route-filters span,.qips-scope,.qips-version {
@@ -276,6 +277,7 @@
 .surface-overview .surface-bar-track i { display:block; height:100%; background:var(--chart); }
 .surface-overview .surface-table { width:100%; border-collapse:collapse; font-size:.76rem; line-height:1.4; color:var(--ink); table-layout:auto; }
 .surface-overview .surface-table :is(th,td) { padding:.36rem .4rem; border:1px solid var(--line); overflow-wrap:anywhere; }
+.surface-overview .surface-table th { white-space:normal; }
 .surface-overview .surface-table thead th { text-align:center; font-weight:640; }
 .surface-overview .surface-table tbody th { text-align:left; font-weight:450; }
 .surface-overview .surface-table td { text-align:center; font-variant-numeric:tabular-nums; }
@@ -307,3 +309,5 @@
   .surface-overview .surface-line circle { fill:CanvasText; }
   .surface-overview .surface-bar-track i { background:Highlight; forced-color-adjust:none; }
 }
+.telecom-workspace #telco-count { scroll-margin-block-start:4rem; }
+.telecom-workspace #telco-count:focus-visible { outline:2px solid #2459ce; outline-offset:3px; border-radius:2px; }

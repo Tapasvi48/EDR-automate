@@ -29,7 +29,7 @@ Scan History displays recent recorded terminal outcomes and reported counters. R
 
 | Area | Verified against synthetic data | Still required before installed acceptance |
 | --- | --- | --- |
-| Navigation and reporting | Preview directory and its 22 linked routes render; app-only routes are labeled. | Desktop and Android with real viewer and operator roles. |
+| Navigation and reporting | The current sample route contract exposes 30 routes: 29 linked pages plus the Page directory itself; 9 other directory entries are labeled App only. Registration does not prove every interaction works. | Desktop and Android with real viewer and operator roles. |
 | Inventory, findings and telecom | Evidence totals, owner/scope separation, declarations, and disposition retention tested. | Representative inventory latency and owner approval workflow. |
 | Events and dashboard history | Demo source/status filters use the fixed snapshot. History sorts by actual UTC instants and excludes future completions. | Operator-visible event counts and filters against deployed data. |
 | Screenshots | Recorded gallery renders in the demo; failing API requests use the shared retry state. | Installed retry and true empty state under real permissions. |

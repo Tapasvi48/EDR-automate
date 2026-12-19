@@ -154,6 +154,7 @@ class PostureReportingTests(unittest.TestCase):
             if signed:
                 declared.append(dict(ip=ip, first_seen=stamp, scope_id=1, scope_value="core.example",
                                      role="core", boundary="private", attested_on=signed, review_by=due))
+        self.conn.execute("UPDATE vulns SET first_seen='2026-12-15T00:00:00Z',last_seen='2026-12-15T00:00:00Z'")
         as_of = datetime(2026, 12, 17, 12, tzinfo=timezone.utc)
         with patch.object(db, "now", return_value=as_of):
             with patch.dict(os.environ, {"EASM_TELECOM_ATTESTATIONS": json.dumps(declared)}):
@@ -233,9 +234,10 @@ class PostureReportingTests(unittest.TestCase):
                 self.conn.execute("UPDATE vulns SET last_scan_id=4")
                 confirmed = self.get("telecom")["rows"][0]
         for row in (old, legacy):
-            self.assertEqual(row["attestation"]["status"], "declared")
-            self.assertEqual(row["attestation"]["role"], "core")
-            self.assertNotIn("asset_audience", row["attestation"])
+            self.assertEqual(row["attestation"], {"status": "unbound"})
+            self.assertNotIn("renew-declaration", row["review_actions"])
+            self.assertNotIn("review-boundary", row["review_actions"])
+        self.assertTrue(confirmed["attestation"]["renewal_due_soon"])
         self.assertEqual(confirmed["attestation"]["asset_audience"], "operator-infrastructure")
         self.assertEqual(confirmed["scope_authorized"], 0)
 

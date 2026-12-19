@@ -15,7 +15,7 @@ const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
 async function openView(rows, routeQuery = {}, config = "ready") {
   const els = new Map();
   const get = key => {
-    if (!els.has(key)) els.set(key, { value: "", focus() {} });
+    if (!els.has(key)) els.set(key, { value: "", focusCalls:0, scrollCalls:0, focus() { this.focusCalls++; }, scrollIntoView() { this.scrollCalls++; } });
     return els.get(key);
   };
   const modal = {};
@@ -257,4 +257,47 @@ test("a saved upcoming-declarations link displays an honest zero with unavailabl
   assert.equal(get("#telco-count").textContent,"0 matching observations");
   assert.match(get("#telco-rows").innerHTML,/Current declarations are unavailable, so review dates cannot be evaluated/);
   assert.equal(get("#telco-handoff").disabled,true);
+});
+
+test("jump and paging return the keyboard to the visible results, without changing route or filters", async () => {
+  const all = Array.from({length:32},(_,i)=>make(i+1,"Desk","asset"));
+  const {get,view,links,requests} = await openView(all,{scope:"external"});
+  const count = get("#telco-count"), next = get("#telco-next"), prev = get("#telco-prev");
+  assert.match(view.innerHTML,/id="telco-count"[^>]*tabindex="-1"/);
+  assert.equal(count.textContent,"32 matching observations · Showing 1–25");
+  assert.equal(count.focusCalls,0);
+  get("#telco-jump").onclick();
+  assert.equal(count.focusCalls,1);
+  next.onclick();
+  assert.equal(next.disabled,true);
+  assert.equal(count.textContent,"32 matching observations · Showing 26–32");
+  assert.equal(count.focusCalls,2);
+  assert.match(get("#telco-rows").innerHTML,/data-telco-evidence="26"/);
+  assert.doesNotMatch(get("#telco-rows").innerHTML,/data-telco-evidence="25"/);
+  prev.onclick();
+  assert.equal(prev.disabled,true);
+  assert.equal(count.focusCalls,3);
+  assert.equal(count.textContent,"32 matching observations · Showing 1–25");
+  assert.deepEqual(links,[]);
+  get("#telco-search").value="no such record"; get("#telco-search").oninput();
+  assert.equal(count.textContent,"0 matching observations");
+  assert.equal(count.focusCalls,3); // Typing or changing a filter must never pull focus away.
+  get("#telco-jump").onclick();
+  assert.equal(count.focusCalls,4);
+  assert.equal(count.scrollCalls,4);
+  assert.equal(get("#telco-search").value,"no such record");
+  assert.deepEqual(links,["#telecom?scope=external"]);
+  assert.deepEqual(requests,["/telecom"]);
+});
+
+test("unbound observations show why a declaration is unavailable without entering renewal or audience filters", async () => {
+  const rows = [{...make(1,"Operations","asset"), attestation:{status:"unbound"}}];
+  const {get,buttons} = await openView(rows,{},"ready");
+  assert.match(get("#telco-rows").innerHTML,/Declaration not linked to this observation/);
+  get("#telco-handoff").onclick();
+  const draft = get("#telco-draft").value;
+  assert.match(draft,/Declared asset audience: Unknown · observation not linked to declaration/);
+  assert.doesNotMatch(draft,/review by |Upcoming renewal:|undefined/);
+  buttons.get("upcoming-declarations").onclick();
+  assert.equal(get("#telco-count").textContent,"0 matching observations");
 });

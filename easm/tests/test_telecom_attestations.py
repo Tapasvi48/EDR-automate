@@ -36,7 +36,8 @@ class AttestationTests(unittest.TestCase):
         for day, want in ((datetime(2026, 11, 30, tzinfo=timezone.utc), "future"),
                           (datetime(2026, 12, 31, tzinfo=timezone.utc), "compare-boundary"),
                           (datetime(2027, 1, 1, tzinfo=timezone.utc), "expired")):
-            self.assertEqual(review(entries, self.key, **(self.args | {"as_of": day}))["status"], want)
+            args = self.args | {"as_of": day, "finding_observed_at": min(day, self.args["as_of"]).isoformat()}
+            self.assertEqual(review(entries, self.key, **args)["status"], want)
         for raw in ("{}", "[", '[{"ip":"192.0.2.1","ip":"192.0.2.2"}]', " " * 65537,
                     json.dumps([self.row, self.row]), json.dumps([self.row | {"review_by": "2026-02-30"}]),
                     json.dumps([self.row | {"boundary": "other"}]), json.dumps([self.row | {"scope_id": True}])):
@@ -81,7 +82,8 @@ class AttestationTests(unittest.TestCase):
                                  legacy | {"status": "declared", "asset_audience": audience})
                 self.assertEqual(review(entries, (*self.key[:2], 3, self.key[-1]), **self.args),
                                  {"status": "undeclared"})
-                future = self.args | {"as_of": datetime(2026, 11, 30, tzinfo=timezone.utc)}
+                future = self.args | {"as_of": datetime(2026, 11, 30, tzinfo=timezone.utc),
+                                      "finding_observed_at": "2026-11-29T00:00:00Z"}
                 self.assertEqual(review(entries, self.key, **future), {"status": "future"})
                 expired = self.args | {"as_of": datetime(2027, 1, 1, tzinfo=timezone.utc)}
                 overdue = review(entries, self.key, **expired)
@@ -98,8 +100,10 @@ class AttestationTests(unittest.TestCase):
         for change in changes:
             with self.subTest(change=change):
                 unverified = review(entries, self.key, **(self.args | change))
-                self.assertEqual(unverified["status"], "compare-boundary")
-                self.assertNotIn("asset_audience", unverified)
+                self.assertEqual(unverified, {"status": "unbound"})
+                # Changing the declaration to overdue must not create a renewal action either.
+                expired = parse(json.dumps([self.row | {"review_by": "2026-12-16"}]))[1]
+                self.assertEqual(review(expired, self.key, **(self.args | change)), {"status": "unbound"})
         for stamp in ("2026-10-31T19:00:00-05:00", "2026-12-17T00:00:00Z"):
             with self.subTest(stamp=stamp):
                 verified = review(entries, self.key, **(self.args | {"finding_observed_at": stamp}))
