@@ -1607,6 +1607,9 @@ async function asIpPanel(ip) {
       const sw = (h.whois && h.whois.rdap) || {}, srt = (h.whois && h.whois.routing) || {};
       const nb = (...vals) => vals.find((x) => x != null && String(x).trim() && x !== "—") || "—";
       const org = nb(h.org, h.asn_holder, sw.org, srt.holder);
+      // Match Inventory's SQLite trim() and owner precedence; network identity is not ownership.
+      const ownerText = value => typeof value === "string" ? value.replace(/^ +| +$/g, "") : "";
+      const businessOwner = ownerText(h.owner) || ownerText(h.seed?.owner) || "Unassigned";
       const cp = cloudOf(org);
       const open = (h.ports || []).filter((p) => p.state === "open");
       const claimedP = (h.ports || []).filter((p) => p.state === "claimed" || p.state === "unverified");
@@ -1631,7 +1634,7 @@ async function asIpPanel(ip) {
         ${prop("Cloud Account", `None <span class="italic" style="font-size:13px;color:#6b7280">(reference currently not resolved)</span>`)}
         ${prop("Nessus scan", `<span class="capitalize">${esc(String(h.nessus_status || "unknown").replaceAll("_", " "))}</span>${h.nessus_last_scan?.started_at ? ` <span class="text-muted text-[12px]">· ${esc(rel(h.nessus_last_scan.started_at))}</span>` : ""}`)}
         <details class="asd-det mt-4"><summary class="inline-flex items-center gap-2 cursor-pointer py-1.5 select-none list-none" style="font-size:15px;font-weight:600;color:#17181c"><span class="ph ph-caret-right" data-caret style="font-size:12px;color:#6b7280"></span>Additional properties</summary><div class="pl-1">
-          ${prop("Hostname", esc(h.hostname || "—"))}${prop("OS / device fingerprint", h.os_guess ? esc(osHow || "reported by the scan") : `<span class="text-muted">not identified${h.up ? " (nmap -O runs on the next scan)" : ""}</span>`)}${prop("Seed", `<span class="font-mono">${esc(nb(h.seed && h.seed.value, "—"))}</span>`)}${prop("Open ports", fmt(h.open_ports))}${prop("Risk", riskPill(h.risk))}${prop("Owner", esc(nb(h.owner, h.org, h.asn_holder)))}${prop("LOB", esc(nb(h.lob)))}${prop("Tags", (h.tags || []).length ? h.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : "—")}${prop("Identity resolved", h.identity_at ? esc(rel(h.identity_at)) : "not yet — runs on the next scan")}</div></details>
+          ${prop("Hostname", esc(h.hostname || "—"))}${prop("OS / device fingerprint", h.os_guess ? esc(osHow || "reported by the scan") : `<span class="text-muted">not identified${h.up ? " (nmap -O runs on the next scan)" : ""}</span>`)}${prop("Seed", `<span class="font-mono">${esc(nb(h.seed && h.seed.value, "—"))}</span>`)}${prop("Open ports", fmt(h.open_ports))}${prop("Risk", riskPill(h.risk))}${prop("Business Owner", esc(businessOwner))}${prop("LOB", esc(nb(h.lob)))}${prop("Tags", (h.tags || []).length ? h.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : "—")}${prop("Identity resolved", h.identity_at ? esc(rel(h.identity_at)) : "not yet — runs on the next scan")}</div></details>
         <details class="asd-det mt-1"><summary class="inline-flex items-center gap-2 cursor-pointer py-1.5 select-none list-none" style="font-size:15px;font-weight:600;color:#17181c"><span class="ph ph-caret-right" data-caret style="font-size:12px;color:#6b7280"></span>System properties</summary><div class="pl-1">
           ${prop("First discovered", dform(h.first_seen))}${prop("Last discovered", dform(h.last_seen))}${prop("Last scanned", h.last_seen ? `${dform(h.last_seen)}${h.last_scan_id ? ` <span class="text-muted text-[12px]">· scan #${h.last_scan_id}</span>` : ""}` : "—")}</div></details>
         <div class="mt-5 py-1.5" style="font-size:16px;font-weight:600;color:#17181c">Correlation information</div>
