@@ -43,6 +43,30 @@ class AttestationTests(unittest.TestCase):
             with self.subTest(raw=raw[:20]):
                 self.assertEqual(parse(raw), ("invalid", {}))
 
+    def test_due_soon_uses_utc_calendar_and_preserves_declaration_status(self):
+        # Both instants are December 17 UTC; local dates on either side must not shift renewal timing.
+        for stamp in ("2026-12-16T20:00:00-04:00", "2026-12-18T00:15:00+05:30"):
+            args = self.args | {"as_of": datetime.fromisoformat(stamp)}
+            for signed, due, expected, flagged in (
+                ("2026-12-01", "2026-12-16", "expired", False),
+                ("2026-12-01", "2026-12-17", "compare-boundary", True),
+                ("2026-12-01", "2027-01-16", "compare-boundary", True),
+                ("2026-12-01", "2027-01-17", "compare-boundary", False),
+                ("2026-12-18", "2026-12-19", "future", False),
+            ):
+                with self.subTest(stamp=stamp, signed=signed, due=due):
+                    rows = [self.row | {"attested_on": signed, "review_by": due}]
+                    state, entries = parse(json.dumps(rows))
+                    self.assertEqual(state, "ready")
+                    result = review(entries, self.key, **args)
+                    self.assertEqual(result["status"], expected)
+                    if flagged:
+                        self.assertIs(result["renewal_due_soon"], True)
+                    else:
+                        self.assertNotIn("renewal_due_soon", result)
+                    self.assertEqual(review(entries, (*self.key[:2], 8, self.key[-1]), **args),
+                                     {"status": "undeclared"})
+
     def test_asset_audience_is_opt_in_without_affecting_a_boundary_cue(self):
         status, entries = parse(json.dumps([self.row]))
         self.assertEqual(status, "ready")
@@ -60,8 +84,10 @@ class AttestationTests(unittest.TestCase):
                 future = self.args | {"as_of": datetime(2026, 11, 30, tzinfo=timezone.utc)}
                 self.assertEqual(review(entries, self.key, **future), {"status": "future"})
                 expired = self.args | {"as_of": datetime(2027, 1, 1, tzinfo=timezone.utc)}
-                self.assertEqual(review(entries, self.key, **expired),
-                                 legacy | {"status": "expired"})
+                overdue = review(entries, self.key, **expired)
+                self.assertEqual(overdue["status"], "expired")
+                self.assertNotIn("asset_audience", overdue)
+                self.assertNotIn("renewal_due_soon", overdue)
 
     def test_asset_audience_requires_observation_from_current_inventory_generation(self):
         entries = parse(json.dumps([self.row | {"asset_audience": "customer-premises"}]))[1]

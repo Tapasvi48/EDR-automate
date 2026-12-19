@@ -49,9 +49,11 @@ Overview → **External-scope assets without an owner** opens IP Addresses filte
 
 Overview's passive-only host count excludes a host with any recorded open active evidence, even if a different service on that host has a passive claim. A closed active record does not exclude a host. Service-level counts are unaffected.
 
-### Overdue telecom owner declarations
+### Telecom owner declaration renewal
 
 In **Telecom → Operator work queues**, **Overdue owner declarations** lists observations with a matched declaration whose UTC review date has passed. The due date itself is not overdue. Future or missing declarations and invalid configuration do not appear in the renewal queue. Open it directly with `#telecom?queue=renew-declaration`; **Prepare handoff** includes the renewal action without sending anything. A renewal flag is not a boundary discrepancy, public-exposure finding, or change in recorded reachability.
+
+**Owner declarations due soon** covers exact-matched current declarations whose review date falls between today and 30 days ahead, inclusive, in UTC. It is separate from the overdue queue, but an observation may also need a boundary review. The tile counts matching observations, so multiple observations of one asset can share a declaration. Open it directly with `#telecom?queue=upcoming-declarations`. Opening the queue, or preparing its local handoff text, does not renew a declaration or send a message.
 
 ### Telecom evidence scope mismatches
 

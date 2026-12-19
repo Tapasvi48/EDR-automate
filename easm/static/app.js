@@ -4600,13 +4600,16 @@ const VIEWS = {
       "review-evidence-scope": "Reconcile the observation and service evidence scopes",
       "review-boundary": "Compare the owner-declared boundary", "verify-evidence": "Verify evidence", "assign-owner": "Assign an owner", "confirm-scope": "Confirm scope approval",
     };
+    const upcomingQueue = "upcoming-declarations";
     const queueNames = {
       "renew-declaration": "Overdue owner declarations",
+      [upcomingQueue]: "Owner declarations due soon",
       "review-evidence-scope": "Evidence scope mismatches",
       "review-boundary": "Declared boundaries to review", "verify-evidence": "Evidence to verify", "assign-owner": "Unassigned owners", "confirm-scope": "Scope approval to review",
     };
     const queueContext = {
       "renew-declaration": "Ask the owner to confirm or renew a declaration whose review date has passed.",
+      [upcomingQueue]: "Current declarations due today or in the next 30 calendar days (UTC). The count is for observations, not distinct declarations.",
       "review-evidence-scope": "Check the recorded scopes before relying on linked service evidence.",
       "review-boundary": "Compare the recorded evidence with the owner's declared network boundary.",
       "verify-evidence": "Check the evidence source, timestamp and recorded reachability.",
@@ -4614,13 +4617,16 @@ const VIEWS = {
       "confirm-scope": "Check whether monitoring scope approval is on record.",
     };
     const own = (obj,k) => Object.prototype.hasOwnProperty.call(obj,k);
+    const currentDeclaration = r => d.attestation_config === "ready" && ["declared","compare-boundary"].includes(r.attestation?.status);
+    const dueSoon = r => currentDeclaration(r) && r.attestation.renewal_due_soon === true;
+    const upcomingCount = d.rows.filter(dueSoon).length;
     const audiences = {
       "operator-infrastructure": "Operator infrastructure", "customer-premises": "Customer premises",
       "partner-managed": "Partner-managed",
     };
     const audienceClass = r => {
       const a = r.attestation;
-      return d.attestation_config === "ready" && ["declared","compare-boundary"].includes(a?.status)
+      return currentDeclaration(r)
         && typeof a.asset_audience === "string" && own(audiences,a.asset_audience) ? a.asset_audience : "unknown";
     };
     const audienceText = r => {
@@ -4672,7 +4678,7 @@ const VIEWS = {
         ${d.attestation_config === "invalid" ? '<p class="telecom-notice" role="status">Owner declarations failed validation and were not applied. Ask the deployment operator to review the configuration.</p>' : ""}
         <ul class="telecom-queue-grid">${Object.entries(queueNames).map(([k,label]) => `<li><button type="button" class="telecom-queue"
           data-telco-filter="${k}" aria-pressed="${k === key}" aria-controls="telco-results">
-          <span class="telecom-queue-line"><span>${label}</span><span class="telecom-queue-count">${fmt(d.review_queues?.[k] || 0)}<span class="sr-only"> observations</span></span></span>
+          <span class="telecom-queue-line"><span>${label}</span><span class="telecom-queue-count">${fmt(k === upcomingQueue ? upcomingCount : d.review_queues?.[k] || 0)}<span class="sr-only"> observations</span></span></span>
           <span class="telecom-queue-help">${queueContext[k]}</span>
           <span class="telecom-queue-selected" aria-hidden="true">Selected</span>
         </button></li>`).join("")}</ul>
@@ -4721,7 +4727,7 @@ const VIEWS = {
       if (a.status === "future") return "Declaration not yet in effect";
       if (a.status === "undeclared" || !a.status) return "No owner declaration on record";
       const detail = `${roleLabels[a.role] || "Unknown role"} · ${boundaryLabels[a.boundary] || "Unknown boundary"}`;
-      return `${detail} · ${a.status === "expired" ? "review overdue since" : "review by"} ${a.review_by}`;
+      return `${detail} · ${a.status === "expired" ? "review overdue since" : "review by"} ${a.review_by}${dueSoon(r) ? " (due soon)" : ""}`;
     };
     const assetName = (r) => r.asset?.name || r.hostname || "";
     const hint = (r) => (r.name || "").split(" exposed")[0] || "Unknown service";
@@ -4802,6 +4808,7 @@ const VIEWS = {
         `   Owner: ${oneLine(owner(r))}`,
         `   Owner declaration: ${oneLine(attestation(r))}`,
         `   Declared asset audience: ${audienceText(r)}`,
+        ...(dueSoon(r) ? ["   Upcoming renewal: Confirm the review date with the owner and ask whether the declaration should be renewed or updated."] : []),
         `   Actions: ${(r.review_actions || []).map(k=>actions[k]).filter(Boolean).join(", ") || "Review with the owner"}`,
         `   Why: ${(r.review_reasons || []).map(k=>why[k]).filter(Boolean).join("; ") || "No review flags on this observation"}`,
         `   Next step: ${oneLine(r.review) || "Confirm against the approved inventory."}`,
@@ -4829,11 +4836,15 @@ const VIEWS = {
       };
     };
     handoff.onclick = () => prepare(filtered);
+    const inQueue = r => key === upcomingQueue ? dueSoon(r)
+      : key === "all" || (key === "external" && r.basis === "observed" && r.surface === "external")
+        || (key === "review" && r.basis !== "observed") || (key === "followup" && (r.review_reasons || []).length > 0)
+        || (r.review_actions || []).includes(key);
     const paint = () => {
       const q = search.value.trim().toLowerCase();
       const activeOwner = ownerFilter.value === "" ? null : ownerOptions[ownerFilter.value]?.[0];
       const rows = d.rows.filter((r) =>
-        (key === "all" || (key === "external" && r.basis === "observed" && r.surface === "external") || (key === "review" && r.basis !== "observed") || (key === "followup" && (r.review_reasons || []).length > 0) || (r.review_actions || []).includes(key))
+        inQueue(r)
         && (!plane.value || plane.value === classify(r)) && (!scope.value || scope.value === r.surface)
         && (activeOwner === null || ownerKey(r) === activeOwner)
         && (!audienceFilter.value || audienceClass(r) === audienceFilter.value)
@@ -4851,6 +4862,10 @@ const VIEWS = {
       $("#telco-page", v).textContent = rows.length ? `Page ${page + 1} of ${pages}` : "";
       prev.disabled = page === 0; next.disabled = page + 1 >= pages;
       v.querySelectorAll("[data-telco-filter]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.telcoFilter === key)));
+      const emptyRows = key === upcomingQueue && d.attestation_config !== "ready"
+        ? "Current declarations are unavailable, so review dates cannot be evaluated."
+        : d.rows.length ? "No observations match those filters."
+          : "No telecom observations recorded. This does not establish that the surface has no exposures.";
       $("#telco-rows", v).innerHTML = rows.slice(page * size, (page + 1) * size).map((r) => `<li class="posture-record">
         <div><span class="posture-record-label">Asset &amp; service hint</span><strong>${ipLink(r.ip)} · ${esc(hint(r))}</strong>
           <span class="posture-muted">${esc(assetName(r) || "Unnamed asset")} · ${esc(r.port)}${serviceTransport(r) ? "/" + esc(serviceTransport(r)) : ""}</span>
@@ -4865,7 +4880,7 @@ const VIEWS = {
           ${(r.review_reasons || []).length ? `<span class="module-pill">${esc(r.review_reasons.map(x => why[x] || x).join(" · "))}</span>` : ""}
           <div class="telecom-evidence-actions"><button type="button" data-telco-evidence="${esc(r.id)}" aria-haspopup="dialog" aria-label="View evidence for ${esc(r.ip)} port ${esc(r.port ?? "unknown")}">View evidence</button>
           <button class="telco-row-handoff" type="button" data-telco-handoff="${esc(r.id)}">Prepare row handoff</button></div></div></li>`).join("")
-        || `<li class="posture-row posture-muted">${d.rows.length ? "No observations match those filters." : "No telecom observations recorded. This does not establish that the surface has no exposures."}</li>`;
+        || `<li class="posture-row posture-muted">${emptyRows}</li>`;
       const pageRows = new Map(rows.slice(page * size, (page + 1) * size).map(r => [String(r.id),r]));
       v.querySelectorAll("[data-telco-evidence]").forEach(b => b.onclick = () => {
         const r = pageRows.get(b.dataset.telcoEvidence);

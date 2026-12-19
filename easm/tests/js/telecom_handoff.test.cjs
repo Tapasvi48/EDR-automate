@@ -36,9 +36,16 @@ async function openView(rows, routeQuery = {}, config = "ready") {
       return { panel: {}, form: { querySelector: () => copy } };
     },
   };
-  const v = { querySelectorAll: () => [] };
+  const buttons = new Map();
+  const v = { querySelectorAll(selector) {
+    if (selector !== "[data-telco-filter]") return [];
+    return [...this.innerHTML.matchAll(/data-telco-filter="([^"]+)"/g)].map(([,key]) => {
+      if (!buttons.has(key)) buttons.set(key,{ dataset:{telcoFilter:key}, setAttribute(){} });
+      return buttons.get(key);
+    });
+  }};
   await vm.runInNewContext("({" + body + "}).telecom", context)(v);
-  return { get, modal, copy, links, requests, view: v };
+  return { get, modal, copy, links, requests, view: v, buttons };
 }
 
 const make = (id, label, source, ip = "192.0.2.10") => ({
@@ -201,4 +208,53 @@ test("invalid or disabled declaration configuration cannot display a current cla
     assert.doesNotMatch(get("#telco-rows").innerHTML,/Partner-managed/);
     if (config === "invalid") assert.match(get("#telco-rows").innerHTML,/Unknown · declaration configuration unavailable/);
   }
+});
+
+test("upcoming declarations count matching observations without changing overdue or boundary queues", async () => {
+  const upcomingKey = "upcoming-declarations";
+  const row = (id,status,dueSoon,extra) => ({...make(id,"Core","asset"),...extra,
+    attestation:{status,renewal_due_soon:dueSoon,role:"core",boundary:"partner",review_by:"2027-01-31"}});
+  const rows = [
+    row(1,"declared",true), row(2,"declared",true), // Same IP, date and owner; these are two observations.
+    row(3,"compare-boundary",true,{surface:"internal",review_actions:["review-boundary"],review_reasons:["declared-boundary-review"]}),
+    row(4,"declared",false),
+    row(5,"expired",true,{review_actions:["renew-declaration"],review_reasons:["owner-declaration-overdue"]}),
+    row(6,"future",true), row(7,"declared",undefined,{review_actions:[upcomingKey]}),
+    row(8,"declared","true"),
+  ];
+  const {get,view,buttons,links,requests} = await openView(rows,{queue:upcomingKey,scope:"external"});
+  const card = view.innerHTML.match(/data-telco-filter="upcoming-declarations"[\s\S]*?<\/button>/)[0];
+  assert.match(card,/aria-pressed="true"/);
+  assert.match(card,/Owner declarations due soon/);
+  assert.match(card,/telecom-queue-count">3<span/);
+  assert.match(card,/observations, not distinct declarations/);
+  assert.equal(get("#telco-heading").textContent,"Owner declarations due soon");
+  assert.equal(get("#telco-count").textContent,"2 matching observations");
+  assert.match(get("#telco-rows").innerHTML,/review by 2027-01-31 \(due soon\)/);
+  const draftIds = () => {
+    get("#telco-handoff").onclick();
+    return [...get("#telco-draft").value.matchAll(/Service hint: Example routing (\d+)/g)].map(x=>Number(x[1]));
+  };
+  assert.deepEqual(draftIds(),[1,2]);
+  assert.match(get("#telco-draft").value,/Upcoming renewal: Confirm the review date with the owner/);
+  buttons.get("renew-declaration").onclick();
+  assert.deepEqual(draftIds(),[5]);
+  assert.doesNotMatch(get("#telco-draft").value,/Upcoming renewal|\(due soon\)/);
+  get("#telco-scope").value=""; get("#telco-scope").onchange();
+  buttons.get("review-boundary").onclick();
+  assert.deepEqual(draftIds(),[3]);
+  assert.match(get("#telco-draft").value,/Compare the owner-declared boundary/);
+  buttons.get(upcomingKey).onclick();
+  assert.deepEqual(draftIds(),[1,2,3]);
+  assert.equal(links.at(-1),"#telecom?queue=upcoming-declarations");
+  assert.deepEqual(requests,["/telecom"]);
+});
+
+test("a saved upcoming-declarations link displays an honest zero with unavailable configuration", async () => {
+  const row = {...make(1,"Core","asset"),attestation:{status:"declared",renewal_due_soon:true}};
+  const {get,view} = await openView([row],{queue:"upcoming-declarations"},"invalid");
+  assert.match(view.innerHTML,/data-telco-filter="upcoming-declarations"[\s\S]*?telecom-queue-count">0<span/);
+  assert.equal(get("#telco-count").textContent,"0 matching observations");
+  assert.match(get("#telco-rows").innerHTML,/Current declarations are unavailable, so review dates cannot be evaluated/);
+  assert.equal(get("#telco-handoff").disabled,true);
 });

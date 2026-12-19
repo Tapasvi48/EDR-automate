@@ -8,6 +8,7 @@ from .telecom_posture import evidence_age
 ROLES = {"core", "interconnect", "management", "subscriber", "voice", "messaging", "transport"}
 BOUNDARIES = {"private", "partner", "public"}
 ASSET_AUDIENCES = {"operator-infrastructure", "customer-premises", "partner-managed"}
+RENEWAL_DUE_SOON_DAYS = 30
 _REQUIRED_FIELDS = {"ip", "first_seen", "scope_id", "scope_value", "role", "boundary", "attested_on", "review_by"}
 _ALLOWED_FIELDS = _REQUIRED_FIELDS | {"asset_audience"}
 
@@ -100,6 +101,10 @@ def review(entries, key, *, as_of, basis, surface, observed_at, same_scan,
         # Day-level declarations cannot establish ordering for observations on the same UTC day.
         status = "compare-boundary"
     result = {**entry, "status": status}
+    # Renewal timing is independent of an evidence comparison. Date subtraction also avoids
+    # overflowing at the end of the calendar supported by the declaration format.
+    if 0 <= (due - today).days <= RENEWAL_DUE_SOON_DAYS:
+        result["renewal_due_soon"] = True
     # Audience has a stricter binding than the legacy role/boundary context: an old finding on a
     # reused IP (or a legacy finding without recorded scope) cannot inherit the newer classification.
     if "asset_audience" in result and not (

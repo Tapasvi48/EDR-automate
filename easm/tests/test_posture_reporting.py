@@ -163,12 +163,16 @@ class PostureReportingTests(unittest.TestCase):
         self.assertEqual([r["attestation"]["status"] for r in data["rows"]],
                          ["expired", "compare-boundary", "future", "undeclared"])
         self.assertTrue(all("asset_audience" not in r["attestation"] for r in data["rows"]))
+        self.assertEqual([r["attestation"].get("renewal_due_soon") for r in data["rows"]],
+                         [None, True, None, None])
+        # Due-soon is additive metadata, not another overdue action or evidence alert.
         self.assertEqual([r["review_actions"] for r in data["rows"]], [["renew-declaration"], ["review-boundary"], [], []])
         self.assertEqual(data["review_queues"], {"renew-declaration": 1, "review-boundary": 1})
         self.assertEqual(data["totals"]["review_needed"], 2)
         self.assertEqual(data["totals"]["observed"], 4)
         self.assertEqual(invalid["attestation_config"], "invalid")
         self.assertNotIn("renew-declaration", invalid["review_queues"])
+        self.assertTrue(all("renewal_due_soon" not in r["attestation"] for r in invalid["rows"]))
 
     def test_attestation_is_bound_to_current_inventory_and_comparable_evidence(self):
         ip = "192.0.2.42"
