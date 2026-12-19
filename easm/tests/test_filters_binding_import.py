@@ -207,6 +207,8 @@ class RangeFullSweep(Base):
                 return {"45.33.32.2": {30000: {"masscan"}}}, []
             top.append(value)
             return {}, []              # no host answers a top port
+        # The worker starts a background profile warmup after this test's mocked run.
+        # Capture an inert thread target here so it cannot perform lookups after teardown.
         with mock.patch.object(scanner, "have", side_effect=lambda t: t in ("nmap", "masscan")), \
              mock.patch.object(scanner, "_fast_discover", side_effect=fake_disc), \
              mock.patch.object(scanner, "_nmap_detail", return_value={}), \
@@ -218,6 +220,7 @@ class RangeFullSweep(Base):
              mock.patch.object(scanner.sources, "passive_many", return_value=[]), \
              mock.patch.object(scanner.sources, "tool_exe", return_value=None), \
              mock.patch.object(scanner, "cached_call", return_value={}), \
+             mock.patch.object(scanner, "_warm_profiles", new=lambda *_: None), \
              mock.patch.object(scanner.notify, "dispatch", return_value={}):
             job = scanner._new_job("t", "full", tid)
             scanner._worker(job, tid, None, "manual", "full", [], False, "ondemand")
