@@ -15,7 +15,7 @@ const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
 async function openView(rows, routeQuery = {}, config = "ready", renewal) {
   const els = new Map();
   const get = key => {
-    if (!els.has(key)) els.set(key, { value: "", focusCalls:0, scrollCalls:0, focus() { this.focusCalls++; }, scrollIntoView() { this.scrollCalls++; } });
+    if (!els.has(key)) els.set(key, { value: "", focusCalls:0, selectCalls:0, scrollCalls:0, select() { this.selectCalls++; }, focus() { this.focusCalls++; }, scrollIntoView() { this.scrollCalls++; } });
     return els.get(key);
   };
   const bodyStub = get("#telco-renewal-body");
@@ -26,24 +26,39 @@ async function openView(rows, routeQuery = {}, config = "ready", renewal) {
   }
   const modal = {};
   const copy = {};
+  const clipboard = { attempts: [], denied: false };
   const links = [], requests = [];
   const context = {
     render: { _t: 1 }, state: { routeQuery }, viewStale: () => false,
-    api: async path => {
+    api: async (path, options) => {
       assert.equal(path, "/telecom");
+      assert.equal(options?.method ?? "GET", "GET");
       requests.push(path);
       return { rows, totals: { exposures: rows.length }, attestation_config: config, declaration_renewals: renewal };
     },
-    window: {}, URLSearchParams, MutationObserver, history: { replaceState(_, __, url) { links.push(url); } },
+    window: {}, navigator: { clipboard: { writeText: async text => {
+      clipboard.attempts.push(text);
+      if (clipboard.denied) throw new Error("Fixture clipboard denial");
+    } } }, URLSearchParams, MutationObserver, history: { replaceState(_, __, url) { links.push(url); } },
     $: get, fmt: String, esc: String, ipLink: String, dshort: String,
     postureIllustration: "", plural,
     dialogShell(options) {
       modal.options = options;
-      return { panel: {}, form: { querySelector: () => copy } };
+      modal.form = { querySelector: () => copy };
+      return { panel: {}, form: modal.form };
     },
   };
   const buttons = new Map();
+  const rowHandoffs = new Map();
   const v = { querySelectorAll(selector) {
+    if (selector === "[data-telco-handoff]") {
+      rowHandoffs.clear();
+      return [...get("#telco-rows").innerHTML.matchAll(/data-telco-handoff="([^"]+)"/g)].map(([,id]) => {
+        const button = { dataset: { telcoHandoff: id } };
+        rowHandoffs.set(id, button);
+        return button;
+      });
+    }
     if (selector !== "[data-telco-filter]") return [];
     return [...this.innerHTML.matchAll(/data-telco-filter="([^"]+)"/g)].map(([,key]) => {
       if (!buttons.has(key)) buttons.set(key,{ dataset:{telcoFilter:key}, setAttribute(){} });
@@ -51,7 +66,7 @@ async function openView(rows, routeQuery = {}, config = "ready", renewal) {
     });
   }};
   await vm.runInNewContext("({" + body + "}).telecom", context)(v);
-  return { get, modal, copy, links, requests, view: v, buttons };
+  return { get, modal, copy, clipboard, links, requests, view: v, buttons, rowHandoffs };
 }
 
 const make = (id, label, source, ip = "192.0.2.10") => ({
@@ -89,6 +104,52 @@ test("summarizes all filtered pages and preserves the 50-observation cap", async
   assert.match(get("#telco-draft").value, /Core \(asset owner\): 50 observations, 1 distinct IP address/);
   assert.equal(get("#telco-draft").value.match(/Service hint: Example routing/g).length, 50);
   assert.doesNotMatch(get("#telco-draft").value, /Other|routing 51/);
+});
+
+test("a row handoff copies only its own reportable evidence and never submits", async () => {
+  const mismatch = {
+    ...make(1, "Core", "scope"), basis: "scope-mismatch", transport: "udp",
+    service_last_seen: "2026-12-19T10:12:13Z", evidence_age: "recent",
+  };
+  // Two separate observations on one IP must not leak into each other's handoff.
+  const linked = {
+    ...make(2, "Edge", "asset"), transport: "tcp",
+    service_last_seen: "2026-12-19T11:12:13Z", evidence_age: "recent",
+  };
+  const { get, modal, copy, clipboard, rowHandoffs, links, requests } = await openView([mismatch, linked]);
+  assert.deepEqual([...rowHandoffs.keys()], ["1", "2"]);
+  rowHandoffs.get("1").onclick();
+  const draft = get("#telco-draft").value;
+  assert.match(draft, /1 observation · draft, not sent/);
+  assert.match(draft, /Service hint: Example routing 1/);
+  assert.match(draft, /Core \(inherited from scope\)/);
+  assert.match(draft, /Evidence: Service evidence came from a different recorded scope; last seen: not recorded for this scope/);
+  assert.doesNotMatch(draft, /routing 2|Edge|\/udp|2026-12-19T10:12:13Z/);
+  assert.match(modal.options.body, /<textarea[^>]*readonly/);
+  assert.equal(copy.type, "button");
+  assert.deepEqual(clipboard.attempts, []); // Preparing must not even write to the clipboard.
+  let prevented = false;
+  modal.form.onsubmit({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.deepEqual(clipboard.attempts, []);
+  await copy.onclick();
+  const status = get("[data-copy-status]");
+  assert.deepEqual(clipboard.attempts, [draft]);
+  assert.equal(status.textContent, "Copied. Nothing was sent.");
+
+  rowHandoffs.get("2").onclick();
+  const newDraft = get("#telco-draft").value;
+  assert.match(newDraft, /192\.0\.2\.10:179\/tcp/);
+  assert.match(newDraft, /last seen: 2026-12-19T11:12:13Z/);
+  assert.doesNotMatch(newDraft, /routing 1|Core/);
+  assert.deepEqual(clipboard.attempts, [draft]);
+  clipboard.denied = true;
+  await copy.onclick();
+  assert.deepEqual(clipboard.attempts, [draft, newDraft]);
+  assert.equal(get("#telco-draft").selectCalls, 1);
+  assert.equal(status.textContent, "Text selected. Copy it using your device.");
+  assert.deepEqual(requests, ["/telecom"]);
+  assert.deepEqual(links, []);
 });
 
 test("saved evidence-scope queue drafts only the mismatching observation", async () => {
@@ -395,4 +456,38 @@ test("calendar quick filters compose with each other and header facets, not the 
   assert.equal(get("#telco-count").textContent,"1 matching observation");
   assert.deepEqual(links,["#telecom"]); assert.deepEqual(requests,["/telecom"]);
   assert.equal(count.focusCalls,0);
+});
+
+test("filtered drafts identify same-IP observations by stored record ID and element hint", async () => {
+  const row = (id, element) => ({...make(id,"Transport team","asset"),
+    name:"Synthetic routing observation", plane:"Routing", element});
+  const {get,requests} = await openView([
+    row(351,"Fixture edge A\r\nDetail"), row(758,"Fixture edge B"), row(undefined," \u0000 "),
+  ]);
+  const search = get("#telco-search");
+  const prepare = query => {
+    search.value = query;
+    search.oninput();
+    assert.equal(get("#telco-count").textContent,"1 matching observation");
+    get("#telco-handoff").onclick();
+    return get("#telco-draft").value;
+  };
+  const a = prepare("Fixture edge A");
+  assert.match(a,/^   Record ID: 351$/m);
+  assert.match(a,/^   Element hint: Fixture edge A  Detail$/m);
+  assert.doesNotMatch(a,/758|Fixture edge B/);
+  const b = prepare("Fixture edge B");
+  assert.match(b,/^   Record ID: 758$/m);
+  assert.match(b,/^   Element hint: Fixture edge B$/m);
+  assert.doesNotMatch(b,/351|Fixture edge A/);
+  assert.notEqual(a,b);
+
+  search.value = "";
+  search.oninput();
+  get("#telco-handoff").onclick();
+  const all = get("#telco-draft").value;
+  assert.match(all,/^3 observations · draft, not sent$/m);
+  assert.equal([...all.matchAll(/^   Record ID:/gm)].length,2);
+  assert.equal([...all.matchAll(/^   Element hint:/gm)].length,2);
+  assert.deepEqual(requests,["/telecom"]);
 });

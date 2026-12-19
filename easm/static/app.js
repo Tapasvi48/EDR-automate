@@ -5097,8 +5097,16 @@ const VIEWS = {
         .sort((a,b) => Number(a.source !== "unassigned") - Number(b.source !== "unassigned")
           || b.count - a.count || a.label.localeCompare(b.label))
         .map(g => `- ${g.label}: ${plural(g.count,"observation")}, ${fmt(g.ips.size)} distinct IP ${g.ips.size === 1 ? "address" : "addresses"}`);
+      const draftIdentity = r => {
+        const id = oneLine(r.id), element = oneLine(r.element);
+        return [
+          ...(id ? [`   Record ID: ${id}`] : []),
+          ...(element ? [`   Element hint: ${element}`] : []),
+        ];
+      };
       const lines = rows.map((r,i) => [
         `${i+1}. ${oneLine(assetName(r) || r.ip)} | ${oneLine(r.ip)}${r.port == null ? "" : ":"+oneLine(r.port)}${serviceTransport(r) ? "/"+serviceTransport(r) : ""}`,
+        ...draftIdentity(r),
         `   Service hint: ${oneLine(hint(r))}; role hint: ${oneLine(classify(r))}`,
         `   Evidence: ${basis[r.basis] || "Unverified"}; last seen: ${serviceDate(r) || "not recorded for this scope"}`,
         `   Scope: ${surfaces[r.surface] || surfaces.unknown}; ${approval(r)}`,
