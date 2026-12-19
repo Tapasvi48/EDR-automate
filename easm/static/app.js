@@ -2840,7 +2840,8 @@ const VIEWS = {
     const d = await api("/posture");
     if (token !== render._t || viewStale(v)) return;
     const scope = d.scope || {}, services = d.services || {}, edr = d.edr || {}, tls = d.tls || {};
-    const expires = (tls.expired || 0) + (tls.month || 0);
+    const isCount = n => Number.isSafeInteger(n) && n >= 0;
+    const expires = [tls.expired, tls.month].every(isCount) ? tls.expired + tls.month : null;
     const freshness = d.inventory_freshness;
     const showFreshness = [freshness?.window_days, freshness?.recent, freshness?.stale, freshness?.unknown].every(Number.isFinite);
     const freshnessRow = (label, count) => `<li><span>${label}</span><strong>${fmt(count)}</strong></li>`;
@@ -2850,8 +2851,21 @@ const VIEWS = {
         ${count == null ? "" : `<strong class="posture-number">${fmt(count)}</strong>`}`;
       return routeAvailable(href.slice(1).split("?")[0]) ? `<li><a class="posture-row" href="${href}">${body}</a></li>` : `<li><div class="posture-row">${body}</div></li>`;
     };
-    const metric = (icon, title, number, caption, href) => `<a class="posture-metric overview-metric" href="${href}">
-      <span class="overview-metric-label"><i aria-hidden="true">${ph(icon)}</i>${title}</span><strong>${fmt(number)}</strong><small>${caption}</small></a>`;
+    const metric = (icon, title, number, caption, href) => {
+      const body = `<span class="overview-metric-label"><i aria-hidden="true">${ph(icon)}</i>${title}</span>
+        <strong>${isCount(number) ? fmt(number) : '<span class="overview-unavailable">Not recorded</span>'}</strong><small>${caption}</small>`;
+      return routeAvailable(href.slice(1).split("?")[0]) ? `<a class="posture-metric overview-metric" href="${href}">${body}</a>`
+        : `<div class="posture-metric overview-metric">${body}</div>`;
+    };
+    // Scope labels form mutually exclusive buckets; missing values must not look like zero assets.
+    const scopeRows = [["external", "External"], ["internal", "Internal"], ["unknown", "Unknown"]];
+    const scopeTotal = scopeRows.every(([key]) => isCount(scope[key])) ? scopeRows.reduce((n,[key]) => n + scope[key], 0) : null;
+    const scopeBars = scopeTotal == null ? '<p class="overview-chart-note">Scope breakdown unavailable.</p>'
+      : scopeTotal === 0 ? '<p class="overview-chart-note">No assets in current inventory.</p>'
+      : `<ul class="overview-rank-list">${scopeRows.sort(([a],[b]) => scope[b] - scope[a]).map(([key,label]) => {
+        const width = 100 * scope[key] / scopeTotal;
+        return `<li><span class="overview-rank-label">${label}</span><span class="overview-rank-track" aria-hidden="true"><span class="overview-scope-${key}" style="width:${width}%"></span></span><strong>${fmt(scope[key])}</strong></li>`;
+      }).join("")}</ul>`;
     const evidence = [
       ["active", "Observed reachability", "Recorded as open with active evidence."],
       ["passive", "Third-party intelligence", "Claims to review; not confirmed reachability."],
@@ -2873,26 +2887,21 @@ const VIEWS = {
       else coverage = `${fmt(edr.protected)}/${fmt(edr.evaluated)} with active EDR · ${fmt(edr.matched)} matched of ${fmt(edr.total)} checked`;
     }
     v.innerHTML = `<main class="posture overview-hub">
-      <header class="posture-hero"><div><p class="posture-kicker">Aether / Exposure management</p><h1>External exposure</h1>
-        <p>Start with the work queue, then open the evidence behind each record.</p>
-        <p class="overview-asof"><span aria-hidden="true">${ph("clock")}</span>${d.inventory_last_seen ? `Latest inventory observation: ${esc(dshort(d.inventory_last_seen))}` : "No usable inventory observation date."}</p>
-        <nav class="posture-hero-actions" aria-label="Primary actions"><a class="posture-action primary" href="#vulns">Review findings</a>
-          ${routeAvailable("scan-history") ? '<a class="posture-action" href="#scan-history">Scan history</a>' : ""}</nav></div>${postureIllustration}</header>
-      <div class="posture-metrics" role="group" aria-label="Exposure indicators">
-        ${metric("globe", "External-scope assets", scope.external || 0, "Scope label, not proof of public access", "#qips?scope=external")}
-        ${metric("shield-warning", "Known-exploited matches", d.vulns?.kev || 0, "Review the evidence for CISA KEV matches", "#vulns?kev=1&status=open&evidence=all")}
+      <header class="overview-titlebar"><div><p class="overview-eyebrow">Aether / Exposure management</p><h1>External attack surface</h1>
+        <p class="overview-asof"><span aria-hidden="true">${ph("clock")}</span>${d.inventory_last_seen ? `Latest inventory observation: ${esc(dshort(d.inventory_last_seen))}` : "No usable inventory observation date."}</p></div>
+        <nav class="posture-hero-actions" aria-label="Primary actions">${routeAvailable("scan-history") ? '<a class="posture-action" href="#scan-history">Scan history</a>' : ""}
+          ${routeAvailable("vulns") ? '<a class="posture-action primary" href="#vulns">Review findings</a>' : ""}</nav></header>
+      <div class="posture-metrics overview-indicators" role="group" aria-label="Exposure indicators">
+        ${metric("stack", "Assets in inventory", d.hosts_up, "Current inventory records", "#qips")}
+        ${metric("globe", "External-scope assets", scope.external, "Scope label, not proof of public access", "#qips?scope=external")}
+        ${metric("shield-warning", "Known-exploited matches", d.vulns?.kev ?? (d.vulns?.total === 0 ? 0 : null), "Open findings matched to CISA KEV", "#vulns?kev=1&status=open&evidence=all")}
         ${metric("certificate", "TLS renewals due", expires, "Expired or due within 30 days", "#certificates")}
       </div>
-      <div class="posture-split">
-        <section class="posture-card overview-panel" aria-labelledby="overview-queue"><header class="overview-panel-head">
-          <p class="overview-eyebrow">Triage</p><h2 id="overview-queue">What needs attention</h2>
-          <p class="posture-muted">Open a queue to review the matching records.</p></header><ul class="posture-list overview-worklist">
-          ${row("High-risk service records", "Review service identity and whether access is expected.", d.high_risk, "#ports?risky=1")}
-          ${Number.isFinite(scope.external_unassigned) ? row("External-scope assets without an owner", "Assign a team to review these assets. Scope alone does not confirm public access.", scope.external_unassigned, "#qips?scope=external&owner_basis=unassigned") : ""}
-          ${row("All assets without an owner", "No owner assigned directly or through a scope.", scope.unassigned, "#qips?owner_basis=unassigned")}
-          ${row("Assets with unknown scope", "Confirm where imported or unassigned inventory belongs.", scope.unknown, "#qips?scope=unknown")}
-          ${row("Changes in the past 7 days", "Review newly recorded inventory changes.", d.changes_7d, "#changes")}
-        </ul></section>
+      <div class="overview-analysis">
+        <section class="posture-card overview-panel overview-scope-chart" aria-labelledby="overview-scope"><header class="overview-panel-head">
+          <p class="overview-eyebrow">Inventory composition</p><h2 id="overview-scope">Assets by scope</h2>
+          <p class="posture-muted">Share of inventory by assigned scope, not a measure of reachability.</p></header>
+          ${scopeBars}</section>
         <section class="posture-card overview-panel" aria-labelledby="overview-evidence"><header class="overview-panel-head">
           <p class="overview-eyebrow">Evidence</p><h2 id="overview-evidence">Evidence &amp; coverage</h2>
           <p class="posture-muted">${evidenceTotal == null ? "Service evidence breakdown unavailable." : evidenceTotal === 0
@@ -2903,6 +2912,16 @@ const VIEWS = {
           ${row("Endpoint coverage", coverage, null, "#connectors")}
         </ul></section>
       </div>
+      <div class="overview-decisions">
+        <section class="posture-card overview-panel" aria-labelledby="overview-queue"><header class="overview-panel-head">
+          <p class="overview-eyebrow">Triage</p><h2 id="overview-queue">What needs attention</h2>
+          <p class="posture-muted">Open a queue to review the matching records.</p></header><ul class="posture-list overview-worklist">
+          ${row("High-risk service records", "Review service identity and whether access is expected.", d.high_risk, "#ports?risky=1")}
+          ${Number.isFinite(scope.external_unassigned) ? row("External-scope assets without an owner", "Assign a team to review these assets. Scope alone does not confirm public access.", scope.external_unassigned, "#qips?scope=external&owner_basis=unassigned") : ""}
+          ${row("All assets without an owner", "No owner assigned directly or through a scope.", scope.unassigned, "#qips?owner_basis=unassigned")}
+          ${row("Assets with unknown scope", "Confirm where imported or unassigned inventory belongs.", scope.unknown, "#qips?scope=unknown")}
+          ${row("Changes in the past 7 days", "Review newly recorded inventory changes.", d.changes_7d, "#changes")}
+        </ul></section>
       ${showFreshness ? `<section class="posture-card overview-freshness" aria-labelledby="posture-freshness"><div><h2 id="posture-freshness">Asset observation age</h2>
         <p class="posture-muted">Based on stored timestamps for assets in current inventory, not current reachability.</p></div>
         <ul class="overview-age-values">
@@ -2910,6 +2929,7 @@ const VIEWS = {
           ${freshnessRow(`Last recorded over ${fmt(freshness.window_days)} days ago`, freshness.stale)}
           ${freshnessRow("No usable observation date", freshness.unknown)}
         </ul></section>` : ""}
+      </div>
       <nav class="posture-inventory" aria-label="Inventory shortcuts">
         <a class="posture-metric" href="#qips"><span>Asset inventory</span><small>Filter by scope or open an asset to review its context.</small></a>
         <a class="posture-metric" href="#telecom"><span>Telecom triage</span><small>Review network roles, evidence and owners.</small></a>
@@ -3945,6 +3965,7 @@ const VIEWS = {
   },
 
   async qips(v) {
+    const token = render._t;
     const rq = state.routeQuery || {};
     const qs = [];
     if (rq.ips) qs.push(`ips=${encodeURIComponent(rq.ips)}`);
@@ -3954,7 +3975,6 @@ const VIEWS = {
     if (["external", "internal", "unknown"].includes(rq.scope)) qs.push(`scope=${rq.scope}`);
     if (["asset", "scope", "unassigned"].includes(rq.owner_basis)) qs.push(`owner_basis=${rq.owner_basis}`);
     state.qipsFilter = qs.length ? Object.fromEntries(qs.map((x) => x.split("=")).map(([k, v]) => [k, decodeURIComponent(v)])) : null;
-    // client mode: fetch the full set once so search, sort, column filters and pagination all run over every row
     // Server mode: sort, search and page in SQLite over the whole inventory. The old client mode fetched 5,000 rows
     // and silently dropped the rest, which is exactly the wrong failure on a million-address surface.
     const ipsFetch = (st) => {
@@ -3971,26 +3991,41 @@ const VIEWS = {
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
       ["IP Address", "IP Version", "Network", "ASN", "Reported Network Org", "Operating System", "VirusTotal", "Global Address?", "Cloud Hint", "Attribution", "Tags", "Scope", "Business Owner"], "IP Address",
       ipsFetch,
-      (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = r.global_address; const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
-        <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
-        <td class="px-2 py-3.5 text-fg2">${r.ip.includes(":") ? "V6" : "V4"}</td>
+      (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = r.global_address; const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="qips-record border-b border-border/50 last:border-0 hover:bg-surface2/40">
+        <td class="qips-identity pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
+        <td class="px-2 py-3.5 text-fg2"><span class="qips-version">${r.ip.includes(":") ? "V6" : "V4"}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || '')}">${esc(r.netname || "—")}</span></td>
         <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[220px]" title="${esc(own)}">${esc(own)}${r.country && r.country !== "—" ? ` <span class="text-muted">· ${esc(r.country)}</span>` : ""}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: r.asset && r.asset.os })}</span></td>
         <td class="px-2 py-3.5">${vtPill(r.vt)}</td>
-        <td class="px-2 py-3.5">${pub == null ? "Unknown" : pub ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>` : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`}</td>
+        <td class="px-2 py-3.5"><span class="qips-value" title="Address classification, not a reachability test">${pub == null ? "Unknown" : pub ? "True" : "False"}</span></td>
         <td class="px-2 py-3.5 text-fg2">${cp || "—"}</td>
         <td class="px-2 py-3.5">${attrSelect(r.ip, attr, cp)}</td>
         <td class="px-2 py-3.5">${tagsCell(r.ip, r.tags)}</td>
-        <td class="px-2 py-3.5">${({ external:"External", internal:"Internal" })[r.scope] || "Unknown"}</td>
-        <td class="px-2 py-3.5">${esc(r.business_owner || "Unassigned")} ${r.owner_basis === "scope" ? '<span class="text-muted">(scope)</span>' : ""}</td>
+        <td class="px-2 py-3.5"><span class="qips-scope">${r.scope === "external" ? "External" : r.scope === "internal" ? "Internal" : "Unknown"}</span></td>
+        <td class="px-2 py-3.5"><span class="qips-owner">${esc(r.business_owner || "Unassigned")}</span>${r.business_owner && r.owner_basis === "scope" ? ' <small class="qips-owner-basis" title="Inherited from the inventory scope">(scope)</small>' : ""}</td>
         <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("IPADDRESS", r.ip)}</td></tr>`; },
-      "No live IP addresses yet — run a scan to populate the surface.");
-    // banner chip for seed-scoped views: #assets?target=<id> opened from a seed click
-    if (state.qipsFilter && (rq.target || rq.cidr || rq.domain)) {
-      const seedLbl = rq.target ? "seed scope" : rq.cidr ? esc(rq.cidr) : esc(rq.domain);
-      v.querySelector(".qpage-head, .card")?.insertAdjacentHTML("beforebegin", `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px] anim mb-3"><span class="text-muted">Showing assets discovered under</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${seedLbl}</span><a href="#qips" class="ml-auto text-accent font-medium hover:underline">Clear filter</a></div>`);
+      "No IP addresses match this inventory view.");
+    if (token !== render._t || viewStale(v)) return;
+    const table = v.querySelector("#qtqips");
+    const card = table?.closest(".card");
+    if (card) {
+      card.classList.add("qips-workspace");
+      table.setAttribute("aria-label", "IP address inventory");
+      const search = card.querySelector("#q-q");
+      search.setAttribute("aria-label", "Search IP address inventory");
+      search.placeholder = "Search IP, hostname, ASN or tag…";
+      const chips = [];
+      if (state.qipsFilter?.scope) chips.push("Scope: " + rq.scope);
+      if (state.qipsFilter?.owner_basis) chips.push("Owner: " + ({ asset: "assigned to asset", scope: "inherited from scope", unassigned: "unassigned" })[rq.owner_basis]);
+      if (rq.target) chips.push("Seed: " + rq.target);
+      if (rq.cidr) chips.push("CIDR: " + rq.cidr);
+      if (rq.domain) chips.push("Domain: " + rq.domain);
+      if (rq.ips) chips.push("Selected addresses");
+      if (rq.new30) chips.push("First seen: last 30 days");
+      if (chips.length) search.closest("#q-wrap").parentElement.insertAdjacentHTML("afterend",
+        `<div class="qips-route-filters" aria-label="Inventory link filters"><strong>Link filters</strong>${chips.map(label => `<span>${esc(label)}</span>`).join("")}<a href="#qips">Clear link filters</a></div>`);
     }
     // Shareable deep-link: #qips?ip=<addr> auto-opens the IP slide-over (Rapid7 parity).
     if (rq.ip) { asIpPanel(rq.ip); delete state.routeQuery.ip; }
@@ -4607,6 +4642,59 @@ const VIEWS = {
     const assetName = (r) => r.asset?.name || r.hostname || "";
     const hint = (r) => (r.name || "").split(" exposed")[0] || "Unknown service";
     const oneLine = x => String(x ?? "").replace(/[\u0000-\u001f\u007f]/g," ").trim();
+    // A date/transport on a different or ambiguous service cannot corroborate this observation.
+    const linkedRecord = r => ["observed","passive","closed","unverified"].includes(r.basis);
+    const serviceTransport = r => linkedRecord(r) ? oneLine(r.transport) : "";
+    const serviceDate = r => linkedRecord(r) && ["recent","stale"].includes(r.evidence_age)
+      ? oneLine(r.service_last_seen) : "";
+    const showEvidence = (r, trigger) => {
+      const explanation = {
+        observed: "An active service observation recorded reachability at collection time. It does not prove current or public access.",
+        passive: "The linked service record contains a third-party claim, not an active confirmation.",
+        unverified: "The recorded service state or source does not confirm reachability.",
+        closed: "The last linked service state was closed. This is not a live status check.",
+        ambiguous: "Multiple service records cannot be attributed to this observation unambiguously. No transport or service date is shown.",
+        missing: "No service record is linked to this observation.",
+        "scope-mismatch": "The linked service evidence belongs to a different recorded scope. Its transport and timestamp are withheld; it does not confirm reachability here.",
+      };
+      const field = (label,val) => `<div data-evidence-property><dt>${esc(label)}</dt><dd>${esc(val == null || val === "" ? "Not recorded" : val)}</dd></div>`;
+      const group = (label,fields) => `<section data-evidence-group><h3>${esc(label)}</h3><dl>${fields.map(([k,val]) => field(k,val)).join("")}</dl></section>`;
+      const linked = linkedRecord(r);
+      const sections = [
+        group("Observation", [["Record ID", r.id], ["IP address", r.ip], ["Asset name", assetName(r)],
+          ["Service hint", hint(r)], ["Port", r.port], ["Network role hint", classify(r)]]),
+        group("Recorded service evidence", [["Evidence basis", own(basis,r.basis) ? basis[r.basis] : "Unverified"],
+          ["Interpretation", own(explanation,r.basis) ? explanation[r.basis] : "No verified service evidence is available."],
+          ...(linked ? [["Transport",serviceTransport(r)], ["Service last seen",serviceDate(r) || "No usable timestamp"],
+            ["Evidence age", {recent:"Within 30 days",stale:"Over 30 days"}[r.evidence_age] || "Unknown"]] : [])]),
+        group("Scope & ownership", [["Scope label", surfaces[r.surface] || surfaces.unknown], ["Scope approval", approval(r)],
+          ["Business owner", owner(r)], ["Owner declaration", attestation(r)]]),
+      ].join("");
+      // The shared drawer restores the active element on close. Explicitly capture mouse as well as keyboard activation.
+      trigger.focus({preventScroll:true});
+      const { panel } = slideOver({ eyebrow:"Telecom / Observation", icon:"identification-card",
+        title:`Evidence · ${r.ip || "Unknown asset"}`,
+        body:`<div class="telecom-evidence-panel">
+          <p class="telecom-evidence-intro">Saved properties only. Service and role hints are not an owner declaration or proof of public access.</p>
+          ${sections}<p class="telecom-evidence-empty" data-evidence-empty role="status" hidden>No matching properties.</p></div>` });
+      const input = panel.querySelector("[data-sq]");
+      input.setAttribute("aria-label","Search observation properties");
+      input.oninput = () => {
+        const q = input.value.trim().toLowerCase();
+        let found = false;
+        panel.querySelectorAll("[data-evidence-group]").forEach(section => {
+          let visible = false;
+          const groupMatch = section.querySelector("h3").textContent.toLowerCase().includes(q);
+          section.querySelectorAll("[data-evidence-property]").forEach(prop => {
+            prop.hidden = !groupMatch && ![...prop.children].some(el => el.textContent.toLowerCase().includes(q));
+            if (!prop.hidden) visible = true;
+          });
+          section.hidden = !visible;
+          if (visible) found = true;
+        });
+        panel.querySelector("[data-evidence-empty]").hidden = found;
+      };
+    };
     const prepare = (rows) => {
       if (!rows.length || rows.length > rowCap) return;
       const groups = new Map();
@@ -4624,9 +4712,9 @@ const VIEWS = {
           || b.count - a.count || a.label.localeCompare(b.label))
         .map(g => `- ${g.label}: ${plural(g.count,"observation")}, ${fmt(g.ips.size)} distinct IP ${g.ips.size === 1 ? "address" : "addresses"}`);
       const lines = rows.map((r,i) => [
-        `${i+1}. ${oneLine(assetName(r) || r.ip)} | ${oneLine(r.ip)}${r.port == null ? "" : ":"+oneLine(r.port)}${r.transport ? "/"+oneLine(r.transport) : ""}`,
+        `${i+1}. ${oneLine(assetName(r) || r.ip)} | ${oneLine(r.ip)}${r.port == null ? "" : ":"+oneLine(r.port)}${serviceTransport(r) ? "/"+serviceTransport(r) : ""}`,
         `   Service hint: ${oneLine(hint(r))}; role hint: ${oneLine(classify(r))}`,
-        `   Evidence: ${basis[r.basis] || "Unverified"}; last seen: ${oneLine(r.service_last_seen) || "not recorded"}`,
+        `   Evidence: ${basis[r.basis] || "Unverified"}; last seen: ${serviceDate(r) || "not recorded for this scope"}`,
         `   Scope: ${surfaces[r.surface] || surfaces.unknown}; ${approval(r)}`,
         `   Owner: ${oneLine(owner(r))}`,
         `   Owner declaration: ${oneLine(attestation(r))}`,
@@ -4678,18 +4766,23 @@ const VIEWS = {
       v.querySelectorAll("[data-telco-filter]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.telcoFilter === key)));
       $("#telco-rows", v).innerHTML = rows.slice(page * size, (page + 1) * size).map((r) => `<li class="posture-record">
         <div><span class="posture-record-label">Asset &amp; service hint</span><strong>${ipLink(r.ip)} · ${esc(hint(r))}</strong>
-          <span class="posture-muted">${esc(assetName(r) || "Unnamed asset")} · ${esc(r.port)}${r.transport ? "/" + esc(r.transport) : ""}</span>
+          <span class="posture-muted">${esc(assetName(r) || "Unnamed asset")} · ${esc(r.port)}${serviceTransport(r) ? "/" + esc(serviceTransport(r)) : ""}</span>
           <span class="posture-muted">${esc(classify(r))}${r.element ? " · " + esc(r.element) : ""}</span></div>
         <div><span class="posture-record-label">Evidence &amp; scope</span><strong>${basis[r.basis] || "Unverified"}</strong>
           <span class="posture-muted">${surfaces[r.surface] || surfaces.unknown} · ${approval(r)}</span>
-          ${r.service_last_seen ? `<span class="posture-muted">Last seen ${esc(dshort(r.service_last_seen))}</span>` : ""}</div>
+          ${serviceDate(r) ? `<span class="posture-muted">Last seen ${esc(dshort(serviceDate(r)))}</span>` : ""}</div>
         <div><span class="posture-record-label">Owner &amp; next step</span><strong>${esc(owner(r))}</strong>
           <span class="posture-muted"><b>Owner declaration:</b> ${esc(attestation(r))}</span>
           <span class="posture-muted">${esc(r.review || "")}</span>
           ${(r.review_reasons || []).length ? `<span class="module-pill">${esc(r.review_reasons.map(x => why[x] || x).join(" · "))}</span>` : ""}
-          <button class="telco-row-handoff" type="button" data-telco-handoff="${esc(r.id)}">Prepare row handoff</button></div></li>`).join("")
+          <div class="telecom-evidence-actions"><button type="button" data-telco-evidence="${esc(r.id)}" aria-haspopup="dialog" aria-label="View evidence for ${esc(r.ip)} port ${esc(r.port ?? "unknown")}">View evidence</button>
+          <button class="telco-row-handoff" type="button" data-telco-handoff="${esc(r.id)}">Prepare row handoff</button></div></div></li>`).join("")
         || `<li class="posture-row posture-muted">${d.rows.length ? "No observations match those filters." : "No telecom observations recorded. This does not establish that the surface has no exposures."}</li>`;
       const pageRows = new Map(rows.slice(page * size, (page + 1) * size).map(r => [String(r.id),r]));
+      v.querySelectorAll("[data-telco-evidence]").forEach(b => b.onclick = () => {
+        const r = pageRows.get(b.dataset.telcoEvidence);
+        if (r) showEvidence(r,b);
+      });
       v.querySelectorAll("[data-telco-handoff]").forEach(b => b.onclick = () => {
         const r = pageRows.get(b.dataset.telcoHandoff);
         if (r) prepare([r]);

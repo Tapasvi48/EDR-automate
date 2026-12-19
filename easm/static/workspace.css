@@ -82,3 +82,50 @@ a.module-card:hover{border-color:#8eb5ff;background:#f6f9ff}
 .module-toolbar input,#history-state,.telco-row-handoff,#telco-draft { border-color:#788eae; }
 #view th { background:#eff4fc; color:#304966; }
 #view td { font-variant-numeric:tabular-nums; }
+
+/* Desktop console chrome. The application still owns navigation, visibility and rail width. */
+@media (min-width:1000px) {
+  #topbar.fc-topbar {
+    background:#162637;
+    border-bottom:1px solid #0d1823;
+    box-shadow:none;
+  }
+  #topbar .brandword { color:#f4f8ff; font-size:1.03rem; letter-spacing:.065em; }
+  #topbar .bw-dot { color:#ff976a; }
+  #topbar :is(#open-cmd,#rescan-btn,#bell,#scan-ind-mini) {
+    background:#213448; color:#e2edf9; border:1px solid #435a70; border-radius:.35rem;
+  }
+  #topbar :is(#open-cmd,#rescan-btn,#bell,#scan-ind-mini,#um-btn):hover,
+  #topbar #um-btn[aria-expanded="true"] { background:#304861; }
+  #topbar #open-cmd .ph, #topbar #um-btn .text-muted { color:#c1d1e0; }
+  #topbar #open-cmd .kbd { background:#162635; border-color:#536a7e; color:#e0eaf3; }
+  #topbar #user-menu { border-color:#41576c; }
+  #topbar #um-btn .text-fg { color:#f1f6fc; }
+  #topbar :is(a,button):focus-visible { outline:2px solid #83c9ff; outline-offset:2px; }
+  #topbar #um-pop :focus-visible { outline-color:#2459ce; }
+
+  #side { background:#f9fbfd; border-right-color:#cdd8e5; }
+  #side > nav { padding:.35rem .6rem .65rem; scrollbar-width:thin; scrollbar-color:#aab9c9 transparent; }
+  #side .nav-head { padding:.8rem .4rem .85rem; border-bottom:1px solid #cdd8e5; }
+  #side .nav-head .text-muted { color:#53677a; }
+  #side .nav-band { margin:.6rem .1rem .15rem; padding:.55rem .45rem .35rem; color:#364d62; }
+  #side .nav-sec { padding:.55rem .55rem .2rem; text-transform:none; letter-spacing:0; font-size:.75rem; color:#53677a; }
+  #side .nav-sec.on { color:#19458b; }
+  #side .nt-ic { color:#667b8e; }
+  #side .nav-band .nb-dot { width:5px; height:5px; box-shadow:none; }
+  #side .nav-item.r7 { min-height:32px; height:32px; margin:1px 0; padding-inline:.65rem; border-radius:.3rem; color:#374e63; font-size:.8125rem; }
+  #side .nav-item.r7 .nav-ico { color:#63798f; font-size:1rem; }
+  #side .nav-item.r7:hover { background:#eaf0f6; color:#142d48; }
+  #side .nav-item.r7.r7active { background:#dfeafa; color:#123e80; }
+  #side .nav-item.r7.r7active .nav-ico { color:#1e519d; }
+  #side .nav-item.r7.r7active::before { inset:4px auto 4px 0; background:#255cad; }
+  #side > .relative { border-top:1px solid #d9e2ea; }
+
+  #main { background:#f4f7fa; }
+  #main .workspace-shell { padding:1.25rem clamp(1.25rem,2.3vw,2.25rem) 2.5rem; }
+  #main .workspace-pagehead { align-items:center; margin-bottom:1rem; padding-bottom:1rem; border-bottom:1px solid #cdd8e5; }
+  #main #page-title { font-size:clamp(1.55rem,1.8vw,2rem); letter-spacing:-.035em; line-height:1.15; }
+  #main #page-sub { margin-top:.35rem; color:#4c6075; }
+  #main #page-meta:not(:empty) { border-left:2px solid #c9d8ea; padding:.2rem 0 .2rem .7rem; font-variant-numeric:tabular-nums; }
+  #main .workspace-preview { padding:.4rem .65rem; border-radius:.25rem; border-color:#c1d5e9; background:#edf4fa; color:#2b506e; font-size:.78rem; }
+}

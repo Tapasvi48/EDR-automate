@@ -8,7 +8,7 @@ Use measurements to make release decisions. A subjective product score is not pr
 - [ ] Verify installed, role-gated UI route coverage and keyboard/touch behavior on desktop and Android; synthetic preview checks are not installed-app acceptance tests.
 - [x] Show operator-maintained owner declarations separately from observations; reject ambiguous bindings and invalid or expired inputs for review cues. Configuration is read-only in the app.
 - [ ] Validate owner approval, retention and inventory reassignment workflows on an installed deployment.
-- [ ] Push a reviewed feature branch and verify GitHub CI once repository write access is available. Do not call a local patch a shipped upstream release.
+- [x] Verify that the reviewed feature branch was pushed and CI executed: [first verified branch run](https://github.com/Tapasvi48/EDR-automate/actions/runs/50501159952). Recheck CI for each new revision; this is not a main-branch release or installed deployment.
 
 Active scanner toolchain and discovery behavior are unchanged in this batch.
 

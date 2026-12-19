@@ -74,3 +74,11 @@ When the observation lacks a recorded scan scope, the displayed inventory scope 
 Use the top metrics to identify what needs attention, then open a review queue or an evidence category. The evidence bar describes the distribution of recorded service rows, not a trend, risk score, or assertion of live reachability. The text legend is authoritative and opens the existing evidence filters; observation age is informational. The TLS and change-history links intentionally open the corresponding broader reports.
 
 The layout draws on [Rapid7's dashboard sections](https://docs.rapid7.com/surface-command/dashboards-widgets/) and [Defender EASM's inventory drill-downs](https://learn.microsoft.com/en-us/azure/external-attack-surface-management/understanding-dashboards), while retaining Aether's design and routes.
+
+### Surface workspace and Telecom properties
+
+The desktop toolbar and compact navigation group existing pages without changing access. Overview shows four exposure indicators and ranked inventory-scope bars built from recorded counts; its evidence rows open the corresponding filtered service lists. IP Addresses shows the active saved-link filters beside the search and keeps the IP identity visible while scrolling across columns.
+
+In Telecom, **View evidence** opens a searchable read-only properties drawer. Observation details, linked evidence, and ownership are separate. Missing, ambiguous and cross-scope evidence cannot supply a corroborating date or transport. Press Escape to return to the matching row without changing the queue.
+
+Visual and interaction references: [Rapid7 external attack surface dashboard](https://docs.rapid7.com/surface-command/explore-attack-surface/) and [external asset properties](https://docs.rapid7.com/surface-command/manage-external-assets/#view-properties).

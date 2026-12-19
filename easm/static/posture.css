@@ -105,6 +105,34 @@
   .posture-metric[aria-pressed="true"] { border:2px solid Highlight; }
 }
 
+/* Local inventory workbench: keep the address in view while comparing properties. */
+#view .qips-workspace { border:1px solid #cbd6e5; border-radius:9px; background:#fff; }
+.qips-workspace #q-wrap { min-width:18rem; }
+.qips-workspace #q-q { width:100%; min-width:18rem; border-radius:5px; }
+.qips-workspace #q-count:not(:empty),.qips-route-filters span,.qips-scope,.qips-version {
+  display:inline-flex; align-items:center; border:1px solid #d4dfed; border-radius:4px;
+  background:#f5f8fc; color:#40556a; font-size:.72rem; line-height:1.4; padding:.13rem .42rem;
+}
+.qips-workspace #q-count:not(:empty) { font-weight:650; }
+.qips-route-filters { display:flex; align-items:center; flex-wrap:wrap; gap:.4rem; padding:.35rem 1.25rem .55rem; color:#44566f; font-size:.74rem; }
+.qips-route-filters strong { font-weight:600; margin-right:.18rem; }
+.qips-route-filters span { max-width:100%; overflow-wrap:anywhere; }
+.qips-route-filters a,.qips-identity a { color:#234ea2; }
+.qips-route-filters a { margin-left:.3rem; text-decoration:underline; text-underline-offset:2px; }
+#qtqips { border-collapse:separate; border-spacing:0; }
+#qtqips thead th { padding-top:.48rem; padding-bottom:.48rem; background:#f3f6fb; border-block:1px solid #d8e1ed; color:#344862; font-size:.75rem; }
+#qtqips .qips-record td { padding-block:.41rem; border-bottom:1px solid #e7ecf3; background:#fff; font-size:.8rem; }
+#qtqips .qips-record:is(:hover,:focus-within) td { background:#f2f6fc; }
+#qtqips th:nth-child(2),#qtqips .qips-identity { position:sticky; left:0; box-shadow:1px 0 #d8e1ed; }
+#qtqips th:nth-child(2) { z-index:2; }
+#qtqips .qips-identity { z-index:1; }
+.qips-identity a { font:600 .8rem/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:nowrap; }
+.qips-identity a:hover { text-decoration:underline; }
+.qips-workspace #q-q:focus-visible,.qips-workspace :is(a,button):focus-visible { outline:2px solid #275eb1; outline-offset:2px; }
+.qips-owner { font-weight:600; color:#2e405b; }
+.qips-owner-basis { font-size:.7rem; white-space:nowrap; color:#526680; }
+.qips-value { color:#495d73; }
+
 /* The operational Overview is intentionally lighter than a report cover.
    Other posture views keep their existing layout and visual language. */
 .overview-hub { --line:#dbe4ec; --ink:#172c42; --muted:#52667a; }
@@ -145,3 +173,56 @@
 .overview-hub .overview-age-values li { display:grid; align-content:start; gap:.16rem; border-left:2px solid #cbd9e9; padding-left:.65rem; font-size:.82rem; color:var(--muted); }
 .overview-hub .overview-age-values strong { color:var(--ink); font-size:1.25rem; font-variant-numeric:tabular-nums; }
 .overview-hub a.posture-metric:hover { border-color:#83a3d1; background:#f6f9ff; }
+
+/* In-place Telecom observation inspector: search and close use the standard properties drawer. */
+.telecom-evidence-actions { display:flex; align-items:center; gap:.45rem .75rem; flex-wrap:wrap; margin-top:.5rem; }
+.telecom-evidence-actions button { font-size:.8rem; font-weight:600; padding:.28rem .45rem; border-radius:.3rem; line-height:1.35; }
+.telecom-evidence-actions [data-telco-evidence] { background:#edf3fb; color:#244e78; border:1px solid #c4d4e5; }
+.telecom-evidence-actions [data-telco-evidence]:hover { background:#e1ebf7; }
+.posture-record .telecom-evidence-actions .telco-row-handoff { margin:0; }
+.telecom-evidence-panel { color:#1e3042; font-size:.89rem; line-height:1.45; }
+.telecom-evidence-panel .telecom-evidence-intro { margin:0 0 1rem; padding:.75rem .85rem; color:#3f536a; background:#f1f5fa; border-radius:.45rem; }
+.telecom-evidence-panel section { margin:0 0 1.25rem; }
+.telecom-evidence-panel h3 { margin:0 0 .3rem; font-size:.96rem; font-weight:700; }
+.telecom-evidence-panel dl,.telecom-evidence-panel dd { margin:0; }
+.telecom-evidence-panel dl > div { display:grid; grid-template-columns:minmax(6rem,.65fr) minmax(0,1fr); gap:.75rem; border-bottom:1px solid #e4e9ee; padding:.5rem 0; }
+.telecom-evidence-panel dt { color:#53667a; }
+.telecom-evidence-panel dd { overflow-wrap:anywhere; }
+.telecom-evidence-panel [hidden] { display:none; }
+
+/* Compact desktop exposure dashboard. Chart text stays meaningful without color. */
+.overview-hub { gap:.85rem; }
+.overview-hub .overview-titlebar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:.65rem 1rem; padding:.3rem 0 .5rem; }
+.overview-hub .overview-titlebar h1 { color:var(--ink); font-size:clamp(1.5rem,2.4vw,2rem); line-height:1.16; letter-spacing:-.035em; }
+.overview-hub .overview-titlebar .overview-asof { display:flex; gap:.35rem; align-items:center; margin:.35rem 0 0; font-size:.82rem; color:var(--muted); }
+.overview-hub .overview-titlebar .posture-hero-actions { margin:0; }
+.overview-hub .overview-titlebar .posture-action { min-height:2.35rem; }
+.overview-hub .overview-indicators { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.overview-hub :is(.overview-metric,.overview-panel,.overview-freshness) { border-radius:.5rem; box-shadow:0 1px 2px #192c400a; }
+.overview-hub .overview-metric { align-content:start; padding:.85rem 1rem 1rem; gap:.4rem; }
+.overview-hub .overview-metric-label { align-items:flex-start; justify-content:space-between; gap:.5rem; }
+.overview-hub .overview-metric-label i { order:1; flex:none; width:1.45rem; height:1.45rem; background:#eef4fb; color:#315c97; }
+.overview-hub .overview-unavailable { font-size:1rem; font-weight:600; letter-spacing:normal; }
+.overview-hub .overview-analysis,.overview-hub .overview-decisions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.85rem; align-items:start; }
+.overview-hub .overview-analysis { align-items:stretch; }
+.overview-hub .overview-panel-head h2 { font-size:1.04rem; line-height:1.35; }
+.overview-hub .overview-eyebrow { font-size:.68rem; color:#526780; letter-spacing:.09em; }
+.overview-hub .overview-rank-list { border-top:1px solid var(--line); list-style:none; padding:.8rem 1.15rem; margin:0; display:grid; gap:.35rem; }
+.overview-hub .overview-rank-list li { display:grid; align-items:center; grid-template-columns:5.2rem minmax(0,1fr) minmax(2rem,auto); gap:.75rem; padding:.55rem 0; font-size:.88rem; }
+.overview-hub .overview-rank-list strong { text-align:right; font-variant-numeric:tabular-nums; }
+.overview-hub .overview-rank-track { background:#edf1f6; height:.85rem; overflow:hidden; border-radius:2px; }
+.overview-hub .overview-rank-track > span { height:100%; display:block; }
+.overview-hub .overview-scope-external { background:#385abc; }
+.overview-hub .overview-scope-internal { background:#278775; }
+.overview-hub .overview-scope-unknown { background:#788aa2; }
+.overview-hub .overview-chart-note { border-top:1px solid var(--line); padding:1.15rem; margin:0; color:var(--muted); font-size:.89rem; }
+.overview-hub .overview-analysis .overview-meter { height:.85rem; }
+.overview-hub .overview-analysis .posture-row { min-height:0; padding:.5rem 1.15rem; }
+.overview-hub .overview-analysis .posture-row-title { font-size:.86rem; }
+.overview-hub .overview-row-copy .posture-muted { display:block; font-size:.8rem; }
+.overview-hub .overview-freshness { display:block; padding:1rem 1.15rem; }
+.overview-hub .overview-freshness .overview-age-values { grid-template-columns:1fr; gap:0; margin:.7rem 0 0; }
+.overview-hub .overview-age-values li { display:flex; justify-content:space-between; align-items:center; gap:.65rem; padding:.6rem 0; border-left:0; border-top:1px solid var(--line); }
+@media(max-width:1000px) { .overview-hub .overview-indicators { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media(max-width:760px) { .overview-hub .overview-analysis,.overview-hub .overview-decisions { grid-template-columns:1fr; } }
+@media(max-width:480px) { .overview-hub .overview-indicators { grid-template-columns:1fr; } .overview-hub .overview-metric { grid-template-columns:1fr; } }
