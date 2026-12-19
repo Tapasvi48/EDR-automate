@@ -136,6 +136,118 @@ test("read-only route contract lists every preview page and redirects installed-
   }
 });
 
+function fixtureButton(markup, firstAttrs) {
+  const m = markup.match(new RegExp(`<button ${firstAttrs}(?=\\s|>)([^>]*)>([\\s\\S]*?)</button>`));
+  assert.ok(m, `missing button with ${firstAttrs}`);
+  const attrs = m[1];
+  return {
+    textContent: m[2].replace(/<[^>]+>/g, "").trim(), attrs,
+    matches: sel => sel === "[data-read-only-control]" && /\bdata-read-only-control\b/.test(attrs),
+    dataset: {}, closest: () => null, classList: { add() {} }, setAttribute() {},
+  };
+}
+
+test("Assets viewers can filter recorded ports and column values, not scan", async () => {
+  const env = loadInstalled(), nodes = new Map(), requests = [];
+  const facet = { dataset: { afilter: "asn" } };
+  let apply;
+  const view = {
+    dataset: { rt: "1" }, querySelectorAll: sel => sel === "[data-afilter]" ? [facet] : [],
+    querySelector(selector) {
+      if (!nodes.has(selector)) nodes.set(selector, {});
+      return nodes.get(selector);
+    },
+    set innerHTML(markup) {
+      nodes.clear();
+      for (const id of ["as-newp", "as-scan"]) nodes.set("#" + id, fixtureButton(markup, `id="${id}"`));
+    },
+  };
+  env.context.fixtureView = view;
+  env.context.document.getElementById = id => id === "view" ? view : null;
+  env.context.document.querySelectorAll = sel => sel.includes("#view button") ?
+    [nodes.get("#as-newp"), nodes.get("#as-scan"), apply].filter(Boolean) : [];
+  env.context.fixtureMenu = (_, markup) => {
+    apply = fixtureButton(markup, 'type="button" data-cd');
+    assert.match(markup, /data-cv value="AS64512"/);
+    assert.match(markup, /data-cv value="AS64513"/);
+    return {
+      querySelector: sel => sel === "[data-cd]" ? apply : {},
+      querySelectorAll: sel => sel === "[data-cv]:checked" ? [{ value: "AS64512" }] : [],
+      remove() {},
+    };
+  };
+  env.context.fetch = async (path, init) => {
+    const rows = [{ ip: "192.0.2.1", asn: "AS64512" }, { ip: "192.0.2.2", asn: "AS64513" }];
+    requests.push([path, init.method ?? "GET"]);
+    return Response.json({ rows, total: rows.length });
+  };
+  env.run('AUTH.user = { role: "viewer" }; render._t = 1; state.route = "assets"; qsMenu = fixtureMenu');
+  await env.run("VIEWS.assets(fixtureView)");
+  for (const pressed of [false, true, false]) {
+    env.run("applyRoleGuard()");
+    const toggle = nodes.get("#as-newp");
+    assert.ok(!toggle.disabled);
+    assert.match(toggle.attrs, new RegExp(`aria-pressed="${pressed}"`));
+    assert.equal(nodes.get("#as-scan").disabled, true);
+    if (requests.length < 3) { toggle.onclick(); await new Promise(resolve => setImmediate(resolve)); }
+  }
+  assert.match(nodes.get("#as-body").innerHTML, /192\.0\.2\.2/);
+  facet.onclick({ preventDefault() {}, stopPropagation() {} });
+  env.run("applyRoleGuard()");
+  assert.ok(!apply.disabled);
+  apply.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(nodes.get("#as-body").innerHTML, /192\.0\.2\.1/);
+  assert.doesNotMatch(nodes.get("#as-body").innerHTML, /192\.0\.2\.2/);
+  assert.deepEqual(requests, [
+    ["/api/easm/hosts?size=500", "GET"],
+    ["/api/easm/hosts?size=500&new_ports=1", "GET"],
+    ["/api/easm/hosts?size=500", "GET"],
+    ["/api/easm/hosts?size=500", "GET"],
+  ]);
+});
+
+test("IP inventory viewer can reset local table settings without clearing link scope or sending a write", async () => {
+  const env = loadInstalled(), requests = [];
+  const node = () => {
+    const children = new Map();
+    return {
+      isConnected: true, dataset: { rt: "1" }, classList: { add() {}, remove() {} },
+      closest() { return null; }, setAttribute() {}, removeAttribute() {}, querySelectorAll: () => [],
+      querySelector(sel) { if (!children.has(sel)) children.set(sel, node()); return children.get(sel); },
+    };
+  };
+  const view = node(), bulk = node();
+  let reset;
+  env.context.fixtureView = view;
+  env.context.document.getElementById = id => id === "view" ? view : null;
+  env.context.document.querySelectorAll = sel => sel.includes(".qs-menu-pop button") && reset ? [reset] : [];
+  env.context.document.createElement = () => ({ content: { firstChild: bulk } });
+  env.context.fixtureMenu = (_, markup) => {
+    reset = fixtureButton(markup, "data-breset");
+    return { querySelector: sel => sel === "[data-breset]" ? reset : {}, remove() {} };
+  };
+  env.context.fetch = async (path, init) => {
+    requests.push([path, init.method ?? "GET"]);
+    return Response.json({ rows: [], total: 100 });
+  };
+  env.run(`AUTH.user = { role: "viewer" }; render._t = 1; state.route = "qips"; qsMenu = fixtureMenu;
+    state.routeQuery = { scope: "external" };
+    state.qips = { q: "core", page: 3, sort: { i: 3, dir: -1 }, hidden: { ASN: true }, colFilters: { 3: ["AS64512"] } };`);
+  await env.run("VIEWS.qips(fixtureView)");
+  const builder = view.querySelector("#q-builder");
+  builder.onclick({ currentTarget: builder, stopPropagation() {} });
+  env.run("applyRoleGuard()");
+  assert.ok(!reset.disabled);
+  reset.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [
+    ["/api/easm/hosts?page=3&size=25&q=core&scope=external&asn=AS64512&sort=asn&dir=desc", "GET"],
+    ["/api/easm/hosts?page=1&size=25&scope=external", "GET"],
+  ]);
+  assert.equal(view.querySelector("#q-q").value, "");
+});
+
 test("workspace viewer can query recorded inventory but cannot save a query", async () => {
   const env = loadInstalled();
   const nodes = new Map();

@@ -24,7 +24,7 @@ async function open(rows,routeQuery = {}) {
   const ctx = {
     render:{_t:1},state:{routeQuery},viewStale:() => false,
     window:{},URLSearchParams,history:{replaceState(...a){ revisions.push(a); }},
-    api:async p => {requests.push(p);return {rows,totals:{exposures:rows.length}};},
+    api:async p => {requests.push(p);return {rows,totals:{exposures:rows.length},attestation_config:"ready"};},
     $:get,fmt:String,esc,ipLink:esc,dshort:String,postureIllustration:"",
     plural:(n,w)=>n+" "+w+(n===1?"":"s"),
     slideOver(o){drawer.options=o;return {panel:{querySelector:()=>input}};},
@@ -69,4 +69,18 @@ test("unusable evidence dates remain unknown and an unrecorded transport is not 
   assert.match(drawer.options.body,/<dt>Transport<\/dt><dd>Not recorded/);
   assert.match(drawer.options.body,/No usable timestamp/);
   assert.doesNotMatch(drawer.options.body,/2999|>tcp</);
+});
+
+test("evidence drawer separates declared inventory context from the recorded service",async () => {
+  const attestation = {role:"management",boundary:"private",review_by:"2027-01-31",asset_audience:"customer-premises"};
+  const {buttons,drawer} = await open([
+    sample(10,{attestation:{...attestation,status:"declared"}}),
+    sample(11,{attestation:{...attestation,status:"expired"}}),
+  ]);
+  buttons.get("10").onclick();
+  assert.match(drawer.options.body,/<h3>Scope &amp; ownership<\/h3><dl>.*<dt>Declared asset audience<\/dt><dd>Customer premises<\/dd>/);
+  assert.match(drawer.options.body,/inventory context, not evidence about the service/i);
+  buttons.get("11").onclick();
+  assert.match(drawer.options.body,/<dt>Declared asset audience<\/dt><dd>Unknown · declaration overdue for review<\/dd>/);
+  assert.doesNotMatch(drawer.options.body,/Customer premises/);
 });

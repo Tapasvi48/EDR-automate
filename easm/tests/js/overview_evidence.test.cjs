@@ -90,6 +90,17 @@ test("Overview keeps existing drill-downs and respects read-only preview routes"
   }
 });
 
+test("Overview distinguishes broader reports from filtered review queues", async () => {
+  const report = { ...posture, tls: { expired: 1, month: 2 } };
+  const html = await renderOverview(report);
+  assert.match(html, /TLS expired or due within 30 days<br><a href="#certificates">Open certificate report<\/a><\/th><td>3<\/td>/);
+  assert.match(html, /Changes in the past 7 days<br><a href="#changes">Open change history<\/a><\/th><td>3<\/td>/);
+  const offline = await renderOverview(report, ["qips"]);
+  assert.match(offline, /TLS expired or due within 30 days<\/th><td>3<\/td>/);
+  assert.match(offline, /Changes in the past 7 days<\/th><td>3<\/td>/);
+  assert.doesNotMatch(offline, /href="#(?:certificates|changes)"/);
+});
+
 test("Overview shows recorded first observations and keeps the two risk thresholds separate", async () => {
   const days = Array.from({ length: 30 }, (_, i) => `11/${i + 1}`);
   const html = await renderOverview(posture, undefined, {

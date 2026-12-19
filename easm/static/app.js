@@ -1775,7 +1775,7 @@ function openQRow(a) {
   if (kind === "domain") return openDomainPanel(rec || { name: val });
   if (kind === "subnet") return openSubnetPanel(rec || { name: val });
   if (kind === "cert") return openCertPanel(rec || { name: val });
-  if (kind === "service") return openServicePanel((rec || {}).ip, (rec || {}).proto || "tcp", (rec || {}).port);
+  if (kind === "service") return openServicePanel(rec?.ip, rec?.proto, rec?.port);
   return asIpPanel(val);
 }
 function openIdentityPanel(r) {
@@ -1852,18 +1852,31 @@ function openCertPanel(r) {
 }
 
 async function openServicePanel(ip, proto, port) {
+  if (!ip || port == null || !proto) { toast("This inventory row does not identify an exact service.", true); return; }
+  const d = slideOver({ eyebrow: "Network service", icon: "plugs-connected", title: `${ip} · ${port}/${proto}`,
+    body: '<p role="status" class="text-[13px] text-muted">Loading recorded service details…</p>' });
+  const target = d.panel.querySelector("[data-sbody]");
   const host = await api("/host/" + encodeURIComponent(ip)).catch(() => null);
-  if (!host) { toast("Service details are unavailable for this host.", true); return; }
-  const svc = (host.ports || []).find((p) => +p.port === +port && (p.proto || "tcp") === proto) || {};
-  const vulns = (host.vulns || []).filter((x) => +x.port === +port && (!x.status || x.status === "open"));
+  if (!d.panel.isConnected) return; // The user closed this drawer or opened another record.
+  const svc = (host?.ports || []).find((p) => p.port != null && +p.port === +port && p.proto === proto);
+  if (!svc) {
+    target.textContent = host ? "This service is no longer listed for this host, port and protocol. Refresh the inventory to see the latest records."
+      : "Could not load the saved host record. Close these details and try again.";
+    return;
+  }
+  // Finding rows identify a host and port, not a transport; never attribute them to one service.
+  const vulns = (host.vulns || []).filter((x) => x.port != null && +x.port === +port && x.status === "open");
   const body = `${dprop("Endpoint", `<span class="font-mono">${esc(ip)}:${esc(port)}/${esc(proto)}</span>`)}
-    ${dprop("Service", esc(svc.service || SVCNAME[svc.port] || "Unknown service"))}${dprop("Product / version", esc([svc.product, svc.version].filter(Boolean).join(" ") || "Not identified"))}
-    ${dprop("State", esc(svc.state || "open"))}${dprop("Risk", riskPill(svc.risk || 0))}${dprop("Observed by", engChips(svc))}${dprop("ASN", esc(host.asn || "—"))}
+    ${dprop("Service", esc(svc.service || "Not recorded"))}${dprop("Product / version", esc([svc.product, svc.version].filter(Boolean).join(" ") || "Not identified"))}
+    ${dprop("Last recorded state", esc(svc.state || "Not recorded"))}${dprop("Risk", Number.isFinite(svc.risk) ? riskPill(svc.risk) : "Not recorded")}${dprop("Observed by", engChips(svc))}${dprop("ASN", esc(host.asn || "—"))}
     ${dprop("First seen", dform(svc.first_seen))}${dprop("Last seen", dform(svc.last_seen))}
-    <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Service findings <span class="text-muted font-normal">· ${vulns.length}</span></div>
-    ${vulns.length ? `<div class="mt-2 space-y-2">${vulns.map((x) => `<button data-service-vuln="${x.id}" class="w-full text-left rounded-xl border border-border p-3 hover:bg-surface2"><span>${badge(x.severity)} ${esc(x.name)}</span><span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-1">${esc(x.vuln_id)}${srcCell(x)}</span></button>`).join("")}</div>` : `<div class="text-[12.5px] text-muted mt-1.5">No open findings are currently attached to this service.</div>`}
+    <div class="mt-4 text-[15px] font-semibold" style="color:#17181c">Open findings on this host and port <span class="text-muted font-normal">· ${vulns.length}</span></div>
+    <p class="text-[12px] text-muted mt-1">Finding records do not identify a transport. A port match alone does not tie a finding to this service.</p>
+    ${vulns.length ? `<div class="mt-2 space-y-2">${vulns.map((x) => `<button data-service-vuln="${esc(x.id)}" class="w-full text-left rounded-xl border border-border p-3 hover:bg-surface2"><span>${badge(x.severity)} ${esc(x.name)}</span><span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-1">${esc(x.vuln_id)}${srcCell(x)}</span></button>`).join("")}</div>` : `<div class="text-[12.5px] text-muted mt-1.5">No open findings recorded for this host and port.</div>`}
     <div class="mt-4"><button data-service-host class="btn btn-ghost h-9 px-3">Open host details</button></div>`;
-  const d = slideOver({ eyebrow: "Network service", icon: "plugs-connected", title: `${svc.service || "Service"} · ${ip}:${port}`, body });
+  target.innerHTML = body;
+  const query = d.panel.querySelector("[data-sq]");
+  if (query.value) query.oninput({target:query});
   d.panel.querySelectorAll("[data-service-vuln]").forEach((b) => b.onclick = () => { const r = vulns.find((x) => String(x.id) === b.dataset.serviceVuln); if (r) openVuln(r); });
   d.panel.querySelector("[data-service-host]").onclick = () => { d.close(); asIpPanel(ip); };
 }
@@ -2770,7 +2783,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   $("#q-clear", v).onclick = clearQ;
   $("#q-export", v).onclick = () => { if (exportReady) exportCsv(allBuilt); };
   $("#q-save", v).onclick = (e) => { e.stopPropagation(); openSv(e.currentTarget); };
-  $("#q-builder", v).onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const pop = qsMenu(anchor, `<button data-bcols class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[14px]")}Manage columns</button><button data-bexp class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("download-simple", "text-[14px]")}Export CSV</button><button data-breset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("arrows-clockwise", "text-[14px]")}Reset view</button>`); pop.querySelector("[data-bcols]").onclick = () => { pop.remove(); openCols($("#q-cols", v)); }; pop.querySelector("[data-bexp]").onclick = () => { pop.remove(); if (exportReady) exportCsv(allBuilt); }; pop.querySelector("[data-breset]").onclick = () => { pop.remove(); st.q = ""; st.sort = null; st.hidden = {}; st.colFilters = {}; st.page = 1; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); paintHead(); applyHide(); updateChip(); load(); }; };
+  $("#q-builder", v).onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const pop = qsMenu(anchor, `<button data-bcols class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[14px]")}Manage columns</button><button data-bexp class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("download-simple", "text-[14px]")}Export CSV</button><button data-breset data-read-only-control class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("arrows-clockwise", "text-[14px]")}Reset view</button>`); pop.querySelector("[data-bcols]").onclick = () => { pop.remove(); openCols($("#q-cols", v)); }; pop.querySelector("[data-bexp]").onclick = () => { pop.remove(); if (exportReady) exportCsv(allBuilt); }; pop.querySelector("[data-breset]").onclick = () => { pop.remove(); st.q = ""; st.sort = null; st.hidden = {}; st.colFilters = {}; st.page = 1; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); paintHead(); applyHide(); updateChip(); load(); }; };
   bulk.querySelector("[data-bexp]").onclick = () => { if (exportReady) exportCsv(selBuilt()); };
   bulk.querySelector("[data-bclear]").onclick = () => { v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => { c.checked = false; }); const all = $("#q-all", v); if (all) all.checked = false; syncBulk(); };
   const scanSelectedNow = () => scanIpsNow(selBuilt().map((b) => b.key));
@@ -2888,7 +2901,11 @@ const VIEWS = {
       if (!ports.length || ports[0].n===0) return blankChart("No usable port counts to chart.");
       return `<ol class="surface-bars">${ports.map(p=>`<li><span>Port ${p.port}</span><span class="surface-bar-track"><i style="width:${100*p.n/ports[0].n}%"></i></span><strong>${fmt(p.n)}</strong></li>`).join("")}</ol>`;
     };
-    const queueRow = (title,n,href) => `<tr><th scope="row">${routeAvailable(href.slice(1).split("?")[0]) ? `<a href="${href}">${title}</a>` : title}</th><td>${isCount(n)?fmt(n):"Not recorded"}</td></tr>`;
+    const queueRow = (title,n,href,browse="") => {
+      const link = routeAvailable(href.slice(1).split("?")[0]) ? `<a href="${href}">${esc(browse || title)}</a>` : "";
+      const label = browse && link ? `${esc(title)}<br>${link}` : link || esc(title);
+      return `<tr><th scope="row">${label}</th><td>${isCount(n)?fmt(n):"Not recorded"}</td></tr>`;
+    };
     // Scope labels form mutually exclusive buckets; missing values must not look like zero assets.
     const scopeRows = [["external", "External"], ["internal", "Internal"], ["unknown", "Unknown"]];
     const scopeTotal = scopeRows.every(([key]) => isCount(scope[key])) ? scopeRows.reduce((n,[key]) => n + scope[key], 0) : null;
@@ -2938,11 +2955,11 @@ const VIEWS = {
           ${metric("Elevated-risk services",risk.total,"Open service records with a risk score of 75 or higher","#ports?dashboard_filter=risky",true)}</div>
           ${chartCard("Elevated-risk services trend",trend(risk.trend,"Cumulative first observations of current elevated-risk services"),"First recorded within 30 days · cumulative")}
           ${chartCard("Elevated-risk services by port",riskyBars(),"Up to five ports, ranked by recorded service count")}
-          ${chartCard("Risk review queues",`<table class="surface-table"><thead><tr><th scope="col">Review queue</th><th scope="col">Records</th></tr></thead><tbody>
+          ${chartCard("Risk review queues and indicators",`<table class="surface-table"><thead><tr><th scope="col">Queue or indicator</th><th scope="col">Records</th></tr></thead><tbody>
             ${queueRow("High-risk service records (80+)",d.high_risk,"#ports?risky=1")}
             ${queueRow("Known-exploited matches",kev,"#vulns?kev=1&status=open&evidence=all")}
-            ${queueRow("TLS renewals due",expires,"#certificates")}
-            ${queueRow("Changes in the past 7 days",d.changes_7d,"#changes")}</tbody></table>`,"Queues use different criteria and may overlap.")}
+            ${queueRow("TLS expired or due within 30 days",expires,"#certificates","Open certificate report")}
+            ${queueRow("Changes in the past 7 days",d.changes_7d,"#changes","Open change history")}</tbody></table>`,"The certificate and change-history links open broader reports. Counts use different criteria and may overlap.")}
         </div></section>
       <section class="surface-band" aria-labelledby="section-services"><header><h2 id="section-services">Network Services Overview</h2>
         <p>Compare first observations with the evidence behind service records. Scope labels describe inventory, not internet reachability.</p></header>
@@ -4092,16 +4109,16 @@ const VIEWS = {
     await qpage(host_, "qsvc", "All Network Services", "NETWORKSERVICE",
       ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Response", "Risk", "First Seen", "Last Seen"], "Port Number",
       svcFetch,
-      (r) => { const sk = qreg("service", `${r.ip}:${r.port}/${r.proto || "tcp"}`, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+      (r) => { const sk = qreg("service", `${r.ip}:${r.port}/${r.proto || ""}`, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
         <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
         <td class="px-2 py-3.5 tnum">${r.port}${r.state && r.state !== "open" ? ` <span class="ml-1 align-middle">${portStatePill(r.state)}</span>` : ""}</td>
-        <td class="px-2 py-3.5"><span class="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase ${(r.proto || "tcp") === "udp" ? "bg-[#f3eefe] text-[#6d3fd1]" : "bg-[#eef3fd] text-[#2f6bed]"}">${esc(r.proto || "tcp")}</span></td>
+        <td class="px-2 py-3.5"><span class="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase ${r.proto === "udp" ? "bg-[#f3eefe] text-[#6d3fd1]" : "bg-[#eef3fd] text-[#2f6bed]"}">${esc(r.proto || "Unknown")}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[240px]" title="${esc(r.hostname || '')}">${esc(r.hostname || "—")}</span></td>
         <td class="px-2 py-3.5 text-fg2"><a href="#" data-qkind="service" data-qrow="${esc(sk)}" class="inline-flex items-center gap-1.5 max-w-[170px] align-bottom hover:text-accent hover:underline">${svcGlyph(r.service, r.port)}<span class="truncate">${esc(r.service || SVCNAME[r.port] || "Unknown")}</span></a></td>
         <td class="px-2 py-3.5 text-fg2"><span class="inline-flex items-center gap-1.5 max-w-[220px]" title="${esc([r.product, r.version].filter(Boolean).join(' '))}">${r.product ? brandIcon(r.product, 14) : ""}<span class="truncate">${esc([r.product, r.version].filter(Boolean).join(" ") || "—")}</span></span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[260px]" title="${esc(r.http || r.banner || '')}">${esc(r.http || r.banner || "—")}</span></td>
-        <td class="px-2 py-3.5">${riskPill(r.risk || 0)}</td>
+        <td class="px-2 py-3.5">${Number.isFinite(r.risk) ? riskPill(r.risk) : "—"}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${dshort(r.first_seen)}</td><td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${dshort(r.last_seen)}</td>
         <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("NETWORKSERVICE", r.ip)}</td></tr>`; },
       "No open network services yet — run a scan to populate the surface.");
@@ -4597,6 +4614,23 @@ const VIEWS = {
       "confirm-scope": "Check whether monitoring scope approval is on record.",
     };
     const own = (obj,k) => Object.prototype.hasOwnProperty.call(obj,k);
+    const audiences = {
+      "operator-infrastructure": "Operator infrastructure", "customer-premises": "Customer premises",
+      "partner-managed": "Partner-managed",
+    };
+    const audienceClass = r => {
+      const a = r.attestation;
+      return d.attestation_config === "ready" && ["declared","compare-boundary"].includes(a?.status)
+        && typeof a.asset_audience === "string" && own(audiences,a.asset_audience) ? a.asset_audience : "unknown";
+    };
+    const audienceText = r => {
+      const category = audienceClass(r);
+      if (category !== "unknown") return audiences[category];
+      if (d.attestation_config === "invalid") return "Unknown · declaration configuration unavailable";
+      if (r.attestation?.status === "expired") return "Unknown · declaration overdue for review";
+      if (r.attestation?.status === "future") return "Unknown · declaration not yet in effect";
+      return "Unknown · no current audience recorded";
+    };
     const labels = { ...queueNames, all: "All observations", external: "Observed on external-labeled assets", review: "Needs evidence", followup: "Needs operator review" };
     const why = {
       "owner-declaration-overdue": "Owner declaration past its review date",
@@ -4615,6 +4649,13 @@ const VIEWS = {
     const resultContext = { ...Object.fromEntries(metrics.map(([k, , caption]) => [k, caption])), ...queueContext };
     const classify = (r) => r.plane || "Unclassified";
     const planes = Array.from(new Set(d.rows.map(classify))).sort();
+    const ownerKey = r => JSON.stringify([r.business_owner || null, r.business_owner ? r.owner_basis : "unassigned"]);
+    const owner = r => !r.business_owner ? "Owner not assigned" : `${r.business_owner} (${r.owner_basis === "asset"
+      ? "asset owner" : r.owner_basis === "scope" ? "inherited from scope" : "source not recorded"})`;
+    // Index options locally: owner names and their origin never enter navigation links.
+    const ownerLabels = new Map();
+    for (const row of d.rows) ownerLabels.set(ownerKey(row), owner(row));
+    const ownerOptions = [...ownerLabels].sort(([ak,a],[bk,b]) => a.localeCompare(b) || (ak < bk ? -1 : ak > bk ? 1 : 0));
     const rq = state.routeQuery || {};
     let key = own(labels,rq.queue) ? rq.queue : "all", page = 0, filtered = [];
     const rowCap = 50;
@@ -4651,7 +4692,13 @@ const VIEWS = {
             ${planes.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}</select></label>
           <label>Scope<select id="telco-scope" data-native-select><option value="">All scopes</option>
             ${Object.entries(surfaces).map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select></label>
+          <label>Owner &amp; assignment source<select id="telco-owner" data-native-select aria-describedby="telco-owner-help"><option value="">All owners</option>
+            ${ownerOptions.map(([,label],i) => `<option value="${i}">${esc(label)}</option>`).join("")}</select></label>
+          <label>Declared asset audience<select id="telco-audience" data-native-select aria-describedby="telco-audience-help"><option value="">All audiences</option>
+            ${Object.entries(audiences).map(([k,label]) => `<option value="${k}">${label}</option>`).join("")}<option value="unknown">Unknown / needs review</option></select></label>
         </div>
+        <p class="posture-muted" id="telco-audience-help">Asset audience describes current inventory as declared by the owner. It is not inferred from ports or network identifiers and does not establish reachability or scope approval.</p>
+        <p class="posture-muted" id="telco-owner-help">Search, owner and audience filters stay on this page and are not included in shared links.</p>
         <div class="posture-page"><button id="telco-handoff" type="button">Prepare handoff</button><span id="telco-handoff-note" class="posture-muted"></span></div>
         <p id="telco-count" class="posture-muted" role="status"></p>
         <ul id="telco-rows" class="posture-records" aria-labelledby="telco-heading"></ul>
@@ -4659,12 +4706,12 @@ const VIEWS = {
           <button type="button" id="telco-next">Next</button><button type="button" id="telco-clear">Clear filters</button></div>
       </section></main>`;
     const search = $("#telco-search", v), plane = $("#telco-plane", v), scope = $("#telco-scope", v);
+    const ownerFilter = $("#telco-owner",v), audienceFilter = $("#telco-audience",v);
     const prev = $("#telco-prev", v), next = $("#telco-next", v);
     if (planes.includes(rq.plane)) plane.value = rq.plane;
     if (own(surfaces,rq.scope)) scope.value = rq.scope;
     const handoff = $("#telco-handoff",v);
     const approval = r => r.scope_authorized === 1 ? "Approved scope" : r.scope_authorized === 0 ? "Not approved" : "Approval unknown";
-    const owner = r => r.business_owner ? `${r.business_owner} (${r.owner_basis === "asset" ? "asset owner" : "inherited from scope"})` : "Owner not assigned";
     const roleLabels = { core: "Core network", interconnect: "Roaming / interconnect", management: "Network management",
       subscriber: "Subscriber systems", voice: "Voice / IMS", messaging: "Messaging", transport: "Transport / routing" };
     const boundaryLabels = { private: "Private network", partner: "Partner-restricted", public: "Public-facing intended" };
@@ -4705,14 +4752,14 @@ const VIEWS = {
           ...(linked ? [["Transport",serviceTransport(r)], ["Service last seen",serviceDate(r) || "No usable timestamp"],
             ["Evidence age", {recent:"Within 30 days",stale:"Over 30 days"}[r.evidence_age] || "Unknown"]] : [])]),
         group("Scope & ownership", [["Scope label", surfaces[r.surface] || surfaces.unknown], ["Scope approval", approval(r)],
-          ["Business owner", owner(r)], ["Owner declaration", attestation(r)]]),
+          ["Business owner", owner(r)], ["Owner declaration", attestation(r)], ["Declared asset audience", audienceText(r)]]),
       ].join("");
       // The shared drawer restores the active element on close. Explicitly capture mouse as well as keyboard activation.
       trigger.focus({preventScroll:true});
       const { panel } = slideOver({ eyebrow:"Telecom / Observation", icon:"identification-card",
         title:`Evidence · ${r.ip || "Unknown asset"}`,
         body:`<div class="telecom-evidence-panel">
-          <p class="telecom-evidence-intro">Saved properties only. Service and role hints are not an owner declaration or proof of public access.</p>
+          <p class="telecom-evidence-intro">Saved properties only. Service and role hints are not an owner declaration or proof of public access. Declared audience is inventory context, not evidence about the service.</p>
           ${sections}<p class="telecom-evidence-empty" data-evidence-empty role="status" hidden>No matching properties.</p></div>` });
       const input = panel.querySelector("[data-sq]");
       input.setAttribute("aria-label","Search observation properties");
@@ -4736,9 +4783,8 @@ const VIEWS = {
       if (!rows.length || rows.length > rowCap) return;
       const groups = new Map();
       for (const r of rows) {
-        const name = r.business_owner || null;
-        const source = name ? r.owner_basis : "unassigned";
-        const key = JSON.stringify([name, source]);
+        const source = r.business_owner ? r.owner_basis : "unassigned";
+        const key = ownerKey(r);
         if (!groups.has(key)) groups.set(key, { source, label: oneLine(owner(r)), count: 0, ips: new Set() });
         const group = groups.get(key);
         group.count++;
@@ -4755,6 +4801,7 @@ const VIEWS = {
         `   Scope: ${surfaces[r.surface] || surfaces.unknown}; ${approval(r)}`,
         `   Owner: ${oneLine(owner(r))}`,
         `   Owner declaration: ${oneLine(attestation(r))}`,
+        `   Declared asset audience: ${audienceText(r)}`,
         `   Actions: ${(r.review_actions || []).map(k=>actions[k]).filter(Boolean).join(", ") || "Review with the owner"}`,
         `   Why: ${(r.review_reasons || []).map(k=>why[k]).filter(Boolean).join("; ") || "No review flags on this observation"}`,
         `   Next step: ${oneLine(r.review) || "Confirm against the approved inventory."}`,
@@ -4784,9 +4831,12 @@ const VIEWS = {
     handoff.onclick = () => prepare(filtered);
     const paint = () => {
       const q = search.value.trim().toLowerCase();
+      const activeOwner = ownerFilter.value === "" ? null : ownerOptions[ownerFilter.value]?.[0];
       const rows = d.rows.filter((r) =>
         (key === "all" || (key === "external" && r.basis === "observed" && r.surface === "external") || (key === "review" && r.basis !== "observed") || (key === "followup" && (r.review_reasons || []).length > 0) || (r.review_actions || []).includes(key))
         && (!plane.value || plane.value === classify(r)) && (!scope.value || scope.value === r.surface)
+        && (activeOwner === null || ownerKey(r) === activeOwner)
+        && (!audienceFilter.value || audienceClass(r) === audienceFilter.value)
         && (!q || [r.ip, r.port, assetName(r), hint(r), r.business_owner, r.element, attestation(r), basis[r.basis]].some((x) => String(x || "").toLowerCase().includes(q))));
       filtered = rows;
       handoff.disabled = !rows.length || rows.length > rowCap;
@@ -4810,6 +4860,7 @@ const VIEWS = {
           ${serviceDate(r) ? `<span class="posture-muted">Last seen ${esc(dshort(serviceDate(r)))}</span>` : ""}</div>
         <div><span class="posture-record-label">Owner &amp; next step</span><strong>${esc(owner(r))}</strong>
           <span class="posture-muted"><b>Owner declaration:</b> ${esc(attestation(r))}</span>
+          <span class="posture-muted"><b>Declared asset audience:</b> ${esc(audienceText(r))}</span>
           <span class="posture-muted">${esc(r.review || "")}</span>
           ${(r.review_reasons || []).length ? `<span class="module-pill">${esc(r.review_reasons.map(x => why[x] || x).join(" · "))}</span>` : ""}
           <div class="telecom-evidence-actions"><button type="button" data-telco-evidence="${esc(r.id)}" aria-haspopup="dialog" aria-label="View evidence for ${esc(r.ip)} port ${esc(r.port ?? "unknown")}">View evidence</button>
@@ -4830,7 +4881,7 @@ const VIEWS = {
       if (key !== "all") params.set("queue",key);
       if (plane.value) params.set("plane",plane.value);
       if (scope.value) params.set("scope",scope.value);
-      // Do not add free-text search (potential asset/owner identifiers) to the link.
+      // Never serialize owner selections, declared audience selections, or free-text identifiers.
       const qs = params.toString();
       history.replaceState(null,"","#telecom"+(qs ? "?"+qs : ""));
       page = 0; paint();
@@ -4840,11 +4891,11 @@ const VIEWS = {
       if (key === "external") scope.value = "";
       resetPage();
     });
-    search.oninput = plane.onchange = scope.onchange = resetPage;
+    search.oninput = plane.onchange = scope.onchange = ownerFilter.onchange = audienceFilter.onchange = resetPage;
     prev.onclick = () => { page = Math.max(0, page - 1); paint(); };
     next.onclick = () => { page += 1; paint(); };
     $("#telco-clear", v).onclick = () => {
-      key = "all"; search.value = plane.value = scope.value = ""; resetPage(); search.focus();
+      key = "all"; search.value = plane.value = scope.value = ownerFilter.value = audienceFilter.value = ""; resetPage(); search.focus();
     };
     paint();
   },

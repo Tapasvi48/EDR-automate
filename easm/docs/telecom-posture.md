@@ -37,7 +37,7 @@ The app-wide workspace now uses the same panel, table-header, button, sidebar an
 
 ## Owner declarations (optional, read-only)
 
-A declaration records the asset owner's stated role and intended boundary. It is never derived from a service hint, port, hostname, ASN or registered organization. It does not change who owns a scope, its approval, scanner inputs, severity, or findings. It annotates existing Telecom rows; it does not add assets.
+A declaration records the asset owner's stated role, intended boundary, and optional asset audience. It is never derived from a service hint, port, hostname, ASN or registered organization. It does not change who owns a scope, its approval, scanner inputs, severity, or findings. It annotates existing Telecom rows; it does not add assets.
 
 A deployment operator can set `EASM_TELECOM_ATTESTATIONS` in the **EASM server process environment** from a change-reviewed inventory record approved by the asset owner. This release has no UI or HTTP write path and does not authenticate the owner or digitally verify their approval. Keep approval records and operator change history in your existing inventory system. Use the same value on all server replicas, load it on restart, and do not put operational inventory in Git, screenshots or demo fixtures. Example with documentation-only values:
 
@@ -50,6 +50,7 @@ A deployment operator can set `EASM_TELECOM_ATTESTATIONS` in the **EASM server p
     "scope_value": "example.net",
     "role": "interconnect",
     "boundary": "partner",
+    "asset_audience": "partner-managed",
     "attested_on": "2026-12-10",
     "review_by": "2027-01-10"
   }
@@ -58,5 +59,6 @@ A deployment operator can set `EASM_TELECOM_ATTESTATIONS` in the **EASM server p
 
 - Copy the canonical address and exact timestamp stored on the **current inventory host** (including timezone), and the ID and value of that host's current scope. A finding tied to a different scope does not inherit the declaration. Review or remove declarations when assignments change or several functions share a host; this is a single asset-level declaration, not a service-level identity.
 - Allowed roles: `core`, `interconnect`, `management`, `subscriber`, `voice`, `messaging`, `transport`. Allowed boundaries: `private`, `partner`, `public` (public-facing *intended*). Dates are UTC; review is due by the end of the recorded UTC day. Only current declarations can create a comparison cue.
+- Optional `asset_audience` values: `operator-infrastructure`, `customer-premises`, or `partner-managed`. Omit it if the asset owner has not declared one or the classification is ambiguous. It is not inferred from observations or used for scope approval or review-queue decisions. The observation must be linked to a recorded run in the asset's current scope and have a valid last-seen timestamp within the current inventory record's lifetime. Older observations or ones without that provenance omit the audience even if they show existing role and boundary context. Expired, future, and unmatched declarations do not provide an audience.
 - The review queue requires a recent, singly attributable active observation and linked service record from the same recorded run on the current external-labeled scope, with evidence recorded after the UTC day of the declaration. This asks the operator to compare evidence with intended private or partner access; it does **not** prove where the measurement was taken, public access, a policy violation, or compliance. An absent cue is not a clearance. Current scope labels are not historical snapshots.
-- Unset the variable to turn it off. Malformed configurations, duplicate JSON fields or identity keys, and oversized input (more than 500 records or 65,536 characters) are rejected as a whole. The UI does not show the raw config, but existing authorized inventory viewers can read matched role, boundary, and dates. Keep contacts, customer identifiers, partner details and credentials out.
+- Unset the variable to turn it off. Malformed configurations, duplicate JSON fields or identity keys, and oversized input (more than 500 records or 65,536 characters) are rejected as a whole. The UI does not show the raw config, but existing authorized inventory viewers can read matched role, boundary, dates, and any declared asset audience. Keep contacts, customer identifiers, partner details and credentials out.

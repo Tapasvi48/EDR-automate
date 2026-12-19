@@ -12,7 +12,8 @@ class AttestationTests(unittest.TestCase):
         self.row = dict(zip(("ip", "first_seen", "scope_id", "scope_value"), self.key),
                         role="core", boundary="private", attested_on="2026-12-01", review_by="2026-12-31")
         self.args = dict(as_of=datetime(2026, 12, 17, tzinfo=timezone.utc), basis="observed",
-                         surface="external", observed_at="2026-12-15T00:00:00+00:00", same_scan=True)
+                         surface="external", observed_at="2026-12-15T00:00:00+00:00", same_scan=True,
+                         observation_scope_matched=True, finding_observed_at="2026-12-15T00:00:00+00:00")
 
     def test_exact_inventory_and_evidence_gates(self):
         status, entries = parse(json.dumps([self.row]))
@@ -41,3 +42,49 @@ class AttestationTests(unittest.TestCase):
                     json.dumps([self.row | {"boundary": "other"}]), json.dumps([self.row | {"scope_id": True}])):
             with self.subTest(raw=raw[:20]):
                 self.assertEqual(parse(raw), ("invalid", {}))
+
+    def test_asset_audience_is_opt_in_without_affecting_a_boundary_cue(self):
+        status, entries = parse(json.dumps([self.row]))
+        self.assertEqual(status, "ready")
+        legacy = review(entries, self.key, **self.args)
+        self.assertNotIn("asset_audience", legacy)
+        for audience in ("operator-infrastructure", "customer-premises", "partner-managed"):
+            with self.subTest(audience=audience):
+                status, entries = parse(json.dumps([self.row | {"asset_audience": audience}]))
+                self.assertEqual(status, "ready")
+                self.assertEqual(review(entries, self.key, **self.args), legacy | {"asset_audience": audience})
+                self.assertEqual(review(entries, self.key, **(self.args | {"basis": "passive"})),
+                                 legacy | {"status": "declared", "asset_audience": audience})
+                self.assertEqual(review(entries, (*self.key[:2], 3, self.key[-1]), **self.args),
+                                 {"status": "undeclared"})
+                future = self.args | {"as_of": datetime(2026, 11, 30, tzinfo=timezone.utc)}
+                self.assertEqual(review(entries, self.key, **future), {"status": "future"})
+                expired = self.args | {"as_of": datetime(2027, 1, 1, tzinfo=timezone.utc)}
+                self.assertEqual(review(entries, self.key, **expired),
+                                 legacy | {"status": "expired"})
+
+    def test_asset_audience_requires_observation_from_current_inventory_generation(self):
+        entries = parse(json.dumps([self.row | {"asset_audience": "customer-premises"}]))[1]
+        changes = [{"observation_scope_matched": False}]
+        changes.extend({"finding_observed_at": stamp} for stamp in (
+            None, "invalid", "2026-12-15T00:00:00", "2026-10-31T23:59:59.999999Z", "2026-12-18T00:00:00Z"
+        ))
+        for change in changes:
+            with self.subTest(change=change):
+                unverified = review(entries, self.key, **(self.args | change))
+                self.assertEqual(unverified["status"], "compare-boundary")
+                self.assertNotIn("asset_audience", unverified)
+        for stamp in ("2026-10-31T19:00:00-05:00", "2026-12-17T00:00:00Z"):
+            with self.subTest(stamp=stamp):
+                verified = review(entries, self.key, **(self.args | {"finding_observed_at": stamp}))
+                self.assertEqual(verified["asset_audience"], "customer-premises")
+
+    def test_invalid_asset_audience_rejects_entire_config(self):
+        for value in (None, "", "customer", "Customer-premises", "partner-managed ", 1, True, {}, []):
+            with self.subTest(value=value):
+                second_row = self.row | {"ip": "192.0.2.11", "asset_audience": value}
+                self.assertEqual(parse(json.dumps([self.row, second_row])), ("invalid", {}))
+        row = self.row | {"asset_audience": "partner-managed"}
+        self.assertEqual(parse(json.dumps([row | {"other_property": "do not allow"}])), ("invalid", {}))
+        duplicate = json.dumps([row])[:-2] + ', "asset_audience": "customer-premises"}]'
+        self.assertEqual(parse(duplicate), ("invalid", {}))

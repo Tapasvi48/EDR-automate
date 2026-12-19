@@ -7,7 +7,9 @@ from .telecom_posture import evidence_age
 
 ROLES = {"core", "interconnect", "management", "subscriber", "voice", "messaging", "transport"}
 BOUNDARIES = {"private", "partner", "public"}
-_FIELDS = {"ip", "first_seen", "scope_id", "scope_value", "role", "boundary", "attested_on", "review_by"}
+ASSET_AUDIENCES = {"operator-infrastructure", "customer-premises", "partner-managed"}
+_REQUIRED_FIELDS = {"ip", "first_seen", "scope_id", "scope_value", "role", "boundary", "attested_on", "review_by"}
+_ALLOWED_FIELDS = _REQUIRED_FIELDS | {"asset_audience"}
 
 
 def _iso_date(value):
@@ -45,7 +47,7 @@ def parse(raw):
             raise ValueError
         entries = {}
         for row in rows:
-            if not isinstance(row, dict) or row.keys() != _FIELDS:
+            if not isinstance(row, dict) or not (_REQUIRED_FIELDS <= row.keys() <= _ALLOWED_FIELDS):
                 raise ValueError
             ip, first, sid, target = (row[k] for k in ("ip", "first_seen", "scope_id", "scope_value"))
             if str(ipaddress.ip_address(ip)) != ip or len(first) > 48:
@@ -54,20 +56,34 @@ def parse(raw):
                 raise ValueError
             if row["role"] not in ROLES or row["boundary"] not in BOUNDARIES:
                 raise ValueError
+            entry = {k: row[k] for k in ("role", "boundary", "attested_on", "review_by")}
+            if "asset_audience" in row:
+                audience = row["asset_audience"]
+                if not isinstance(audience, str) or audience not in ASSET_AUDIENCES:
+                    raise ValueError
+                entry["asset_audience"] = audience
             signed, due = _iso_date(row["attested_on"]), _iso_date(row["review_by"])
             if signed > due or signed < _timestamp(first).date():
                 raise ValueError
             key = (ip, first, sid, target)
             if key in entries:
                 raise ValueError
-            entries[key] = {k: row[k] for k in ("role", "boundary", "attested_on", "review_by")}
+            entries[key] = entry
     except (ValueError, TypeError, RecursionError, OverflowError):
         return "invalid", {}
     return "ready", entries
 
 
-def review(entries, key, *, as_of, basis, surface, observed_at, same_scan):
-    """A comparison cue is neither public reachability nor a compliance verdict."""
+def _within_inventory_lifetime(first_seen, finding_observed_at, as_of):
+    try:
+        return _timestamp(first_seen) <= _timestamp(finding_observed_at) <= as_of
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def review(entries, key, *, as_of, basis, surface, observed_at, same_scan,
+           observation_scope_matched=False, finding_observed_at=None):
+    """Provide declaration context without asserting public reachability or compliance."""
     entry = entries.get(key)
     if not entry:
         return {"status": "undeclared"}
@@ -83,4 +99,12 @@ def review(entries, key, *, as_of, basis, surface, observed_at, same_scan):
           and _timestamp(observed_at).date() > signed):
         # Day-level declarations cannot establish ordering for observations on the same UTC day.
         status = "compare-boundary"
-    return {**entry, "status": status}
+    result = {**entry, "status": status}
+    # Audience has a stricter binding than the legacy role/boundary context: an old finding on a
+    # reused IP (or a legacy finding without recorded scope) cannot inherit the newer classification.
+    if "asset_audience" in result and not (
+        status != "expired" and observation_scope_matched
+        and _within_inventory_lifetime(key[1], finding_observed_at, as_of)
+    ):
+        del result["asset_audience"]
+    return result

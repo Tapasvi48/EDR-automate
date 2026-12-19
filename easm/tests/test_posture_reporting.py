@@ -162,6 +162,7 @@ class PostureReportingTests(unittest.TestCase):
                 invalid = self.get("telecom")
         self.assertEqual([r["attestation"]["status"] for r in data["rows"]],
                          ["expired", "compare-boundary", "future", "undeclared"])
+        self.assertTrue(all("asset_audience" not in r["attestation"] for r in data["rows"]))
         self.assertEqual([r["review_actions"] for r in data["rows"]], [["renew-declaration"], ["review-boundary"], [], []])
         self.assertEqual(data["review_queues"], {"renew-declaration": 1, "review-boundary": 1})
         self.assertEqual(data["totals"]["review_needed"], 2)
@@ -174,7 +175,8 @@ class PostureReportingTests(unittest.TestCase):
         first = db.iso(db.now() - timedelta(days=10))
         today = db.now().date()
         entry = dict(ip=ip, first_seen=first, scope_id=1, scope_value="core.example", role="core",
-                     boundary="private", attested_on=(today - timedelta(days=2)).isoformat(),
+                     boundary="private", asset_audience="partner-managed",
+                     attested_on=(today - timedelta(days=2)).isoformat(),
                      review_by=(today + timedelta(days=5)).isoformat())
         self.conn.executemany("INSERT INTO targets(id,value,surface,authorized) VALUES(?,?,'external',0)",
                               [(1, "core.example"), (2, "other.example")])
@@ -189,6 +191,7 @@ class PostureReportingTests(unittest.TestCase):
             self.assertEqual(d["attestation_config"], "ready")
             self.assertEqual(row["attestation"]["status"], "compare-boundary")
             self.assertEqual(row["attestation"]["role"], "core")
+            self.assertEqual(row["attestation"]["asset_audience"], "partner-managed")
             self.assertEqual(row["scope_authorized"], 0)
             self.assertEqual(d["review_queues"]["review-boundary"], 1)
             self.conn.execute("UPDATE ports SET last_scan_id=5")
@@ -206,6 +209,31 @@ class PostureReportingTests(unittest.TestCase):
             d = self.get("telecom")
             self.assertEqual(d["attestation_config"], "invalid")
             self.assertEqual(d["rows"][0]["attestation"], {"status": "undeclared"})
+
+    def test_audience_is_hidden_for_older_or_unattributed_telecom_observations(self):
+        current_host_first_seen = "2026-12-12T00:00:00Z"
+        self.conn.execute("INSERT INTO targets(id,value,surface,authorized) VALUES(1,'core.example','external',0)")
+        self.conn.execute("INSERT INTO hosts(ip,target_id,first_seen) VALUES('192.0.2.42',1,?)",
+                          (current_host_first_seen,))
+        self.conn.execute("INSERT INTO scans(id,target_id) VALUES(4,1)")
+        self.finding("192.0.2.42", 179, "fixture", category="Telecom exposure", scan=4)
+        self.conn.execute("UPDATE vulns SET last_seen='2026-12-11T00:00:00Z'")
+        entry = dict(ip="192.0.2.42", first_seen=current_host_first_seen, scope_id=1, scope_value="core.example",
+                     role="core", boundary="private", attested_on="2026-12-12", review_by="2026-12-31",
+                     asset_audience="operator-infrastructure")
+        with patch.object(db, "now", return_value=datetime(2026, 12, 17, tzinfo=timezone.utc)):
+            with patch.dict(os.environ, {"EASM_TELECOM_ATTESTATIONS": json.dumps([entry])}):
+                old = self.get("telecom")["rows"][0]
+                self.conn.execute("UPDATE vulns SET last_seen='2026-12-13T00:00:00Z', last_scan_id=NULL")
+                legacy = self.get("telecom")["rows"][0]
+                self.conn.execute("UPDATE vulns SET last_scan_id=4")
+                confirmed = self.get("telecom")["rows"][0]
+        for row in (old, legacy):
+            self.assertEqual(row["attestation"]["status"], "declared")
+            self.assertEqual(row["attestation"]["role"], "core")
+            self.assertNotIn("asset_audience", row["attestation"])
+        self.assertEqual(confirmed["attestation"]["asset_audience"], "operator-infrastructure")
+        self.assertEqual(confirmed["scope_authorized"], 0)
 
     def test_scan_history_reads_only_recent_terminal_runs_and_redacts_artifacts(self):
         now = db.now()

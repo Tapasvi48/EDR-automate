@@ -3048,6 +3048,8 @@ def telecom():
             observed_at=r["service_last_seen"],
             same_scan=(observation_scan is not None and key is not None and service is not None
                        and service["last_scan_id"] == observation_scan),
+            observation_scope_matched=(observation_scan is not None and key is not None),
+            finding_observed_at=r["last_seen"],
         )
         r["review_reasons"] = telecom_posture.review_reasons(r)
         if r["attestation"]["status"] == "compare-boundary":

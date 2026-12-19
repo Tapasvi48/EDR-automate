@@ -12,7 +12,7 @@ const source = readFileSync(join(__dirname, "../../static/app.js"), "utf8");
 const body = source.slice(source.indexOf("  async telecom(v) {"), source.indexOf("\n  async scanners(v) {")).trimEnd();
 const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
 
-async function openView(rows, routeQuery = {}) {
+async function openView(rows, routeQuery = {}, config = "ready") {
   const els = new Map();
   const get = key => {
     if (!els.has(key)) els.set(key, { value: "", focus() {} });
@@ -20,13 +20,15 @@ async function openView(rows, routeQuery = {}) {
   };
   const modal = {};
   const copy = {};
+  const links = [], requests = [];
   const context = {
     render: { _t: 1 }, state: { routeQuery }, viewStale: () => false,
     api: async path => {
       assert.equal(path, "/telecom");
-      return { rows, totals: { exposures: rows.length } };
+      requests.push(path);
+      return { rows, totals: { exposures: rows.length }, attestation_config: config };
     },
-    window: {}, URLSearchParams, history: { replaceState() {} },
+    window: {}, URLSearchParams, history: { replaceState(_, __, url) { links.push(url); } },
     $: get, fmt: String, esc: String, ipLink: String, dshort: String,
     postureIllustration: "", plural,
     dialogShell(options) {
@@ -36,7 +38,7 @@ async function openView(rows, routeQuery = {}) {
   };
   const v = { querySelectorAll: () => [] };
   await vm.runInNewContext("({" + body + "}).telecom", context)(v);
-  return { get, modal, copy };
+  return { get, modal, copy, links, requests, view: v };
 }
 
 const make = (id, label, source, ip = "192.0.2.10") => ({
@@ -88,4 +90,115 @@ test("saved evidence-scope queue drafts only the mismatching observation", async
   get("#telco-handoff").onclick();
   assert.match(get("#telco-draft").value, /Reconcile the observation and service evidence scopes/);
   assert.doesNotMatch(get("#telco-draft").value, /Example routing 2/);
+});
+
+test("owner cohort is exact, composes with queue, role, scope and search, and is never shared", async () => {
+  const scoped = (id,label,origin,extra) => ({...make(id,label,origin),
+    plane:"Routing",review_actions:["verify-evidence"],...extra});
+  const rows = [
+    scoped(1,"Core","asset"), scoped(2,"Core","scope"), scoped(3,"Core extended","asset"),
+    scoped(4,"core","asset"), scoped(5,null,"unassigned"), scoped(6,"Core","asset",{surface:"internal"}),
+    scoped(7,"Core","asset",{plane:"Signalling"}),scoped(8,"Core","asset",{review_actions:[]}),
+    scoped(9,"Core","asset",{name:"Different service"}),
+  ];
+  const {get,view,links,requests} = await openView(rows,{queue:"verify-evidence",scope:"external",plane:"Routing",owner:"Core"});
+  const filter = get("#telco-owner");
+  assert.equal(filter.value,""); // Ignore owner query strings even if present in a hand-written link.
+  const markup = view.innerHTML.split('id="telco-owner"')[1].split("</select>")[0];
+  const options = new Map([...markup.matchAll(/<option value="(\d+)">([^<]+)<\/option>/g)].map(([,i,label])=>[label,i]));
+  assert.equal(options.size,5);
+  const select = label => { assert.ok(options.has(label)); filter.value=options.get(label); filter.onchange(); };
+  get("#telco-search").value="Example routing";
+  get("#telco-search").oninput();
+  for (const [label,id] of [["Core (asset owner)",1],["Core (inherited from scope)",2],
+    ["Core extended (asset owner)",3],["core (asset owner)",4],["Owner not assigned",5]]) {
+    select(label);
+    assert.equal(get("#telco-count").textContent,"1 matching observation");
+    get("#telco-handoff").onclick();
+    assert.deepEqual([...get("#telco-draft").value.matchAll(/Service hint: Example routing (\d+)/g)].map(x=>Number(x[1])),[id]);
+  }
+  assert.ok(links.every(url=>url === "#telecom?queue=verify-evidence&plane=Routing&scope=external"));
+  get("#telco-clear").onclick();
+  assert.equal(filter.value,""); assert.equal(get("#telco-search").value,"");
+  assert.equal(get("#telco-count").textContent,"9 matching observations");
+  assert.equal(links.at(-1),"#telecom");
+  assert.deepEqual(requests,["/telecom"]);
+});
+
+test("handoff caps apply to the selected owner across pages, not just visible rows", async () => {
+  const rows = Array.from({length:101},(_,i)=>make(i+1,"Operations",i<50 ? "asset" : "scope"));
+  const {get,view,modal} = await openView(rows);
+  const markup = view.innerHTML.split('id="telco-owner"')[1].split("</select>")[0];
+  const options = new Map([...markup.matchAll(/<option value="(\d+)">([^<]+)<\/option>/g)].map(([,i,label])=>[label,i]));
+  const pick = source => { get("#telco-owner").value=options.get("Operations ("+source+")"); get("#telco-owner").onchange(); };
+  pick("inherited from scope");
+  assert.equal(get("#telco-handoff").disabled,true);
+  get("#telco-handoff").onclick(); assert.equal(modal.options,undefined);
+  pick("asset owner"); get("#telco-next").onclick();
+  assert.equal(get("#telco-page").textContent,"Page 2 of 2");
+  assert.equal(get("#telco-handoff").disabled,false);
+  get("#telco-handoff").onclick();
+  const ids = [...get("#telco-draft").value.matchAll(/Service hint: Example routing (\d+)/g)].map(x=>Number(x[1]));
+  assert.deepEqual(ids,Array.from({length:50},(_,i)=>i+1));
+});
+
+test("declared inventory audience is local, exact and composed with owner and scope", async () => {
+  const row = (id,status,audience,more) => ({...make(id,"Operations","asset"), ...more,
+    attestation: {status, asset_audience:audience, role:"core", boundary:"partner", review_by:"2027-01-31"}});
+  const {get,view,links,requests} = await openView([
+    row(1,"declared","operator-infrastructure"),
+    row(2,"compare-boundary","customer-premises"),
+    row(3,"declared","partner-managed"),
+    row(4,"expired","partner-managed"),
+    row(5,"future","customer-premises"),
+    row(6,"undeclared",undefined,{asset_audience:"operator-infrastructure",asn:12345}),
+    row(7,"declared","__proto__"),
+    row(8,"declared",{toString:null,valueOf:null}),
+    row(9,"declared","partner-managed",{business_owner:"Other"}),
+    row(10,"declared","partner-managed",{surface:"internal"}),
+  ],{scope:"external",audience:"partner-managed"});
+  const audience = get("#telco-audience");
+  assert.equal(audience.value,""); // Classification is never taken from the URL.
+  const markup = view.innerHTML.split('id="telco-owner"')[1].split("</select>")[0];
+  const option = markup.match(/<option value="(\d+)">Operations \(asset owner\)<\/option>/);
+  assert.ok(option);
+  get("#telco-owner").value=option[1]; get("#telco-owner").onchange();
+  for (const [category,label,ids] of [
+    ["operator-infrastructure","Operator infrastructure",[1]],
+    ["customer-premises","Customer premises",[2]],
+    ["partner-managed","Partner-managed",[3]],
+    ["unknown","Unknown",[4,5,6,7,8]],
+  ]) {
+    audience.value=category; audience.onchange();
+    assert.equal(get("#telco-count").textContent,plural(ids.length,"matching observation"));
+    get("#telco-handoff").onclick();
+    const draft = get("#telco-draft").value;
+    assert.deepEqual([...draft.matchAll(/Service hint: Example routing (\d+)/g)].map(x=>Number(x[1])),ids);
+    assert.match(draft,new RegExp("Declared asset audience: "+label));
+    if (category === "unknown") {
+      assert.match(draft,/Unknown · declaration overdue for review/);
+      assert.match(draft,/Unknown · declaration not yet in effect/);
+      assert.doesNotMatch(draft,/Partner-managed|Customer premises|Operator infrastructure|__proto__/);
+    }
+  }
+  assert.ok(links.every(url=>url === "#telecom?scope=external"));
+  get("#telco-clear").onclick();
+  assert.equal(audience.value,"");
+  assert.equal(get("#telco-count").textContent,"10 matching observations");
+  assert.deepEqual(requests,["/telecom"]);
+});
+
+test("invalid or disabled declaration configuration cannot display a current classification", async () => {
+  const rows = [{...make(1,"Core","asset"), attestation:{status:"declared",asset_audience:"partner-managed"}}];
+  for (const config of ["invalid","disabled"]) {
+    const {get} = await openView(rows,{},config);
+    get("#telco-audience").value = "partner-managed";
+    get("#telco-audience").onchange();
+    assert.equal(get("#telco-count").textContent,"0 matching observations");
+    get("#telco-audience").value = "unknown";
+    get("#telco-audience").onchange();
+    assert.equal(get("#telco-count").textContent,"1 matching observation");
+    assert.doesNotMatch(get("#telco-rows").innerHTML,/Partner-managed/);
+    if (config === "invalid") assert.match(get("#telco-rows").innerHTML,/Unknown · declaration configuration unavailable/);
+  }
 });
