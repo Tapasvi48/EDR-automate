@@ -248,6 +248,141 @@ test("IP inventory viewer can reset local table settings without clearing link s
   assert.equal(view.querySelector("#q-q").value, "");
 });
 
+test("Saved inventory views apply as Viewer without local changes or API writes", async () => {
+  const env = loadInstalled(), requests = [], writes = [], reads = [];
+  const key = "aether.views.v2.1%3A2026.qips", legacy = "aether.views.qips", other = "aether.views.v2.2%3A2026.qips";
+  const original = JSON.stringify([{ name: "Save core triage", q: "core", sort: { i: 3, dir: -1 },
+    hidden: { ASN: true }, colFilters: { 3: ["AS64512"] } }]);
+  const moved = JSON.stringify([{...JSON.parse(original)[0],name:"Other added",q:"other"},...JSON.parse(original)]);
+  const storage = new Map([[key, original],[legacy,"legacy should never be read"],[other,"other should never be read"]]);
+  env.context.localStorage = {
+    getItem: k => { reads.push(k); return storage.get(k) ?? null; },
+    setItem: (k, val) => { writes.push([k, val]); storage.set(k,val); },
+  };
+  const node = () => {
+    const children = new Map();
+    return {
+      isConnected: true, dataset: { rt: "1" }, classList: { add() {}, remove() {}, toggle() {} },
+      closest() { return null; }, setAttribute() {}, removeAttribute() {}, querySelectorAll: () => [],
+      querySelector(sel) { if (!children.has(sel)) children.set(sel, node()); return children.get(sel); },
+    };
+  };
+  const view = node(), bulk = node(), opener = view.querySelector("#q-save");
+  Object.defineProperty(view,"innerHTML",{set(markup) {
+    Object.assign(opener,fixtureButton(markup,'type="button" id="q-save"'));
+  }});
+  let preset, add, remove, menuMarkup;
+  env.context.fixtureView = view;
+  env.context.document.getElementById = id => id === "view" ? view : null;
+  env.context.document.querySelectorAll = selector => selector.includes("#view button") ?
+    [opener,preset,add,remove].filter(Boolean) : [];
+  env.context.document.createElement = () => ({ content: { firstChild: bulk } });
+  env.context.fixtureMenu = (_, markup) => {
+    menuMarkup = markup;
+    preset = markup.includes("data-svapply") ? fixtureButton(markup,'type="button" data-svapply="0"') : null;
+    add = markup.includes("data-svnew") ? fixtureButton(markup,'type="button" data-svnew') : null;
+    remove = markup.includes("data-svdel") ? fixtureButton(markup,'type="button" data-svdel="0"') : null;
+    if (preset) preset.dataset.svapply = "0";
+    if (remove) remove.dataset.svdel = "0";
+    return {
+      querySelector: sel => sel === "[data-svnew]" ? add : null,
+      querySelectorAll: sel => (sel === "[data-svapply]" ? [preset] : sel === "[data-svdel]" ? [remove] : []).filter(Boolean),
+      remove() {},
+    };
+  };
+  let remoteRole = "admin", authReads = 0;
+  env.context.fetch = async (path, init) => {
+    if (path === "/api/easm/auth/me") {
+      authReads++; assert.equal(init.cache,"no-store"); assert.equal(init.method ?? "GET","GET");
+      return Response.json({via:"session",role:remoteRole,csrf:"dummy",preferences_subject:"1:2026"});
+    }
+    requests.push([path, init.method ?? "GET"]);
+    return Response.json({ rows: [], total: 2 });
+  };
+  env.context.document.cookie = "easm_csrf=dummy";
+  env.run(`AUTH.user = { role:"viewer",via:"session",csrf:"dummy",preferences_subject:"1:2026" };
+    toast = () => {}; render._t = 1; state.route = "qips"; qsMenu = fixtureMenu;
+    state.routeQuery = { scope:"external" };`);
+  await env.run("VIEWS.qips(fixtureView)");
+  env.run("applyRoleGuard()");
+  assert.ok(!opener.disabled);
+  const open = () => opener.onclick({ currentTarget: opener, stopPropagation() {} });
+  open();
+  env.run("applyRoleGuard()");
+  assert.equal(preset.textContent,"Save core triage"); // the title must not trigger the generic write-verb guard
+  assert.ok(!preset.disabled);
+  assert.doesNotMatch(menuMarkup,/data-sv(?:new|del)/);
+  storage.set(key,moved); // a second tab reorders after the displayed menu opened
+  preset.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.querySelector("#q-q").value,"core");
+  assert.deepEqual(requests,[
+    ["/api/easm/hosts?page=1&size=25&scope=external","GET"],
+    ["/api/easm/hosts?page=1&size=25&q=core&scope=external&asn=AS64512&sort=asn&dir=desc","GET"],
+  ]);
+  assert.deepEqual(writes,[]);
+  assert.equal(storage.get(key),moved);
+  assert.ok(reads.every(k => k === key));
+  storage.set(key,original);
+
+  env.run('AUTH.user.role = "admin"');
+  open();
+  assert.ok(add && remove);
+  assert.match(remove.attrs,/aria-label="Delete saved view: Save core triage"/);
+  storage.set(key,moved);
+  await remove.onclick();
+  assert.equal(storage.get(key),moved); // stale delete refreshed; it did not delete the new first item
+  assert.equal(preset.textContent,"Other added");
+  env.run('AUTH.user.role = "viewer"');
+  await remove.onclick(); // stale Admin callback after a demotion
+  assert.deepEqual(writes,[]);
+
+  env.run('AUTH.user.role = "admin"');
+  open();
+  let done; env.context.delayedName = () => new Promise(resolve => { done = resolve; });
+  env.run('askText = delayedName');
+  const pending = add.onclick();
+  env.context.document.cookie = "easm_csrf=switched";
+  done("Do not save"); await pending;
+  await remove.onclick();
+  assert.deepEqual(writes,[]);
+  open();
+  assert.match(menuMarkup,/unavailable/);
+  env.context.document.cookie = "easm_csrf=dummy";
+  open();
+  env.run('AUTH.user.preferences_subject = "2:2026"');
+  await remove.onclick();
+  assert.deepEqual(writes,[]);
+  env.run('AUTH.user.preferences_subject = "1:2026"');
+  storage.set(key,original);
+  open(); remoteRole = "viewer"; // demoted on server but local role cache still says Admin
+  await remove.onclick(); assert.deepEqual(writes,[]);
+  remoteRole = "admin"; open(); await remove.onclick();
+  assert.ok(authReads >= 3);
+  assert.deepEqual(writes,[[key,"[]"]]);
+  assert.match(menuMarkup,/No saved views yet/);
+  for (const bad of ["{","{}", "[null]", '[{"name":"bad"}]']) {
+    storage.set(key,bad); open();
+    assert.match(menuMarkup,/could not be read/);
+    assert.ok(!add && !preset && !remove);
+    assert.equal(storage.get(key),bad);
+  }
+  const known = reads.length;
+  for (const code of ['AUTH.user.via = "token"', 'AUTH.user = {role:"admin",via:"session",csrf:"dummy"}', 'AUTH.user.role = "unknown"', 'AUTH.lost = true']) {
+    env.run(code); open(); assert.match(menuMarkup,/unavailable/);
+    assert.ok(!add && !remove && !preset);
+  }
+  env.run('AUTH.lost = false; AUTH.user = {role:"viewer"}; window.AETHER_PREVIEW_ROUTES = ["qips"]');
+  open();
+  assert.equal(preset.textContent,"Sample default view");
+  assert.ok(!add && !remove);
+  assert.equal(reads.length,known);
+  assert.ok(reads.every(k => k === key));
+  assert.equal(storage.get(legacy),"legacy should never be read");
+  assert.equal(storage.get(other),"other should never be read");
+  assert.equal(requests.length,2);
+});
+
 test("workspace viewer can query recorded inventory but cannot save a query", async () => {
   const env = loadInstalled();
   const nodes = new Map();

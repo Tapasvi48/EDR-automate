@@ -18,14 +18,16 @@ const failed = status => Object.assign(new Error("raw service error must remain 
 async function events(active, passive) {
   const nodes = new Map(), requests = [], responses = { active, passive };
   const doc = { activeElement: null };
+  const timers = new Map(); let tick = 0;
   const $ = selector => {
-    if (!nodes.has(selector)) nodes.set(selector, {value:"", hidden:false, classList:{toggle(){}},
+    if (!nodes.has(selector)) nodes.set(selector, {value:"", hidden:false, classList:{toggle(){}, remove(){}},
       addEventListener(){}, focus(){ doc.activeElement=this; }});
     return nodes.get(selector);
   };
   const sev = { dataset:{sev:"high"}, querySelector: () => $("#sev-count") };
   const v = { querySelectorAll: sel => sel === "[data-sev]" ? [sev] : [] };
-  const ctx = { $, document:doc, state:{charts:{}, f_events:{q:"filter",source:"fixture"}}, render:{_t:1},
+  const ctx = { $, document:doc, setTimeout:fn=>{timers.set(++tick,fn);return tick;},
+    clearTimeout:id=>timers.delete(id), state:{charts:{}, f_events:{q:"filter",source:"fixture"}}, render:{_t:1},
     viewStale:()=>false, SEVC:{}, ph:()=>"",esc:String,fmt:String,engMeta:k=>[k],rel:()=>"",
     devStyle:()=>({cls:"",tag:"Changed"}),eventCve:()=>null,eventTitle:()=> "Saved change",
     eventLine:r=>r.detail, badge:()=>"", URLSearchParams, api: async(url,opts) => {
@@ -35,7 +37,7 @@ async function events(active, passive) {
       return result;
     }};
   await vm.runInNewContext("({" + method + "}).events", ctx)(v);
-  return { $, doc, responses, requests };
+  return { $, doc, responses, requests, timers, filter:ctx.state.f_events };
 }
 
 test("failed active read does not counterfeit zero or erase passive evidence; retry preserves filters", async () => {
@@ -83,4 +85,24 @@ test("a total outage has no fabricated results or counts and keeps the selector 
   assert.equal($("#ev-retry").hidden, false);
   assert.match($("#ev-source").innerHTML, /value="fixture" selected/);
   assert.doesNotMatch($("#ev-source").innerHTML, /\(0\)/);
+});
+
+test("Clear cancels a pending search, resets both pages and sends only unfiltered reads", async () => {
+  const { $,doc,requests,timers,filter } = await events(good(), good());
+  Object.assign(filter,{sev:["medium"],type:"Changed",source:"fixture",status:"open",q:"old",page:3,ppage:2});
+  const search = $("#ev-q"), clear = $("#ev-clear");
+  search.value = "draft"; search.oninput();
+  assert.equal(timers.size,1);
+  clear.focus(); await clear.onclick();
+  assert.equal(timers.size,0);
+  assert.equal(search.value,"");
+  assert.equal(doc.activeElement,search);
+  assert.equal(filter.q,""); assert.equal(filter.sev.length,0);
+  assert.deepEqual([filter.page,filter.ppage],[1,1]);
+  assert.equal(requests.length,4);
+  for (const req of requests.slice(-2)) {
+    const params = new URL(req,"https://test.invalid").searchParams;
+    assert.equal(params.get("page"),"1");
+    for (const key of ["q","type","source","severity","status"]) assert.equal(params.has(key),false);
+  }
 });

@@ -621,8 +621,11 @@ def me(request: Request):
            "scan_mode": "remote" if os.environ.get("EASM_SCAN_MODE", "").strip().lower() == "remote" else "local"}
     if p.get("via") == "session":
         out["csrf"] = p.get("csrf")
-        u = db.one("SELECT last_login_at, source, email, display_name, password_hash FROM users WHERE id=?", (p.get("user_id"),))
+        u = db.one("SELECT created_at, last_login_at, source, email, display_name, password_hash FROM users WHERE id=?", (p.get("user_id"),))
         if u:
+            # Non-secret, account-generation namespace for browser preferences; never a login credential.
+            if u["created_at"]:
+                out["preferences_subject"] = f'{p["user_id"]}:{u["created_at"]}'
             out["last_login_at"] = u["last_login_at"]
             out["source"] = u["source"] or "local"
             out["email"] = u["email"]

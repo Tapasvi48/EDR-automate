@@ -42,6 +42,16 @@ const posture = {
 };
 const hrefs = html => new Set(Array.from(html.matchAll(/href="([^"]+)"/g), m => m[1]));
 
+test("Overview puts linked inventory measures and operator queues before charts", async () => {
+  const html = await renderOverview(posture);
+  const indicators = html.indexOf('aria-label="Current inventory indicators"');
+  const queues = html.indexOf('id="section-queues"');
+  const charts = html.indexOf('id="section-risk"');
+  assert.ok(indicators >= 0 && indicators < queues && queues < charts);
+  assert.match(html, /Which findings need review, and which assets still need an owner\?/);
+  assert.equal((html.match(/<h1>/g) || []).length, 1);
+});
+
 test("Overview shows exact evidence counts and matching filtered destinations", async () => {
   const html = await renderOverview(posture);
   assert.match(html, /15 service records, grouped by evidence type/);

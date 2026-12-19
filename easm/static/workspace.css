@@ -129,3 +129,188 @@ a.module-card:hover{border-color:#8eb5ff;background:#f6f9ff}
   #main #page-meta:not(:empty) { border-left:2px solid #c9d8ea; padding:.2rem 0 .2rem .7rem; font-variant-numeric:tabular-nums; }
   #main .workspace-preview { padding:.4rem .65rem; border-radius:.25rem; border-color:#c1d5e9; background:#edf4fa; color:#2b506e; font-size:.78rem; }
 }
+
+/* The desktop operator console. Visual rules stay local to the shell or the
+   three named workspaces; they do not change view permissions or data. */
+@media screen and (min-width:1000px) {
+  :root {
+    --console-ink:#132b39; --console-muted:#48616e; --console-edge:#c8d6da;
+    --console-canvas:#eff4f4; --console-link:#125378; --console-teal:#006e70;
+  }
+  #topbar.fc-topbar { background:#102733; border-color:#213e4a; }
+  #topbar .brandword { letter-spacing:.105em; }
+  #topbar .bw-dot { color:#71e2cc; }
+
+  /* Quiet rail, with one unmistakeable current location. */
+  #side { background:#fff; border-right:1px solid #bccdd1; }
+  #side .nav-head { border-color:#d8e2e4; }
+  #side .nav-band { color:#3c5764; letter-spacing:.1em; font-size:.65rem; }
+  #side .nav-sec { color:#516976; font-weight:680; }
+  #side .nav-sec.on { color:#12565e; }
+  #side .nav-item.r7 { color:#344f5c; border-radius:5px; }
+  #side .nav-item.r7 .nav-ico { color:#516b77; }
+  #side .nav-item.r7:hover { background:#edf4f3; color:#163d49; }
+  #side .nav-item.r7.r7active { background:#153c47; color:#fff; font-weight:680; }
+  #side .nav-item.r7.r7active .nav-ico { color:#9ff1dc; }
+  #side .nav-item.r7.r7active::before { inset:7px auto 7px 0; width:3px; background:#72d9bd; }
+  #side .nav-item.r7:focus-visible { outline:2px solid #157a7a; outline-offset:2px; }
+  #main { background:var(--console-canvas); }
+  #main .workspace-shell { padding:1.05rem clamp(1.15rem,2.1vw,2.25rem) 2.5rem; }
+  #main .workspace-pagehead { margin-bottom:1.1rem; padding-bottom:.85rem; border-color:var(--console-edge); }
+  #main #page-title { font-size:clamp(1.65rem,2vw,2.05rem); color:var(--console-ink); letter-spacing:-.04em; }
+  #main #page-sub { color:var(--console-muted); }
+  #main .workspace-preview { align-content:center; margin-bottom:.8rem; border:0; border-left:3px solid #518b91;
+    border-radius:0; padding:.38rem .65rem; background:#e4eded; color:#395861; line-height:1.4; }
+  #main .workspace-preview strong { color:#223f4d; }
+
+  /* Overview and Telecom have a descriptive page heading of their own.
+     Retain the real last-observation metadata alongside the preview notice. */
+  #main .workspace-shell:has(#view :is(.surface-command-head,.telecom-workspace)) {
+    display:grid; grid-template-columns:minmax(0,1fr) auto; align-content:start;
+  }
+  #main .workspace-shell:has(#view :is(.surface-command-head,.telecom-workspace)) > .workspace-preview {
+    grid-column:1; grid-row:1; margin-bottom:.8rem;
+  }
+  #main .workspace-shell:has(#view :is(.surface-command-head,.telecom-workspace)) > .workspace-pagehead {
+    grid-row:1; grid-column:2; display:flex; justify-content:flex-end; align-items:center;
+    margin:0 0 .8rem .8rem; padding:0; border:0;
+  }
+  #main .workspace-shell:has(#view :is(.surface-command-head,.telecom-workspace)) .workspace-pagehead .workspace-title,
+  #main .workspace-shell:has(#view :is(.surface-command-head,.telecom-workspace)) .workspace-pagehead:not(:has(#page-meta:not(:empty))) { display:none; }
+  #main .workspace-shell:has(#view :is(.surface-command-head,.telecom-workspace)) #page-meta { font-size:.76rem; border:0; color:#405e6b; }
+  #main .workspace-shell:has(#view :is(.surface-command-head,.telecom-workspace)) > #view { grid-column:1/-1; min-width:0; }
+  #view :is(.card,.r7card) { border-color:var(--console-edge); border-radius:9px; box-shadow:0 2px 5px #102e3b08; }
+  #view thead th { background:#e8eff0; color:#2e4a55; }
+  #view :is(.btn,.r7btn) { border-radius:6px; }
+
+  #view :is(.surface-overview,.telecom-workspace) { --ink:var(--console-ink); --muted:var(--console-muted);
+    --line:var(--console-edge); --surface:#fff; --accent:var(--console-teal); --chart:#08797e; --grid:#cedcde; background:transparent; }
+  .surface-overview { gap:1.05rem; }
+  #view :is(.surface-command-head,.telecom-workspace .posture-hero) {
+    isolation:isolate; position:relative; overflow:hidden; padding:1.3rem 1.5rem;
+    color:#f7fbfb; border:1px solid #173c45; border-radius:10px;
+    background:linear-gradient(108deg,#102c38 0%,#143947 60%,#164853 100%);
+  }
+  #view .surface-command-head { display:grid; justify-content:stretch; align-items:center; gap:.75rem; }
+  #view .surface-command-head > * { position:relative; z-index:1; max-width:72%; }
+  #view .surface-command-head::after { content:""; pointer-events:none; position:absolute; z-index:0;
+    inset:0 0 0 auto; width:30%; opacity:.95;
+    background-image:var(--console-terrain);
+    background-repeat:no-repeat; background-size:cover; background-position:center; }
+  #view .surface-command-head {
+    --console-terrain:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 170' fill='none'%3E%3Cdefs%3E%3Cpattern id='grid' width='18' height='18' patternUnits='userSpaceOnUse'%3E%3Cpath d='M1 7v3m-1.5-1.5h3' stroke='%238ec0be' stroke-opacity='.38'/%3E%3C/pattern%3E%3C/defs%3E%3Cpath fill='url(%23grid)' d='M0 0h320v170H0z'/%3E%3Cg stroke='%239bd7c8' stroke-width='1.2' stroke-linejoin='round'%3E%3Cpath opacity='.30' d='m-9 144 54-4 41-26 15-32 34-10 13-22 30-9 17-25 32-7 33 17 25 2 48-17M-5 153l54-5 44-25 17-32 33-11 14-22 31-9 16-23 23-6 26 15 34 4 45-16M-1 162l56-6 46-25 16-30 34-13 15-23 31-8 17-21 14-4 23 13 37 5 42-14'/%3E%3Cpath opacity='.52' d='m-16 128 53-3 36-24 15-33 34-10 13-22 30-9 17-25 44-9 42 22 18 1 43-18M-18 119l51-2 34-22 14-34 34-10 13-23 30-9 16-24M100 181l31-26 17-29 34-12 13-24 32-8 14-14 25 11 43 4 30-8'/%3E%3C/g%3E%3Cpath d='m26 153 79-70 60-9 63-45 61 22' stroke='%2378e7c6' stroke-width='1.5' stroke-dasharray='3 4'/%3E%3Cg stroke='%23b9f6df' stroke-width='2' fill='%23194650'%3E%3Ccircle cx='105' cy='83' r='4'/%3E%3Ccircle cx='165' cy='74' r='4'/%3E%3Ccircle cx='228' cy='29' r='4'/%3E%3C/g%3E%3Ccircle cx='165' cy='74' r='11' stroke='%23aaf3d2' stroke-opacity='.65'/%3E%3C/svg%3E");
+  }
+  #view :is(.surface-kicker,.telecom-workspace .posture-kicker) {
+    display:flex; align-items:center; gap:.5rem; color:#9de8d5; font-size:.67rem; font-weight:720;
+    line-height:1.3; text-transform:uppercase; letter-spacing:.15em; margin:0 0 .42rem;
+  }
+  #view :is(.surface-kicker,.telecom-workspace .posture-kicker)::before { content:""; width:1.35rem; height:2px; background:#80dec3; }
+  #view :is(.surface-command-head,.telecom-workspace .posture-hero) h1 {
+    font-size:clamp(1.62rem,2.12vw,2.3rem); font-weight:680; letter-spacing:-.045em; line-height:1.12; color:#fff;
+  }
+  #view :is(.surface-command-description,.telecom-workspace .posture-hero p:not(.posture-kicker)) {
+    color:#d2e3e6; max-width:68ch; font-size:.9rem; line-height:1.48; margin:.42rem 0 0;
+  }
+  #view .surface-command-head .posture-hero-actions { display:flex; justify-self:start; margin:0; }
+  #view :is(.surface-command-head,.telecom-workspace .posture-hero) .posture-action {
+    min-height:2.15rem; border:1px solid #79a1a9; background:#193f4a; color:#ecf5f6;
+    border-radius:5px; padding:.42rem .72rem; font-size:.81rem; font-weight:620; line-height:1.25;
+  }
+  #view .surface-command-head .posture-action.primary,#view .telecom-workspace #telco-jump { background:#a4efd6; border-color:#a4efd6; color:#113c38; }
+  #view :is(.surface-command-head,.telecom-workspace .posture-hero) .posture-action:hover { border-color:#fff; box-shadow:0 0 0 1px #fff; }
+  #view :is(.surface-command-head,.telecom-workspace .posture-hero) .posture-action:focus-visible { outline:3px solid #ffda83 !important; outline-offset:3px !important; }
+
+  .surface-command-metrics,#view .telecom-workspace .posture-metrics {
+    display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.65rem;
+  }
+  #view .surface-command-metrics .surface-metric,#view .telecom-workspace .posture-metric {
+    position:relative; display:grid; grid-template-rows:auto 1fr auto; grid-template-columns:minmax(0,1fr);
+    gap:.28rem; align-content:start; min-width:0; min-height:6.9rem; border:1px solid var(--console-edge);
+    border-top:3px solid #77999f; border-radius:8px; background:#fff; color:var(--console-ink); padding:.82rem .94rem .75rem;
+    box-shadow:0 1px 2px #16344108; text-align:left; text-decoration:none;
+  }
+  #view .surface-command-metrics .surface-metric.overview-metric-warm { border-top-color:#bf7934; background:#fffaf3; }
+  #view .surface-command-metrics .surface-metric :is(.surface-metric-label,.overview-metric-label),#view .telecom-workspace .posture-metric > span:first-child {
+    font-size:.82rem; font-weight:660; line-height:1.36; color:#294852;
+  }
+  #view .surface-command-metrics .surface-metric strong,#view .telecom-workspace .posture-metric strong {
+    place-self:start; align-self:center; color:#142f39; font-size:2rem; font-weight:680; line-height:1.08;
+    letter-spacing:-.05em; font-variant-numeric:tabular-nums; padding:0;
+  }
+  #view .surface-metric .overview-unavailable { font-size:.9rem; letter-spacing:0; }
+  #view .surface-metric-note,#view .telecom-workspace .posture-metric small { font-size:.74rem; color:#48616b; line-height:1.35; }
+  #view .surface-command-metrics a.surface-metric:hover,#view .telecom-workspace .posture-metric:hover {
+    background:#f0f8f6; border-color:#548f8c; box-shadow:0 0 0 1px #548f8c;
+  }
+  #view :is(.surface-overview,.telecom-workspace) :focus-visible { outline:2px solid #146e77; outline-offset:2px; }
+  #view .surface-command-metrics a.surface-metric:focus-visible { outline-offset:1px; }
+  #view .surface-overview .surface-band > header { padding:.2rem 0 .7rem; }
+  #view .surface-overview .surface-band > header h2 {
+    color:var(--console-ink); font-size:1.19rem; font-weight:690; letter-spacing:-.033em; }
+  #view .surface-overview .surface-band > header p { font-size:.83rem; color:var(--console-muted); margin:.14rem 0 0; }
+  .surface-command-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8rem; }
+  #view .surface-overview .surface-detail-grid { gap:.8rem; }
+  #view .surface-overview .surface-card,#view .telecom-workspace .posture-card {
+    min-width:0; padding:1rem 1.1rem; border:1px solid var(--console-edge); border-radius:9px;
+    background:#fff; box-shadow:0 2px 4px #183b4608;
+  }
+  #view .surface-command-pair .surface-card { min-height:0; }
+  #view .surface-overview .surface-card h3 { font-size:.99rem; font-weight:665; line-height:1.3; letter-spacing:-.022em; color:#183c49; margin:0 0 .65rem; }
+  #view .surface-overview .surface-table { color:var(--console-ink); font-size:.83rem; }
+  #view .surface-overview .surface-table :is(th,td) { border:0; border-bottom:1px solid #dce5e5; padding:.44rem .6rem; }
+  #view .surface-overview .surface-table thead th { background:#e8f0f0; font-size:.74rem; color:#35505b; text-align:left; }
+  #view .surface-command-pair .surface-table :is(thead th:last-child,td:last-child) { text-align:right; }
+  #view .surface-overview .surface-table tbody th { background:transparent; font-weight:490; }
+  #view .surface-command-pair .surface-table td:last-child { font-weight:680; }
+  #view .surface-overview .surface-table a { color:var(--console-link); text-decoration-color:#99b7c3; text-underline-offset:3px; }
+  #view .surface-overview .surface-table a:hover { color:#063e40; text-decoration-color:currentColor; }
+  #view .surface-overview :is(.surface-foot,.surface-empty) { font-size:.76rem; line-height:1.4; color:#4d626c; }
+  #view .surface-overview .surface-bar-track { height:.7rem; align-self:center; }
+  #view .surface-overview .surface-bar-track i { border-radius:0 4px 4px 0; }
+  #view .surface-overview .overview-tone-active,#view .surface-overview .overview-scope-external { background:#08797e; }
+  #view .surface-overview .overview-scope-internal { background:#507496; }
+  #view .surface-overview .overview-scope-unknown { background:#879698; }
+
+  /* The last Columns button previously broke into one letter per line and
+     enlarged every inventory header to 125 px, even at full desktop width. */
+  #view .qips-workspace { border:1px solid #b6c9ce; border-radius:9px; }
+  #view .qips-workspace > :first-child { background:#fff; border-radius:9px 9px 0 0; border-bottom:1px solid #cbdbdd; }
+  #view .qips-workspace #q-q { background:#fff; border:1px solid #9db4ba; border-radius:5px; min-height:2.2rem; color:var(--console-ink); }
+  #view .qips-workspace #q-q::placeholder { color:#526d77; }
+  #view .qips-workspace #q-count:not(:empty) { color:#155552; background:#e7f5f0; border:1px solid #a5cac2; }
+  #view .qips-workspace :is(#q-builder,#q-export,#q-save,#q-ref) { color:#244954; border-color:#b7cbcf; background:#f9fbfb; }
+  #view .qips-workspace :is(#q-builder,#q-export,#q-save,#q-ref):hover { background:#e9f3ef; }
+  #view .qips-workspace #qtqips th { white-space:nowrap; }
+  #view .qips-workspace #qtqips th:last-child { min-width:6.75rem; }
+  #view .qips-workspace #qtqips th:last-child button { white-space:nowrap; flex-shrink:0; }
+  #view #qtqips thead th { color:#294751; background:#e5eeee; font-size:.76rem; font-weight:650; line-height:1.28; border-block:1px solid #c3d4d7; }
+  #view #qtqips thead th button:focus-visible { opacity:1; outline:2px solid #11767c; outline-offset:2px; }
+  #view #qtqips .qips-record td { color:#24414c; border-bottom-color:#dce5e6; }
+  #view #qtqips .qips-record:nth-child(even) td { background:#f6faf9; }
+  #view #qtqips .qips-record:is(:hover,:focus-within) td { background:#e7f4f1; }
+  #view #qtqips .qips-identity { box-shadow:1px 0 #b9ced0; }
+  #view .qips-identity a { color:#154f70; text-decoration:underline; text-decoration-color:#b3c9d0; text-underline-offset:3px; }
+  #view .qips-version { background:#edf4f4; color:#34525d; border:1px solid #cedcdd; }
+
+  #view .telecom-workspace { gap:.9rem; }
+  #view .telecom-workspace .posture-hero { grid-template-columns:minmax(0,1fr) minmax(11rem,24%); }
+  #view .telecom-workspace .posture-illustration { max-height:8rem; }
+  #view .telecom-workspace .posture-illustration > g:first-child { stroke:#5a938f; }
+  #view .telecom-workspace .posture-illustration > path { stroke:#8ce5c9; }
+  #view .telecom-workspace .posture-illustration > g:nth-of-type(2) { stroke:#9fe7ce; fill:#205261; }
+  #view .telecom-workspace .posture-hero-actions { margin-top:.8rem; }
+  #view .telecom-workspace .posture-metric[aria-pressed="true"] { background:#edf8f4; border-color:#227a74; box-shadow:0 0 0 1px #227a74; }
+  #view .telecom-workspace .telecom-actions { margin:0; }
+  #view .telecom-workspace .telecom-queue { border-color:#bfd1d3; border-radius:7px; background:#f9fbfa; }
+  #view .telecom-workspace .telecom-queue[aria-pressed="true"] { background:#e8f5f1; border-color:#38837d; }
+  #view .telecom-workspace .telecom-queue-count { min-width:1.7rem; color:#1b5754; background:#e1eeeb; border-radius:4px; }
+}
+
+/* Chart.js may initially measure the width of the previously mounted route.
+   Let dashboard cards shrink to their grid tracks and constrain each canvas
+   to the actual chart host while Chart.js updates its backing resolution. */
+@media screen and (min-width:1000px) {
+  #view .card:has(> .relative > canvas[id^="ds-"]) { min-inline-size:0; }
+  #view .relative:has(> canvas[id^="ds-"]) { min-inline-size:0; inline-size:100%; }
+  #view canvas[id^="ds-"] { display:block; max-inline-size:100%; }
+}

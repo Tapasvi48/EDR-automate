@@ -370,7 +370,7 @@ const NAV = [
   ["artifacts", "Scan Artifacts", "", "scroll", "Every command a scan ran — exact arguments, exit code, duration and output tail."],
   ["policies", "Scan Policies", "", "sliders-horizontal", "Which tools run in a Scan now and in the weekly scan — per stage, per tool."],
   ["assets", "Assets", "Inventory", "monitor", "Every asset with its owner and running services."],
-  ["qips", "IP Addresses", "Inventory", "wifi-high", "Every external IP address — the unified query view."],
+  ["qips", "IP Addresses", "Inventory", "wifi-high", "Filter recorded IP addresses by scope and ownership."],
   ["qservices", "Network Services", "Inventory", "plugs-connected", "Recorded service endpoints, evidence and state."],
   ["telecom", "Telecom", "Inventory", "cell-signal-high", "Evidence, scope and ownership of telecom service observations."],
   ["domains", "Domains", "Inventory", "globe-hemisphere-west", "Domains and subdomains across seeds and discoveries."],
@@ -2494,8 +2494,17 @@ function colCellVals(td) {
   if (sel) { const o = sel.options[sel.selectedIndex]; return o ? [o.text.trim()] : []; }
   const c = td.cloneNode(true);
   c.querySelectorAll("option,select,button,input,script,style,[data-col-filter]").forEach((n) => n.remove());
-  const t = qsCellText(c);
+  // qsCellText inserts block separators around TD/TH; do not offer those as part of a filter value.
+  const t = qsCellText(c).replace(/^·\s+|\s+·$/g, "").trim();
   return t ? [t] : [];
+}
+// HTMLTableRowElement.cells preserves semantic row headers and excludes cells of nested tables.
+function tableFilterValues(tr, idx) { return colCellVals(tr.cells[idx]); }
+function applySharedTableFilters(table, filters) {
+  table.querySelectorAll("tbody tr").forEach(tr => {
+    tr.hidden = Object.entries(filters).some(([idx, selected]) => selected?.length &&
+      !tableFilterValues(tr, idx).some(value => selected.includes(value)));
+  });
 }
 function installTableColumnFilters(root = document) {
   root.querySelectorAll("table").forEach((table) => {
@@ -2510,11 +2519,7 @@ function installTableColumnFilters(root = document) {
       b.className = `ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle ${filters[i] ? "text-accent bg-accent/10" : "text-muted hover:bg-surface2"}`;
       b.innerHTML = '<i class="ph ph-funnel-simple text-[13px]"></i>'; th.appendChild(b);
     });
-    const apply = () => table.querySelectorAll("tbody tr").forEach((tr) => {
-      const cells = tr.querySelectorAll("td");
-      tr.hidden = Object.entries(filters).some(([idx, selected]) => selected?.length && !colCellVals(cells[+idx]).some((x) => selected.includes(x)));
-    });
-    apply();
+    applySharedTableFilters(table, filters);
   });
 }
 if (!window.__tableColumnFilterEvents) {
@@ -2525,12 +2530,12 @@ if (!window.__tableColumnFilterEvents) {
     const table = b.closest("table"), key = table?.dataset.columnFilterKey, idx = b.dataset.colFilter;
     if (!table || !key) return;
     const th = b.closest("th"), label = (th.textContent || "").replace(/\s+/g, " ").trim();
-    const cells = [...table.querySelectorAll("tbody tr")].flatMap((tr) => colCellVals(tr.querySelectorAll("td")[+idx]));
+    const cells = [...table.querySelectorAll("tbody tr")].flatMap((tr) => tableFilterValues(tr, idx));
     const values = [...new Set(cells.filter(Boolean))].sort((a, c) => a.localeCompare(c, undefined, { numeric: true, sensitivity: "base" }));
     const selected = (_tableColFilters.get(key) || {})[idx] || [];
     const options = values.map((value) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-col-value value="${esc(value)}" ${selected.includes(value) ? "checked" : ""}/><span class="truncate">${esc(value)}</span></label>`).join("");
     const pop = qsMenu(b, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(label)}</div><div class="flex gap-2 px-2 py-1 text-[11px]"><button type="button" data-col-select-all class="text-accent">Select all</button><button type="button" data-col-select-none class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${options || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-col-done data-read-only-control class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
-    const update = () => { const fs = _tableColFilters.get(key) || {}; const checked = [...pop.querySelectorAll("[data-col-value]:checked")].map((x) => x.value); if (checked.length === values.length || !checked.length) delete fs[idx]; else fs[idx] = checked; _tableColFilters.set(key, fs); const active = !!fs[idx]; b.className = `ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle ${active ? "text-accent bg-accent/10" : "text-muted hover:bg-surface2"}`; table.querySelectorAll("tbody tr").forEach((tr) => { const cells = tr.querySelectorAll("td"); tr.hidden = Object.entries(fs).some(([col, vals]) => vals?.length && !vals.includes((cells[+col]?.textContent || "").replace(/\s+/g, " ").trim())); }); };
+    const update = () => { const fs = _tableColFilters.get(key) || {}; const checked = [...pop.querySelectorAll("[data-col-value]:checked")].map((x) => x.value); if (checked.length === values.length || !checked.length) delete fs[idx]; else fs[idx] = checked; _tableColFilters.set(key, fs); const active = !!fs[idx]; b.className = `ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle ${active ? "text-accent bg-accent/10" : "text-muted hover:bg-surface2"}`; applySharedTableFilters(table, fs); };
     pop.querySelectorAll("[data-col-value]").forEach((x) => x.onchange = update);
     pop.querySelector("[data-col-select-all]").onclick = () => { pop.querySelectorAll("[data-col-value]").forEach((x) => x.checked = true); update(); };
     pop.querySelector("[data-col-select-none]").onclick = () => { pop.querySelectorAll("[data-col-value]").forEach((x) => x.checked = false); update(); };
@@ -2653,6 +2658,26 @@ function tableRequestGate(mounted) {
   };
 }
 
+// A total can shrink between page clicks. Resolve the requested page before committing
+// any rows, count or export state. Each correction moves strictly to a lower page.
+async function resolveStoredTablePage(fetchPage, query, current) {
+  let page = query.page, corrections = 0;
+  while (current()) {
+    const data = await fetchPage({ ...query, page });
+    if (!current()) return null;
+    const rows = data.rows || [], total = data.total ?? rows.length;
+    if (total === 0) return { rows: [], total, page: 1 };
+    const last = Math.max(1, Math.ceil(total / query.size));
+    if (data.total != null && page > last) {
+      if (++corrections > 3) throw new Error("Stored results keep changing. Refresh to reload this page.");
+      page = last; continue;
+    }
+    if (total > 0 && !rows.length) throw new Error("Stored results changed. Refresh to reload this page.");
+    return { rows, total, page };
+  }
+  return null;
+}
+
 async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emptyMsg) {
   if (viewStale(v)) return;   // the caller awaited data; a newer route may already own #view
   const plainHeads = heads.map((h) => String(h).replace(/<[^>]*>/g, "").trim());
@@ -2673,7 +2698,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
       <div id="q-chip" class="hidden"></div>
       <div class="ml-auto flex items-center gap-1.5 text-[12.5px] text-fg2 shrink-0">${stamp}
         <button id="q-export" class="btn btn-ghost h-8 px-2.5 text-[12.5px] inline-flex items-center gap-1.5 rounded-[14px]" title="Export current result set to CSV">${ph("download-simple", "text-[14px]")}Export</button>
-        <button id="q-save" class="btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1 rounded-[14px]">Saved views ${ph("caret-down", "text-[11px]")}</button>
+        <button type="button" id="q-save" data-read-only-control class="btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1 rounded-[14px]">Saved views ${ph("caret-down", "text-[11px]")}</button>
         <button id="q-ref" class="btn btn-ghost size-8 grid place-items-center text-muted" title="Refresh">${ph("arrows-clockwise", "text-[14px]")}</button></div></div>
     <div class="px-5 pt-3 pb-1 flex items-center gap-2 flex-wrap">
       <div id="q-wrap" class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}
@@ -2716,8 +2741,94 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   };
   const paintHead = () => { v.querySelector("thead").innerHTML = headRow(); $("#q-all", v).onchange = (e) => { v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => { c.checked = e.target.checked; }); syncBulk(); }; v.querySelectorAll("[data-sort]").forEach((th) => th.onclick = () => { const i = +th.dataset.sort; st.sort = (st.sort && st.sort.i === i) ? { i, dir: -st.sort.dir } : { i, dir: 1 }; paintHead(); applyHide(); load(); }); v.querySelectorAll("[data-qfilter]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openColFilter(b, +b.dataset.qfilter); }); $("#q-cols", v).onclick = (e) => { e.stopPropagation(); openCols(e.currentTarget); }; };
   const openCols = (anchor) => { const html = `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Manage columns</div>` + heads.map((h, i) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-surface2 cursor-pointer"><input type="checkbox" data-hc="${i}" ${st.hidden[plainHeads[i]] ? "" : "checked"} class="size-3.5 accent-[#2b4bf2]"/><span class="truncate">${esc(plainHeads[i])}</span></label>`).join("") + `<div class="mt-1 border-t border-border pt-1"><button data-hreset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 text-accent">Show all columns</button></div>`; const pop = qsMenu(anchor, html); pop.querySelectorAll("[data-hc]").forEach((cb) => cb.onchange = () => { const i = +cb.dataset.hc; if (cb.checked) delete st.hidden[plainHeads[i]]; else st.hidden[plainHeads[i]] = true; applyHide(); }); pop.querySelector("[data-hreset]").onclick = () => { st.hidden = {}; applyHide(); pop.remove(); }; };
-  const vk = "aether.views." + key; const getSv = () => store.get(vk, []);
-  const openSv = (anchor) => { const list = getSv(); const html = `<button data-svnew class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2 text-accent">${ph("plus", "text-[14px]")}Save current view</button>` + (list.length ? `<div class="mt-1 border-t border-border pt-1 text-[11px] uppercase tracking-wide text-muted font-semibold px-2 py-1">Saved views</div>` + list.map((s, si) => `<div class="flex items-center gap-1 px-2 py-1.5 rounded-lg hover:bg-surface2"><button data-svapply="${si}" class="flex-1 text-left truncate">${esc(s.name)}</button><button data-svdel="${si}" class="text-muted hover:text-crit grid place-items-center size-6">${ph("trash", "text-[13px]")}</button></div>`).join("") : `<div class="px-2 py-2 text-[12px] text-muted">No saved views yet.</div>`); const pop = qsMenu(anchor, html); pop.querySelector("[data-svnew]").onclick = async () => { pop.remove(); const name = await askText({ title: "Save this view", label: "View name", placeholder: "e.g. Public hosts in AWS", verb: "Save view", icon: "bookmark-simple", hint: "Keeps the current search, sort, column filters and hidden columns." }); if (!name) return; const l = getSv(); l.unshift({ name, q: st.q, sort: st.sort, hidden: st.hidden, colFilters: st.colFilters }); store.set(vk, l.slice(0, 20)); pop.remove(); toast("View saved — reapply it from Saved views"); }; pop.querySelectorAll("[data-svapply]").forEach((b) => b.onclick = () => { const s = getSv()[+b.dataset.svapply]; st.q = s.q || ""; st.sort = s.sort || null; st.hidden = s.hidden || {}; st.colFilters = s.colFilters || {}; st.page = 1; $("#q-q", v).value = st.q; $("#q-clear", v).classList.toggle("hidden", !st.q); paintHead(); applyHide(); updateChip(); load(); pop.remove(); }); pop.querySelectorAll("[data-svdel]").forEach((b) => b.onclick = () => { const l = getSv(); l.splice(+b.dataset.svdel, 1); store.set(vk, l); pop.remove(); openSv(anchor); }); };
+  // The origin-wide legacy views have no proven account owner. Leave them untouched.
+  // A browser preference is not a permission boundary; the API still authorizes every request.
+  const savedViewContext = () => {
+    const u = typeof AUTH === "undefined" || AUTH.lost ? null : AUTH.user;
+    if (!u || !["viewer", "admin"].includes(u.role)) return null;
+    if (Array.isArray(window.AETHER_PREVIEW_ROUTES)) return {subject:"sample", preview:true, edit:false};
+    if (u.via !== "session" || typeof u.preferences_subject !== "string" || !u.preferences_subject ||
+        !u.csrf || typeof csrfCookie !== "function" || csrfCookie() !== u.csrf) return null;
+    return {subject:"aether.views.v2." + encodeURIComponent(u.preferences_subject) + "." + key,
+      preview:false, edit:u.role === "admin"};
+  };
+  const validSaved = (s) => {
+    const obj = (x) => x && typeof x === "object" && !Array.isArray(x);
+    const idx = (x) => Number.isInteger(x) && x >= 0 && x < heads.length;
+    return obj(s) && typeof s.name === "string" && s.name.trim() && typeof s.q === "string" &&
+      (s.sort === null || (obj(s.sort) && idx(s.sort.i) && [-1,1].includes(s.sort.dir))) &&
+      obj(s.hidden) && Object.entries(s.hidden).every(([label,val]) => plainHeads.includes(label) && typeof val === "boolean") &&
+      obj(s.colFilters) && Object.entries(s.colFilters).every(([i,vals]) => /^\d+$/.test(i) && idx(+i) &&
+        Array.isArray(vals) && vals.every(value => typeof value === "string"));
+  };
+  const getSv = (context) => {
+    if (!context) return null;
+    if (context.preview) return [{name:"Sample default view",q:"",sort:null,hidden:{},colFilters:{}}];
+    try {
+      const raw=localStorage.getItem(context.subject), list=raw === null ? [] : JSON.parse(raw);
+      return Array.isArray(list) && list.length <= 20 && list.every(validSaved) ? list : null;
+    } catch { return null; }
+  };
+  const openSv = (anchor) => {
+    const context = savedViewContext(), list = getSv(context);
+    if (!list) {
+      const msg = context ? "Saved views could not be read in this browser." : "Account-specific saved views are unavailable for this sign-in.";
+      qsMenu(anchor, `<div class="px-2 py-2 text-[12px] text-muted">${msg}</div>`); return;
+    }
+    const canEditViews = context.edit;
+    const stillCurrent = (edit = false) => {
+      const current = savedViewContext();
+      return current && current.subject === context.subject && (!edit || current.edit);
+    };
+    const mayWrite = async () => {
+      if (!stillCurrent(true)) return false;
+      try {
+        const r = await fetch("/api/easm/auth/me", {credentials:"same-origin", cache:"no-store"});
+        if (!r.ok) return false;
+        const u = await r.json();
+        return stillCurrent(true) && u.via === "session" && u.role === "admin" && !u.must_change &&
+          u.preferences_subject === AUTH.user.preferences_subject && u.csrf === AUTH.user.csrf;
+      } catch { return false; }
+    };
+    const write = (views) => {
+      try { localStorage.setItem(context.subject, JSON.stringify(views)); return true; }
+      catch { toast("This browser could not save the change.", true); return false; }
+    };
+    const create = canEditViews ? `<button type="button" data-svnew class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2 text-accent">${ph("plus", "text-[14px]")}Save current view</button>` : "";
+    const entries = list.length ? `<div class="mt-1 border-t border-border pt-1 text-[11px] uppercase tracking-wide text-muted font-semibold px-2 py-1">Saved views</div>` + list.map((s, i) =>
+      `<div class="flex items-center gap-1 px-2 py-1.5 rounded-lg hover:bg-surface2"><button type="button" data-svapply="${i}" data-read-only-control class="flex-1 text-left truncate">${esc(s.name)}</button>${canEditViews ? `<button type="button" data-svdel="${i}" aria-label="Delete saved view: ${esc(s.name)}" class="text-muted hover:text-crit grid place-items-center size-6">${ph("trash", "text-[13px]")}</button>` : ""}</div>`).join("")
+      : `<div class="px-2 py-2 text-[12px] text-muted">No saved views yet for this account in this browser.</div>`;
+    const pop = qsMenu(anchor, create + entries);
+    if (canEditViews) {
+      pop.querySelector("[data-svnew]").onclick = async () => {
+        pop.remove();
+        const name = await askText({ title: "Save this view", label: "View name", placeholder: "e.g. Public hosts in AWS", verb: "Save view", icon: "bookmark-simple", hint: "Keeps the current search, sort, column filters and hidden columns." });
+        if (!name || !name.trim()) return;
+        if (!await mayWrite()) { toast("Saved views were not changed. Check your sign-in.", true); return; }
+        const l = getSv(context);
+        if (!l) { toast("Saved views could not be read. No change was made.", true); return; }
+        l.unshift({ name, q: st.q, sort: st.sort, hidden: st.hidden, colFilters: st.colFilters });
+        if (write(l.slice(0, 20))) toast("View saved — reapply it from Saved views");
+      };
+      pop.querySelectorAll("[data-svdel]").forEach((b) => b.onclick = async () => {
+        if (!await mayWrite()) { pop.remove(); toast("Saved views were not changed. Check your sign-in.", true); return; }
+        const l = getSv(context);
+        if (!l || JSON.stringify(l) !== JSON.stringify(list)) {
+          pop.remove(); openSv(anchor); toast("Saved views changed. Choose the view again."); return;
+        }
+        l.splice(+b.dataset.svdel, 1);
+        if (!write(l)) return;
+        pop.remove();
+        openSv(anchor);
+      });
+    }
+    pop.querySelectorAll("[data-svapply]").forEach((b) => b.onclick = () => {
+      const s = stillCurrent() && list[+b.dataset.svapply];
+      if (!s) { pop.remove(); return; }
+      st.q = s.q || ""; st.sort = s.sort || null; st.hidden = s.hidden || {}; st.colFilters = s.colFilters || {}; st.page = 1;
+      $("#q-q", v).value = st.q; $("#q-clear", v).classList.toggle("hidden", !st.q); paintHead(); applyHide(); updateChip(); load(); pop.remove();
+    });
+  };
   const bodyEl = $("#q-body",v);
   const gate = tableRequestGate(() => bodyEl.isConnected);
   let loaded = false, exportReady = false;
@@ -2744,7 +2855,10 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
         // a server-paged table filters on the server: each mapped column's picked values travel as one "a|b" parameter
         st.serverFilters = Object.fromEntries(Object.entries(st.colFilters || {}).filter(([ci, vals]) => vals && vals.length && (fetch_.colParams || {})[plainHeads[+ci]])
           .map(([ci, vals]) => [fetch_.colParams[plainHeads[+ci]], vals.join("|")]));
-        const d0 = await fetch_(st); if (!current()) return; built = (d0.rows || []).map(mk); dispTotal = d0.total != null ? d0.total : built.length; serverPaged = true; }
+        const result = await resolveStoredTablePage(fetch_, { ...st }, current);
+        if (!result || !current()) return;
+        st.page = result.page; built = result.rows.map(mk); dispTotal = result.total; serverPaged = true;
+      }
     } catch (e) {
       if (!current()) return;
       bodyEl.removeAttribute("aria-busy");
@@ -2867,8 +2981,8 @@ const VIEWS = {
       return routeAvailable(href.slice(1).split("?")[0]) ? `<li><a class="posture-row" href="${href}">${body}</a></li>` : `<li><div class="posture-row">${body}</div></li>`;
     };
     const metric = (title, number, caption, href, warm = false) => {
-      const body = `<span class="overview-metric-label">${title}</span><strong>${isCount(number) ? fmt(number) : '<span class="overview-unavailable">Not recorded</span>'}</strong>`;
-      const attrs = `class="posture-metric overview-metric${warm ? " overview-metric-warm" : ""}" title="${esc(caption)}"`;
+      const body = `<span class="surface-metric-label overview-metric-label">${title}</span><strong>${isCount(number) ? fmt(number) : '<span class="overview-unavailable">Not recorded</span>'}</strong><span class="surface-metric-note">${esc(caption)}</span>`;
+      const attrs = `class="posture-metric overview-metric surface-metric${warm ? " overview-metric-warm" : ""}"`;
       return routeAvailable(href.slice(1).split("?")[0]) ? `<a ${attrs} href="${href}">${body}</a>` : `<div ${attrs}>${body}</div>`;
     };
     const chartCard = (title, content, foot = "") => `<section class="posture-card surface-card"><h3>${title}</h3>${content}${foot ? `<p class="surface-foot">${foot}</p>` : ""}</section>`;
@@ -2943,59 +3057,58 @@ const VIEWS = {
       else if (!edr.evaluated) coverage = "Matched records have no EDR status";
       else coverage = `${fmt(edr.protected)}/${fmt(edr.evaluated)} with active EDR · ${fmt(edr.matched)} matched of ${fmt(edr.total)} checked`;
     }
-    let degrees = 0;
-    const pieColors = ["#5d6fc6","#ec855a","#51b4c2"];
-    const slices = evidenceTotal > 0 ? evidence.map(([k],i) => {
-      const from = degrees; degrees += 360*services[k]/evidenceTotal;
-      return `${pieColors[i]} ${from}deg ${degrees}deg`;
-    }).join(",") : "";
     const evidenceCaption = evidenceTotal == null ? "Service evidence breakdown unavailable." : evidenceTotal===0 ?
       "No service evidence records to chart." : `${fmt(evidenceTotal)} service record${evidenceTotal===1?"":"s"}, grouped by evidence type.`;
     const kev = d.vulns?.kev ?? (d.vulns?.total===0 ? 0 : null);
     v.innerHTML = `<main class="posture overview-hub surface-overview">
-      <header class="overview-titlebar"><h1>External Attack Surface Overview</h1>
-        <nav class="posture-hero-actions" aria-label="Primary actions">${routeAvailable("scan-history") ? '<a class="posture-action" href="#scan-history">Scan history</a>' : ""}
-          ${routeAvailable("vulns") ? '<a class="posture-action primary" href="#vulns">Review findings</a>' : ""}</nav></header>
-      <section class="surface-band" aria-labelledby="section-risk"><header><h2 id="section-risk">Risky Network Services</h2>
-        <p>Review recorded open services with a risk score of 75 or higher. A service observation does not, by itself, establish public access.</p></header>
-        <div class="surface-band-grid"><div class="surface-metric-pair" role="group" aria-label="Service indicators">
-          ${metric("Network services",d.open_ports,"Service records marked open","#qservices")}
-          ${metric("Elevated-risk services",risk.total,"Open service records with a risk score of 75 or higher","#ports?dashboard_filter=risky",true)}</div>
-          ${chartCard("Elevated-risk services trend",trend(risk.trend,"Cumulative first observations of current elevated-risk services","elevated-risk services"),"First recorded within 30 days · cumulative")}
-          ${chartCard("Elevated-risk services by port",riskyBars(),"Up to five ports, ranked by recorded service count")}
-          ${chartCard("Risk review queues and indicators",`<table class="surface-table"><thead><tr><th scope="col">Queue or indicator</th><th scope="col">Records</th></tr></thead><tbody>
-            ${queueRow("High-risk service records (80+)",d.high_risk,"#ports?risky=1")}
+      <header class="overview-titlebar surface-command-head">
+        <div><p class="surface-kicker">Exposure management</p><h1>External Attack Surface Overview</h1>
+          <p class="surface-command-description">Which findings need review, and which assets still need an owner?</p></div>
+        <nav class="posture-hero-actions" aria-label="Primary actions">${routeAvailable("vulns") ? '<a class="posture-action primary" href="#vulns">Review findings</a>' : ""}
+          ${routeAvailable("telecom") ? '<a class="posture-action" href="#telecom">Telecom triage</a>' : ""}</nav>
+      </header>
+      <section class="surface-command-metrics" aria-label="Current inventory indicators">
+        ${metric("Assets in inventory",d.hosts_up,"Current inventory records","#qips")}
+        ${metric("External-scope assets",scope.external,"Assigned external scope","#qips?scope=external")}
+        ${metric("Network services",d.open_ports,"Service records marked open","#qservices")}
+        ${metric("Elevated-risk services",risk.total,"Recorded open · risk score 75+","#ports?dashboard_filter=risky",true)}
+      </section>
+      <section class="surface-band surface-command-queues" aria-labelledby="section-queues">
+        <header><h2 id="section-queues">Review queues</h2><p>Choose a queue to inspect the records behind its count.</p></header>
+        <div class="surface-command-pair">
+          ${chartCard("Risk review",`<table class="surface-table"><thead><tr><th scope="col">Queue or indicator</th><th scope="col">Records</th></tr></thead><tbody>
             ${queueRow("Known-exploited matches",kev,"#vulns?kev=1&status=open&evidence=all")}
+            ${queueRow("High-risk service records (80+)",d.high_risk,"#ports?risky=1")}
             ${queueRow("TLS expired or due within 30 days",expires,"#certificates","Open certificate report")}
-            ${queueRow("Changes in the past 7 days",d.changes_7d,"#changes","Open change history")}</tbody></table>`,"The certificate and change-history links open broader reports. Counts use different criteria and may overlap.")}
-        </div></section>
-      <section class="surface-band" aria-labelledby="section-services"><header><h2 id="section-services">Network Services Overview</h2>
-        <p>Compare first observations with the evidence behind service records. Scope labels describe inventory, not internet reachability.</p></header>
-        <div class="surface-band-grid surface-band-grid-secondary"><div class="surface-metric-pair" role="group" aria-label="Inventory indicators">
-          ${metric("Assets in inventory",d.hosts_up,"Current inventory records","#qips")}
-          ${metric("External-scope assets",scope.external,"Assigned external scope","#qips?scope=external")}</div>
-          ${chartCard("Open services trend",trend(summary.trend_network_services,"Cumulative first observations of current open services","open services"),"First recorded within 30 days · cumulative")}
-          ${chartCard("Service evidence mix",slices ? `<div class="surface-pie" style="background:conic-gradient(${slices})" aria-hidden="true"></div>` : blankChart(evidenceCaption),slices?evidenceCaption:"")}
-          ${chartCard("Evidence &amp; coverage",`<ul class="posture-list overview-legend">${evidence.map(([k,label,desc]) => row(label,desc,services[k],"#ports?posture=1&evidence="+k,`<span class="overview-key overview-tone-${k}" aria-hidden="true"></span>`)).join("")}
-            ${row("Endpoint coverage",coverage,null,"#connectors")}</ul>${evidenceBar}`)}
-        </div></section>
-      <section class="surface-band" aria-labelledby="section-ownership"><header><h2 id="section-ownership">Asset Ownership &amp; Observation Age</h2>
-        <p>${d.inventory_last_seen ? `Latest inventory observation: ${esc(dshort(d.inventory_last_seen))}.` : "No usable inventory observation date."}</p></header>
-        <div class="surface-detail-grid">
-          ${chartCard("Assets by scope",scopeBars,"Share of current inventory by assigned scope.")}
-          ${chartCard("Ownership review queues",`<table class="surface-table"><thead><tr><th scope="col">Inventory queue</th><th scope="col">Assets</th></tr></thead><tbody>
+            ${queueRow("Changes in the past 7 days",d.changes_7d,"#changes","Open change history")}</tbody></table>`,"Certificates and changes open broader reports. Queues may overlap.")}
+          ${chartCard("Ownership review",`<table class="surface-table"><thead><tr><th scope="col">Inventory queue</th><th scope="col">Assets</th></tr></thead><tbody>
             ${isCount(scope.external_unassigned) ? queueRow("External-scope assets without an owner",scope.external_unassigned,"#qips?scope=external&owner_basis=unassigned") : ""}
             ${queueRow("All assets without an owner",scope.unassigned,"#qips?owner_basis=unassigned")}
-            ${queueRow("Assets with unknown scope",scope.unknown,"#qips?scope=unknown")}</tbody></table>`)}
-          ${showFreshness ? `<section class="posture-card surface-card overview-freshness" aria-labelledby="posture-freshness"><h3 id="posture-freshness">Asset observation age</h3>
-            <ul class="overview-age-values">${freshnessRow(`Recorded within ${fmt(freshness.window_days)} days`,freshness.recent)}
-              ${freshnessRow(`Last recorded over ${fmt(freshness.window_days)} days ago`,freshness.stale)}
-              ${freshnessRow("No usable observation date",freshness.unknown)}</ul><p class="surface-foot">Based on stored timestamps, not current reachability.</p></section>` : ""}
+            ${queueRow("Assets with unknown scope",scope.unknown,"#qips?scope=unknown")}</tbody></table>`,"External scope is an inventory label, not proof of internet access.")}
         </div></section>
-      <nav class="posture-inventory" aria-label="Inventory shortcuts">
-        <a class="posture-metric" href="#qips"><span>Asset inventory</span><small>Filter by scope or open an asset to review its context.</small></a>
-        <a class="posture-metric" href="#telecom"><span>Telecom triage</span><small>Review network roles, evidence and owners.</small></a>
-        <a class="posture-metric" href="#dashboards"><span>Reporting</span><small>Review certificate, service and CVE trends.</small></a>
+      <section class="surface-band" aria-labelledby="section-risk"><header><h2 id="section-risk">Service activity</h2>
+        <p>Trends date the first observation of services that match today. Elevated risk means a risk score of 75 or higher.</p></header>
+        <div class="surface-detail-grid">
+          ${chartCard("Elevated-risk services trend",trend(risk.trend,"Cumulative first observations of current elevated-risk services","elevated-risk services"),"First recorded within 30 days · cumulative")}
+          ${chartCard("Open services trend",trend(summary.trend_network_services,"Cumulative first observations of current open services","open services"),"First recorded within 30 days · cumulative")}
+          ${chartCard("Elevated-risk services by port",riskyBars(),"Up to five ports, ranked by recorded service count")}
+        </div></section>
+      <section class="surface-band" aria-labelledby="section-ownership"><header><h2 id="section-ownership">Inventory evidence</h2>
+        <p>${d.inventory_last_seen ? `Latest inventory observation: ${esc(dshort(d.inventory_last_seen))}.` : "No usable inventory observation date."}</p></header>
+        <div class="surface-detail-grid">
+          ${chartCard("Service evidence mix",`${evidenceBar}<ul class="posture-list overview-legend">${evidence.map(([k,label,desc]) => row(label,desc,services[k],"#ports?posture=1&evidence="+k,`<span class="overview-key overview-tone-${k}" aria-hidden="true"></span>`)).join("")}
+            ${row("Endpoint coverage",coverage,null,"#connectors")}</ul>`, evidenceCaption)}
+          ${chartCard("Assets by scope",scopeBars,"Share of current inventory by assigned scope.")}
+          <section class="posture-card surface-card overview-freshness" aria-labelledby="posture-freshness"><h3 id="posture-freshness">Asset observation age</h3>
+            ${showFreshness ? `<ul class="overview-age-values">${freshnessRow(`Recorded within ${fmt(freshness.window_days)} days`,freshness.recent)}
+              ${freshnessRow(`Last recorded over ${fmt(freshness.window_days)} days ago`,freshness.stale)}
+              ${freshnessRow("No usable observation date",freshness.unknown)}</ul>` : blankChart("Observation age breakdown unavailable.")}
+            <p class="surface-foot">Based on stored timestamps, not current reachability.</p></section>
+        </div></section>
+      <nav class="posture-inventory" aria-label="Workspace shortcuts">
+        ${routeAvailable("qips") ? '<a class="posture-metric" href="#qips"><span>Asset inventory</span><small>Filter by scope or open an asset to review its context.</small></a>' : ""}
+        ${routeAvailable("scan-history") ? '<a class="posture-metric" href="#scan-history"><span>Scan history</span><small>Read completed runs and outstanding failures.</small></a>' : ""}
+        ${routeAvailable("dashboards") ? '<a class="posture-metric" href="#dashboards"><span>Reporting</span><small>Review certificate, service and CVE trends.</small></a>' : ""}
       </nav></main>`;
     // Overview counts describe their linked cohort, not a previous ad hoc Inventory search.
     // Reset only on explicit same-tab activation; Back/Forward and opening a new tab leave this tab alone.
@@ -3574,24 +3687,27 @@ const VIEWS = {
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const maxCat = Math.max(1, ...f.by_category.map((c) => c.n));
     const tile = (n, label, tone, sub) => `<div class="px-5 py-4"><div class="text-[12px] text-muted">${label}</div><div class="text-[26px] leading-none font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div>${sub ? `<div class="text-[11.5px] text-muted mt-1.5">${sub}</div>` : ""}</div>`;
+    const cvssLabel = n => Number.isFinite(n) && n >= 0 && n <= 10 ? String(n) : "not recorded";
+    const epssLabel = n => !Number.isFinite(n) || n < 0 || n > 1 ? "not recorded"
+      : n > 0 && n < .01 ? "&lt;1%" : Math.round(n * 100) + "%";
     const bar = (c) => ["critical", "high", "medium", "low"].map((k) => c[k] ? `<span title="${c[k]} ${k}" style="width:${c[k] / c.n * 100}%;background:${SEVC[k]}"></span>` : "").join("");
     v.innerHTML = `<div class="space-y-4 anim">
-      <div class="card grid grid-cols-2 md:grid-cols-5 divide-x divide-border/70">${tile(T.hosts, "Live hosts")}${tile(T.ports, "Open ports")}${tile(T.web, "Web apps")}${tile(T.vulns, "Open findings", T.vulns ? "text-warn" : "text-good")}${tile(T.kev, "Known exploited", T.kev ? "text-crit" : "text-good", T.kev ? "Fix these first" : "None found")}</div>
-      ${f.kev.length ? `<div class="card overflow-hidden border-l-2 border-l-crit"><div class="px-5 py-3.5 border-b border-border flex items-center gap-2 text-[13.5px] font-medium">${ph("shield-warning", "text-[17px] text-crit")}Known-exploited vulnerabilities<span class="text-muted font-normal">· attackers are using these now</span></div>
+      <div class="card grid grid-cols-2 md:grid-cols-5 divide-x divide-border/70">${tile(T.hosts, "Hosts last recorded up")}${tile(T.ports, "Service records marked open")}${tile(T.web, "Web apps")}${tile(T.vulns, "Open findings", T.vulns ? "text-warn" : "text-good")}${tile(T.kev, "Open KEV matches", T.kev ? "text-crit" : "text-good", T.kev ? "Prioritize for review" : "No recorded matches")}</div>
+      ${f.kev.length ? `<div class="card overflow-hidden border-l-2 border-l-crit"><div class="px-5 py-3.5 border-b border-border flex items-center gap-2 text-[13.5px] font-medium">${ph("shield-warning", "text-[17px] text-crit")}Known-exploited catalog matches<span class="text-muted font-normal">· not evidence of exploitation on these hosts</span></div>
         <table class="text-[13px]"><tbody>${f.kev.map((k) => `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-3">${badge(k.severity)}</td><td class="px-2 py-3 font-mono text-[12px] text-fg2 whitespace-nowrap">${esc(k.vuln_id)}</td>
-          <td class="px-2 py-3"><span class="block truncate max-w-[320px]" title="${esc(k.name)}">${esc(k.name)}</span></td><td class="px-2 py-3 text-muted tnum whitespace-nowrap">CVSS ${k.cvss} · EPSS ${Math.round((k.epss || 0) * 100)}%</td><td class="pl-2 pr-5 py-3 text-right tnum text-fg2 whitespace-nowrap">${k.hosts} host${k.hosts > 1 ? "s" : ""}</td></tr>`).join("")}</tbody></table></div>` : ""}
+          <td class="px-2 py-3"><span class="block truncate max-w-[320px]" title="${esc(k.name)}">${esc(k.name)}</span></td><td class="px-2 py-3 text-muted tnum whitespace-nowrap">CVSS ${cvssLabel(k.cvss)} · EPSS ${epssLabel(k.epss)}</td><td class="pl-2 pr-5 py-3 text-right tnum text-fg2 whitespace-nowrap">${k.hosts} host${k.hosts > 1 ? "s" : ""}</td></tr>`).join("")}</tbody></table></div>` : ""}
       <div class="grid lg:grid-cols-5 gap-4">
         <div class="card overflow-hidden lg:col-span-3"><div class="px-5 py-3.5 border-b border-border text-[13.5px] font-medium">Findings by category</div>
           <div class="divide-y divide-border/60">${f.by_category.map((c) => `<div class="px-5 py-3"><div class="flex items-center justify-between gap-3"><span class="text-[13px] font-medium">${esc(c.category)}</span><span class="text-[12.5px] tnum text-fg2">${fmt(c.n)}</span></div>
             <div class="flex h-1.5 rounded-full overflow-hidden bg-surface2 mt-2" style="width:${Math.max(8, c.n / maxCat * 100)}%">${bar(c)}</div>
             <div class="flex gap-3 mt-1.5 text-[11.5px] tnum">${[["critical", "text-crit"], ["high", "text-serious"], ["medium", "text-warn"], ["low", "text-info"]].filter(([k]) => c[k]).map(([k, t]) => `<span class="${t}">${c[k]} ${k}</span>`).join("")}</div></div>`).join("") || `<div class="px-5 py-10 text-center text-muted text-[13px]">No findings yet.</div>`}</div></div>
-        <div class="card overflow-hidden lg:col-span-2"><div class="px-5 py-3.5 border-b border-border text-[13.5px] font-medium">Exposed services <span class="text-muted font-normal">· risk 75+</span></div>
-          <table class="text-[12.5px]"><tbody>${f.exposed_services.map((p) => `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5">${riskPill(p.risk)}</td><td class="px-2 py-2.5">${ipLink(p.ip)}</td><td class="px-2 py-2.5 font-medium tnum">${p.port}</td><td class="pl-2 pr-5 py-2.5 text-fg2"><span class="block truncate max-w-[130px]">${esc(p.service || "")}</span></td></tr>`).join("") || emptyRow(4, "Nothing high-risk is exposed.")}</tbody></table></div></div>
-      <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Prioritised remediation <span class="text-muted font-normal">· critical and high</span></span><button id="copy-sum" class="btn btn-ghost h-8 px-3 flex items-center gap-1.5 text-[12px]">${ph("copy", "text-[14px]")}Copy summary</button></div>
+        <div class="card overflow-hidden lg:col-span-2"><div class="px-5 py-3.5 border-b border-border text-[13.5px] font-medium">Service records marked open <span class="text-muted font-normal">· risk 75+</span></div>
+          <table class="text-[12.5px]"><tbody>${f.exposed_services.map((p) => `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5">${riskPill(p.risk)}</td><td class="px-2 py-2.5">${ipLink(p.ip)}</td><td class="px-2 py-2.5 font-medium tnum">${p.port}</td><td class="pl-2 pr-5 py-2.5 text-fg2"><span class="block truncate max-w-[130px]">${esc(p.service || "")}</span></td></tr>`).join("") || emptyRow(4, "No open service records meet this risk threshold.")}</tbody></table></div></div>
+      <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Prioritised remediation <span class="text-muted font-normal">· critical and high, with qualifying evidence</span></span><button id="copy-sum" class="btn btn-ghost h-8 px-3 flex items-center gap-1.5 text-[12px]">${ph("copy", "text-[14px]")}Copy summary</button></div>
         <ol class="divide-y divide-border/60">${f.remediation.map((r, i) => `<li class="flex items-start gap-4 px-5 py-3.5"><span class="size-6 rounded-lg bg-surface2 border border-border grid place-items-center text-[11.5px] text-muted tnum shrink-0">${i + 1}</span>
-          <div class="min-w-0 flex-1"><div class="text-[13.5px]">${esc(r.remediation)}</div><div class="text-[11.5px] text-muted font-mono mt-1 truncate">${esc((r.ids || "").split(",").slice(0, 4).join(" · "))}</div></div>${badge(r.severity)}<span class="text-[12.5px] tnum text-fg2 w-16 text-right shrink-0">${r.hosts} host${r.hosts > 1 ? "s" : ""}</span></li>`).join("") || `<li class="px-5 py-12 text-center text-muted text-[13px]">${ph("check-circle", "text-[24px] text-good block mb-2")}No critical or high findings.</li>`}</ol></div></div>`;
+          <div class="min-w-0 flex-1"><div class="text-[13.5px]">${esc(r.remediation)}</div><div class="text-[11.5px] text-muted font-mono mt-1 truncate">${esc((r.ids || "").split(",").slice(0, 4).join(" · "))}</div></div>${badge(r.severity)}<span class="text-[12.5px] tnum text-fg2 w-16 text-right shrink-0">${r.hosts} host${r.hosts > 1 ? "s" : ""}</span></li>`).join("") || `<li class="px-5 py-12 text-center text-muted text-[13px]">${ph("info", "text-[24px] text-muted block mb-2")}No critical or high findings meet this remediation list’s evidence criteria.</li>`}</ol></div></div>`;
     $("#copy-sum")?.addEventListener("click", async () => {
-      const t = `External attack surface — ${T.hosts} live hosts, ${T.ports} open ports, ${T.vulns} open findings (${T.kev} known exploited).\n` + f.remediation.map((r, i) => `${i + 1}. [${r.severity}] ${r.remediation} — ${r.hosts} host(s)`).join("\n");
+      const t = `External attack surface — ${plural(T.hosts,"host")} last recorded up, ${plural(T.ports,"service record")} marked open, ${plural(T.vulns,"open finding")} (${fmt(T.kev)} KEV ${T.kev === 1 ? "match" : "matches"}).\n` + f.remediation.map((r, i) => `${i + 1}. [${r.severity}] ${r.remediation} — ${r.hosts} host(s)`).join("\n");
       try { await navigator.clipboard.writeText(t); toast("Summary copied to the clipboard"); } catch { toast("The browser blocked clipboard access — allow it for this site and try again.", true); }
     });
   },
@@ -4346,7 +4462,7 @@ const VIEWS = {
           <select id="ev-type" class="h-7 rounded-md border border-[#e4e6eb] bg-white pl-2 pr-7 text-[12px] text-[#3c4048]"><option value="">All types</option></select>
           <select id="ev-source" title="Only events backed by a record this engine observed" class="h-7 rounded-md border border-[#e4e6eb] bg-white pl-2 pr-7 text-[12px] text-[#3c4048]"><option value="">All sources</option></select>
           <div class="relative ml-auto">${ph("magnifying-glass", "text-[14px] text-[#9aa1ab] absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="ev-q" value="${esc(F.q)}" placeholder="Search events" class="h-7 w-[220px] rounded-md border border-[#e4e6eb] bg-white pl-8 pr-2 text-[12.5px] outline-none focus:border-[#2f6bed]"/></div>
-          <button id="ev-clear" class="${F.sev.length || F.type || F.status || F.q ? "" : "hidden"} h-7 px-2 text-[12px] text-[#6b7280] hover:text-[#17181c]">Clear</button>
+          <button id="ev-clear" type="button" aria-label="Clear event filters" class="${F.sev.length || F.type || F.source || F.status || F.q ? "" : "hidden"} h-7 px-2 text-[12px] text-[#6b7280] hover:text-[#17181c]">Clear</button>
         </div>
         <div id="ev-read-state" class="px-4 pb-2 text-[12px] text-fg2" hidden>
           <span id="ev-read-note" role="status"></span>
@@ -4449,11 +4565,26 @@ const VIEWS = {
     v.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { const k = b.dataset.sev; F.sev = F.sev.includes(k) ? F.sev.filter((x) => x !== k) : [...F.sev, k]; F.page = F.ppage = 1; load(); });
     v.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { F.mode = b.dataset.mode; v.querySelectorAll("[data-mode]").forEach((x) => { const on = x.dataset.mode === F.mode; x.className = `h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${on ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}`; }); load(); });
     v.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { F.status = b.dataset.state; F.page = F.ppage = 1; load(); });
-    $("#ev-clear")?.addEventListener("click", () => { Object.assign(F, { sev: [], type: "", source: "", status: "", q: "", page: 1, ppage: 1 }); load(); });
+    const search = $("#ev-q", v), clear = $("#ev-clear", v);
+    let tm;
+    clear.onclick = () => {
+      clearTimeout(tm);
+      Object.assign(F, { sev: [], type: "", source: "", status: "", q: "", page: 1, ppage: 1 });
+      search.value = "";
+      search.focus({ preventScroll: true });
+      return load();
+    };
     const ty = $("#ev-type", v); if (ty) ty.onchange = () => { F.type = ty.value; F.page = F.ppage = 1; load(); };
     const srcSel = $("#ev-source", v); if (srcSel) srcSel.onchange = () => { F.source = srcSel.value; F.page = F.ppage = 1; load(); };
     const tlb = $("#ev-tl-box", v); if (tlb) tlb.ontoggle = () => { state.evTimeline = tlb.open; };
-    let tm; $("#ev-q").oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { F.q = e.target.value; F.page = F.ppage = 1; load(); }, 280); };
+    search.oninput = () => {
+      clearTimeout(tm);
+      if (search.value) clear.classList.remove("hidden");
+      tm = setTimeout(() => {
+        if (renderToken !== render._t || viewStale(v)) return;
+        F.q = search.value; F.page = F.ppage = 1; load();
+      }, 280);
+    };
     await load();
   },
 
@@ -4704,10 +4835,32 @@ const VIEWS = {
     const rowCap = 50;
     const size = 25;
     const renewal = d.declaration_renewals;
-    const renewalReady = renewal?.status === "ready" && Array.isArray(renewal.rows) && renewal.count === renewal.rows.length;
     const declarationQueueUnavailable = k => (k === upcomingQueue || k === "renew-declaration") && d.attestation_config !== "ready";
     const renewalWindow = Number.isSafeInteger(renewal?.window_days) && renewal.window_days > 0 ? renewal.window_days : 30;
-    const renewalDate = typeof renewal?.as_of_utc === "string" ? renewal.as_of_utc.match(/^\d{4}-\d{2}-\d{2}(?=T|$)/)?.[0] : null;
+    // The API supplies UTC instants and date-only deadlines. Never infer today from this device's clock.
+    const utcDay = value => {
+      if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+      const ms = Date.parse(value + "T00:00:00Z");
+      return Number.isFinite(ms) && new Date(ms).toISOString().slice(0,10) === value ? ms / 86400000 : null;
+    };
+    const stamp = renewal?.as_of_utc;
+    const utcStamp = typeof stamp === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(stamp);
+    const renewalDate = utcStamp && Number.isFinite(Date.parse(stamp))
+      && new Date(stamp).toISOString().slice(0,10) === stamp.slice(0,10) ? stamp.slice(0,10) : null;
+    const evaluatedDay = utcDay(renewalDate);
+    const seenRenewals = new Set();
+    // Reject an inconsistent report as a whole, without hiding independently valid observations.
+    const renewalReady = d.attestation_config === "ready" && renewal?.status === "ready"
+      && evaluatedDay !== null && renewal.window_days === renewalWindow
+      && Array.isArray(renewal.rows) && renewal.count === renewal.rows.length
+      && renewal.rows.every(r => {
+        if (!r || typeof r.ip !== "string" || !r.ip.trim() || seenRenewals.has(r.ip)) return false;
+        seenRenewals.add(r.ip);
+        const deadline = utcDay(r.review_by);
+        return deadline !== null && deadline - evaluatedDay === r.days_until_review
+          && r.days_until_review >= 0 && r.days_until_review <= renewalWindow
+          && Number.isSafeInteger(r.matching_observations) && r.matching_observations >= 0;
+      });
     const renewalTable = renewalReady && renewal.rows.length ? `<details class="telecom-guide mt-3">
       <summary>Review ${esc(plural(renewal.count,"asset declaration"))}</summary>
       <div class="overflow-x-auto"><table class="w-full text-left text-sm">

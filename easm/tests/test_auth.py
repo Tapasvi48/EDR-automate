@@ -185,6 +185,10 @@ class LoginTests(ApiAuthBase):
         self.assertIsNone(db.one("SELECT 1 FROM sessions WHERE id=?", (token,)))   # only the hash is stored
         me = c.get("/api/easm/auth/me").json()
         self.assertEqual((me["username"], me["role"]), ("alice", "admin"))
+        self.assertTrue(me["preferences_subject"])
+        self.assertNotIn(me["preferences_subject"], [token, me["csrf"]])
+        with self.login("alice") as another:
+            self.assertEqual(me["preferences_subject"], another.get("/api/easm/auth/me").json()["preferences_subject"])
         self.assertEqual(c.get("/api/easm/overview").status_code, 200)
 
     def test_dashboard_reads_keep_cookie_role_boundaries(self):
@@ -195,6 +199,8 @@ class LoginTests(ApiAuthBase):
         self.addCleanup(anon.close)
         self.assertEqual(viewer.get("/api/easm/auth/me").json()["role"], "viewer")
         self.assertEqual(admin.get("/api/easm/auth/me").json()["role"], "admin")
+        self.assertNotEqual(viewer.get("/api/easm/auth/me").json()["preferences_subject"],
+                            admin.get("/api/easm/auth/me").json()["preferences_subject"])
         self.enterContext(mock.patch.object(db, "now", return_value=datetime(2026, 12, 19, tzinfo=timezone.utc)))
 
         for path, key in (("hosts?size=1", "rows"), ("telecom", "rows"),
@@ -312,6 +318,9 @@ class RoleEnforcementTests(ApiAuthBase):
             c = self.client()
             self.assertEqual(c.get("/api/easm/overview", headers={"Authorization": "Bearer wrong"}).status_code, 401)
             h = {"Authorization": "Bearer auto-token-123"}
+            token_me = c.get("/api/easm/auth/me", headers=h)
+            self.assertEqual(token_me.status_code, 200)
+            self.assertNotIn("preferences_subject", token_me.json())
             self.assertEqual(c.get("/api/easm/overview", headers=h).status_code, 200)
             self.assertEqual(c.put("/api/easm/settings", json={"rate_limit": "2000"}, headers=h).status_code, 200)   # no CSRF needed
             with mock.patch.dict(os.environ, {"EASM_API_TOKEN_ROLE": "viewer"}):

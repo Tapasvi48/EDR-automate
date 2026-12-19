@@ -303,7 +303,7 @@ test("unbound observations show why a declaration is unavailable without enterin
 });
 
 test("inventory renewal calendar includes due assets that have no observation", async () => {
-  const report = {status:"ready",window_days:30,count:2,rows:[
+  const report = {status:"ready",as_of_utc:"2026-12-19T23:59:59.999999+00:00",window_days:30,count:2,rows:[
     {ip:"192.0.2.11",review_by:"2026-12-19",days_until_review:0,matching_observations:2},
     {ip:"192.0.2.33",review_by:"2027-01-18",days_until_review:30,matching_observations:0},
   ]};
@@ -320,7 +320,7 @@ test("inventory renewal calendar includes due assets that have no observation", 
 
 test("calendar distinguishes a verified empty result from missing, disabled and invalid reports", async () => {
   const views = await Promise.all([
-    openView([],{}, "ready",{status:"ready",count:0,rows:[]}),
+    openView([],{}, "ready",{status:"ready",as_of_utc:"2026-12-19T00:00:00Z",window_days:30,count:0,rows:[]}),
     openView([],{}, "disabled",{status:"disabled",count:null,rows:[]}),
     openView([],{}, "invalid",{status:"invalid",count:null,rows:[]}),
     openView([],{}, "ready"),
@@ -331,5 +331,28 @@ test("calendar distinguishes a verified empty result from missing, disabled and 
   for (const item of views.slice(2)) {
     assert.match(item.view.innerHTML,/calendar is unavailable/);
     assert.doesNotMatch(item.view.innerHTML,/No current asset declarations are due/);
+  }
+});
+
+
+test("contradictory or malformed calendars withhold the whole worklist but not observation review", async () => {
+  const row = {ip:"2001:db8::2",review_by:"2028-02-29",days_until_review:1,matching_observations:0};
+  const report = {status:"ready",as_of_utc:"2028-02-28T23:59:59.123456+00:00",window_days:30,count:1,rows:[row]};
+  const recorded = [make(1,"Core","asset","192.0.2.2")];
+  const good = await openView(recorded, {}, "ready",report);
+  assert.match(good.view.innerHTML,/2001:db8::2/);
+  assert.match(good.view.innerHTML,/2028-02-29/);
+  for (const [config,patch] of [
+    ["disabled",{}], ["invalid",{}], ["ready",{rows:[null]}], ["ready",{rows:[row,row],count:2}],
+    ["ready",{rows:[{...row,matching_observations:null}]}], ["ready",{rows:[{...row,matching_observations:-1}]}],
+    ["ready",{rows:[{...row,review_by:"2028-02-30"}]}], ["ready",{rows:[{...row,days_until_review:0}]}],
+    ["ready",{rows:[{...row,review_by:"2028-03-31",days_until_review:32}]}],
+    ["ready",{as_of_utc:"2028-02-30T23:00:00Z"}], ["ready",{as_of_utc:"2028-02-28"}], ["ready",{window_days:0}],
+  ]) {
+    const {view,get} = await openView(recorded,{},config,{...report,...patch});
+    assert.match(view.innerHTML,/declaration calendar is unavailable/);
+    assert.doesNotMatch(view.innerHTML,/2001:db8::2|No current asset declarations are due/);
+    assert.equal(get("#telco-count").textContent,"1 matching observation");
+    assert.match(get("#telco-rows").innerHTML,/192\.0\.2\.2/);
   }
 });
