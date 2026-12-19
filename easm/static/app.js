@@ -5205,7 +5205,7 @@ const VIEWS = {
         && (!plane.value || plane.value === classify(r)) && (!scope.value || scope.value === r.surface)
         && (activeOwner === null || ownerKey(r) === activeOwner)
         && (!audienceFilter.value || audienceClass(r) === audienceFilter.value)
-        && (!q || [r.ip, r.port, assetName(r), hint(r), r.business_owner, r.element, attestation(r), basis[r.basis]].some((x) => String(x || "").toLowerCase().includes(q))));
+        && (!q || [r.ip, r.port, assetName(r), hint(r), r.business_owner, owner(r), r.element, attestation(r), basis[r.basis]].some((x) => String(x || "").toLowerCase().includes(q))));
       filtered = rows;
       handoff.disabled = !rows.length || rows.length > rowCap;
       handoff.textContent = declarationQueueUnavailable(key) ? "Prepare handoff" : `Prepare handoff (${fmt(rows.length)})`;

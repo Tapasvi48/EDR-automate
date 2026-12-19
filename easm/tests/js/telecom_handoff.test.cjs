@@ -491,3 +491,53 @@ test("filtered drafts identify same-IP observations by stored record ID and elem
   assert.equal([...all.matchAll(/^   Element hint:/gm)].length,2);
   assert.deepEqual(requests,["/telecom"]);
 });
+
+test("search accepts displayed owner labels and respects the selected audience, owner and queue", async () => {
+  const observation = (id, label, source, audience, actions = ["verify-evidence"]) => ({
+    ...make(id, label, source, `192.0.2.${id}`),
+    review_actions: actions,
+    attestation:{status:"declared",role:"core",asset_audience:audience},
+  });
+  const {get,view,links,requests,clipboard} = await openView([
+    observation(1,"Service desk","scope","operator-infrastructure"),
+    observation(2,"Service desk","asset","customer-premises"),
+    observation(3,null,"unassigned","operator-infrastructure"),
+    observation(4,"Service desk","scope","operator-infrastructure",[]),
+  ],{queue:"verify-evidence",scope:"external"});
+  const rows = () => get("#telco-rows").innerHTML;
+  const count = () => get("#telco-count").textContent;
+  const byLabel = new Map([...view.innerHTML.split('id="telco-owner"')[1].split("</select>")[0]
+    .matchAll(/<option value="(\d+)">([^<]+)<\/option>/g)].map(([,idx,label]) => [label,idx]));
+  const select = (selector,value) => { const node = get(selector); node.value=value; node.onchange(); };
+  const search = value => { const input = get("#telco-search"); input.value=value; input.oninput(); };
+  const ids = () => [...rows().matchAll(/data-telco-handoff="(\d+)"/g)].map(([,i]) => Number(i));
+
+  assert.deepEqual(ids(),[1,2,3]);
+  assert.match(rows(),/Service desk \(inherited from scope\)/);
+  assert.match(rows(),/Service desk \(asset owner\)/);
+  assert.match(rows(),/Owner not assigned/);
+  select("#telco-audience","operator-infrastructure");
+  assert.deepEqual(ids(),[1,3]);
+  assert.equal(count(),"2 matching observations");
+  for (const [label,id] of [["Service desk (inherited from scope)",1],["Owner not assigned",3]]) {
+    search(" " + label.toUpperCase() + " ");
+    assert.deepEqual(ids(),[id]);
+    assert.equal(count(),"1 matching observation");
+    assert.equal(get("#telco-handoff").disabled,false);
+    get("#telco-handoff").onclick();
+    const draft = get("#telco-draft").value;
+    assert.ok(draft.split("\n").includes(`   Owner: ${label}`));
+    assert.deepEqual([...draft.matchAll(/^   Record ID: (\d+)$/gm)].map(([,i]) => Number(i)),[id]);
+  }
+  search("Service desk");
+  assert.deepEqual(ids(),[1]);
+  assert.ok(byLabel.has("Owner not assigned"));
+  select("#telco-owner",byLabel.get("Owner not assigned"));
+  assert.deepEqual(ids(),[]);
+  assert.equal(get("#telco-handoff").disabled,true);
+  search("Owner not assigned");
+  assert.deepEqual(ids(),[3]);
+  assert.deepEqual(clipboard.attempts,[]);
+  assert.deepEqual(requests,["/telecom"]);
+  assert.ok(links.length > 0 && links.every(url => url==="#telecom?queue=verify-evidence&scope=external"));
+});
