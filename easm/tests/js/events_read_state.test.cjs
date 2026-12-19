@@ -9,13 +9,14 @@ const vm = require("node:vm");
 const app = readFileSync(join(__dirname, "../../static/app.js"), "utf8");
 const start = app.indexOf("  async events(v) {");
 const method = app.slice(start, app.indexOf("\n  /* ----------", start));
+const helper = app.slice(app.indexOf("async function resolveStoredTablePage("), app.indexOf("async function qpage("));
 const empty = () => ({ rows: [], total: 0, counts: {}, type_counts: [], source_counts: [] });
 const good = () => ({ ...empty(), rows: [{ id: "C1", kind: "changed", detail: "recorded delta" }], total: 1,
   counts: { high: 1 }, type_counts: [{ event_type: "Changed", total: 1 }],
   source_counts: [{ source: "fixture", total: 1 }] });
 const failed = status => Object.assign(new Error("raw service error must remain private"), { status });
 
-async function events(active, passive) {
+async function events(active, passive, filter = {}) {
   const nodes = new Map(), requests = [], responses = { active, passive };
   const doc = { activeElement: null };
   const timers = new Map(); let tick = 0;
@@ -26,18 +27,20 @@ async function events(active, passive) {
   };
   const sev = { dataset:{sev:"high"}, querySelector: () => $("#sev-count") };
   const v = { querySelectorAll: sel => sel === "[data-sev]" ? [sev] : [] };
-  const ctx = { $, document:doc, setTimeout:fn=>{timers.set(++tick,fn);return tick;},
-    clearTimeout:id=>timers.delete(id), state:{charts:{}, f_events:{q:"filter",source:"fixture"}}, render:{_t:1},
+  const ctx = { $, document:doc, location:{hash:"#events"}, setTimeout:fn=>{timers.set(++tick,fn);return tick;},
+    clearTimeout:id=>timers.delete(id), state:{charts:{}, f_events:{q:"filter",source:"fixture",...filter}}, render:{_t:1},
     viewStale:()=>false, SEVC:{}, ph:()=>"",esc:String,fmt:String,engMeta:k=>[k],rel:()=>"",
     devStyle:()=>({cls:"",tag:"Changed"}),eventCve:()=>null,eventTitle:()=> "Saved change",
     eventLine:r=>r.detail, badge:()=>"", URLSearchParams, api: async(url,opts) => {
       assert.equal(opts, undefined); requests.push(url);
-      const result = responses[new URL(url, "https://test.invalid").searchParams.get("evidence")];
+      const params = new URL(url, "https://test.invalid").searchParams;
+      const response = responses[params.get("evidence")];
+      const result = typeof response === "function" ? await response(params) : response;
       if (result instanceof Error) throw result;
       return result;
     }};
-  await vm.runInNewContext("({" + method + "}).events", ctx)(v);
-  return { $, doc, responses, requests, timers, filter:ctx.state.f_events };
+  await vm.runInNewContext(helper + "\n;({" + method + "}).events", ctx)(v);
+  return { $, doc, responses, requests, timers, filter:ctx.state.f_events, refresh:ctx.state.evRefresh };
 }
 
 test("failed active read does not counterfeit zero or erase passive evidence; retry preserves filters", async () => {
@@ -105,4 +108,78 @@ test("Clear cancels a pending search, resets both pages and sends only unfiltere
     assert.equal(params.get("page"),"1");
     for (const key of ["q","type","source","severity","status"]) assert.equal(params.has(key),false);
   }
+});
+
+
+test("shrinking active events reload the final valid filtered page independently of passive events", async () => {
+  const active = params => params.get("page") === "1" ? good() : {...good(),rows:[]};
+  const passive = {...good(),total:14,rows:Array.from({length:4},(_,i)=>({id:"P"+i,detail:"Stored claim "+i}))};
+  const { $,requests,filter } = await events(active, passive, {page:2,ppage:2});
+  assert.match($("#ev-active-list").innerHTML, /recorded delta/);
+  assert.match($("#ev-active-pager").innerHTML, /1–1 of 1/);
+  assert.match($("#ev-passive-pager").innerHTML, /11–14 of 14/);
+  assert.deepEqual([filter.page,filter.ppage],[1,2]);
+  const params = requests.map(url=>new URL(url,"https://test.invalid").searchParams);
+  assert.deepEqual(params.map(x=>[x.get("evidence"),x.get("page")]),[["active","2"],["passive","2"],["active","1"]]);
+  for (const req of params) {
+    assert.equal(req.get("q"),"filter");
+    assert.equal(req.get("source"),"fixture");
+  }
+});
+
+
+test("zero active matches retain facets without another GET while passive corrects its own page", async () => {
+  const active = {...good(),rows:[],total:0};
+  const passive = params => params.get("page") === "2"
+    ? {...good(),total:12,rows:[{id:"P11",detail:"Stored claim 11"},{id:"P12",detail:"Stored claim 12"}]}
+    : {...good(),total:12,rows:[]};
+  const { $, requests, filter } = await events(active,passive,{page:4,ppage:3,type:"Changed"});
+  assert.equal($("#ev-active-n").textContent,"0 events");
+  assert.match($("#ev-active-pager").innerHTML,/0–0 of 0/);
+  assert.equal($("#sev-count").textContent,"1"); // Active severity facets may include other event types.
+  assert.match($("#ev-passive-list").innerHTML,/Stored claim 12/);
+  assert.match($("#ev-passive-pager").innerHTML,/11–12 of 12/);
+  assert.deepEqual([filter.page,filter.ppage],[1,2]);
+  assert.deepEqual(requests.map(url=>{
+    const q = new URL(url,"https://test.invalid").searchParams;
+    return [q.get("evidence"),q.get("page"),q.get("type")];
+  }),[["active","4","Changed"],["passive","3","Changed"],["passive","2","Changed"]]);
+});
+
+test("a denied page correction is unavailable rather than empty and does not erase the other pane", async () => {
+  const active = params => params.get("page") === "1" ? failed(403) : {...good(),rows:[]};
+  const { $,filter } = await events(active,good(),{page:2,ppage:1});
+  assert.equal($("#ev-active-n").textContent,"Count unavailable");
+  assert.equal($("#ev-active-pager").innerHTML,"");
+  assert.match($("#ev-active-list").innerHTML,/Access to active events was denied/);
+  assert.equal($("#ev-passive-n").textContent,"1 event");
+  assert.match($("#ev-passive-list").innerHTML,/recorded delta/);
+  assert.equal($("#ev-retry").hidden,true);
+  assert.deepEqual([filter.page,filter.ppage],[2,1]);
+});
+
+test("an in-flight page correction cannot publish after typing a newer search", async () => {
+  const fresh = detail => ({...good(),rows:[{id:"fixture",detail}]});
+  const { $,responses,requests,timers,filter,refresh } = await events({...fresh("Original page"),total:26},good(),{page:2});
+  let release, started;
+  const correctionStarted = new Promise(resolve => { started = resolve; });
+  responses.active = params => {
+    if (params.get("q") === "new-filter") return fresh("New search result");
+    if (params.get("page") === "2") return {...good(),rows:[]};
+    return new Promise(resolve => { release = resolve; started(); });
+  };
+  refresh();
+  await correctionStarted;
+  $("#ev-q").value = "new-filter"; $("#ev-q").oninput();
+  release(fresh("Stale corrected result"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match($("#ev-active-list").innerHTML,/Original page/);
+  assert.doesNotMatch($("#ev-active-list").innerHTML,/Stale corrected result/);
+  assert.equal(filter.page,2);
+  assert.equal(timers.size,1);
+  [...timers.values()][0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match($("#ev-active-list").innerHTML,/New search result/);
+  assert.equal(filter.page,1);
+  assert.equal(requests.length,7);
 });

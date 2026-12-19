@@ -4457,9 +4457,19 @@ const VIEWS = {
       if (F.source) qs.set("source", F.source);
       return qs;
     };
-    const fetchSection = async (evidence, page, size) => {
-      try { return await api("/events?" + qsFor(evidence, page, size)); }
-      catch (e) {
+    const fetchSection = async (evidence, page, size, current) => {
+      const qs = qsFor(evidence, page, size);
+      let response;
+      try {
+        // Stored rows may shrink between reads. Keep the original filters during
+        // correction, and retain the final response's counts and timeline.
+        const result = await resolveStoredTablePage(async ({ page }) => {
+          qs.set("page", page);
+          response = await api("/events?" + qs);
+          return response;
+        }, { page, size }, current);
+        return result && { ...response, ...result };
+      } catch (e) {
         const status = Number(e?.status) || 0, denied = status === 401 || status === 403;
         return { rows: [], failed: denied ? "denied" : "unavailable",
           retryable: !status || status === 408 || status === 429 || status >= 500 };
@@ -4609,8 +4619,11 @@ const VIEWS = {
     let loadSeq = 0;
     const load = async () => {
       const seq = ++loadSeq;
-      const [a, p] = await Promise.all([fetchSection("active", F.page, 25), fetchSection("passive", F.ppage, 10)]);
-      if (renderToken !== render._t || seq !== loadSeq || viewStale(v)) return;
+      const current = () => renderToken === render._t && seq === loadSeq && !viewStale(v);
+      const [a, p] = await Promise.all([fetchSection("active", F.page, 25, current), fetchSection("passive", F.ppage, 10, current)]);
+      if (!current() || !a || !p) return;
+      if (!a.failed) F.page = a.page;
+      if (!p.failed) F.ppage = p.page;
       paint(a, p);
       if (state.routeQuery && state.routeQuery.evidence === "passive") { delete state.routeQuery.evidence; $("#ev-passive-list", v)?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
     };
@@ -4634,6 +4647,7 @@ const VIEWS = {
     const tlb = $("#ev-tl-box", v); if (tlb) tlb.ontoggle = () => { state.evTimeline = tlb.open; };
     search.oninput = () => {
       clearTimeout(tm);
+      loadSeq++; // Do not let an older page or correction paint during search debounce.
       if (search.value) clear.classList.remove("hidden");
       tm = setTimeout(() => {
         if (renderToken !== render._t || viewStale(v)) return;
