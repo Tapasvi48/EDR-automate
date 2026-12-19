@@ -1833,15 +1833,42 @@ function openSubnetPanel(r) {
     ${dprop("Last seen", dform(r.last))}`;
   slideOver({ eyebrow: "Network", icon: "network", title: r.name || "Subnet", body });
 }
+// Calculate the current deadline from recorded evidence, not the day count saved at observation time.
+function certDeadline(t, now) {
+  for (const value of [t.expires, t.not_valid_after]) {
+    if (typeof value !== "string") continue;
+    const m = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d{1,6})?)?(?:Z|([+-])(\d{2})(?::?(\d{2}))?)?)?$/.exec(value);
+    if (!m || m[0] !== value || m[1].startsWith("0000")) continue;
+    const wall = `${m[1]}T${m[2] || "00"}:${m[3] || "00"}:${m[4] || "00"}`;
+    const ms = Date.parse(wall + "Z");
+    // Date.parse normalises some invalid calendar dates; reject those instead.
+    if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== wall) continue;
+    const hours = Number(m[7] || 0), minutes = Number(m[8] || 0);
+    if (hours > 23 || minutes > 59) continue;
+    const utc = ms - (m[6] === "-" ? -1 : 1) * (hours * 60 + minutes) * 60000;
+    const fraction = m[5] || "";
+    return { iso: new Date(utc).toISOString().split(".")[0] + fraction + "Z",
+      days: (utc - now + Number(fraction) * 1000) / 864e5, recordedDays: null };
+  }
+  return { iso: null, days: null, recordedDays: Number.isFinite(t.days_left) ? t.days_left : null };
+}
+function certDeadlineDisplay({ iso, days, recordedDays }) {
+  if (days == null) return { expiry: "—", label: recordedDays == null ? "Unknown" : `Unknown (recorded: ${recordedDays} days)`, tone: "" };
+  const expiry = `<time datetime="${esc(iso)}">${esc(iso.replace("T", " ").replace(/Z$/, " UTC"))}</time>`;
+  if (days < 0) return { expiry, label: "Expired", tone: "text-crit font-semibold" };
+  const whole = Math.floor(days);
+  const label = days === 0 ? "Due now" : days < 1 ? "Under 1 day" : days > 30 && days < 31 ? "Over 30 days" : `${whole} day${whole === 1 ? "" : "s"}`;
+  return { expiry, label, tone: days <= 30 ? "text-serious" : "" };
+}
 function openCertPanel(r) {
-  const daysTxt = r.days == null ? "—" : r.days < 0 ? `<span class="tnum text-crit font-semibold">Expired</span>` : `<span class="tnum ${r.days < 30 ? "text-serious" : ""}">${r.days}</span>`;
-  const body = `${r.days != null && r.days < 0 ? `<div class="rounded-xl border p-3 mb-4" style="border-color:#f3c9c0;background:#fdf0ec"><div class="flex items-start gap-2 text-[12.5px]" style="color:#b3261e">${ph("shield-warning", "text-[15px] shrink-0 mt-0.5")}<span>This certificate expired ${Math.abs(r.days)} day${Math.abs(r.days) === 1 ? "" : "s"} ago. Browsers will reject it — renew and redeploy.</span></div></div>` : ""}
+  const deadline = certDeadlineDisplay(r.deadline || { days: null });
+  const body = `${r.deadline?.days < 0 ? `<div class="rounded-xl border p-3 mb-4" style="border-color:#f3c9c0;background:#fdf0ec"><div class="flex items-start gap-2 text-[12.5px]" style="color:#b3261e">${ph("shield-warning", "text-[15px] shrink-0 mt-0.5")}<span>The recorded certificate expiry has passed. Confirm what is currently deployed before taking action.</span></div></div>` : ""}
     ${dprop("Certificate", `<span class="font-medium">${esc(r.name || r.cn)}</span>`)}
     ${dprop("Common name", esc(r.cn || "—"))}
     ${r.wild ? dprop("Wildcard", `<span style="color:#b3261e;font-weight:600">Yes — matches any subdomain of ${esc((r.cn || "").replace(/^\*\./, ""))}</span>`) : ""}
     ${dprop("Issuer", esc(r.issuer || "—"))}
-    ${dprop("Expires", dform(r.expires))}
-    ${dprop("Days left", daysTxt)}
+    ${dprop("Recorded expiry (UTC)", deadline.expiry)}
+    ${dprop("Days until expiry", `<span class="tnum ${deadline.tone}">${esc(deadline.label)}</span>`)}
     ${r.grade ? dprop("TLS grade", `<span class="font-mono ${/f/i.test(r.grade) ? "text-crit" : "text-good"}">${esc(r.grade)}</span>`) : ""}
     ${dprop("Key size", esc(r.ksize || "—"))}
     ${dprop("Signature", esc(r.sig || "—"))}

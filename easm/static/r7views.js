@@ -505,21 +505,22 @@
   }
 
   /* ---------------------------------------------------------------- 2.6 Certificates ---------------------------------------------------------------- */
-  function r7certList(raw, ip, port, first, last) {
+  function r7certList(raw, ip, port, first, last, now = Date.now()) {
     const t = jparse(raw, null); if (!t || typeof t !== "object") return null;
     if (!Object.keys(t).length) return null;
     const subj = String(t.subject || "");
     const cn = subj.includes("=") ? subj.split("=").slice(1).join("=") : subj;
     const exp = t.expires || (t.not_valid_after || null);
+    // Keep the existing Workspace query fields separate from the report deadline.
     const dl = t.days_left != null ? t.days_left
-      : (exp ? Math.round((new Date(exp).getTime() - Date.now()) / 864e5) : null);
+      : (exp ? Math.round((new Date(exp).getTime() - now) / 864e5) : null);
     const key = ip + ":" + port;
     return {
       key, ip, port,
       name: `${ip}-tcp-${port}`,
       cn: cn || `CN=${ip}`,
       issuer: t.self_signed ? "Self-signed" : (t.issuer || "Unknown issuer"),
-      expires: exp, days: dl,
+      expires: exp, days: dl, deadline: certDeadline(t, now),
       serial: t.serial || "—",
       ksize: t.key || "—",
       sig: t.sig_algo ? String(t.sig_algo).toUpperCase().replace(/-with-/i, " with ") : "—",
@@ -533,25 +534,25 @@
     const rq = state.routeQuery || {};
     state.qcertsFilter = rq.ips ? { ips: rq.ips, domain: rq.domain || "" } : null;
     const [wb, pr] = await Promise.all([api("/web?size=500").catch(() => ({ rows: [] })), api("/ports?state=open&size=500").catch(() => ({ rows: [] }))]);
-    const by = {};
-    (wb.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen); if (c && !by[c.key]) { c.asn = r.asn; by[c.key] = c; } });
-    (pr.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen); if (c && !by[c.key]) { c.asn = r.asn; by[c.key] = c; } });
-    const rows = Object.values(by).filter((c) => !state.qcertsFilter?.ips || state.qcertsFilter.ips.split(",").includes(c.ip)).sort((a, b) => (a.days == null ? 9e9 : a.days) - (b.days == null ? 9e9 : b.days));
+    const by = {}, now = Date.now();
+    (wb.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen, now); if (c && !by[c.key]) { c.asn = r.asn; by[c.key] = c; } });
+    (pr.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen, now); if (c && !by[c.key]) { c.asn = r.asn; by[c.key] = c; } });
+    const rows = Object.values(by).filter((c) => !state.qcertsFilter?.ips || state.qcertsFilter.ips.split(",").includes(c.ip)).sort((a, b) => (a.deadline.days ?? 9e9) - (b.deadline.days ?? 9e9));
     rows.forEach((c) => { c._s = [c.name, c.cn, c.issuer, c.proto, c.sig, c.ksize, c.serial].join(" "); });
     await qpage(v, "qcerts", state.qcertsFilter?.domain ? `Certificates · ${state.qcertsFilter.domain}` : "All Certificates", "CERTIFICATE",
       ["Name", "Common Name", "Issuer", "ASN", "Expires", "Days Until Expiration", "Key Size", "Signature Algorithm", "Protocol", "Testing Status", r7qi("Severity"), "First Discovered", "Last Discovered"], "Name",
       r7local(rows),
-      (c) => { const ck = qreg("cert", c.key, c); const sev = c.days == null ? "" : c.days < 0 ? "High" : c.days < 30 ? "Medium" : (/\bf\b|f$/i.test(String(c.grade)) ? "Medium" : ""); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+      (c) => { const ck = qreg("cert", c.key, c); const days = c.deadline.days, d = certDeadlineDisplay(c.deadline); const sev = days == null ? "" : days < 0 ? "High" : days <= 30 ? "Medium" : (/\bf\b|f$/i.test(String(c.grade)) ? "Medium" : ""); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5">${r7link(c.name, `data-qkind="cert" data-qrow="${esc(ck)}"`)}</td>
         <td class="px-2 py-3.5 text-fg2 break-all">${esc(c.cn)}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[260px]" title="${esc(c.issuer)}">${esc(c.issuer)}</span></td>
         <td class="px-2 py-3.5 font-mono">${esc(c.asn || "—")}</td>
-        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.expires)}</td>
-        <td class="px-2 py-3.5 tnum ${c.days == null ? "text-fg2" : c.days < 0 ? "text-crit font-semibold" : c.days < 30 ? "text-serious" : "text-fg2"}" data-sv="${c.days == null ? 9e9 : c.days}">${c.days == null ? "—" : c.days < 0 ? "Expired" : c.days}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${d.expiry}</td>
+        <td class="px-2 py-3.5 tnum ${d.tone || "text-fg2"}" data-sv="${days ?? 9e9}">${esc(d.label)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${esc(c.ksize)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${esc(c.sig)}</td>
         <td class="px-2 py-3.5 text-fg2">${esc(c.proto)}</td>
-        <td class="px-2 py-3.5">${c.days == null ? r7unknown : r7notRev}</td>
+        <td class="px-2 py-3.5">${days == null ? r7unknown : r7notRev}</td>
         <td class="px-2 py-3.5">${r7sev(sev)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.first)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.last)}</td>
