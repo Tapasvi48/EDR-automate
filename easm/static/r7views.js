@@ -510,17 +510,14 @@
     if (!Object.keys(t).length) return null;
     const subj = String(t.subject || "");
     const cn = subj.includes("=") ? subj.split("=").slice(1).join("=") : subj;
-    const exp = t.expires || (t.not_valid_after || null);
-    // Keep the existing Workspace query fields separate from the report deadline.
-    const dl = t.days_left != null ? t.days_left
-      : (exp ? Math.round((new Date(exp).getTime() - now) / 864e5) : null);
     const key = ip + ":" + port;
     return {
       key, ip, port,
       name: `${ip}-tcp-${port}`,
       cn: cn || `CN=${ip}`,
       issuer: t.self_signed ? "Self-signed" : (t.issuer || "Unknown issuer"),
-      expires: exp, days: dl, deadline: certDeadline(t, now),
+      expires: t.expires || t.not_valid_after || "",
+      deadline: certDeadline(t, now),
       serial: t.serial || "—",
       ksize: t.key || "—",
       sig: t.sig_algo ? String(t.sig_algo).toUpperCase().replace(/-with-/i, " with ") : "—",
@@ -893,12 +890,12 @@
       return { total: rows.length, rows };
     }
     const [wb, pr] = await Promise.all([api("/web?size=500").catch(() => ({ rows: [] })), api("/ports?state=open&size=500").catch(() => ({ rows: [] }))]);
-    const seen = {}, rows = [];
+    const seen = {}, rows = [], now = Date.now();
     [...(wb.rows || []), ...(pr.rows || [])].forEach((r) => {
-      const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen);
+      const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen, now);
       if (!c || seen[c.key]) return; seen[c.key] = 1;
       rows.push({ name: c.name, ip: c.ip, port: c.port, subject_common_name: c.cn, issuer: c.issuer,
-        not_valid_after: c.expires || "", days_until_expiration: c.days == null ? null : c.days,
+        not_valid_after: c.expires, days_until_expiration: c.deadline.days,
         key_size: c.ksize, signature_algorithm: c.sig, protocol: c.proto, wildcard: c.wild,
         first_seen: c.first, last_seen: c.last, _r: c });
     });
@@ -954,6 +951,7 @@
     });
   }
 
+  const wsCertDays = (key, field) => key === "certificate" && field === "days_until_expiration";
   function r7wsApply(rows, p) {
     const props = rows.length ? Object.keys(rows[0]).filter((k) => k !== "_r") : [];
     const check = (label, fields) => {
@@ -961,16 +959,27 @@
       const missing = fields.filter((f) => !(f in rows[0]));
       if (missing.length) throw new Error(`:${p.lab} has no property ${missing.map((f) => "m." + f).join(", ")} (${label}). Properties on this type: ${props.join(", ")}.`);
     };
-    const conds = r7wsConds(p.where);
+    const conds = r7wsConds(p.where).map(c => {
+      if (!wsCertDays(p.key, c.field) || !["=", "!=", "<>", "<", ">", "<=", ">="].includes(c.op)) return c;
+      // The visual builder quotes signed values; keep numeric strings valid without coercing booleans.
+      const lit = typeof c.lit === "string" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(c.lit) ? Number(c.lit) : c.lit;
+      if (!Number.isFinite(lit)) throw new Error("Certificate expiry comparisons require a number of days.");
+      return { ...c, lit, knownOnly: true };
+    });
     check("used in WHERE", conds.map((c) => c.field));
     check("used in RETURN", p.fields);
-    let out = conds.length ? rows.filter((r) => conds.every((c) => r7wsTest(r[c.field], c.op, c.lit))) : rows.slice();
+    let out = conds.length ? rows.filter((r) => conds.every((c) =>
+      (!c.knownOnly || Number.isFinite(r[c.field])) && r7wsTest(r[c.field], c.op, c.lit))) : rows.slice();
     const total = out.length;
     if (p.order) {
       const terms = p.order.split(",").map((t) => { const m = /^([\w.]+)(?:\s+(asc|desc))?$/i.exec(t.trim()); return m ? { field: r7wsField(m[1]) || m[1], dir: (m[2] || "asc").toLowerCase() } : null; }).filter(Boolean);
       check("used in ORDER BY", terms.map((t) => t.field));
       const known = terms.filter((t) => t.field in (out[0] || rows[0] || {}));
       if (known.length) out.sort((a, b) => known.reduce((d, t) => {
+        if (wsCertDays(p.key, t.field)) {
+          const aKnown = Number.isFinite(a[t.field]), bKnown = Number.isFinite(b[t.field]);
+          if (!aKnown || !bKnown) return d || Number(bKnown) - Number(aKnown);
+        }
         const num = !Number.isNaN(r7wsNum(a[t.field])) && !Number.isNaN(r7wsNum(b[t.field]));
         const c = num ? r7wsNum(a[t.field]) - r7wsNum(b[t.field]) : r7wsStr(a[t.field]).localeCompare(r7wsStr(b[t.field]));
         return d || (t.dir === "desc" ? -c : c);
@@ -984,13 +993,23 @@
   const R7_WS_NUM = { port: 1, risk: 1, vuln_count: 1, max_cvss: 1, open_ports: 1, subdomains: 1, seen_days: 1, idle_days: 1, days_until_expiration: 1 };
   const R7_WS_DATE = { first_seen: 1, last_seen: 1, not_valid_after: 1, expiry: 1 };
   const R7_WS_IP = { value: 1, ip: 1 };
-  function r7wsCell(field, v) {
+  function r7wsCell(field, v, deadline) {
+    if (deadline?.iso && field === "not_valid_after") {
+      const raw = typeof v === "string" && v !== deadline.iso ? ` title="Recorded value: ${esc(v)}"` : "";
+      return `<span class="tnum"${raw}>${certDeadlineDisplay(deadline).expiry}</span>`;
+    }
+    if (deadline && field === "not_valid_after") return `<span class="text-[#6b7280]">—</span>`;
+    if (deadline && field === "days_until_expiration") {
+      const d = certDeadlineDisplay(deadline);
+      const exact = Number.isFinite(v) ? ` title="${esc(v)} days"` : "";
+      return `<span class="tnum ${d.tone}"${exact}>${esc(d.label)}</span>`;
+    }
     if (v == null || v === "") return `<span class="text-[#6b7280]">—</span>`;
     if (R7_WS_DATE[field]) return `<span class="tnum">${r7date(v)}</span>`;
     if (field === "kev") return r7boolPill(!!v);
     if (R7_WS_BOOL[field]) return r7boolPill(!!v);
     if (field === "risk") return riskPill(Number(v) || 0);
-    if (R7_WS_NUM[field]) return `<span class="tnum ${field === "days_until_expiration" && Number(v) < 0 ? "text-crit" : ""}">${esc(typeof v === "number" ? String(v) : fmt(v))}</span>`;
+    if (R7_WS_NUM[field]) return `<span class="tnum">${esc(typeof v === "number" ? String(v) : fmt(v))}</span>`;
     if (R7_WS_IP[field] && /^[0-9a-f:.]{4,}$/i.test(String(v))) return `<span class="r7link font-mono text-[12.5px]">${esc(v)}</span>`;
     return esc(v);
   }
@@ -1095,12 +1114,13 @@
         st.sel = p.key;
         const kindEl = $("#ws-kind", v); if (kindEl) kindEl.textContent = `${(R7_QUERIES.find((x) => x.k === p.key) || {}).label || p.lab} · openCypher`;
         v.querySelectorAll("[data-wsq]").forEach((x) => { const on = x.dataset.wsq === p.key; x.style.background = on ? "#17181c" : "#e8ebf0"; x.style.color = on ? "#fff" : "#17181c"; });
-        table(cols, shown.map((r) => cols.map((c) => r7wsCell(c, r[c]))),
+        table(cols, shown.map((r) => cols.map((c) => r7wsCell(c, r[c], p.key === "certificate" ? r._r.deadline : null))),
           `${fmt(shown.length)} of ${fmt(loaded.total)} :${p.lab} ${shown.length === res.matched ? "returned" : `returned · ${fmt(res.matched)} matched`}`
           + `${p.distinct ? " · DISTINCT" : ""}${p.where ? ` · WHERE ${p.where}` : ""}${p.limit ? ` · LIMIT ${fmt(p.limit)}` : ""}`
           + (allCols.length > cols.length ? ` · table shows the first ${cols.length} of ${allCols.length} returned properties` : "")
           + (p.key === "identity" ? " · identities come from reconnaissance and imported breach data; there is no directory source, so MFA state is not known" : "")
           + (["machine", "ipaddress", "networkservice"].includes(p.key) ? " · results use recorded inventory and available evidence, not a live check" : "")
+          + (p.key === "certificate" && fields.has("days_until_expiration") ? " · deadline comparisons use recorded UTC expiry, not a live check; unknown deadlines do not match numeric comparisons" : "")
           + (loaded.total > loaded.rows.length ? ` · filters apply to the ${fmt(loaded.rows.length)} loaded records` : ""));
         st.ran = true;
         meta.textContent = `${fmt(shown.length)} result${shown.length === 1 ? "" : "s"} · ${Date.now() - t0} ms`;
