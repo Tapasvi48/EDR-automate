@@ -1,0 +1,36 @@
+# Aether ASM scanner on the SAME machine as the console (for example the console's VM, outside Zscaler).
+# Recommended when your laptop is behind Zscaler: scans start from the console in the browser, run here, and
+# reach the targets directly.
+#
+# Host networking: the scanner reaches a console that listens on 127.0.0.1 (the console compose binds
+# 127.0.0.1:8770), and nmap / masscan send packets straight from the VM's interface with no Docker NAT.
+#
+#   1) Console: Scanners -> Add scanner -> download the .env file, save it here as aether-scanner.env
+#   2) In aether-scanner.env set EASM_CENTRAL_URL to the console's local address, e.g.
+#        EASM_CENTRAL_URL=http://127.0.0.1:8770      (or :8080 if that is where your console listens)
+#   3) chmod 600 aether-scanner.env
+#      docker compose -f docker-compose.same-host.yml pull
+#      docker compose -f docker-compose.same-host.yml up -d
+#      docker compose -f docker-compose.same-host.yml exec scanner python -m easm.agent --check
+#      ("network : direct" means nothing intercepts the scans)
+services:
+  scanner:
+    image: ${EASM_SCANNER_IMAGE:-tapasvi1/aether-scanner:latest}
+    container_name: aether-scanner-local
+    command: ["python", "-m", "easm.agent"]
+    restart: unless-stopped
+    network_mode: host
+    env_file: aether-scanner.env
+    shm_size: "1gb"                 # headless Chrome for screenshots
+    cap_add: [NET_RAW, NET_ADMIN]   # raw sockets for masscan / nmap SYN scans
+    volumes:
+      - aether-scanner-local:/data
+      # - ./certs:/certs:ro         # only if the VM itself sits behind a TLS-inspecting proxy
+    healthcheck:
+      test: ["CMD", "python", "-m", "easm.agent", "--health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+volumes:
+  aether-scanner-local:

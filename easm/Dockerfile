@@ -159,7 +159,7 @@ RUN for i in 1 2 3 4 5 6; do \
 FROM toolbase AS scanner-lite
 COPY easm/__init__.py easm/agent.py easm/bbot_engine.py easm/cache.py easm/db.py easm/enrich.py easm/evidence.py \
      easm/intel.py easm/jobctx.py easm/notify.py easm/osint.py easm/osmap.py easm/policy.py easm/scanner.py \
-     easm/sources.py easm/takeover.py easm/
+     easm/sources.py easm/takeover.py easm/nettrust.py easm/
 ENV EASM_DB_PATH=/data/agent.db
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD python -m easm.agent --health
@@ -171,7 +171,7 @@ CMD ["python", "-m", "easm.agent"]
 FROM toolchain AS scanner
 COPY easm/__init__.py easm/agent.py easm/bbot_engine.py easm/cache.py easm/db.py easm/enrich.py easm/evidence.py \
      easm/intel.py easm/jobctx.py easm/notify.py easm/osint.py easm/osmap.py easm/policy.py easm/scanner.py \
-     easm/sources.py easm/takeover.py easm/
+     easm/sources.py easm/takeover.py easm/nettrust.py easm/
 ENV EASM_DB_PATH=/data/agent.db
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD python -m easm.agent --health

@@ -19,7 +19,12 @@ services:
     shm_size: "1gb"                 # headless Chrome for screenshots
     cap_add: [NET_RAW, NET_ADMIN]   # raw sockets for masscan / nmap SYN scans
     extra_hosts: ["host.docker.internal:host-gateway"]   # reach a console on this same machine
-    volumes: ["aether-scanner:/data"]
+    volumes:
+      - aether-scanner:/data
+      # Behind Zscaler or another TLS-inspecting proxy: put its root CA (.crt/.cer/.pem) in ./certs and uncomment.
+      # It fixes certificate errors, but scan results from behind such a proxy stay unreliable; prefer running the
+      # scanner outside it (docker-compose.same-host.yml on the console's VM). See easm/docs/zscaler-and-https.md
+      # - ./certs:/certs:ro
     healthcheck:
       test: ["CMD", "python", "-m", "easm.agent", "--health"]
       interval: 30s

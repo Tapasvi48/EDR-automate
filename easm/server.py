@@ -29,6 +29,12 @@ from . import attribution, auth, db, evidence, integrations, intel, ml, notify, 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source")
 from .cache import cached_call
+from . import nettrust
+
+# a console behind a TLS-inspecting proxy (Zscaler …) trusts its root CA for intel feeds and local scans:
+# EASM_EXTRA_CA_FILE=/path/to/root.crt, or a folder mounted at /certs (docs/zscaler-and-https.md)
+for _line in nettrust.describe_install(nettrust.install_extra_ca()):
+    print("[easm] " + _line, flush=True)
 
 app = FastAPI(title="External ASM")
 # outside integrations (ticketing, SIEM export, scheduled export/report) and the attribution review queue
@@ -939,7 +945,12 @@ services:
     shm_size: "1gb"                 # headless Chrome for screenshots
     cap_add: [NET_RAW, NET_ADMIN]   # raw sockets for masscan / nmap SYN scans
     extra_hosts: ["host.docker.internal:host-gateway"]
-    volumes: ["{name}:/data"]
+    volumes:
+      - "{name}:/data"
+      # Behind Zscaler or another TLS-inspecting proxy: put its root CA (.crt/.cer/.pem) in ./certs and uncomment
+      # - "./certs:/certs:ro"
+    # Scanning from behind such a proxy gives unreliable results: run this scanner outside it (e.g. on the console's
+    # VM). Details: easm/docs/zscaler-and-https.md
     healthcheck:
       test: ["CMD", "python", "-m", "easm.agent", "--health"]
       interval: 30s

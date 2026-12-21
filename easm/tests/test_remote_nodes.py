@@ -299,6 +299,13 @@ class DeployFiles(RemoteTestCase):
         self.assertIn(f"env_file: {env_name}", compose)
         self.assertIn("--health", compose)
         self.assertNotIn("tok-secret", compose + docker + python)   # the token lives only in the env file
+        self.assertIn("./certs:/certs:ro", compose)                 # how to trust a Zscaler-style root CA
+        try:
+            import yaml
+        except ImportError:
+            return
+        svc = yaml.safe_load(compose)["services"]["scanner"]
+        self.assertEqual(svc["volumes"], [f"aether-scanner-{self.node['id']}:/data"])
 
     def test_remote_console_keeps_its_url_and_warns_on_plain_http(self):
         _b, _d, _p, env, _n, warn, _c = self.deploy("http://aether.corp:8770")

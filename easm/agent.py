@@ -23,7 +23,7 @@ import urllib.request
 # The worker must use its own database, never the console's. Set this before db is imported.
 os.environ.setdefault("EASM_DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "agent.db"))
 
-from . import db, scanner, sources  # noqa: E402
+from . import db, nettrust, scanner, sources  # noqa: E402
 
 VERSION = os.environ.get("EASM_VERSION", "dev")
 POLL_SECONDS = max(2, int(os.environ.get("EASM_NODE_POLL") or 5))
@@ -64,9 +64,14 @@ def health(max_age=None):
 
 def check():
     """One-shot connection test: reach the console, prove the token, report the tools this machine has."""
+    for line in nettrust.describe_install(nettrust.install_extra_ca()):
+        print("trust   : " + line.strip())
     base, node_id, token = _config()
     print(f"console : {base}")
     print(f"scanner : #{node_id}")
+    if nettrust.mode() != "off":
+        for line in nettrust.describe_check(nettrust.check_interception()):
+            print(line)
     try:
         res = _post(base, node_id, token, f"/api/easm/nodes/{node_id}/ping", _meta(), timeout=20)
     except urllib.error.HTTPError as exc:
@@ -76,6 +81,9 @@ def check():
         return 1
     except Exception as exc:  # noqa: BLE001 - report any connection problem plainly
         print(f"FAILED  : cannot reach the console: {exc}")
+        hint = nettrust.explain_error(exc)
+        if hint:
+            print("hint    : " + hint)
         return 1
     _beat()
     node = res.get("node") or {}
@@ -269,8 +277,31 @@ def _local_job(job_id):
     return next((j for j in scanner.jobs_snapshot() if j.get("job_id") == int(job_id)), None)
 
 
+def _network_warning(rid):
+    """Before a scan: is this machine behind a TLS-inspecting / intercepting proxy (Zscaler …)? Its web and TLS
+    results would describe the proxy, and its port results may show closed ports as open. EASM_NETCHECK=warn (the
+    default) scans anyway and marks the result; strict refuses the job; off skips the check."""
+    if nettrust.mode() == "off":
+        return ""
+    try:
+        res = nettrust.cached_check()
+    except Exception as exc:  # noqa: BLE001 - the check must never stop a scan by failing itself
+        log(f"job {rid}: network check failed: {exc}")
+        return ""
+    if res.get("verdict") != "intercepted":
+        return ""
+    for line in nettrust.describe_check(res):
+        log(f"job {rid}: {line}")
+    if nettrust.mode() == "strict":
+        raise RuntimeError("Refused: this scanner is behind a proxy such as Zscaler (" + "; ".join(res["reasons"])[:300] +
+                           "). Run the scan from a scanner outside the proxy.")
+    return ("Warning: this scanner is behind a proxy such as Zscaler, so TLS, web and port results may describe the "
+            "proxy rather than the target. Run it from a scanner outside the proxy.")
+
+
 def run_job(base, node_id, token, job):
     rid = int(job["id"])
+    warning = _network_warning(rid)
     tid, settings = _prepare(job)
     mode = job.get("mode") or "full"
     asset_ips = job.get("asset_ips") or []
@@ -326,7 +357,10 @@ def run_job(base, node_id, token, job):
         "udp_probed": bool(settings.get("udp_enabled") == "1" and "nmap" in ran and "active" in phases),
         "tools": _meta().get("tools") or [],
     })
-    body = {"ok": True, "cancelled": cancelled, "message": scan_row.get("message") or "", "payload": payload}
+    message = scan_row.get("message") or ""
+    if warning:
+        message = (message + " | " if message else "") + warning
+    body = {"ok": True, "cancelled": cancelled, "message": message, "payload": payload}
     log(f"job {rid}: local scan {sid} {scan_row.get('status')} — uploading {len(payload['hosts'])} hosts, "
         f"{len(payload['ports'])} ports, {len(payload['vulns'])} findings")
     upload(base, node_id, token, rid, body)
@@ -385,6 +419,14 @@ def main(argv=None):
     db.init_db()
     base, node_id, token = _config()
     log(f"scanner {node_id} -> {base} (db {db.DB_PATH})")
+    for line in nettrust.describe_install(nettrust.install_extra_ca()):
+        log(line)
+    if nettrust.mode() != "off":
+        try:
+            for line in nettrust.describe_check(nettrust.cached_check()):
+                log(line)
+        except Exception as exc:  # noqa: BLE001
+            log(f"network check failed: {exc}")
     while True:
         try:
             res = _post(base, node_id, token, f"/api/easm/nodes/{node_id}/next", _meta(), timeout=60)
@@ -407,7 +449,8 @@ def main(argv=None):
         except KeyboardInterrupt:
             return 0
         except Exception as exc:  # noqa: BLE001
-            log(f"poll failed: {exc}")
+            hint = nettrust.explain_error(exc)
+            log(f"poll failed: {exc}" + (f" — {hint}" if hint else ""))
             time.sleep(max(5, POLL_SECONDS))
 
 

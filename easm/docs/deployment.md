@@ -50,7 +50,9 @@ docker compose logs console | grep -i password      # first run only: the admin'
 ```
 
 The container listens on `127.0.0.1:8770`. Put a TLS reverse proxy (nginx, Caddy, Traefik, a cloud load balancer)
-in front of it and point `EASM_PUBLIC_URL` at the proxy. Scanners on other machines must use `https://` — the
+in front of it and point `EASM_PUBLIC_URL` at the proxy. A ready Caddy setup (Let's Encrypt, your own certificate or an
+internal CA) and an nginx server block are in `easm/deploy/proxy/`; steps and firewall checks are in
+[zscaler-and-https.md](zscaler-and-https.md). Scanners on other machines must use `https://` — the
 scanner token, the scan settings (including API keys) and every result cross that link.
 
 Sign in, change the password, then add your seeds (domains, IPs, ranges) under **Scan Console → Add seeds** (`#attacksurface?tab=seeds`). Nothing is scanned

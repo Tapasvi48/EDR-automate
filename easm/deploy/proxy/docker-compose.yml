@@ -1,0 +1,24 @@
+# HTTPS front door for the Aether ASM console: https://<your domain> on 443, http:// on 80 redirects to it.
+#
+#   cp proxy.env.example proxy.env      # set EASM_DOMAIN, EASM_UPSTREAM, EASM_TLS
+#   docker compose up -d
+#   docker compose logs -f caddy         # certificate obtained / errors
+#
+# Host networking: Caddy binds 80 and 443 on the VM itself and reaches a console that listens on 127.0.0.1 (the
+# console's compose file binds 127.0.0.1:8770). The console keeps working on its own port as before.
+# Then set on the console: EASM_PUBLIC_URL=https://<your domain> and EASM_TRUST_PROXY=1, and restart it.
+services:
+  caddy:
+    image: caddy:2
+    container_name: aether-proxy
+    restart: unless-stopped
+    network_mode: host
+    env_file: proxy.env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro             # only for EASM_TLS=files: cert.pem + key.pem
+      - caddy-data:/data              # certificates and Caddy's local CA - keep it
+      - caddy-config:/config
+volumes:
+  caddy-data:
+  caddy-config:
