@@ -2,6 +2,7 @@
 # it to Docker Hub as <your Docker Hub user>/aether-scan.
 #
 # Runs only when you ask for it, so nothing is published by accident:
+#   * change easm/IMAGE_VERSION (e.g. v1 -> v2) and push it: the image gets that version as its tag, plus latest
 #   * push a tag that starts with aether-scan-   (git tag aether-scan-v1 && git push origin aether-scan-v1)
 #   * or Actions -> "aether-scan image" -> Run workflow (this button appears once the file is on the default branch)
 #
@@ -16,8 +17,13 @@ name: aether-scan image
 on:
   workflow_dispatch:
   push:
+    branches:
+      - easm-laptop-scanner-fast
+      - main
     tags:
       - "aether-scan-*"
+    paths:                 # a branch push builds only when the version file changed (tag pushes ignore this)
+      - "easm/IMAGE_VERSION"
 
 permissions:
   contents: read
@@ -49,8 +55,8 @@ jobs:
         env:
           U: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
-          ref="${GITHUB_REF_NAME#aether-scan-}"
-          [ "$GITHUB_REF_TYPE" = "tag" ] || ref="$(echo "$GITHUB_SHA" | cut -c1-7)"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then ref="${GITHUB_REF_NAME#aether-scan-}"
+          else ref="$(tr -cd 'A-Za-z0-9._-' < easm/IMAGE_VERSION)"; [ -n "$ref" ] || ref="$(echo "$GITHUB_SHA" | cut -c1-7)"; fi
           echo "tags=$U/aether-scan:latest,$U/aether-scan:$ref" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3

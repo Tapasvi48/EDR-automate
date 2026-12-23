@@ -143,13 +143,14 @@ it to Docker Hub as `<your Docker Hub user>/aether-scan`.
 1. Docker Hub → Account settings → Personal access tokens → Generate new token, with Read & Write.
 2. GitHub → Tapasvi48/EDR-automate → Settings → Secrets and variables → Actions → New repository secret:
    `DOCKERHUB_USERNAME` (your Docker Hub user name) and `DOCKERHUB_TOKEN` (the token).
-3. Start a build by pushing a tag from the cloned folder:
+3. Start a build: change the version in `easm/IMAGE_VERSION` (v1 → v2) and push it, or push a tag:
    ```
    git checkout easm-laptop-scanner-fast
-   git tag aether-scan-v1
-   git push origin aether-scan-v1
+   git tag aether-scan-v2
+   git push origin aether-scan-v2
    ```
-   (Once the workflow is on the main branch, Actions → "aether-scan image" → Run workflow works too.)
+   The image gets `latest` and the version as tags. (Once the workflow is on the main branch, Actions →
+   "aether-scan image" → Run workflow works too.)
 4. Use it, with no build:
    ```
    powershell -ExecutionPolicy Bypass -File easm\scripts\laptop.ps1 -Hub <user>      (laptop, Windows)
