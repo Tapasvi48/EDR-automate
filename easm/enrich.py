@@ -120,6 +120,25 @@ def _artifact(cmd, started, code, out="", err="", **kw):
     scanner._record_artifact([str(c) for c in cmd], started, code, _s(out), _s(err), **kw)
 
 
+_TSET = {"at": 0.0, "s": {}}
+
+
+def _tset(key, default):
+    """A per-tool time limit from Settings (Connectors page), read at most every 30 s. Falls back to `default`."""
+    if time.time() - _TSET["at"] > 30:
+        try:
+            from . import db
+            _TSET["s"] = db.get_settings()
+        except Exception:  # noqa: BLE001
+            _TSET["s"] = {}
+        _TSET["at"] = time.time()
+    try:
+        v = int(float(_TSET["s"].get(key) or default))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _run(cmd, stdin=None, timeout=120, engine=None):
     """stdout of an engine, or "" when it answered with nothing.
 
@@ -166,7 +185,8 @@ _CDN_SERVERS = (("cloudflare", "Cloudflare", True), ("akamaighost", "Akamai", Tr
                 ("sucuri", "Sucuri", True), ("bigip", "F5 BIG-IP", True))
 
 
-def _curl_one(url, timeout=8):
+def _curl_one(url, timeout=None):
+    timeout = timeout or _tset("curl_timeout", 8)
     """One GET with curl, following up to 3 redirects. -> (status, {header: value} of the last answer, body bytes,
     final url) or None. The body is capped at 512 KB: a fingerprint needs the landing page, not a download."""
     import shutil as _sh
@@ -205,14 +225,14 @@ def _curl_one(url, timeout=8):
     return int(parts[0]), headers, raw_b, (parts[1] if len(parts) > 1 else url)
 
 
-def _whatweb_tech(urls, timeout=40):
+def _whatweb_tech(urls, timeout=None):
     """{url: [technology, ...]} from one whatweb run (-a 1: one request per URL, no aggression)."""
     exe = sources.tool_exe("whatweb")
     if not exe or not urls:
         return {}
     out = _run([exe, "-q", "--color=never", "--log-json=-", "--no-errors", "-a", "1", "--open-timeout", "8", "--read-timeout", "8",
                 *urls],
-               timeout=timeout + 10 * len(urls), engine="whatweb")
+               timeout=(timeout or _tset("whatweb_timeout", 40)) + 10 * len(urls), engine="whatweb")
     drop = {"HTTPServer", "Title", "IP", "Country", "RedirectLocation", "UncommonHeaders", "Strict-Transport-Security",
             "X-Frame-Options", "Content-Security-Policy", "X-XSS-Protection", "HttpOnly", "Cookies", "Email", "Script",
             "Meta-Refresh-Redirect", "HTML5", "PasswordField", "Frame", "Via-Proxy", "MetaGenerator", "X-Powered-By"}
@@ -380,7 +400,7 @@ def tlsx_probe(ip, port, hostname=None):
     cmd = [exe, "s_client", "-connect", f"{ip}:{port}", "-showcerts"]
     if hostname and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", hostname):
         cmd += ["-servername", hostname]
-    out = _run(cmd, stdin="", timeout=15, engine="openssl")
+    out = _run(cmd, stdin="", timeout=_tset("openssl_timeout", 15), engine="openssl")
     m = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", out, re.S)
     if not m:
         return None
@@ -415,7 +435,7 @@ def sslscan_probe(ip, port):
     exe = sources.tool_exe("sslscan")
     if not exe:
         return None
-    out = _run([exe, "--no-colour", "--no-failed", "--xml=-", f"{ip}:{port}"], timeout=90)
+    out = _run([exe, "--no-colour", "--no-failed", "--xml=-", f"{ip}:{port}"], timeout=_tset("sslscan_timeout", 90))
     i = out.find("<?xml")
     if i < 0:
         return None
@@ -633,7 +653,8 @@ def nikto_items(data):
     return out
 
 
-def nikto_probe(ip, port, scheme, maxtime=40):
+def nikto_probe(ip, port, scheme, maxtime=None):
+    maxtime = maxtime or _tset("nikto_timeout", 40)
     exe = sources.tool_exe("nikto")
     if not exe:
         return []
@@ -771,7 +792,7 @@ def _augment_web_fingerprint(ip, web_rows, s, phase):
     url = f"{primary.get('scheme', 'https')}://{ip}:{primary.get('port')}"
     if s.get("wafw00f_enabled", "1") == "1" and sources.tool_exe("wafw00f"):
         phase(f"wafw00f {ip}")
-        o = _run([sources.tool_exe("wafw00f"), "-a", "-o", "-", url], timeout=40)
+        o = _run([sources.tool_exe("wafw00f"), "-a", "-o", "-", url], timeout=_tset("wafw00f_timeout", 40))
         m = re.search(r"is behind (.+?)(?: WAF| \()", o) or re.search(r"is behind (.+)", o)
         if m:
             waf = m.group(1).strip().rstrip(".")
@@ -780,7 +801,7 @@ def _augment_web_fingerprint(ip, web_rows, s, phase):
                 _stamp_web_source(w, "wafw00f")
     if s.get("whatweb_enabled", "1") == "1" and sources.tool_exe("whatweb"):
         phase(f"whatweb {ip}")
-        o = _run([sources.tool_exe("whatweb"), "--log-json=-", "--no-errors", "-a", "1", url], timeout=40)
+        o = _run([sources.tool_exe("whatweb"), "--log-json=-", "--no-errors", "-a", "1", url], timeout=_tset("whatweb_timeout", 40))
         techs = set()
         for line in o.splitlines():
             try:
@@ -824,7 +845,7 @@ def subdomains(domain, s, phase=lambda m: None, emails=None, records=None):
 
     def _sf():
         acc = {}
-        for l in _run([af, "--subs-only", domain], timeout=120, engine="assetfinder").splitlines():
+        for l in _run([af, "--subs-only", domain], timeout=_tset("assetfinder_timeout", 120), engine="assetfinder").splitlines():
             n = l.strip().lower().lstrip("*.")
             if n == domain or n.endswith("." + domain):
                 acc[n] = "assetfinder"
@@ -903,7 +924,7 @@ def dns_records(hosts, s, phase=lambda m: None, cap=2001):
         try:
             tf.write("\n".join(chunk) + "\n")
             tf.close()
-            return _run([exe, "-f", tf.name], timeout=60 + len(chunk) // 4, engine="dig")
+            return _run([exe, "-f", tf.name], timeout=_tset("dig_timeout", 60) + len(chunk) // 4, engine="dig")
         finally:
             try:
                 os.unlink(tf.name)

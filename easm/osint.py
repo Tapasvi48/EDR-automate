@@ -190,7 +190,7 @@ def gather_subdomains(domain, s, phase=lambda m: None):
 
 
 # ------------------------------------------------------------------ CLI OSINT tools
-def gau(domain, timeout=60):
+def gau(domain, timeout=None):
     """gau (lc/gau) pulls the URLs threat-intel archives remember for a domain; the hostnames inside them are names
     no certificate log published — private admin apps, staging boxes, CDN edges. Returns set(hosts).
 
@@ -200,6 +200,8 @@ def gau(domain, timeout=60):
     exe = sources.tool_exe("gau")
     if not exe:
         return set()
+    from .enrich import _tset
+    timeout = timeout or _tset("gau_timeout", 60)
     import subprocess
     try:
         p = subprocess.run([exe, "--subs", "--threads", "4", "--timeout", "10",

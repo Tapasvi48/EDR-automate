@@ -221,7 +221,11 @@ def _get(url, timeout=12, headers=None, auth=None, retries=3):
             r = _session().get(url, timeout=timeout, headers=headers or {}, auth=auth)
         except Exception as e:  # noqa: BLE001
             last = str(e)[:200]
-            time.sleep(0.8 * (attempt + 1))
+            # a connection that timed out or that a proxy refused does the same again: one retry, not three full
+            # timeouts per source per address
+            if attempt >= 1:
+                break
+            time.sleep(0.8)
             continue
         if r.status_code == 404:
             return {}, None

@@ -70,7 +70,10 @@ def command(url, out_png, profile_dir, allow_external=False, budget_ms=8000):
             f"--window-size={WINDOW}", f"--virtual-time-budget={int(budget_ms)}", f"--screenshot={out_png}", url]
 
 
-def shoot(url, out_png, timeout=PER_PAGE_TIMEOUT, allow_external=False, record=None):
+def shoot(url, out_png, timeout=None, allow_external=False, record=None):
+    if timeout is None:
+        from .enrich import _tset
+        timeout = _tset("screenshot_timeout", PER_PAGE_TIMEOUT)
     """Render one page to `out_png`. True when a non-empty PNG was written. Never raises."""
     if not chrome_exe() or not url.lower().startswith(("http://", "https://")):
         return False
@@ -98,7 +101,7 @@ def shoot(url, out_png, timeout=PER_PAGE_TIMEOUT, allow_external=False, record=N
         return False
 
 
-def shoot_many(urls, out_dir, name_of, timeout=PER_PAGE_TIMEOUT, workers=3, allow_external=False, record=None):
+def shoot_many(urls, out_dir, name_of, timeout=None, workers=3, allow_external=False, record=None):
     """Screenshot several pages, a few at a time. `name_of(url)` gives each file name. Returns {url: file name}."""
     urls = [u for u in dict.fromkeys(urls or []) if u.lower().startswith(("http://", "https://"))]
     if not urls or not chrome_exe():

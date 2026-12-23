@@ -388,6 +388,19 @@ DEFAULT_SETTINGS = {
     "os_detect_enabled": "1",              # nmap -O OS / device fingerprint on the live-host set (needs raw sockets)
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
+    "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
+    "nmap_script_timeout": "60",           # nmap --script-timeout per script (s): a script that hangs (vulners behind a proxy) stops here
+    "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
+    "curl_timeout": "8",                   # curl web probe per URL (s)
+    "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
+    "openssl_timeout": "15",               # openssl s_client certificate read per port (s)
+    "sslscan_timeout": "90",               # sslscan per TLS port (s)
+    "nikto_timeout": "40",                 # nikto -maxtime per web port (s)
+    "wafw00f_timeout": "40",               # wafw00f per URL (s)
+    "assetfinder_timeout": "120",          # assetfinder per domain (s)
+    "gau_timeout": "60",                   # gau per domain (s)
+    "dig_timeout": "60",                   # dig batch (s), plus 1 s per 4 names
+    "screenshot_timeout": "25",            # Chromium per page (s)
     # ---- per-step time limits: a step that runs out keeps what it found, is marked "no answer" (so it closes
     #      nothing) and the scan goes on. Each limit ends the tool's whole process group, helpers included. ----
     "nuclei_web_timeout": "300",           # one host's nuclei web pass (s)

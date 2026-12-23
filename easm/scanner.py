@@ -1411,6 +1411,20 @@ def _check_rc(engine, proc):
 
 
 # ------------------------------------------------------------------ active detail (phase 3): versions on known ports
+def _why(err):
+    """A plain reason for a failed passive lookup, for the scan notes."""
+    e = str(err or "").lower()
+    if "403" in e or "forbidden" in e or "proxy" in e or "refused" in e:
+        return "blocked by the network"
+    if "timed out" in e or "timeout" in e:
+        return "timed out"
+    if "429" in e or "rate limit" in e:
+        return "rate limited"
+    if "name or service" in e or "resolve" in e or "getaddrinfo" in e:
+        return "could not resolve"
+    return (str(err) or "failed")[:60]
+
+
 def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     """The nmap service/version command for these ports — shared by the scan and the Scan Policies preview."""
     prof = PROFILES.get(profile, PROFILES["standard"])
@@ -1428,6 +1442,15 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
         # host behind a default-deny firewall has no closed ports to offer — so the flag silently disabled
         # fingerprinting on exactly the hosts we care about. The live-host set is small, so the probe cost is bounded.
         cmd += ["-O", "--osscan-guess"]
+    # Version probing: nmap's default intensity sends every probe to a port that answers none of them (tcpwrapped /
+    # custom services), measured 115 s for 4 such ports against 11 s with --version-light. "light" (the default for
+    # the fast and standard profiles) still names ssh / http / smtp / tls and the other common services that the
+    # vulners script needs; "full" keeps nmap's default, which the thorough profile uses.
+    vi = (s.get("nmap_version_intensity") or ("full" if profile == "thorough" else "light")).lower()
+    if vi == "light":
+        cmd += ["--version-light"]
+    elif vi.isdigit():
+        cmd += ["--version-intensity", vi]
     want = {p for p in ports if 0 < p <= 65535}
     # Always version-verify the major TCP ports on a live host, so a sparse discovery sweep never leaves 22/21/25/…
     # unchecked. This only adds a fixed handful of ports to the already-small live-host run.
@@ -1449,6 +1472,9 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     if s.get("nmap_vuln_scripts", "1") == "1":
         scripts += ["vulners", "ssl-heartbleed", "smb-protocols"]
     cmd += ["--script", ",".join(dict.fromkeys(scripts))]
+    # cap each script's time per port: vulners asks vulners.com directly, and where the network only lets traffic out
+    # through a proxy that call hangs until --host-timeout and drops the whole host's results
+    cmd += ["--script-timeout", f"{int(s.get('nmap_script_timeout') or 60)}s"]
     if "vulners" in scripts:
         cmd += ["--script-args", f"vulners.mincvss={float(s.get('vulners_min_cvss') or 4.0):g}"]
     cmd += value.split()
@@ -2653,12 +2679,13 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             pc = db.get_conn()
             if progress:
                 STATUS.update(total=len(small_ips), done=0, phase="passive · internet databases")
-            errs, n_done = {}, 0
+            errs, errs_why, n_done = {}, {}, 0
             for ip, prec in sources.passive_many([ip for _, ip in small_ips], s):
                 _checkpoint(job)
                 tid = tgt_of(ip)
                 for srcname, _e in (prec.get("errors") or {}).items():
                     errs[srcname] = errs.get(srcname, 0) + 1
+                    errs_why.setdefault(srcname, str(_e))
                     with _apply_lock:
                         failed_by_ip.setdefault(ip, set()).add(str(srcname).lower())
                     pc.execute("""INSERT INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,created_at,updated_at)
@@ -2683,7 +2710,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     STATUS["done"] = n_done
             pc.commit()
             if errs:
-                notes.append("passive: " + ", ".join(f"{k}×{v}" for k, v in errs.items()))
+                notes.append("passive sources that failed: " + "; ".join(
+                    f"{k} ({_why(errs_why.get(k, ''))}, {v} address(es))" for k, v in errs.items()))
 
         # The internet-database lookups send nothing to the target and the port sweep needs nothing from them (it
         # reads the ports already stored; passive claims are never 'open'), so they run side by side and the
@@ -2909,6 +2937,17 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         _merge_found(_fast_discover(" ".join(live), profile, s, phase_fn, cancel_event=cancel, ports=None,
                                                     errors=disc_errors, exclude=excl, status=STATUS)[0])
 
+                # With no masscan / naabu, the only discovery engine is nmap, and an nmap -p- sweep of one internet host
+                # takes many minutes (it held the scan at "no results" for 10+ min). The top ports + major ports are
+                # swept instead and land at once; the full sweep runs only when a fast engine is installed or the
+                # setting nmap_full_sweep_without_masscan is "1".
+                fast_engine = have("masscan") or have("naabu")
+                if not fast_engine and s.get("nmap_full_sweep_without_masscan", "0") != "1":
+                    if full_due:
+                        with _apply_lock:
+                            notes.append("full 65,535-port sweep skipped: masscan is not installed, so ports were found "
+                                         f"with nmap on the top {len(top)} ports")
+                    full_due = False
                 if full_due:
                     rest = [ip for ip in (ips or []) if ip not in cdn_ips]
                     if cdn_here:
@@ -2923,7 +2962,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                                                 errors=disc_errors, exclude=excl, status=STATUS)[0])
                     # a host that answers but has never had a full sweep gets one now, on just those addresses —
                     # unless it is a CDN / shared edge (classified now if it came from an unexpanded range)
-                    newcomers = [ip for ip in found if not _host_full_swept(ip, s) and ip not in cdn_ips]
+                    newcomers = [ip for ip in found if not _host_full_swept(ip, s) and ip not in cdn_ips] if fast_engine \
+                        or s.get("nmap_full_sweep_without_masscan", "0") == "1" else []
                     if newcomers and s.get("cdncheck_enabled", "1") == "1":
                         late = cdn_classify(newcomers, s)
                         cdn_ips.update(late)
