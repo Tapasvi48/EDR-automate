@@ -88,7 +88,9 @@ COPY --from=gotools /gotools/ /usr/local/bin/
 # for every webhook / OAST / paste domain and their sub-domains, and points the container's resolver at it.
 # EASM_EGRESS_FILTER=0 turns it off.
 COPY easm/egress-entrypoint.sh /usr/local/bin/easm-egress-entrypoint
-RUN chmod +x /usr/local/bin/easm-egress-entrypoint && mkdir -p /data
+# strip Windows line endings: a CRLF checkout turns "#!/bin/sh" into "#!/bin/sh\r" and the container fails
+# with "exec ... no such file or directory"
+RUN sed -i 's/\r$//' /usr/local/bin/easm-egress-entrypoint && chmod +x /usr/local/bin/easm-egress-entrypoint && mkdir -p /data
 ENTRYPOINT ["/usr/local/bin/easm-egress-entrypoint"]
 
 # ---- 2c. toolchain: toolbase + Chromium (screenshots and the site mirror) ----
