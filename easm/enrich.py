@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from .jobctx import JobPool as ThreadPoolExecutor   # tasks keep the scan job, so their commands are recorded
 from datetime import datetime, timezone
 
-from . import sources
+from . import jobctx, procutil, sources
 from .cache import cached_call
 
 # Set by `enrich_host` to a fresh set before it runs a host's engines, read by `_run` when an engine dies. A
@@ -125,7 +125,9 @@ def _run(cmd, stdin=None, timeout=120, engine=None):
     cannot be credited as a measurement that proves absence."""
     started = time.time()
     try:
-        p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
+        # its own process group, ended whole on timeout or cancel: testssl.sh's openssl children and httpx -ss's
+        # Chromium used to outlive the time limit as orphans, pile up over a scan and slow every later step
+        p = procutil.run_bounded(cmd, timeout, input=stdin, cancel_event=jobctx.current_cancel())
         _artifact(cmd, started, p.returncode, p.stdout, p.stderr, stdin=stdin)
         if p.returncode not in (0, None) and not (p.stdout or "").strip():
             # A tool that exits non-zero and printed nothing did not answer: its silence must not prove a finding
@@ -136,9 +138,11 @@ def _run(cmd, stdin=None, timeout=120, engine=None):
                 if token:
                     sink.add(token)
         return p.stdout or ""
-    except (subprocess.TimeoutExpired, OSError) as e:
+    except (subprocess.TimeoutExpired, OSError, procutil.Cancelled) as e:
         if isinstance(e, subprocess.TimeoutExpired):
             _artifact(cmd, started, None, e.output or "", e.stderr or "", timed_out=True, stdin=stdin)
+        elif isinstance(e, procutil.Cancelled):
+            _artifact(cmd, started, None, cancelled=True, stdin=stdin)
         else:
             _artifact(cmd, started, None, error=e, stdin=stdin)
         sink = _engine_sink.get()
@@ -332,17 +336,29 @@ def sslscan_probe(ip, port):
     return res
 
 
-def testssl_probe(ip, port, timeout=45):
-    """Run testssl.sh's fast checks for one TLS endpoint and retain actionable results."""
+TESTSSL_TIMEOUT = 90
+
+
+def testssl_probe(ip, port, timeout=None):
+    """Run testssl.sh's fast checks for one TLS endpoint and retain actionable results.
+
+    testssl.sh runs one `openssl s_client` after another and, by default, lets each one wait for an answer forever.
+    Through a proxy that accepts the connection and then says nothing (Zscaler on a laptop), every one of those waited,
+    the step hit its limit with nothing to show, and the old 45 s limit was shorter than a normal fast run anyway, so the
+    engine ended as "no answer" on nearly every host. Now each connect and each openssl call has its own 5 s limit,
+    the run as a whole gets `testssl_timeout` (90 s), and the process group is ended when it runs out."""
     exe = sources.tool_exe("testssl")
     if not exe:
         return []
+    if timeout is None:
+        timeout = TESTSSL_TIMEOUT
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
     try:
         # through `_run` rather than a bare subprocess.run: a testssl that timed out must be named as an engine that
         # did not answer, or its silence reads as a completed measurement and last scan's finding on this port is closed
-        _run([exe, "--fast", "--quiet", "--warnings", "off", "--jsonfile-pretty", path, f"{ip}:{port}"],
+        _run([exe, "--fast", "--quiet", "--warnings", "off", "--connect-timeout", "5", "--openssl-timeout", "5",
+              "--jsonfile-pretty", path, f"{ip}:{port}"],
              timeout=timeout, engine="testssl")
         try:
             with open(path) as fh:
@@ -401,11 +417,36 @@ def _grade(expired, self_signed, ssl23, heartbleed, tls10, weak):
     return "A"
 
 
-def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False):
+def _issuer_text(t, ss):
+    t = t or {}
+    parts = [t.get("issuer_cn"), t.get("issuer_dn")]
+    org = t.get("issuer_org")
+    parts += org if isinstance(org, list) else [org]
+    parts.append((ss or {}).get("issuer"))
+    return " ".join(str(x) for x in parts if x)
+
+
+def intercepted_by(t, ss):
+    """The product that re-signed this TLS session (Zscaler, Netskope ...), read from the leaf's issuer, or None."""
+    from . import nettrust   # lazy: nettrust is only needed when a certificate was read
+    issuer = _issuer_text(t, ss)
+    return nettrust.interceptor_name(issuer) if issuer else None
+
+
+def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, testssl_timeout=None):
     """Combine tlsx + sslscan for one TLS port. Returns (tls dict for the port, [findings]) or (None, [])."""
     t = tlsx_probe(ip, port) if use_tlsx else None
     ss = sslscan_probe(ip, port) if use_sslscan else None
-    testssl_vulns = testssl_probe(ip, port) if include_testssl else []
+    proxy = intercepted_by(t, ss)
+    if proxy:
+        # The certificate was issued by a TLS-inspecting proxy (Zscaler on the scanning laptop): every TLS fact below
+        # would describe the proxy, not the target. No findings, no grade; the TLS engines are recorded as "no answer"
+        # for this host so last scan's real TLS findings stay open, and the port carries the reason.
+        sink = _engine_sink.get()
+        if sink is not None:
+            sink.update({"tlsx", "sslscan", "testssl"})
+        return {"intercepted": proxy, "grade": "", "issuer": _issuer_text(t, ss)[:200], "subject": "", "protocols": []}, []
+    testssl_vulns = testssl_probe(ip, port, timeout=testssl_timeout) if include_testssl else []
     if not t and not ss and not testssl_vulns:
         return None, []
     vulns, days, expired, self_signed = [], None, False, False
@@ -548,7 +589,8 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
     def _one_tls(idx, port):
         return port, tls_probe(ip, port, use_tlsx=s.get("tlsx_enabled", "1") == "1",
                                use_sslscan=s.get("sslscan_enabled", "1") == "1",
-                               include_testssl=(idx == 0 and s.get("testssl_enabled", "1") == "1"))
+                               include_testssl=(idx == 0 and s.get("testssl_enabled", "1") == "1"),
+                               testssl_timeout=_int(s.get("testssl_timeout"), TESTSSL_TIMEOUT))
 
     jobs = []
 
@@ -580,6 +622,12 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                 continue
             if kind == "tls":
                 port, (tls, tv) = res
+                if tls and tls.get("intercepted"):
+                    out.setdefault("intercepted", {})[port] = tls["intercepted"]
+                    for w in out["web"]:
+                        if w["port"] == port:
+                            w["tls"] = tls
+                    continue
                 if tls:
                     out["ports"].append({"port": port, "proto": "tcp", "service": "", "product": "", "version": "", "tls": tls, "source": "tlsx"})
                     out["vulns"] += tv
@@ -817,16 +865,29 @@ def asn_cidrs(seed, s):
     return sorted({c for c in cidrs if not c.startswith(("0.", "127."))})
 
 
-def katana_crawl(base_urls, s, timeout=180, cap=1000):
+def _int(value, default):
+    try:
+        return int(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def katana_crawl(base_urls, s, timeout=None, cap=1000):
     """Crawl live web services for endpoints with katana. Returns a de-duped list of discovered URLs."""
     exe = sources.tool_exe("katana")
     if not exe or s.get("katana_enabled", "1") != "1" or not base_urls:
         return []
+    if timeout is None:
+        timeout = _int(s.get("katana_timeout"), 90)
+    # -ct makes katana stop crawling by itself and print what it found; the outer limit is only the backstop. Killed
+    # from outside, a crawl printed nothing usable and the whole host's crawl was lost.
+    crawl_for = max(10, int(timeout) - 15)
     tf = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
     try:
         tf.write("\n".join(base_urls))
         tf.close()
-        out = _run([exe, "-list", tf.name, "-silent", "-jc", "-d", "2", "-c", "10", "-timeout", "10", "-rl", "80"], timeout=timeout)
+        out = _run([exe, "-list", tf.name, "-silent", "-jc", "-d", "2", "-c", "10", "-timeout", "10", "-rl", "80",
+                    "-ct", f"{crawl_for}s"], timeout=timeout)
         urls = [l.strip() for l in out.splitlines() if l.strip().lower().startswith("http")]
         return list(dict.fromkeys(urls))[:cap]
     finally:

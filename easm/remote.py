@@ -8,11 +8,13 @@ request authenticates with `Authorization: Bearer <token>`.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import threading
 from datetime import datetime, timezone
@@ -309,13 +311,108 @@ def _vuln(v):
             "remediation": v.get("remediation") or ""}
 
 
-def _web(w):
+def _web(w, files=None):
+    files = files or {}
     return {"port": int(w["port"]), "scheme": w.get("scheme") or "http", "status": w.get("status"),
             "title": w.get("title") or "", "server": w.get("server") or "",
             "tech": _json(w.get("tech"), []), "headers": _json(w.get("headers"), {}),
             "missing_headers": _json(w.get("missing_headers"), []), "tls_grade": w.get("tls_grade") or "",
             "tls": _json(w.get("tls"), None), "cdn": w.get("cdn") or "", "waf": w.get("waf") or "",
-            "source": w.get("source") or "remote"}
+            "source": w.get("source") or "remote",
+            # only a file that came with the upload: the scanner's own path means nothing on this machine
+            "screenshot": files.get(("screenshots", os.path.basename(str(w.get("screenshot") or "")))) or ""}
+
+
+MEDIA_KINDS = ("screenshots", "snapshots", "mirror")
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+MEDIA_MAX_FILE = 8 * 1024 * 1024
+
+
+def store_media(media, prefix):
+    """Write the files a scanner sent (screenshots, page snapshots, mirrored pages) into this console's own data folders.
+    -> {(kind, original name): stored value} — the file name for a screenshot (served from /shots), the full path for
+    the others. Names are reduced to a safe basename with the scanner's prefix, so nothing can be written outside the
+    data folders and two scanners never overwrite each other's files."""
+    out = {}
+    data_dir = os.path.dirname(os.path.abspath(db.DB_PATH))
+    for m in media or []:
+        kind, name = str(m.get("kind") or ""), os.path.basename(str(m.get("name") or ""))
+        if kind not in MEDIA_KINDS or not name or name in (".", ".."):
+            continue
+        try:
+            raw = base64.b64decode(str(m.get("data") or ""), validate=True)
+        except (ValueError, TypeError):
+            continue
+        if not raw or len(raw) > MEDIA_MAX_FILE:
+            continue
+        safe = (prefix + "-" + _SAFE_NAME.sub("_", name))[:180]
+        folder = os.path.join(data_dir, kind)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, safe)
+        try:
+            with open(path, "wb") as fh:
+                fh.write(raw)
+        except OSError:
+            continue
+        out[(kind, name)] = safe if kind == "screenshots" else path
+    return out
+
+
+def _store_extras(payload, tid, sid, files):
+    """The parts of a remote result `_apply_host` does not cover: passive intelligence (RDAP / routing profile,
+    reputation verdicts), whois and CDN on hosts, page snapshot facts on web rows, mirrored page rows and e-mail
+    identities."""
+    c = db.get_conn()
+    known = {r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE last_scan_id=?", (sid,))}
+    for r in (payload.get("intel") or [])[:20000]:
+        ip, src = str(r.get("ip") or ""), str(r.get("source") or "")[:60]
+        if ip not in known or not src:
+            continue
+        data = _json(r.get("data"), {})
+        if isinstance(data, dict):
+            db.save_intel(c, ip, {src: data})
+    for h in payload.get("hosts") or []:
+        ip = str(h.get("ip") or "")
+        if ip not in known:
+            continue
+        if h.get("whois"):
+            c.execute("UPDATE hosts SET whois=? WHERE ip=?", (h["whois"] if isinstance(h["whois"], str) else json.dumps(h["whois"]), ip))
+        if h.get("cdn"):
+            c.execute("UPDATE hosts SET cdn=? WHERE ip=?", (str(h["cdn"])[:120], ip))
+    for w in payload.get("web") or []:
+        ip = str(w.get("ip") or "")
+        if ip not in known or not w.get("body_hash"):
+            continue
+        snap = files.get(("snapshots", os.path.basename(str(w.get("snapshot_path") or ""))))
+        c.execute("""UPDATE web SET body_hash=?, favicon_hash=COALESCE(?, favicon_hash), snapshot_path=COALESCE(?, snapshot_path),
+                     login_form=? WHERE ip=? AND port=?""",
+                  (str(w["body_hash"])[:128], w.get("favicon_hash"), snap, int(w.get("login_form") or 0), ip, int(w.get("port") or 0)))
+    t = _iso()
+    for ps in (payload.get("page_shots") or [])[:5000]:
+        ip, url = str(ps.get("ip") or ""), str(ps.get("url") or "")[:2000]
+        if ip not in known or not url.lower().startswith(("http://", "https://")):
+            continue
+        shot = files.get(("screenshots", os.path.basename(str(ps.get("file") or ""))))
+        html = files.get(("mirror", os.path.basename(str(ps.get("html_path") or ""))))
+        c.execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id, html_path, body_hash, size, content_type)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(url) DO UPDATE SET file=COALESCE(excluded.file, page_shots.file),
+                     title=COALESCE(NULLIF(excluded.title,''), page_shots.title), status=excluded.status,
+                     html_path=COALESCE(excluded.html_path, page_shots.html_path), body_hash=excluded.body_hash,
+                     size=excluded.size, content_type=excluded.content_type, last_seen=excluded.last_seen,
+                     last_scan_id=excluded.last_scan_id, ip=excluded.ip, port=excluded.port""",
+                  (url, ip, int(ps.get("port") or 0), shot, str(ps.get("title") or "")[:200], ps.get("status") or 0, t, t, sid,
+                   html, ps.get("body_hash"), ps.get("size"), ps.get("content_type")))
+    for i in (payload.get("identities") or [])[:5000]:
+        val = str(i.get("value") or "").strip()[:320]
+        if not val:
+            continue
+        c.execute("""INSERT INTO identities(target_id, value, type, source, context, scan_id, first_seen, last_seen)
+                     VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(target_id, value, type, source)
+                     DO UPDATE SET last_seen=excluded.last_seen, scan_id=excluded.scan_id""",
+                  (tid, val, str(i.get("type") or "email")[:60], str(i.get("source") or "remote scanner")[:80],
+                   str(i.get("context") or "")[:500], sid, t, t))
+    c.commit()
 
 
 def ingest(job, payload, cancelled=False):
@@ -358,10 +455,11 @@ def ingest(job, payload, cancelled=False):
         ip = str(v.get("ip") or "")
         if ip:
             rec(ip)["vulns"].append(_vuln(v))
+    files = store_media(payload.get("media"), f"node{job.get('node_id') or 0}")
     for w in payload.get("web") or []:
         ip = str(w.get("ip") or "")
         if ip:
-            rec(ip)["web"].append(_web(w))
+            rec(ip)["web"].append(_web(w, files))
 
     errors = []
     applied = 0
@@ -441,6 +539,10 @@ def ingest(job, payload, cancelled=False):
     if payload.get("takeovers"):
         scanner._store_takeovers(tid, sid, payload["takeovers"])
 
+    try:
+        _store_extras(payload, tid, sid, files)
+    except Exception as exc:  # noqa: BLE001 - the measured inventory is already stored; extras must not undo it
+        errors.append(f"extras: {str(exc)[:120]}")
     c = db.get_conn()
     for f in (payload.get("engine_failures") or [])[:5000]:
         c.execute("""INSERT OR REPLACE INTO scan_engine_failures(scan_id, target_id, ip, engine, error, status, attempts, created_at, updated_at)
@@ -485,6 +587,75 @@ def ingest(job, payload, cancelled=False):
     c.commit()
     return {"status": state, "hosts": total_up, "ports": total_ports, "vulns": total_vulns,
             "changes": total_changes, "ingested": applied, "errors": errors[:10]}
+
+
+class PushRefused(Exception):
+    """A laptop push the console will not apply (status code, reason)."""
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+
+
+def push(node, body):
+    """Apply one finished scan that a full console on a laptop ran itself (easm/sync.py).
+
+    The laptop is the source of its own scans only: each one goes through exactly the same ingest as a remote scanner's
+    result (`finish`), so this console keeps its own baseline diff, Events, alerts and the rules on what may close a
+    finding. Nothing here overwrites a row wholesale. A push is applied once per (scanner, laptop scan id); a push older
+    than one already applied for the same seed is refused, so a late or replayed upload cannot undo newer results. A
+    seed this console does not have yet is created, pinned to the laptop's scanner entry and with no schedule of its
+    own, so this console never starts scans of it by itself."""
+    src_id = int(body.get("source_scan_id") or 0)
+    target = body.get("target") or {}
+    payload = body.get("payload")
+    value = str(target.get("value") or "").strip()
+    if src_id <= 0 or not value or not isinstance(payload, dict):
+        raise PushRefused(400, "send source_scan_id, target.value and payload")
+    kind, _data, size = db.parse_scope(value)
+    if not kind:
+        raise PushRefused(400, f"{value[:80]} is not a valid seed")
+    done = db.one("SELECT scan_id, remote_job_id FROM sync_pushes WHERE node_id=? AND source_scan_id=?", (node["id"], src_id))
+    if done:
+        return {"ok": True, "duplicate": True, "scan_id": done["scan_id"]}
+    started = str(body.get("started_at") or "")
+    newer = db.one("""SELECT MAX(source_started_at) t FROM sync_pushes WHERE node_id=? AND LOWER(target_value)=LOWER(?)""",
+                   (node["id"], value))
+    if newer and newer.get("t") and started and started < newer["t"]:
+        raise PushRefused(409, "a newer scan of this seed was already synced; this older one is not applied over it")
+    c = db.get_conn()
+    t = db.one("SELECT * FROM targets WHERE LOWER(value)=LOWER(?)", (value,))
+    if not t:
+        cur = c.execute("""INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, profile,
+                                               note, created_at, surface, created_by, scanner_id)
+                           VALUES (?,?,?,1,1,0,?, 'standard', ?, ?, 'external', ?, ?)""",
+                        (str(target.get("label") or value)[:200], kind, value, int(target.get("max_ips") or max(1, min(size or 1, 65536))),
+                         f"Added by the synced console {node['name']}", _iso(), f"sync:{node['name']}"[:80], node["id"]))
+        c.commit()
+        t = db.one("SELECT * FROM targets WHERE id=?", (cur.lastrowid,))
+    tid = int(t["id"])
+    if db.one("SELECT 1 FROM remote_jobs WHERE target_id=? AND status IN ('running','ingesting')", (tid,)):
+        raise PushRefused(409, "this seed has a scan running here right now; try again when it finishes")
+    mode = str(body.get("mode") or "full")
+    if mode not in ("full", "fast", "passive", "nessus", "openvas"):
+        mode = "full"
+    asset_ips = sorted({str(x).strip() for x in (payload.get("asset_ips") or []) if str(x).strip()})
+    label = t.get("label") or value
+    scope = label if not asset_ips else (", ".join(asset_ips[:3]) + (f" +{len(asset_ips) - 3} more" if len(asset_ips) > 3 else ""))
+    sid = c.execute("""INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message)
+                       VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?)""",
+                    (tid, scope, mode, started or _iso(), f"remote:{node['name']}", json.dumps(asset_ips),
+                     f"Synced from {node['name']}")).lastrowid
+    rid = c.execute("""INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at,
+                                               started_at, heartbeat_at, message)
+                       VALUES (?,?,?,?,0,?,?, 'running', ?, ?, ?, ?)""",
+                    (node["id"], sid, tid, mode, str(body.get("policy") or "ondemand")[:40], json.dumps(asset_ips), _iso(),
+                     started or _iso(), _iso(), f"Synced from {node['name']} (scan #{src_id} there)")).lastrowid
+    c.execute("""INSERT INTO sync_pushes(node_id, source_scan_id, target_value, source_started_at, scan_id, remote_job_id, created_at)
+                 VALUES (?,?,?,?,?,?,?)""", (node["id"], src_id, value, started, sid, rid, _iso()))
+    c.commit()
+    res = finish(node, rid, {"ok": True, "cancelled": bool(body.get("cancelled")), "message": body.get("message") or "",
+                             "payload": payload})
+    return {"ok": True, "scan_id": sid, "target_id": tid, **(res or {})}
 
 
 def finish(node, job_id, body):

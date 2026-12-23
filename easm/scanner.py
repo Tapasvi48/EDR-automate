@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from concurrent.futures import as_completed
 from .jobctx import JobPool as ThreadPoolExecutor   # pool tasks inherit the scan job (artifact attribution)
 
-from . import db, enrich, evidence, intel, jobctx, notify, osmap, sources, takeover
+from . import db, enrich, evidence, intel, jobctx, notify, osmap, procutil, sources, takeover
 from .cache import cached_call
 
 # ---- port risk weighting: which exposed services matter most on the public internet ----
@@ -530,40 +530,13 @@ def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
 
 
 def _run_cancellable_inner(cmd, timeout, cancel_event=None, **kw):
+    """Run one tool in its own process group (procutil.run_bounded): a timeout or a cancel ends the tool AND every
+    helper it started. A plain subprocess.run killed only the tool itself and left its helpers running as orphans."""
     cmd = _sandbox_cmd(cmd)
-    if cancel_event is None:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, **kw)
-
-    def _kill(sig):
-        try:
-            os.killpg(os.getpgid(proc.pid), sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.send_signal(sig)
-            except (ProcessLookupError, OSError):
-                pass
-    deadline = time.time() + timeout
-    while True:
-        try:
-            out, err = proc.communicate(timeout=0.5)
-            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-        except subprocess.TimeoutExpired:
-            if cancel_event.is_set():
-                _kill(signal.SIGTERM)
-                try:
-                    proc.communicate(timeout=3)
-                except subprocess.TimeoutExpired:
-                    _kill(signal.SIGKILL)
-                raise ScanCancelled("Cancelled by user during a scan step")
-            if time.time() > deadline:
-                _kill(signal.SIGKILL)
-                out = ""
-                try:   # collect what the tool printed before it was killed, so callers can keep partial results
-                    out, _err = proc.communicate(timeout=5)
-                except (subprocess.TimeoutExpired, ValueError, OSError):
-                    pass
-                raise subprocess.TimeoutExpired(cmd, timeout, output=out)
+    try:
+        return procutil.run_bounded(cmd, timeout, cancel_event=cancel_event, **kw)
+    except procutil.Cancelled:
+        raise ScanCancelled("Cancelled by user during a scan step") from None
 
 
 _WHICH = {}   # tool → (found?, when looked up). A scan asks `have("nmap")` / `have("nuclei")` per host and per phase.
@@ -734,7 +707,10 @@ def _run_nmap(value, profile, phase, cancel_event=None, errors=None):
 
 # nuclei template tags that are never run: denial of service, fuzzing, intrusive checks, and anything that tries
 # credentials (default-login / brute) — the platform promise is that a scan never attempts a log-in.
-NUCLEI_EXCLUDE_TAGS = "dos,fuzz,intrusive,default-login,brute,bruteforce"
+# oast / interactsh: templates that make the target call an out-of-band callback server (interact.sh or any other OAST
+# service). -ni already turns nuclei's interactsh client off; excluding the tags keeps those templates from loading at
+# all, so no payload that names a callback host is ever sent.
+NUCLEI_EXCLUDE_TAGS = "dos,fuzz,intrusive,default-login,brute,bruteforce,oast,interactsh"
 
 
 def _url_host(u):
@@ -777,24 +753,96 @@ def _parse_nuclei_jsonl(text):
     return out
 
 
-def nuclei_cmd(urlfile, outfile, kind="web"):
+RESOLVERS_FILE = os.path.join(tempfile.gettempdir(), "easm-system-resolvers.txt")
+
+
+def system_resolvers_file(resolv_conf="/etc/resolv.conf", path=None):
+    """A nuclei -r file listing this machine's own DNS servers, or None. nuclei otherwise asks public resolvers
+    (1.1.1.1, 8.8.8.8 ...) directly; a corporate network that only lets its own DNS servers out turns every one of those
+    lookups into a timeout. Behind Zscaler / a VPN the machine's own resolvers are the ones that answer."""
+    path = path or RESOLVERS_FILE
+    try:
+        with open(resolv_conf, encoding="utf-8", errors="ignore") as fh:
+            servers = []
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    try:
+                        _ipa.ip_address(parts[1].split("%")[0])
+                    except ValueError:
+                        continue
+                    servers.append(parts[1].split("%")[0])
+    except OSError:
+        return None
+    servers = list(dict.fromkeys(servers))
+    if not servers:
+        return None
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(f"[{x}]:53" if ":" in x else f"{x}:53" for x in servers) + "\n")
+    except OSError:
+        return None
+    return path
+
+
+# what each pass asks nuclei to load. The web pass gets a URL list, so only HTTP and TLS templates can match it; it used to
+# load every protocol (DNS, TCP, JavaScript, whois ...), parse ~10,000 templates and send each one that could never
+# apply. The network pass gets ip:port of the non-web services.
+NUCLEI_PROTOCOLS = {"web": "http,ssl", "network": "tcp,ssl,javascript"}
+
+
+def nuclei_cmd(urlfile, outfile, kind="web", s=None):
     """The nuclei invocation. Root cause of the scan path storing no nuclei findings: nuclei's host-error budget
     (-max-host-error, default 30). Under real scan load (the concurrent UDP nmap pass, a crawl just before), a few
     i/o timeouts made nuclei mark ip:80 / ip:22 "unresponsive permanently", skip them and still exit 0 — measured
     on scanme: 0 findings in 63 s inside the scan vs 5-12 standalone. Disabling the budget (-nmhe) is no answer:
     a filtered port then soaks up every template's timeout (>600 s on scanme). Measured: -mhe 150, -c 25,
     -timeout 5, -retries 1 → 195 s, 7 findings. No -silent, so any remaining skip notice reaches stderr where it
-    is detected and the run reported as partial (findings go to the -o JSONL file and stream on stdout)."""
+    is detected and the run reported as partial (findings go to the -o JSONL file and stream on stdout).
+    Each pass loads only the protocols its targets can match (NUCLEI_PROTOCOLS), and DNS goes to this machine's own
+    resolvers when it has any (`nuclei_system_resolvers`, on by default)."""
+    s = s if s is not None else {}
     cmd = ["nuclei", "-jsonl", "-nc", "-severity", "low,medium,high,critical",
            "-duc", "-ni", "-exclude-tags", NUCLEI_EXCLUDE_TAGS, "-mhe", "150",
            "-rate-limit", "150", "-c", "25", "-bs", "25", "-retries", "1",
            "-timeout", "5", "-list", urlfile, "-o", outfile]
-    if kind == "network":   # non-web services: only the protocols that can match them (SSH, FTP, SMTP, TLS …)
-        cmd += ["-pt", "tcp,ssl,javascript"]
+    cmd += ["-pt", NUCLEI_PROTOCOLS.get(kind, NUCLEI_PROTOCOLS["web"])]
+    if str(s.get("nuclei_system_resolvers", "1")) == "1":
+        res = system_resolvers_file()
+        if res:
+            cmd += ["-r", res]
     return cmd
 
 
-NUCLEI_TIMEOUT = 480   # wall-clock cap per host (s); a timed-out run keeps the findings it already printed
+NUCLEI_TIMEOUT = 300       # default wall-clock cap of one host's web pass (s); a timed-out run keeps what it printed
+NUCLEI_NET_TIMEOUT = 120   # the network pass: a handful of protocol templates per service
+
+
+def nuclei_timeout(kind, s=None):
+    s = s or {}
+    key, dflt = ("nuclei_net_timeout", NUCLEI_NET_TIMEOUT) if kind == "network" else ("nuclei_web_timeout", NUCLEI_TIMEOUT)
+    try:
+        return max(15, int(s.get(key) or dflt))
+    except (TypeError, ValueError):
+        return dflt
+
+
+_NUCLEI_SEM = {"sem": None, "n": 0}
+_NUCLEI_SEM_LOCK = threading.Lock()
+
+
+def _nuclei_semaphore(s=None):
+    """How many nuclei runs this scanner allows at once (`nuclei_parallel`, default 4). Ten deep workers each starting
+    nuclei at -rate-limit 150 sent ~1,500 requests/s from one laptop; through a VPN or Zscaler that saturated the link,
+    every template timed out and each pass ran to its wall-clock cap."""
+    try:
+        n = max(1, min(16, int((s or {}).get("nuclei_parallel") or 4)))
+    except (TypeError, ValueError):
+        n = 4
+    with _NUCLEI_SEM_LOCK:
+        if _NUCLEI_SEM["sem"] is None or _NUCLEI_SEM["n"] != n:
+            _NUCLEI_SEM.update(sem=threading.BoundedSemaphore(n), n=n)
+        return _NUCLEI_SEM["sem"]
 
 
 _STATIC_EXT_RE = re.compile(r"\.(css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|zip)$", re.I)
@@ -846,7 +894,7 @@ def skipped_port_set(targets):
     return out
 
 
-def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=None):
+def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=None, s=None):
     """Non-intrusive nuclei templates, in two passes per host. Returns vuln dicts.
 
       web pass      the host's web services (same rule as the web / TLS stage, so HTTPS is https://) + crawled pages
@@ -886,7 +934,7 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=Non
         if not targets:
             continue
         sub = {}
-        out += _nuclei_pass(targets, kind, cancel_event, sub)
+        out += _nuclei_pass(targets, kind, cancel_event, sub, s)
         skipped += sub.get("skipped") or []
         if rank.get(sub.get("status"), 0) > rank.get(st["status"], 0):
             st["status"] = sub["status"]
@@ -895,10 +943,22 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=Non
     return out
 
 
-def _nuclei_pass(targets, kind, cancel_event, st):
+def _nuclei_pass(targets, kind, cancel_event, st, s=None):
     """One nuclei run over `targets` (kind: web | network). Results stream to an output file, so findings already
-    written survive the timeout instead of being thrown away with the killed process."""
+    written survive the timeout instead of being thrown away with the killed process. Waits for a nuclei slot
+    (`nuclei_parallel`); the wait stays cancellable and does not count against the run's time limit."""
     st["status"] = "error"
+    sem = _nuclei_semaphore(s)
+    while not sem.acquire(timeout=0.5):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelled("Cancelled by user while waiting for a nuclei slot")
+    try:
+        return _nuclei_pass_inner(targets, kind, cancel_event, st, s)
+    finally:
+        sem.release()
+
+
+def _nuclei_pass_inner(targets, kind, cancel_event, st, s):
     # targets go in a -list file, not as argv after `-target`: nuclei reads only the first token and then fails the
     # whole run on the rest (measured: rc=1, zero findings, with the crawled URLs appended to a host that worked).
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
@@ -908,7 +968,7 @@ def _nuclei_pass(targets, kind, cancel_event, st):
     proc = None
     try:
         try:
-            proc = _run_cancellable(nuclei_cmd(urlfile, outfile, kind), NUCLEI_TIMEOUT, cancel_event)
+            proc = _run_cancellable(nuclei_cmd(urlfile, outfile, kind, s), nuclei_timeout(kind, s), cancel_event)
             # A non-zero exit is a partial run even when findings were written: those findings are kept, but its
             # silence about everything else must never close older nuclei findings (the clamp used to read rc=1
             # with an output file as success).
@@ -1453,7 +1513,8 @@ def _nmap_udp_cmd(value, s):
     extra = {int(x) for x in re.findall(r"\d+", s.get("udp_ports") or "")}
     ports = sorted((set(udp_major_ports(s)) | extra) & set(range(1, 65536)))
     plist = ",".join(str(p) for p in ports)
-    host_to = int(s.get("host_timeout") or 420)
+    # its own, shorter limit: on a filtered host every UDP port answers nothing and -sV then probes each one
+    host_to = int(s.get("udp_host_timeout") or s.get("host_timeout") or 180)
     rate = str(int(s.get("rate_limit") or 1000))
     # UDP is inherently slow (ICMP-rate-limited silence on closed ports). --max-retries 1, a floor min-rate and
     # version-intensity 0 keep it bounded; it still version-probes the handful of ports that actually answer.
@@ -2364,8 +2425,13 @@ def _worker(job, *args, **kwargs):
     finally:
         jobctx.set_job(prev[0])
         jobctx.set_cancel(prev[1])
-        if job.get("scan_id"):
+        if job.get("scan_id") and WARM_PROFILES_IN_BACKGROUND:
             threading.Thread(target=_warm_profiles, args=(job["scan_id"],), daemon=True, name="profile-warm").start()
+
+
+# A remote scanner (easm/agent.py) turns this off and warms the profiles itself before it collects the result, so the
+# RDAP / routing profile travels to the console with the scan instead of being fetched after the upload left.
+WARM_PROFILES_IN_BACKGROUND = True
 
 
 def _warm_profiles(scan_id, cap=200):
@@ -2449,6 +2515,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     nuclei_failed = []       # "ip timeout|error" for hosts whose nuclei run did not complete
     nuclei_skipped_by_ip = {}  # ip -> ports nuclei gave up on inside an otherwise finished run (per-port suppression)
     nuclei_partial = []      # "ip n" for hosts whose nuclei run finished but dropped n targets
+    intercepted = {}         # proxy name -> {(ip, port)} whose TLS certificate was issued by the scanner's own proxy
     active_seen = set()      # hosts an ACTIVE engine got an answer from in this scan (drives host-down)
     net_ran = False
     deep_ran = set()  # deep engines that completed a pass this scan — only they may close their own findings
@@ -3080,7 +3147,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     if ip in nuc_status:
                         try:
                             vulns = _run_nuclei(ip, ports_snapshot[ip], lambda m: None, STATUS.get("cancel_event"),
-                                                crawl_urls.get(ip), nuc_status[ip])
+                                                crawl_urls.get(ip), nuc_status[ip], s)
                         except ScanCancelled:
                             raise
                         except Exception:  # noqa: BLE001 - one host failing never aborts the batch
@@ -3130,6 +3197,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                                 with _apply_lock:
                                     failed_by_ip.setdefault(ip, set()).update(_ENRICH_ENGINES)
                             elif er is not None:
+                                if er.get("intercepted"):
+                                    with _apply_lock:
+                                        for port_, proxy_ in er["intercepted"].items():
+                                            intercepted.setdefault(proxy_, set()).add((ip, port_))
                                 if er["ports"] or er["vulns"] or er["web"]:
                                     merge_into(ip, er)
                                 # The host's other engines can all return data while one of them died, and
@@ -3497,6 +3568,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             degraded.append(f"nmap verification incomplete on {len(unreliable_ips)} host(s) — their ports were not closed")
         if nuclei_failed:
             degraded.append(f"nuclei timed out / failed on {len(nuclei_failed)} host(s) — their findings stay open")
+        for proxy_, eps in sorted(intercepted.items()):
+            degraded.insert(0, f"TLS intercepted by {proxy_} on {len(eps)} port(s) of {len({ip for ip, _ in eps})} "
+                               f"host(s) — the certificate was the scanner's own proxy, so no TLS result was kept there")
         if nuclei_partial:
             n_skips = sum(int(x.split()[-1]) for x in nuclei_partial)
             # leads the notes: the summary keeps only the first few, and "these ports were not re-measured" is
@@ -3884,16 +3958,19 @@ def command_preview(pol, s=None):
     if pol.get("udp"):
         add("udp", "nmap", _nmap_udp_cmd(host, s)[0], "major UDP services")
     if pol.get("katana"):
-        add("katana", "katana", ["katana", "-list", "<web-urls.txt>", "-silent", "-jc", "-d", "2", "-c", "10", "-timeout", "10", "-rl", "80"])
+        kt = max(10, int(s.get("katana_timeout") or 90) - 15)
+        add("katana", "katana", ["katana", "-list", "<web-urls.txt>", "-silent", "-jc", "-d", "2", "-c", "10", "-timeout", "10", "-rl", "80",
+                                 "-ct", f"{kt}s"])
     if pol.get("nuclei"):
-        add("nuclei", "nuclei", nuclei_cmd("<web-urls+crawled-pages.txt>", "<findings.jsonl>"), "web pass · non-intrusive templates")
-        add("nuclei", "nuclei", nuclei_cmd("<ip:port of the other services.txt>", "<findings.jsonl>", "network"),
+        add("nuclei", "nuclei", nuclei_cmd("<web-urls+crawled-pages.txt>", "<findings.jsonl>", "web", s), "web pass · non-intrusive templates")
+        add("nuclei", "nuclei", nuclei_cmd("<ip:port of the other services.txt>", "<findings.jsonl>", "network", s),
             "network pass · SSH / FTP / SMTP / TLS templates only")
     web = {
         "httpx": ["httpx", "-silent", "-json", "-irh", "-title", "-sc", "-server", "-td", "-cdn", "-fr", "-timeout", "8", "-retries", "1", "-rl", "40"],
         "tlsx": ["tlsx", "-u", f"{host}:443", "-json", "-silent", "-tv", "-cipher", "-ex", "-ss", "-mm", "-timeout", "8", "-retry", "1"],
         "sslscan": ["sslscan", "--no-colour", "--no-failed", "--xml=-", f"{host}:443"],
-        "testssl": ["testssl", "--fast", "--quiet", "--warnings", "off", "--jsonfile-pretty", "<report.json>", f"{host}:443"],
+        "testssl": ["testssl", "--fast", "--quiet", "--warnings", "off", "--connect-timeout", "5", "--openssl-timeout", "5",
+                    "--jsonfile-pretty", "<report.json>", f"{host}:443"],
         "nikto": ["nikto", "-h", url, "-maxtime", "40s", "-Tuning", "123bde", "-nointeractive", "-ask", "no", "-Format", "json", "-o", "<report.json>"],
         "whatweb": ["whatweb", "--log-json=-", "--no-errors", "-a", "1", url],
         "wafw00f": ["wafw00f", "-a", "-o", "-", url],
@@ -3901,9 +3978,13 @@ def command_preview(pol, s=None):
     for t in pol.get("web") or []:
         if t in web:
             add("web", t, web[t], {"httpx": "web URLs on stdin", "nikto": "first two web ports of each host"}.get(t, ""))
+    if pol.get("screenshots", pol.get("mirror")):
+        add("screenshots", "httpx", ["httpx", "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", "<screenshots-dir>", "-st", "12", "-sid", "1",
+                                     "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "20"], "screenshot of each service's home page")
     if pol.get("mirror"):
-        add("mirror", "httpx", ["httpx", "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", "<screenshots-dir>", "-st", "12", "-sid", "1",
-                                "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "20"], "screenshot of each web page")
+        add("mirror", "mirror", f"GET each page linked from https://{host}/ (same host, 3 clicks deep, up to "
+                                f"{s.get('mirror_pages_per_host') or 100} pages), keep its HTML, then screenshot up to "
+                                f"{s.get('page_shots_per_host') or 8} of them", "site mirror", "http")
     if pol.get("identity"):
         add("identity", "rdap", f"GET https://rdap.org/ip/{host} · RIPEstat routing for the ASN", "owner / ASN / country", "http")
     if pol.get("bbot"):

@@ -457,7 +457,7 @@ _PUBLIC = {("POST", "/api/easm/auth/login"), ("GET", "/api/easm/health"), ("HEAD
            ("GET", "/api/easm/auth/sso/callback")}
 _MUST_CHANGE_OK = {"/api/easm/auth/me", "/api/easm/auth/password", "/api/easm/auth/logout"}
 # scanner workers authenticate with their own bearer token, not a browser session
-_NODE_AGENT_RX = re.compile(r"^/api/easm/nodes/\d+/(?:next|ping|jobs/\d+/(?:progress|result))$")
+_NODE_AGENT_RX = re.compile(r"^/api/easm/nodes/\d+/(?:next|ping|push|jobs/\d+/(?:progress|result))$")
 _PROTECTED_NON_API = ("/shots/", "/docs", "/redoc", "/openapi.json")
 
 

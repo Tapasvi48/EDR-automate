@@ -96,6 +96,9 @@ DEFAULT_TIMEOUT = 180             # seconds per seed. Measured on airtel.com wit
                                   # had not finished at 420 s. The budget therefore cuts the tail, and because BBOT's
                                   # json module writes each event as it is found the cut keeps everything already found.
 MAX_CVES_PER_FINDING = 200
+# BBOT modules that use an out-of-band callback server (interactsh) or run nuclei (Aether runs nuclei itself, with its
+# OAST templates excluded)
+OAST_MODULES = ("generic_ssrf", "host_header", "lightfuzz", "dotnetnuke", "nuclei")
 
 # preset / module names go to argv as separate items, but BBOT's -p also accepts a YAML *path*: only bare names
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -225,9 +228,13 @@ def build_cmd(seed, settings, allow_active, out_dir, name, black=()):
     cmd += ["-y", "--json", "--silent", "--no-color", "-n", name, "-o", out_dir, "-om", "json"]
     mods = list(extra_modules(settings, allow_active)[0]) if curated else []
     mods = list(dict.fromkeys(mods + _names(settings.get("bbot_modules"))))
+    # never anything that makes a target call back to an out-of-band server (interact.sh / OAST): BBOT's interactsh
+    # client is switched off and the modules built on it are excluded whatever the preset or bbot_modules asks for
+    mods = [m for m in mods if m not in OAST_MODULES]
     if mods:
         cmd += ["-m", *mods]
-    excl_mods = _names(settings.get("bbot_exclude_modules"))
+    cmd += ["-c", "interactsh_disable=true"]
+    excl_mods = list(dict.fromkeys(_names(settings.get("bbot_exclude_modules")) + list(OAST_MODULES)))
     excl_flags = []
     if curated:
         # the curated profile never runs what BBOT itself marks invasive (fuzzing, password guessing) or loud

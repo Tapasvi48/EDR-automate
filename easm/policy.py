@@ -71,8 +71,11 @@ STEPS = [
     {"key": "nuclei", "label": "Nuclei", "type": "bool", "what": "Non-intrusive nuclei templates on web and network services."},
     {"key": "web", "label": "Web / TLS", "type": "tools", "tools": list(WEB_TOOLS),
      "what": "httpx fingerprint, TLS audit (tlsx, sslscan, testssl), nikto safe checks, whatweb, wafw00f."},
-    {"key": "mirror", "label": "Site mirror & screenshots", "type": "bool",
-     "what": "Landing-page snapshot, HTML mirror of each site and page screenshots."},
+    {"key": "screenshots", "label": "Landing-page screenshots", "type": "bool",
+     "what": "One screenshot and one HTML snapshot of each web service's home page."},
+    {"key": "mirror", "label": "Site mirror & page screenshots", "type": "bool",
+     "what": "Follows each site's own links (up to mirror_pages_per_host pages), keeps their HTML and screenshots the "
+             "crawled pages. Slow: off in the Standard profile."},
     {"key": "identity", "label": "Identity", "type": "bool", "what": "ASN / whois owner for hosts that lack it (cached a day)."},
     {"key": "bbot", "label": "BBOT", "type": "bool",
      "what": "Optional BBOT recursive recon (slow — off by default). Its preset and active modules are in Settings."},
@@ -84,31 +87,48 @@ BOOL_STEPS = tuple(st["key"] for st in STEPS if st["type"] == "bool")
 TOOL_STEPS = {"passive": PASSIVE_TOOLS, "engines": ENGINES, "web": WEB_TOOLS,
               "reputation_feeds": REPUTATION_TOKENS, "osint_sources": OSINT_SOURCES}
 # steps that work on what nmap verified: without verification there is nothing for them to run on
-NEEDS_VERIFY = ("udp", "katana", "nuclei", "web", "mirror")
+NEEDS_VERIFY = ("udp", "katana", "nuclei", "web", "screenshots", "mirror")
 
-DEFAULTS = {
-    # the first look at a seed — and every Scan now: the complete picture. Every passive source, all 65,535 ports on the
-    # hosts that are alive (two-stage sweep), nmap verification + UDP, katana crawl, nuclei, every web / TLS tool, site
-    # mirror with screenshots, and a deep scan when Settings marks one due (a seed's first scan is).
-    "ondemand": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
-                 "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
-                 "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS), "osint_sources": list(OSINT_SOURCES)},
-    # the recurring re-check: the same pipeline as the first look. masscan sweeps all 65,535 ports of the hosts that
-    # are alive (two-stage: ping / top ports across the range, then every port on the live hosts), nmap verifies what
-    # it found plus the major ports and every port seen open before — so the weekly delta (new / closed ports,
-    # new / confirmed / fixed findings) is measured against the same coverage every week.
-    "weekly": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
-               "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "mirror": True, "identity": True, "bbot": False,
-               "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS), "osint_sources": list(OSINT_SOURCES)},
+# Scan profiles: a whole policy in one click (Scan Policies → Profile). Both policies start on Standard.
+PROFILE_LABEL = {"standard": "Standard", "complete": "Complete"}
+PROFILE_NOTE = {
+    "standard": "Fast and enough for a normal external scan: every passive source except the slow URL archives, the top "
+                "1,000 ports plus the major ports and every port seen open before (a full 65,535 sweep for new hosts and "
+                "every full_sweep_days), nmap verification, UDP, a short crawl, nuclei, httpx / tlsx / sslscan and "
+                "landing-page screenshots. No testssl, nikto, whatweb, wafw00f, site mirror or deep scan.",
+    "complete": "Everything: all 65,535 ports on every scan, every web / TLS tool (testssl, nikto, wafw00f), the site "
+                "mirror with page screenshots, and a deep scan when one is due. Several times slower than Standard.",
 }
+FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the URL archives take minutes per domain
+STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan"]
+PROFILES = {
+    "standard": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "udp": True,
+                 "katana": True, "nuclei": True, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,
+                 "identity": True, "bbot": False, "deep": "off", "reputation_feeds": list(REPUTATION_TOKENS),
+                 "osint_sources": list(FAST_OSINT)},
+    "complete": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
+                 "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "screenshots": True, "mirror": True,
+                 "identity": True, "bbot": False, "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS),
+                 "osint_sources": list(OSINT_SOURCES)},
+}
+# The policies this version used to ship as the default for both cadences (now the Complete profile). A stored policy
+# that is still exactly this was never customised: it moves to Standard once (see `get_all`).
+_OLD_DEFAULT = {k: v for k, v in PROFILES["complete"].items() if k != "screenshots"}
+
+DEFAULTS = {"ondemand": json.loads(json.dumps(PROFILES["standard"])), "weekly": json.loads(json.dumps(PROFILES["standard"]))}
 DEFAULT_NOTES = {
-    "ondemand": "The complete first look — every Scan now and every new seed: all passive sources, all 65,535 ports on "
-                "the live hosts, nmap verification, UDP, katana, nuclei, every web / TLS tool, screenshots, and a deep "
-                "scan when one is due.",
-    "weekly": "The weekly re-check with the same pipeline: masscan on all 65,535 ports of the live hosts, nmap on what it "
-              "found plus the major ports and every port seen open before, then the same web and vulnerability tools — "
-              "the weekly delta. A deep scan runs when one is due.",
+    "ondemand": "Every Scan now and every new seed. Starts on the Standard profile: " + PROFILE_NOTE["standard"],
+    "weekly": "The weekly re-check, measured against the same coverage every week. Starts on the Standard profile.",
 }
+
+
+def profile_of(pol):
+    """The profile a policy matches exactly ("standard" / "complete"), or "custom"."""
+    for name, prof in PROFILES.items():
+        if all(pol.get(k) == v for k, v in prof.items()):
+            return name
+    return "custom"
+
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
   cadence TEXT PRIMARY KEY, steps TEXT NOT NULL, updated_at TEXT, updated_by TEXT);"""
@@ -135,6 +155,8 @@ def validate(pol):
         return None, ["policy must be an object"]
     # the per-source choices came later: a policy (or API caller) without them runs every source, as before
     pol = {**{k: list(TOOL_STEPS[k]) for k in ("reputation_feeds", "osint_sources")}, **pol}
+    if "screenshots" not in pol and "mirror" in pol:   # added later: a policy without it keeps what `mirror` did
+        pol["screenshots"] = pol["mirror"]
     unknown = sorted(set(pol) - set(STEP_KEYS))
     missing = [k for k in STEP_KEYS if k not in pol]
     if unknown or missing:
@@ -146,11 +168,10 @@ def validate(pol):
         out[k] = pol[k]
     if pol["ports"] not in PORT_CHOICES:
         errs.append("ports must be one of " + ", ".join(PORT_CHOICES))
-    # The sweep is not a choice any more: every policy runs masscan over all 65,535 ports of the live hosts and nmap
-    # on what it found plus the major and previously-open ports, so a weekly delta is measured against the same
-    # coverage as the first look. "top" / "auto" saved by an older version read as the full sweep; "off" (a
-    # passive-only policy) stays off.
-    out["ports"] = "full" if pol["ports"] in ("top", "auto") else pol["ports"]
+    # top: the top ports + the major ports + every port seen open before · auto: the same, plus a full 65,535 sweep
+    # for a host seen for the first time and every full_sweep_days (the Standard profile) · full: all 65,535 ports of
+    # the live hosts on every scan (the Complete profile) · off: passive only.
+    out["ports"] = pol["ports"]
     if pol["deep"] not in DEEP_CHOICES:
         errs.append("deep must be one of " + ", ".join(DEEP_CHOICES))
     out["deep"] = pol["deep"]
@@ -182,6 +203,8 @@ def _migrate(stored):
         st.setdefault(k, list(TOOL_STEPS[k]))
     if isinstance(st.get("passive"), bool):
         st["passive"] = list(PASSIVE_TOOLS) if st["passive"] else []
+    if "screenshots" not in st and "mirror" in st:
+        st["screenshots"] = st["mirror"]
     return st
 
 
@@ -195,6 +218,8 @@ def get_all():
             stored = json.loads(r["steps"] or "{}")
         except ValueError:
             continue
+        if all(stored.get(k) == v for k, v in _OLD_DEFAULT.items()) and "screenshots" not in stored:
+            continue   # the old all-tools default, saved untouched: it reads as today's default (Standard)
         merged, errs = validate({**out[r["cadence"]], **_migrate(stored)})
         if not errs:
             out[r["cadence"]] = merged
@@ -289,8 +314,12 @@ def effective_settings(s, pol):
     gate(bool(web), "enrich_enabled")
     for t in WEB_TOOLS:
         gate(t in web, f"{t}_enabled")
-    for key in ("mirror_enabled", "snapshot_enabled", "screenshot_enabled"):
-        gate(pol["mirror"], key)
+    shots = pol.get("screenshots", pol["mirror"])
+    gate(shots, "screenshot_enabled")
+    gate(shots, "snapshot_enabled")
+    gate(pol["mirror"], "mirror_enabled")
+    if not pol["mirror"]:
+        e["page_shots_per_host"] = "0"   # crawled-page screenshots belong to the mirror step (one Chromium per page)
     gate(pol["bbot"], "bbot_enabled")
     e["policy_sweep"] = pol["ports"]
     e["policy_deep"] = pol["deep"]
@@ -319,8 +348,10 @@ def summary(cadence, pol, s=None):
             parts.append(name)
     if pol["web"]:
         parts.append("web / TLS (" + ", ".join(pol["web"]) + ")")
+    if pol.get("screenshots", pol["mirror"]):
+        parts.append("landing-page screenshots")
     if pol["mirror"]:
-        parts.append("site mirror and screenshots")
+        parts.append("site mirror with page screenshots")
     if pol["identity"]:
         parts.append("identity")
     if pol["bbot"]:
@@ -357,6 +388,8 @@ def overview(s=None):
     return {
         "cadences": [{"key": k, "label": CADENCE_LABEL[k], "note": DEFAULT_NOTES[k]} for k in CADENCES],
         "steps": STEPS, "policies": pols, "defaults": {k: _copy(v) for k, v in DEFAULTS.items()},
+        "profiles": [{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k], "steps": _copy(v)} for k, v in PROFILES.items()],
+        "profile_of": {k: profile_of(pols[k]) for k in CADENCES},
         "summaries": {k: summary(k, pols[k], s) for k in CADENCES},
         "meta": meta(), "seeds": seeds, "week_days": WEEK_DAYS,
         "weekly_enabled": s.get("weekly_scan_enabled") == "1",

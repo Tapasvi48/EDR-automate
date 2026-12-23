@@ -10,8 +10,12 @@ baseline diff, the Events feed and alert delivery. The worker never sends alerts
 """
 from __future__ import annotations
 
+import base64
+import glob
+import gzip
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -30,7 +34,11 @@ POLL_SECONDS = max(2, int(os.environ.get("EASM_NODE_POLL") or 5))
 HEARTBEAT_SECONDS = max(3, int(os.environ.get("EASM_NODE_HEARTBEAT") or 10))
 CLEAR_TABLES = ("alert_delivery", "alerts", "changes", "scan_engine_failures", "scan_artifacts", "threat_intel",
                 "page_shots", "web", "vulns", "ports", "hosts", "subdomains", "dns_records", "takeovers",
-                "scans", "targets")
+                "identities", "scans", "targets")
+# screenshots, landing-page HTML and mirrored pages travel with the result, base64, up to this many MB per job
+MEDIA_MB = float(os.environ.get("EASM_NODE_MEDIA_MB") or 40)
+MEDIA_FILE_MB = float(os.environ.get("EASM_NODE_MEDIA_FILE_MB") or 3)
+GZIP_MIN_BYTES = 32 * 1024
 
 
 def _heartbeat_path():
@@ -109,15 +117,39 @@ def _config():
     return base, int(node_id), token
 
 
-def _post(base, node_id, token, path, body, timeout=90):
-    req = urllib.request.Request(base + path, method="POST", data=json.dumps(body).encode("utf-8"),
-                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token,
-                                          "User-Agent": f"aether-scanner/{VERSION}"})
-    ctx = None
-    if base.lower().startswith("https") and os.environ.get("EASM_NODE_INSECURE") == "1":
+def _ssl_context(base):
+    """TLS for the console link. EASM_CENTRAL_CA names the CA that signed the console's certificate (a VM behind a VPN
+    usually has an internal or self-signed one): it is trusted in addition to the system / EASM_EXTRA_CA_FILE bundle.
+    EASM_NODE_INSECURE=1 skips verification and is for a first test only."""
+    if not base.lower().startswith("https"):
+        return None
+    if os.environ.get("EASM_NODE_INSECURE") == "1":
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    ca = os.environ.get("EASM_CENTRAL_CA", "").strip()
+    if not ca:
+        return None
+    ctx = ssl.create_default_context()
+    ders, errors = nettrust.load_extra_cas(ca)   # PEM, DER, certutil output, a folder ... normalised
+    for der in ders:
+        ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
+    if not ders:
+        raise RuntimeError("EASM_CENTRAL_CA: no certificate could be read (" + "; ".join(errors)[:200] + ")")
+    return ctx
+
+
+def _post(base, node_id, token, path, body, timeout=90):
+    raw = json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token,
+               "User-Agent": f"aether-scanner/{VERSION}"}
+    if len(raw) >= GZIP_MIN_BYTES and os.environ.get("EASM_NODE_GZIP", "1") != "0":
+        # results are mostly JSON text: 5-10x smaller over a VPN. The console inflates it (easm/gzipbody.py).
+        raw = gzip.compress(raw, compresslevel=6)
+        headers["Content-Encoding"] = "gzip"
+    req = urllib.request.Request(base + path, method="POST", data=raw, headers=headers)
+    ctx = _ssl_context(base)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:  # noqa: S310 - user-configured console
             return json.loads(resp.read().decode("utf-8") or "{}")
@@ -247,26 +279,86 @@ def _ran_engines(settings, mode):
     return sorted(ran)
 
 
-def _collect(tid, sid):
+def _media(web, page_shots, data_dir=None, budget_mb=None, file_mb=None):
+    """The files the result rows point at — web screenshots, landing-page HTML snapshots, mirrored pages — as
+    [{"kind", "name", "data"(base64)}], smallest first, within a per-job and a per-file budget. A row whose file did
+    not fit keeps its other facts; the console drops the dangling file reference."""
+    data_dir = data_dir or os.path.dirname(os.path.abspath(db.DB_PATH))
+    budget = int((MEDIA_MB if budget_mb is None else budget_mb) * 1024 * 1024)
+    per_file = int((MEDIA_FILE_MB if file_mb is None else file_mb) * 1024 * 1024)
+    want = {}
+    for w in web:
+        if w.get("screenshot"):
+            want[("screenshots", os.path.basename(str(w["screenshot"])))] = os.path.join(data_dir, "screenshots", os.path.basename(str(w["screenshot"])))
+        if w.get("snapshot_path"):
+            want[("snapshots", os.path.basename(str(w["snapshot_path"])))] = str(w["snapshot_path"])
+    for ps in page_shots:
+        if ps.get("file"):
+            want[("screenshots", os.path.basename(str(ps["file"])))] = os.path.join(data_dir, "screenshots", os.path.basename(str(ps["file"])))
+        if ps.get("html_path"):
+            want[("mirror", os.path.basename(str(ps["html_path"])))] = str(ps["html_path"])
+    sized = []
+    for (kind, name), path in want.items():
+        real = os.path.realpath(path)
+        base = os.path.realpath(os.path.join(data_dir, kind))
+        try:
+            if os.path.commonpath([base, real]) != base or not os.path.isfile(real):
+                continue   # only the scanner's own data folders: a row can never ship an arbitrary file
+            sized.append((os.path.getsize(real), kind, name, real))
+        except (OSError, ValueError):
+            continue
+    out, used = [], 0
+    for size, kind, name, real in sorted(sized):
+        if size > per_file or used + size > budget:
+            continue
+        try:
+            with open(real, "rb") as fh:
+                out.append({"kind": kind, "name": name, "data": base64.b64encode(fh.read()).decode("ascii")})
+            used += size
+        except OSError:
+            continue
+    return out
+
+
+def _collect(tid, sid, with_media=True):
+    """Everything a local scan stored, shaped for the console: the measured inventory, the passive intelligence (RDAP /
+    routing profile, reputation, whois), sub-domains, DNS, takeovers, e-mail identities, web screenshots and page
+    snapshots, page mirror rows, engine failures and the command artifacts."""
     scan = db.one("SELECT status, message FROM scans WHERE id=?", (sid,)) or {}
     artifacts = db.rows("""SELECT ip, phase, tool, command, exit_code, duration_ms, bytes_out, truncated, timed_out,
                                   cancelled, output, created_at FROM scan_artifacts WHERE scan_id=? ORDER BY id LIMIT 3000""", (sid,))
+    hosts = db.rows("""SELECT ip, hostname, os_guess, os_source, asn, asn_holder, netname, country, org, whois, cdn
+                       FROM hosts WHERE last_scan_id=? AND up=1""", (sid,))
+    web = db.rows("""SELECT ip, port, scheme, status, title, server, tech, headers, missing_headers, tls_grade,
+                            tls, cdn, waf, source, screenshot, snapshot_path, body_hash, favicon_hash, login_form
+                     FROM web WHERE last_scan_id=? AND status>0""", (sid,))
+    page_shots = db.rows("""SELECT url, ip, port, file, title, status, html_path, body_hash, size, content_type
+                            FROM page_shots WHERE last_scan_id=? LIMIT 5000""", (sid,))
+    ports = db.rows("""SELECT ip, port, proto, service, product, version, extrainfo, tls, http, source
+                       FROM ports WHERE last_scan_id=? AND state IN ('open','unverified','claimed')""", (sid,))
+    ips = sorted({h["ip"] for h in hosts} | {p["ip"] for p in ports})
+    intel_rows = []
+    for i in range(0, len(ips), 500):
+        chunk = ips[i:i + 500]
+        intel_rows += db.rows(f"SELECT ip, source, data, fetched_at FROM threat_intel WHERE ip IN ({','.join('?' * len(chunk))})",
+                              chunk)
     return {
         "scan": {"status": scan.get("status") or "ok", "message": scan.get("message") or ""},
-        "hosts": db.rows("""SELECT ip, hostname, os_guess, os_source, asn, asn_holder, netname, country, org
-                              FROM hosts WHERE last_scan_id=? AND up=1""", (sid,)),
+        "hosts": hosts,
         # 'claimed' rides along too: the console derives a port's state from its source, and dropping the passive
         # claims here made a remote scan store fewer ports than the same scan run locally.
-        "ports": db.rows("""SELECT ip, port, proto, service, product, version, extrainfo, tls, http, source
-                              FROM ports WHERE last_scan_id=? AND state IN ('open','unverified','claimed')""", (sid,)),
+        "ports": ports,
         "vulns": db.rows("""SELECT ip, port, vuln_id, name, severity, cvss, source, info, category, kev, epss, remediation
                               FROM vulns WHERE last_scan_id=? AND status IN ('open','in-progress')""", (sid,)),
-        "web": db.rows("""SELECT ip, port, scheme, status, title, server, tech, headers, missing_headers, tls_grade,
-                                 tls, cdn, waf, source FROM web WHERE last_scan_id=? AND status>0""", (sid,)),
+        "web": web,
         "subdomains": db.rows("SELECT host, ips, source FROM subdomains WHERE target_id=?", (tid,)),
         "dns_records": db.rows("SELECT host, type, value FROM dns_records WHERE target_id=?", (tid,)),
         "takeovers": db.rows("""SELECT host, cname, service, severity, status, confidence, evidence
                                   FROM takeovers WHERE target_id=?""", (tid,)),
+        "identities": db.rows("SELECT value, type, source, context FROM identities WHERE target_id=? LIMIT 5000", (tid,)),
+        "intel": intel_rows,
+        "page_shots": page_shots,
+        "media": _media(web, page_shots) if with_media else [],
         "engine_failures": db.rows("""SELECT ip, engine, error, status, attempts, created_at, updated_at
                                         FROM scan_engine_failures WHERE scan_id=?""", (sid,)),
         "artifacts": artifacts,
@@ -345,6 +437,12 @@ def run_job(base, node_id, token, job):
     if not sid:
         raise RuntimeError("The local scan produced no scan row")
     cancelled = bool((local or {}).get("cancel_requested"))
+    if not cancelled:
+        # the passive RDAP / routing / InternetDB profile of each measured host, so it reaches the console with the scan
+        try:
+            scanner._warm_profiles(sid)
+        except Exception as exc:  # noqa: BLE001 - a profile is extra; the scan result goes up without it
+            log(f"job {rid}: host profiles skipped: {exc}")
     scan_row = db.one("SELECT status, message FROM scans WHERE id=?", (sid,)) or {}
     payload = _collect(tid, sid)
     ran = _ran_engines(settings, mode)
@@ -362,7 +460,8 @@ def run_job(base, node_id, token, job):
         message = (message + " | " if message else "") + warning
     body = {"ok": True, "cancelled": cancelled, "message": message, "payload": payload}
     log(f"job {rid}: local scan {sid} {scan_row.get('status')} — uploading {len(payload['hosts'])} hosts, "
-        f"{len(payload['ports'])} ports, {len(payload['vulns'])} findings")
+        f"{len(payload['ports'])} ports, {len(payload['vulns'])} findings, {len(payload['intel'])} intel records, "
+        f"{len(payload['media'])} files")
     upload(base, node_id, token, rid, body)
 
 
@@ -408,6 +507,41 @@ def upload(base, node_id, token, rid, body, sleep=time.sleep):
         return "lost"
 
 
+def resend_unsent(base, node_id, token, sleep=time.sleep):
+    """Upload results an earlier run had to save to disk (the console was unreachable, the VPN dropped, the worker
+    restarted). Each file is removed once the console accepted it or already closed that job."""
+    folder = os.path.dirname(db.DB_PATH) or "."
+    done = 0
+    for path in sorted(glob.glob(os.path.join(folder, "unsent-job-*.json"))):
+        m = re.search(r"unsent-job-(\d+)\.json$", path)
+        if not m:
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                body = json.load(fh)
+        except (OSError, ValueError) as exc:
+            log(f"unsent result {os.path.basename(path)} unreadable: {exc}")
+            continue
+        rid = int(m.group(1))
+        try:
+            res = _post(base, node_id, token, f"/api/easm/nodes/{node_id}/jobs/{rid}/result", body, timeout=300)
+            log(f"job {rid}: saved result re-uploaded ({res.get('status') or 'ok'})")
+        except RuntimeError as exc:
+            if "HTTP 409" not in str(exc) and "HTTP 404" not in str(exc):
+                log(f"job {rid}: saved result still not accepted: {str(exc)[:120]}")
+                continue
+            log(f"job {rid}: the console already closed this job; dropping the saved result")
+        except Exception as exc:  # noqa: BLE001 - still offline: keep the file for the next try
+            log(f"job {rid}: saved result not sent yet: {exc}")
+            continue
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        done += 1
+    return done
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--health" in argv:
@@ -417,6 +551,7 @@ def main(argv=None):
     if os.getenv("EASM_DB_PATH"):
         os.makedirs(os.path.dirname(os.environ["EASM_DB_PATH"]) or ".", exist_ok=True)
     db.init_db()
+    scanner.WARM_PROFILES_IN_BACKGROUND = False   # run_job warms them before it collects the result
     base, node_id, token = _config()
     log(f"scanner {node_id} -> {base} (db {db.DB_PATH})")
     for line in nettrust.describe_install(nettrust.install_extra_ca()):
@@ -427,10 +562,14 @@ def main(argv=None):
                 log(line)
         except Exception as exc:  # noqa: BLE001
             log(f"network check failed: {exc}")
+    last_resend = 0
     while True:
         try:
             res = _post(base, node_id, token, f"/api/easm/nodes/{node_id}/next", _meta(), timeout=60)
             _beat()
+            if time.time() - last_resend > 300:   # the console answers again: send what an earlier run had to save
+                last_resend = time.time()
+                resend_unsent(base, node_id, token)
             job = res.get("job")
             if not job:
                 time.sleep(max(POLL_SECONDS, int(res.get("poll_after") or 0)))

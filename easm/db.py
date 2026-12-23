@@ -243,6 +243,11 @@ CREATE TABLE IF NOT EXISTS remote_jobs (
   message TEXT, progress TEXT, cancel_requested INTEGER DEFAULT 0, result TEXT,
   FOREIGN KEY(node_id) REFERENCES scanner_nodes(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS ix_remote_jobs_node ON remote_jobs(node_id, status, id);
+-- scans a laptop console pushed here (easm/sync.py): one row per (scanner, laptop scan id), so a retried push is
+-- ingested once and an older scan can never be applied over a newer one of the same seed
+CREATE TABLE IF NOT EXISTS sync_pushes (
+  node_id INTEGER NOT NULL, source_scan_id INTEGER NOT NULL, target_value TEXT, source_started_at TEXT,
+  scan_id INTEGER, remote_job_id INTEGER, created_at TEXT, PRIMARY KEY (node_id, source_scan_id));
 CREATE INDEX IF NOT EXISTS ix_remote_jobs_status ON remote_jobs(status, id);
 CREATE INDEX IF NOT EXISTS ix_remote_jobs_target ON remote_jobs(target_id, status);
 """
@@ -383,6 +388,14 @@ DEFAULT_SETTINGS = {
     "os_detect_enabled": "1",              # nmap -O OS / device fingerprint on the live-host set (needs raw sockets)
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
+    # ---- per-step time limits: a step that runs out keeps what it found, is marked "no answer" (so it closes
+    #      nothing) and the scan goes on. Each limit ends the tool's whole process group, helpers included. ----
+    "nuclei_web_timeout": "300",           # one host's nuclei web pass (s)
+    "nuclei_net_timeout": "120",           # one host's nuclei network pass (SSH, FTP, SMTP, TLS ... services) (s)
+    "nuclei_parallel": "4",                # nuclei runs at once in this scanner (each already sends -rate-limit requests/s)
+    "testssl_timeout": "90",               # one testssl.sh run (s); each connect / openssl call also has its own 5 s limit
+    "katana_timeout": "90",                # one host's katana crawl (s)
+    "udp_host_timeout": "180",             # nmap --host-timeout for the UDP pass (s); UDP on a filtered host is the slowest probe
     "port_close_misses": "2",              # consecutive authoritative scans a port/finding must be missing before it is closed/fixed
     "default_scanner_id": "",              # remote-only console (EASM_SCAN_MODE=remote): the scanner that gets every scan; empty = least busy online one
     "artifacts_enabled": "1",              # record every command a scan runs (Scan Artifacts); 0 records nothing, live or stored

@@ -15,7 +15,7 @@
   const sw = (on, attrs, disabled) => `<label class="relative inline-flex items-center ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"} shrink-0" data-noopen><input type="checkbox" ${attrs} ${on ? "checked" : ""} ${disabled ? "disabled" : ""} class="sr-only peer"/><span class="block w-8 h-[18px] rounded-full bg-[#dfe3ea] peer-checked:bg-[#2f6bed] peer-focus-visible:ring-2 peer-focus-visible:ring-[#2f6bed]/40 transition-colors"></span><span class="pointer-events-none absolute left-[2px] top-[2px] size-[14px] rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-[14px]"></span></label>`;
   const sel = "h-7 rounded-md border border-[#e4e6eb] bg-white pl-2.5 pr-7 text-[12.5px] text-[#17181c] outline-none hover:border-[#cfd4dc] focus:border-[#2f6bed] focus:ring-2 focus:ring-[#2f6bed]/15";
   const clone = (o) => JSON.parse(JSON.stringify(o));
-  const NEEDS_VERIFY = ["udp", "katana", "nuclei", "web", "mirror"];
+  const NEEDS_VERIFY = ["udp", "katana", "nuclei", "web", "screenshots", "mirror"];
   const TOOL_KEYS = ["passive", "engines", "web"];
   const hours = (m) => m % 1440 === 0 ? plural(m / 1440, "day") : m % 60 === 0 ? plural(m / 60, "hour") : plural(m, "minute");
   const ICON = { ondemand: "lightning", weekly: "calendar-check" };
@@ -41,8 +41,8 @@
     { keys: ["nuclei"], icon: "bug-beetle", title: "Vulnerability scan", tone: "#b91c1c",
       input: "Web URLs + crawled pages + every network service (ip:port)", output: "Findings with CVE, CVSS, KEV and EPSS",
       next: "Merged with nmap / passive / Nessus findings of the same weakness" },
-    { keys: ["mirror"], icon: "camera", title: "Screenshots", tone: "#0f766e",
-      input: "Web URLs", output: "A screenshot and an HTML snapshot of each site", next: "Shown on Web apps" },
+    { keys: ["screenshots", "mirror"], icon: "camera", title: "Screenshots", tone: "#0f766e",
+      input: "Web URLs", output: "A screenshot and an HTML snapshot of each site's home page; the site mirror also follows its links", next: "Shown on Web apps" },
     { keys: ["identity"], icon: "identification-card", title: "Ownership", tone: "#475569",
       input: "Hosts without an owner yet", output: "ASN, owner, network and country (RDAP / RIPEstat, cached a day)", next: "Shown on every asset" },
     { keys: ["bbot"], icon: "robot", title: "BBOT recon", tone: "#475569",
@@ -107,7 +107,8 @@
         else if (k === "udp") out.push([k, "nmap", "nmap (UDP)", false]);
         else if (k === "katana") out.push([k, "katana", "katana crawler", false]);
         else if (k === "nuclei") out.push([k, "nuclei", "nuclei", false]);
-        else if (k === "mirror") out.push([k, "httpx", "httpx + Chromium", false]);
+        else if (k === "screenshots") out.push([k, "httpx", "httpx + Chromium", false]);
+        else if (k === "mirror") out.push([k, "mirror", "Site mirror", false]);
         else if (k === "identity") out.push([k, "rdap", "RDAP / RIPEstat", false]);
         else if (k === "bbot") out.push([k, "bbot", "BBOT", false]);
         else if (k === "deep") String(DP.engine || "nessus").split(",").filter((e) => e && e !== "off").forEach((e) => out.push([k, e, e === "openvas" ? "OpenVAS" : "Nessus", false]));
@@ -180,11 +181,11 @@
       const ss = stageState(cad, sg);
       const edited = keys.some((k) => changed(cad, k)) || (keys.includes("passive") && ["reputation_feeds", "osint_sources"].some((k) => changed(cad, k)));
       const controls = keys.includes("ports")
-        ? `<span class="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-surface2 text-[12.5px] text-fg2">${ph("lock-simple", "text-[13px] text-muted")}All 65,535 ports · one pass up to ${esc(String(st.full_sweep_one_stage_max || 256))} addresses</span>`
-        : keys.map((k) => `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-lg border border-border text-[12.5px] font-medium text-fg2">${keys.length > 1 ? esc({ web: "Web / TLS", katana: "Crawl" }[k] || byKey[k].label) : (isOn(p, k) ? "Enabled" : "Disabled")}${control(cad, k)}</label>`).join("");
+        ? `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-lg border border-border text-[12.5px] font-medium text-fg2">Sweep${control(cad, "ports")}</label>`
+        : keys.map((k) => `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-lg border border-border text-[12.5px] font-medium text-fg2">${keys.length > 1 ? esc({ web: "Web / TLS", katana: "Crawl", screenshots: "Home pages", mirror: "Site mirror" }[k] || byKey[k].label) : (isOn(p, k) ? "Enabled" : "Disabled")}${control(cad, k)}</label>`).join("");
       const tools = stageTools(sg);
-      const cards = tools.map(([k, t, label, selectable]) => toolCard(cad, k, t, label, selectable, selectable ? (p[k] || []).includes(t) : isOn(p, k), TEST_OF[t] || (k === "mirror" ? "screenshot" : t))).join("");
-      const stageTests = tools.filter(([k, t, , sel_]) => !sel_ || (p[k] || []).includes(t)).map(([k, t]) => TEST_OF[t] || (k === "mirror" ? "screenshot" : t));
+      const cards = tools.map(([k, t, label, selectable]) => toolCard(cad, k, t, label, selectable, selectable ? (p[k] || []).includes(t) : isOn(p, k), TEST_OF[t] || (k === "mirror" || k === "screenshots" ? "screenshot" : t))).join("");
+      const stageTests = tools.filter(([k, t, , sel_]) => !sel_ || (p[k] || []).includes(t)).map(([k, t]) => TEST_OF[t] || (k === "mirror" || k === "screenshots" ? "screenshot" : t));
       let extra = "";
       if (keys.includes("passive") && ss.on) {
         const ps = new Set(p.passive || []);
@@ -255,6 +256,19 @@
       return sw(p[key].length > 0, `${data} data-group="1" aria-label="${esc(step.label)}"`, dis);
     };
 
+    /* scan profiles: a whole policy in one click. The edited policy shows which profile it still matches. */
+    const PROFILES = d.profiles || [];
+    const profileOf = (pol) => (PROFILES.find((pr) => Object.keys(pr.steps).every((k) => JSON.stringify(pol[k]) === JSON.stringify(pr.steps[k]))) || {}).key || "custom";
+    const profileBar = () => {
+      if (!PROFILES.length) return "";
+      const now = profileOf(work[cur]);
+      const btn = (pr) => `<button type="button" data-useprofile="${pr.key}" ${canEdit ? "" : "disabled"} title="${esc(pr.note)}"
+        class="h-8 px-3 rounded-md text-[12.5px] font-medium transition-all ${now === pr.key ? "bg-surface text-fg shadow-[0_1px_2px_rgba(16,24,40,.10)]" : "text-muted hover:text-fg"}">${esc(pr.label)}</button>`;
+      const cur_ = PROFILES.find((pr) => pr.key === now);
+      return `<div class="mt-4 flex flex-wrap items-center gap-3"><span class="text-[12px] font-medium text-fg2">Profile</span>
+        <div class="inline-flex p-1 rounded-lg bg-surface2">${PROFILES.map(btn).join("")}${now === "custom" ? `<span class="h-8 px-3 inline-flex items-center rounded-md text-[12.5px] font-medium bg-surface text-fg shadow-[0_1px_2px_rgba(16,24,40,.10)]">Custom</span>` : ""}</div>
+        <span class="text-[12px] text-muted max-w-[90ch]">${esc(cur_ ? cur_.note : "Changed from a profile by hand. Pick a profile to start again from it.")}</span></div>`;
+    };
     const policyTab = (c) => {
       const cd = d.cadences.find((x) => x.key === c);
       const edited = stepKeys.some((k) => changed(c, k));
@@ -287,6 +301,7 @@
             <div class="inline-flex p-1 rounded-lg bg-surface2">${cads.map(policyTab).join("")}</div>
             ${cur === "weekly" ? `<label class="inline-flex items-center gap-2.5 h-9 px-3 rounded-lg border border-border text-[12.5px] font-medium text-fg2">Run every week ${sw(!!d.weekly_enabled, `id="pol-weekly" aria-label="Run the weekly scan"`, !canEdit)}</label>` : ""}
             <span class="ml-auto flex items-center gap-2">${canEdit ? `<button id="pol-reset" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[12.5px]">${ph("arrow-counter-clockwise", "text-[14px]")}Reset to defaults</button><button type="button" data-testall class="btn btn-accent h-9 px-4 inline-flex items-center gap-1.5 text-[12.5px]">${ph("play", "text-[13px]")}Check everything</button>` : `<span class="text-[12px] text-muted">${ph("lock-simple", "text-[13px]")} Admin only</span>`}</span></div>
+          ${profileBar()}
           ${cd.note ? `<p class="mt-3 text-[13px] leading-relaxed text-muted max-w-[110ch]">${esc(cd.note)}</p>` : ""}
           <div class="mt-4 flex flex-wrap gap-2.5">${kpi("Stages enabled", facts[0][0])}${kpi("Port sweep", facts[1][0], "one pass up to " + (st.full_sweep_one_stage_max || 256) + " addresses")}${kpi("Deep scan", facts[2][0])}${runnerTile()}</div>
         </section>
@@ -402,7 +417,7 @@
     const allTests = () => {
       const p = work[cur], names = new Set();
       STAGES.forEach((sg) => { if (!sg.keys.some((k) => byKey[k] && isOn(p, k))) return;
-        stageTools(sg).forEach(([k, t, , selectable]) => { if (!selectable || (p[k] || []).includes(t)) names.add(TEST_OF[t] || (k === "mirror" ? "screenshot" : t)); }); });
+        stageTools(sg).forEach(([k, t, , selectable]) => { if (!selectable || (p[k] || []).includes(t)) names.add(TEST_OF[t] || (k === "mirror" || k === "screenshots" ? "screenshot" : t)); }); });
       return [...names];
     };
     const expand = (name) => name === "reputation" ? (work[cur].reputation_feeds || []).map((t) => SRC_TEST[t] || t)
@@ -432,6 +447,9 @@
       v.querySelectorAll("[data-ports]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); editPorts(b.dataset.ports); });
       v.querySelectorAll("[data-profile]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); chooseProfile(b.dataset.profile); });
       v.querySelectorAll("[data-pol]").forEach((b) => b.onclick = () => { cur = b.dataset.pol; paint(); });
+      v.querySelectorAll("[data-useprofile]").forEach((b) => b.onclick = () => {
+        const pr = PROFILES.find((x) => x.key === b.dataset.useprofile); if (!pr) return;
+        work[cur] = clone(pr.steps); paint(); toast(`${pr.label} profile selected — save to apply`); });
       v.querySelectorAll("[data-open]").forEach((t) => t.onclick = (e) => { e.stopPropagation(); openCommands(t.dataset.open, t.dataset.tool); });
       v.querySelectorAll("input[data-step]").forEach((inp) => inp.onchange = () => {
         const p = work[inp.dataset.cad], k = inp.dataset.step;

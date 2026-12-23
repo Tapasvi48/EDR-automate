@@ -29,7 +29,7 @@ from . import attribution, auth, db, evidence, integrations, intel, ml, notify, 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source")
 from .cache import cached_call
-from . import nettrust
+from . import gzipbody, nettrust, sync
 
 # a console behind a TLS-inspecting proxy (Zscaler …) trusts its root CA for intel feeds and local scans:
 # EASM_EXTRA_CA_FILE=/path/to/root.crt, or a folder mounted at /certs (docs/zscaler-and-https.md)
@@ -37,6 +37,8 @@ for _line in nettrust.describe_install(nettrust.install_extra_ca()):
     print("[easm] " + _line, flush=True)
 
 app = FastAPI(title="External ASM")
+# remote scanners may gzip their uploads (a laptop scanner on a VPN): inflated, size-capped, before the app reads them
+app.add_middleware(gzipbody.GzipRequestBody)
 # outside integrations (ticketing, SIEM export, scheduled export/report) and the attribution review queue
 app.include_router(integrations.router)
 app.include_router(attribution.router)
@@ -101,6 +103,10 @@ def _startup():
     integrations.ensure()
     attribution.ensure()
     integrations.start_scheduler()
+    # a console on a laptop with EASM_SYNC_* set pushes each finished scan to the central console (easm/sync.py)
+    if sync.configured():
+        sync.ensure()
+        sync.start()
     # probe the installed tools once now, in the background, so the first Settings / Connectors view after a restart
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
@@ -1059,6 +1065,27 @@ def node_result(request: Request, node_id: int, job_id: int, data: dict = Body(d
     if res is None:
         raise HTTPException(409, "This scan is no longer running or was already closed")
     return res
+
+
+@app.post("/api/easm/nodes/{node_id}/push")
+def node_push(request: Request, node_id: int, data: dict = Body(default={})):
+    """A finished scan from a full console running on a laptop (python -m easm.sync), authenticated with the token of
+    a scanner entry made for that laptop. Ingested exactly like a remote scanner's result."""
+    node = _require_node(request, node_id)
+    remote.touch(node, {"version": str(data.get("version") or ""), "hostname": str(data.get("hostname") or ""),
+                        "tools": data.get("tools") or []}, auth.client_ip(request))
+    try:
+        return remote.push(node, data)
+    except remote.PushRefused as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@app.get("/api/easm/sync/status")
+def sync_status():
+    """This console's push-to-central sync (easm/sync.py): pending / pushed scans and the last error."""
+    if not sync.configured():
+        return {"configured": False}
+    return sync.status()
 
 
 @app.post("/api/easm/scan")
@@ -3372,6 +3399,8 @@ _NUM_SETTINGS = {
     "discovery_shard_ips": (0, 16777216), "auto_scan_minutes": (0, 1), "alert_cert_days": (0, 3650),
     "scan_target_workers": (1, 16), "passive_workers": (1, 24), "deep_workers": (1, 32), "enrich_workers": (1, 16),
     "openvas_port": (1, 65535), "rate_limit": (10, 100000), "host_timeout": (10, 7200),
+    "nuclei_web_timeout": (30, 3600), "nuclei_net_timeout": (15, 3600), "nuclei_parallel": (1, 16),
+    "testssl_timeout": (20, 1800), "katana_timeout": (15, 1800), "udp_host_timeout": (15, 3600),
     "passive_max_ips": (0, 1048576), "max_scope": (1, 16777216), "screenshot_cap": (0, 10000),
     "page_shots_per_host": (0, 100), "max_concurrent_scans": (1, 16), "nvd_max_lookups": (0, 1000),
     "port_close_misses": (1, 10), "max_tool_procs": (1, 64), "mirror_pages_per_host": (0, 2000),
