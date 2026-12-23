@@ -56,9 +56,17 @@ FROM pybase AS toolbase
 # treats that as fatal.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       -o APT::Acquire::Retries=10 -o Acquire::Retries-Sleep=10 -o Acquire::http::Timeout=600 \
-      nmap masscan libpcap0.8 ca-certificates git perl libxml-writer-perl libjson-perl \
+      nmap libpcap0.8 ca-certificates git perl libxml-writer-perl libjson-perl \
       whatweb testssl.sh sslscan whois bind9-dnsutils openssl curl dnsmasq-base \
     && rm -rf /var/lib/apt/lists/*
+# masscan gets its own best-effort layer: some company proxies refuse its .deb (403), and port discovery falls back
+# to nmap alone without it (the scan says so), so a missing masscan must not fail the whole build.
+RUN apt-get update && { apt-get install -y --no-install-recommends \
+      -o APT::Acquire::Retries=3 -o Acquire::Retries-Sleep=5 -o Acquire::http::Timeout=120 \
+      masscan || true; }; \
+    command -v masscan >/dev/null 2>&1 && echo "masscan OK" \
+      || echo "WARN: masscan install failed (port discovery will use nmap alone)"; \
+    rm -rf /var/lib/apt/lists/*
 # nikto's HTTPS support: without Net::SSLeay / IO::Socket::SSL it prints "uninitialized value $LW2::_SSL_LIBRARY"
 # and silently tests no https:// site at all (measured 2026-10-28). Its own layer, so the layers above stay cached.
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -2510,6 +2510,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     notes = []
     if not use_nmap and any(p in phases for p in ("fast", "active")):
         notes.append("Nmap is unavailable or disabled; active service checks were skipped (no simulated findings created)")
+    if "fast" in phases and not have("masscan") and use_nmap:
+        # masscan can be missing when a build could not download its package (a company proxy refused it):
+        # discovery then runs on nmap's own quick pass, which works but is slower on large ranges
+        notes.append("masscan is not installed: port discovery used nmap alone (slower on large ranges)")
     nessus_failed = False
     degraded = []     # honest-status notes: engines that failed, so this scan is not a complete measurement
     excl = Exclusions(s)
