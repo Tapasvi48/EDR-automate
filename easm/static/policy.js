@@ -15,7 +15,7 @@
   const sw = (on, attrs, disabled) => `<label class="relative inline-flex items-center ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"} shrink-0" data-noopen><input type="checkbox" ${attrs} ${on ? "checked" : ""} ${disabled ? "disabled" : ""} class="sr-only peer"/><span class="block w-8 h-[18px] rounded-full bg-[#dfe3ea] peer-checked:bg-[#2f6bed] peer-focus-visible:ring-2 peer-focus-visible:ring-[#2f6bed]/40 transition-colors"></span><span class="pointer-events-none absolute left-[2px] top-[2px] size-[14px] rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-[14px]"></span></label>`;
   const sel = "h-7 rounded-md border border-[#e4e6eb] bg-white pl-2.5 pr-7 text-[12.5px] text-[#17181c] outline-none hover:border-[#cfd4dc] focus:border-[#2f6bed] focus:ring-2 focus:ring-[#2f6bed]/15";
   const clone = (o) => JSON.parse(JSON.stringify(o));
-  const NEEDS_VERIFY = ["udp", "katana", "nuclei", "web", "screenshots", "mirror"];
+  const NEEDS_VERIFY = ["udp", "katana", "web", "screenshots", "mirror"];
   const TOOL_KEYS = ["passive", "engines", "web"];
   const hours = (m) => m % 1440 === 0 ? plural(m / 1440, "day") : m % 60 === 0 ? plural(m / 60, "hour") : plural(m, "minute");
   const ICON = { ondemand: "lightning", weekly: "calendar-check" };
@@ -32,21 +32,21 @@
     { keys: ["verify"], icon: "crosshair", title: "Service verification", tone: "#5a3fd1",
       input: "Ports from discovery + ports claimed by passive sources + ports open in earlier scans + ~50 major ports",
       output: "Confirmed services, product and version, OS, version-matched CVEs with CVSS (vulners), Heartbleed, SMBv1",
-      next: "Web services go to the web stages, every service to nuclei; ports not confirmed are closed" },
+      next: "Web services go to the web stages; ports not confirmed are closed" },
     { keys: ["udp"], icon: "broadcast", title: "UDP services", tone: "#5a3fd1",
       input: "Live hosts", output: "Open UDP services (DNS, SNMP, NTP, IKE, SIP …)", next: "Stored with the TCP services" },
     { keys: ["web", "katana"], icon: "globe", title: "Web & TLS", tone: "#c2410c",
       input: "HTTP(S) and TLS services nmap confirmed", output: "Title, technology stack, TLS grade and protocols, WAF / CDN, missing headers, nikto findings, crawled URLs",
-      next: "URLs (and katana's extra pages) go to nuclei" },
-    { keys: ["nuclei"], icon: "bug-beetle", title: "Vulnerability scan", tone: "#b91c1c",
-      input: "Web URLs + crawled pages + every network service (ip:port)", output: "Findings with CVE, CVSS, KEV and EPSS",
-      next: "Merged with nmap / passive / Nessus findings of the same weakness" },
+      next: "Shown on Web apps" },
+    { keys: ["nuclei"], icon: "bug-beetle", title: "nuclei (removed)", tone: "#94a3b8",
+      input: "Not used", output: "nuclei is a ProjectDiscovery tool with an interactsh (OAST) client, so it is not run. Findings come from nmap (vulners), nikto, the TLS tools and Nessus / OpenVAS",
+      next: "Nothing" },
     { keys: ["screenshots", "mirror"], icon: "camera", title: "Screenshots", tone: "#0f766e",
       input: "Web URLs", output: "A screenshot and an HTML snapshot of each site's home page; the site mirror also follows its links", next: "Shown on Web apps" },
     { keys: ["identity"], icon: "identification-card", title: "Ownership", tone: "#475569",
       input: "Hosts without an owner yet", output: "ASN, owner, network and country (RDAP / RIPEstat, cached a day)", next: "Shown on every asset" },
-    { keys: ["bbot"], icon: "robot", title: "BBOT recon", tone: "#475569",
-      input: "The seed", output: "Extra sub-domains and hosts", next: "New hosts join the next scan" },
+    { keys: ["bbot"], icon: "robot", title: "BBOT (removed)", tone: "#94a3b8",
+      input: "Not used", output: "BBOT has an interactsh (OAST) module, so it is not run", next: "Nothing" },
     { keys: ["deep"], icon: "shield-check", title: "Deep scan", tone: "#1e40af",
       input: "Live hosts", output: "Nessus / OpenVAS plugin findings", next: "Merged with the findings above" },
   ];
@@ -105,9 +105,9 @@
         if (step.type === "tools") step.tools.forEach((t) => out.push([k, t, toolLabel(step, t), true]));
         else if (k === "verify") out.push([k, "nmap", "nmap", false]);
         else if (k === "udp") out.push([k, "nmap", "nmap (UDP)", false]);
-        else if (k === "katana") out.push([k, "katana", "katana crawler", false]);
+        else if (k === "katana") out.push([k, "hakrawler", "hakrawler crawler", false]);
         else if (k === "nuclei") out.push([k, "nuclei", "nuclei", false]);
-        else if (k === "screenshots") out.push([k, "httpx", "httpx + Chromium", false]);
+        else if (k === "screenshots") out.push([k, "chromium", "Chromium (headless)", false]);
         else if (k === "mirror") out.push([k, "mirror", "Site mirror", false]);
         else if (k === "identity") out.push([k, "rdap", "RDAP / RIPEstat", false]);
         else if (k === "bbot") out.push([k, "bbot", "BBOT", false]);
@@ -116,9 +116,9 @@
       return out;
     };
     const TOOL_WHAT = { internetdb: "Ports, CVEs and names Shodan already recorded", crtsh: "Certificate-transparency names",
-      reputation: "Malware / abuse / exposure reputation of each address", subfinder: "Passive sub-domain enumeration", dnsx: "Resolves the names found",
+      reputation: "Malware / abuse / exposure reputation of each address", subfinder: "assetfinder: passive sub-domain enumeration", dnsx: "dig: resolves the names found",
       takeover: "Dangling CNAMEs a third party could claim", osint: "More sub-domains from public databases", masscan: "Fast raw SYN port sweep",
-      naabu: "Second sweep engine (halves each engine's rate)", rdap: "Owner, ASN and country of each host", bbot: "Recursive recon (slow)",
+      rdap: "Owner, ASN and country of each host", bbot: "Removed: has an interactsh (OAST) module", nuclei: "Removed: carries an interactsh (OAST) client",
       nessus: "Plugin-based deep vulnerability scan", openvas: "Greenbone deep vulnerability scan" };
     const stageState = (cad, sg) => {
       const p = work[cad];
@@ -250,7 +250,7 @@
     const control = (cad, key) => {
       const step = byKey[key], p = work[cad], dis = !canEdit, data = `data-cad="${cad}" data-step="${key}"`;
       if (!step) return "";
-      if (step.type === "bool") return sw(!!p[key], `${data} aria-label="${esc(step.label)}"`, dis);
+      if (step.type === "bool") return sw(!!p[key] && !step.removed, `${data} aria-label="${esc(step.label)}"`, dis || !!step.removed);
       if (step.type === "ports") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="Port sweep">${Object.entries(SWEEP).map(([k, l]) => `<option value="${k}" ${p.ports === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
       if (step.type === "deep") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="Deep scan">${Object.entries(DEEP).map(([k, l]) => `<option value="${k}" ${p.deep === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
       return sw(p[key].length > 0, `${data} data-group="1" aria-label="${esc(step.label)}"`, dis);

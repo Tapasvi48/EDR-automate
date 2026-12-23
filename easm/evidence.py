@@ -10,6 +10,8 @@ ACTIVE = {
     "nmap", "masscan", "naabu", "discovery", "active", "httpx", "tlsx", "sslscan", "testssl",
     "nuclei", "nikto", "nessus", "openvas", "greenbone", "osp", "sn1per", "katana", "snapshot",
     "whatweb", "wafw00f", "cdncheck", "telecom",
+    # the standard tools that replaced httpx / tlsx / katana (egress.py)
+    "curl", "openssl", "hakrawler",
     # vulnerability-scanner exports imported on the Import page: someone ran that scanner against the asset
     "qualys", "import",
     # Nmap's vulners NSE script reads the service banner we just collected and matches it against the CVE
@@ -29,7 +31,7 @@ PASSIVE = {
     "shodan", "censys", "internetdb", "crtsh", "crt.sh", "alienvault", "otx", "virustotal",
     "urlscan", "securitytrails", "chaos", "subfinder", "amass", "passive", "anubis",
     "certspotter", "hackertarget", "wayback", "riddler", "threatcrowd", "dnsdumpster",
-    "rapiddns", "gau",
+    "rapiddns", "gau", "assetfinder",
     # The keyed reputation/breach providers. Each is an API call about the asset, not a packet to it, so a row from
     # one is a third-party claim. Missing from this set, an AbuseIPDB or LeakIX row classified as `unverified` —
     # neither active nor passive — which dropped it out of the UI's Passive filter and read as an engine we lost

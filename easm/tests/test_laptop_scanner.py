@@ -93,7 +93,7 @@ class InterceptedTlsTests(unittest.TestCase):
         self.assertEqual(tls["intercepted"], "Zscaler")
         self.assertEqual(vulns, [])
         ts.assert_not_called()               # no 90 s testssl run against the proxy
-        self.assertEqual(sink, {"tlsx", "sslscan", "testssl"})   # earlier real TLS findings stay open
+        self.assertEqual(sink, {"openssl", "tlsx", "sslscan", "testssl"})   # earlier real TLS findings stay open
 
     def test_a_normal_certificate_is_graded(self):
         t = {"issuer_cn": "R11", "issuer_org": ["Let's Encrypt"], "subject_cn": "example.com"}

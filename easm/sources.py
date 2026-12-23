@@ -28,7 +28,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import db
+from . import db, egress
 from .cache import cached_call, peek
 
 # A deep engine that stopped because the operator cancelled its scan. The worker turns this into a ScanCancelled, so
@@ -58,6 +58,13 @@ TOOLS = [
     {"key": "cdncheck", "label": "cdncheck", "bins": ["cdncheck"], "cat": "recon", "what": "CDN / WAF / cloud classification", "wired": "Web enrich (if installed)"},
     {"key": "gau", "label": "gau", "bins": ["gau"], "cat": "recon", "what": "Known-URL archive lookup (Wayback, CommonCrawl, OTX, urlscan)", "wired": "Domain targets"},
     {"key": "mapcidr", "label": "mapcidr", "bins": ["mapcidr"], "cat": "discovery", "what": "Slice a large CIDR/range into shards so discovery parallelises", "wired": "Fast phase (large ranges)"},
+    # the established tools that replaced the ProjectDiscovery ones (egress.py): none of them can call back
+    {"key": "curl", "label": "curl", "bins": ["curl"], "cat": "web", "what": "Web probe: status, title, server and response headers (replaced httpx)", "wired": "Web apps"},
+    {"key": "openssl", "label": "OpenSSL", "bins": ["openssl"], "cat": "web", "what": "Certificate, TLS version and cipher of each TLS port (replaced tlsx)", "wired": "TLS grade"},
+    {"key": "dig", "label": "dig", "bins": ["dig"], "cat": "recon", "what": "DNS records of each name, system resolver (replaced dnsx)", "wired": "Domain targets"},
+    {"key": "assetfinder", "label": "assetfinder", "bins": ["assetfinder"], "cat": "recon", "what": "Passive sub-domain discovery (replaced subfinder)", "wired": "Domain targets"},
+    {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (replaced katana)", "wired": "Crawl phase"},
+    {"key": "chromium", "label": "Chromium", "bins": ["chromium", "chromium-browser", "google-chrome"], "cat": "web", "what": "Headless screenshots with background services off (replaced httpx -ss)", "wired": "Screenshots"},
 ]
 _TOOL_CACHE = {"at": 0, "data": None}
 _TOOL_LOCK = threading.Lock()
@@ -113,7 +120,11 @@ def _candidates(bins):
 
 
 def _resolve(t):
-    """(path, version) of the first candidate that really is this tool, else ('', '')."""
+    """(path, version) of the first candidate that really is this tool, else ('', ''). A tool that can call OAST /
+    webhook / paste services (egress.BANNED_TOOLS: nuclei, BBOT, amass ...) is never resolved, even when installed."""
+    from . import egress
+    if egress.banned(t["key"]) or any(egress.banned(b) for b in t["bins"]):
+        return "", ""
     for path in _candidates(t["bins"]):
         ver = _version_banner(path)
         if t.get("must_match") and t["must_match"] not in ver.lower():
@@ -136,6 +147,8 @@ def tool_status(force=False):
         for t, (path, ver) in zip(TOOLS, resolved):
             out[t["key"]] = {"label": t["label"], "cat": t["cat"], "what": t["what"], "wired": t.get("wired", ""),
                              "found": bool(path), "path": path, "version": ver}
+            if egress.banned(t["key"]):
+                out[t["key"]].update(removed=True, wired=egress.BANNED_REASON)
         _TOOL_CACHE.update(at=time.time(), data=out)
         return out
 
@@ -147,7 +160,7 @@ def tool_exe(key):
 
 
 def have(tool):
-    return shutil.which(tool) is not None
+    return not egress.banned(tool) and shutil.which(tool) is not None
 
 
 def nuclei_templates():

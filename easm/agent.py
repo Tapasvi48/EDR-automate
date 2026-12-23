@@ -170,7 +170,7 @@ def _post(base, node_id, token, path, body, timeout=90, ca_pem=None, insecure=No
 def _meta():
     # every engine the console knows about (sources.TOOLS), so a remote-only console can show what its scanners have
     names = dict.fromkeys(b for t in sources.TOOLS for b in t["bins"])
-    names.update(dict.fromkeys(("chromium", "chromium-browser", "google-chrome")))
+    names.update(dict.fromkeys(("chromium", "chromium-browser", "google-chrome", "curl", "openssl", "dig")))
     tools = [t for t in names if scanner.have(t)]
     return {"version": VERSION, "hostname": socket.gethostname(), "tools": tools}
 
@@ -261,9 +261,9 @@ def _ran_engines(settings, mode):
     if "passive" in phases and s.get("passive_enabled") == "1":
         ran.add("passive")
         ran |= {x.strip().lower() for x in str(s.get("passive_sources") or "").split(",") if x.strip()}
-        for key in ("subfinder", "dnsx", "takeover"):
-            if s.get(f"{key}_enabled") == "1" and _installed(key):
-                ran.add(key)
+        for key, tool in (("subfinder", "assetfinder"), ("dnsx", "dig"), ("takeover", "takeover")):
+            if s.get(f"{key}_enabled") == "1" and _installed(tool):
+                ran.update({key, tool})
     if "fast" in phases and s.get("fast_enabled") == "1":
         choice = str(s.get("tcp_discovery_engine") or "masscan").lower()
         chosen = {"naabu", "masscan"} if choice == "both" else {choice}
@@ -278,9 +278,13 @@ def _ran_engines(settings, mode):
         if (s.get("nuclei_enabled", "1") == "1" and _installed("nuclei") and sources.nuclei_templates()):
             ran.add("nuclei")
         if s.get("enrich_enabled", "1") == "1":
-            for tool in ("httpx", "tlsx", "sslscan", "testssl", "whatweb", "wafw00f", "cdncheck", "katana", "nikto"):
+            for tool in ("sslscan", "testssl", "whatweb", "wafw00f", "nikto"):
                 if s.get(f"{tool}_enabled", "1") == "1" and _installed(tool):
                     ran.add(tool)
+            # the standard tools that replaced httpx / tlsx / katana (egress.py); the old names are credited too
+            for old, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler")):
+                if s.get(f"{old}_enabled", "1") == "1" and _installed(tool):
+                    ran.update({old, tool})
             if s.get("screenshot_enabled", "1") == "1":
                 ran.add("screenshot")
     if mode in ("nessus", "openvas"):

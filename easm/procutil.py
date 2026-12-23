@@ -82,6 +82,9 @@ def _stop(proc):
 def run_bounded(cmd, timeout, input=None, cancel_event=None, **kw):  # noqa: A002 - mirrors subprocess.run
     """subprocess.run(cmd, input=..., capture_output=True, text=True, timeout=timeout) that ends the tool's whole
     process group on timeout or cancel. Raises subprocess.TimeoutExpired (with the partial output) or Cancelled."""
+    from . import egress
+    if cmd and egress.banned(cmd[0]):   # a tool that can call OAST / webhook / paste services never starts
+        raise egress.Banned(f"{os.path.basename(str(cmd[0]))}: {egress.BANNED_REASON}")
     kw.pop("capture_output", None)
     kw.pop("text", None)
     stdin = subprocess.PIPE if input is not None else kw.pop("stdin", subprocess.DEVNULL)

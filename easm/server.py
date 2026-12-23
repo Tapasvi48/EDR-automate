@@ -3231,6 +3231,8 @@ ENGINE_SWITCH = {
     "amass": "amass_enabled", "dnsx": "dnsx_enabled", "theharvester": "theharvester_enabled",
     "asnmap": "asnmap_enabled", "gau": "gau_enabled", "bbot": "bbot_enabled",
     "mapcidr": "mapcidr_enabled", "screenshot": "screenshot_enabled",
+    "curl": "httpx_enabled", "openssl": "tlsx_enabled", "hakrawler": "katana_enabled", "assetfinder": "subfinder_enabled",
+    "dig": "dnsx_enabled", "chromium": "screenshot_enabled",
 }
 
 
@@ -3244,6 +3246,9 @@ def _rdap_probe():
 
 
 def _connector_probe(name: str):
+    from . import egress
+    if egress.banned(name):
+        return {"ok": False, "detail": f"{name} is {egress.BANNED_REASON} (removed from the scanner)", "proves": "binary"}
     if name == "rdap":
         return _rdap_probe()
     if name == "takeover":   # pure DNS + fingerprint logic on the scanner: nothing external to reach
@@ -3631,8 +3636,11 @@ def _policy_tool_status(s):
                 out[name].update(state="warn", label="Scanner offline", note=f"answered a test from the console; {offline_note}")
             else:
                 out[name].update(state="ok", label="Tested OK", note=last["detail"])
+    from . import egress
     for k, v in _scan_tool_status().items():
-        if v.get("found"):
+        if egress.banned(k):
+            put(k, "warn", "Removed", egress.BANNED_REASON)
+        elif v.get("found"):
             put(k, "ok", "Ready", "", v.get("path") or runner)
         elif v.get("offline_on"):
             put(k, "warn", "Scanner offline", f"installed on {', '.join(v['offline_on'])}, which is offline", v.get("path") or "")
@@ -3643,6 +3651,11 @@ def _policy_tool_status(s):
                                                      if never and len(never) == len(nodes) else offline_note))
         else:
             put(k, "fail", "Not installed", "missing on the online scanners" if remote_only else "not installed on this server")
+    # the policy steps kept the old tool names; each now runs the standard tool that replaced it (egress.py)
+    for token, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler"), ("subfinder", "assetfinder"),
+                        ("dnsx", "dig")):
+        if tool in out:
+            out[token] = dict(out[tool])
     chrome_on = any(("chromium" in (n.get("tools") or []) or "google-chrome" in (n.get("tools") or [])) for n in nodes if n["online"]) \
         if remote_only else bool(shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
     put("chromium", "ok" if chrome_on else ("warn" if no_runner else "fail"), "Ready" if chrome_on else ("Scanner offline" if no_runner else "Chromium missing"),

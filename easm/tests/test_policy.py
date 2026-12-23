@@ -91,7 +91,8 @@ class ValidationTests(unittest.TestCase):
         full = policy.PROFILES["complete"]
         self.assertEqual(full["ports"], "full")
         self.assertEqual(full["web"], list(policy.DEFAULT_WEB_TOOLS))   # whatweb is opt-in (httpx -td covers it)
-        self.assertTrue(all(full[k] for k in policy.BOOL_STEPS if k != "bbot"))
+        self.assertTrue(all(full[k] for k in policy.BOOL_STEPS if k not in policy.REMOVED_STEPS))
+        self.assertFalse(any(full[k] or std[k] for k in policy.REMOVED_STEPS))   # nuclei, BBOT: removed (egress.py)
         self.assertEqual(full["deep"], "due")
         # BBOT is off in every default: it is the one engine an operator opts into
         self.assertFalse(any(p["bbot"] for p in list(d.values()) + list(policy.PROFILES.values())))
@@ -131,17 +132,17 @@ class ValidationTests(unittest.TestCase):
 
     def test_tool_steps_are_ordered_and_deduped(self):
         ok, _ = policy.validate(dict(policy.DEFAULTS["weekly"], web=["nikto", "httpx", "httpx"],
-                                      passive=["dnsx", "dnsx", "crtsh"], engines=["naabu", "masscan"]))
+                                      passive=["dnsx", "dnsx", "crtsh"], engines=["naabu", "masscan", "masscan"]))
         self.assertEqual(ok["web"], ["httpx", "nikto"])
         self.assertEqual(ok["passive"], ["crtsh", "dnsx"])
-        self.assertEqual(ok["engines"], ["masscan", "naabu"])   # canonical order, no duplicates
+        self.assertEqual(ok["engines"], ["masscan"])   # no duplicates; naabu (ProjectDiscovery) dropped quietly
 
     def test_summary_reads_plainly(self):
         s = policy.summary("ondemand", dict(policy.DEFAULTS["ondemand"], ports="top", passive=["internetdb", "crtsh", "subfinder", "dnsx", "takeover"],
                                             web=["httpx", "tlsx"], udp=False), {"warm_top_ports": "1000"})
-        self.assertTrue(s.startswith("Scan now: passive recon (InternetDB, crt.sh, subfinder, dnsx, Takeover check), "
+        self.assertTrue(s.startswith("Scan now: passive recon (InternetDB, crt.sh, assetfinder, dig, Takeover check), "
                                      "a top-1000 port sweep with masscan"), s)
-        self.assertIn("web / TLS (httpx, tlsx)", s)
+        self.assertIn("web / TLS (curl + whatweb, openssl)", s)
         self.assertNotIn("UDP", s)
         self.assertIn("full 65,535-port sweep of the live hosts", policy.summary("ondemand", policy.PROFILES["complete"]))
         self.assertIn("full 65,535-port sweep when this seed is due", policy.summary("ondemand", policy.DEFAULTS["ondemand"]))
@@ -167,7 +168,7 @@ class StorageTests(PolicyDB):
         """Policies saved by the previous version while still on its all-tools default move to Standard; a policy
         the operator changed stays as it was."""
         import json as _json
-        old = {k: v for k, v in policy.PROFILES["complete"].items() if k != "screenshots"}
+        old = dict(policy._OLD_DEFAULT)   # what the previous version shipped (nuclei on)
         changed = dict(old, udp=False)
         self.c.execute("INSERT INTO scan_policies(cadence, steps) VALUES ('ondemand', ?)", (_json.dumps(old),))
         self.c.execute("INSERT INTO scan_policies(cadence, steps) VALUES ('weekly', ?)", (_json.dumps(changed),))
@@ -237,8 +238,9 @@ class EffectiveSettingsTests(unittest.TestCase):
     def test_the_standard_profile_leaves_the_slow_tools_off(self):
         e = policy.effective_settings(dict(self.S, page_shots_per_host="8"), policy.DEFAULTS["ondemand"])
         for k in ("httpx_enabled", "tlsx_enabled", "sslscan_enabled", "screenshot_enabled", "snapshot_enabled",
-                  "nuclei_enabled", "katana_enabled", "udp_enabled"):
+                  "katana_enabled", "udp_enabled"):
             self.assertEqual(e[k], "1", k)
+        self.assertEqual(e["nuclei_enabled"], "0")   # removed (egress.py)
         for k in ("testssl_enabled", "nikto_enabled", "whatweb_enabled", "wafw00f_enabled", "mirror_enabled",
                   "osint_wayback", "gau_enabled"):
             self.assertEqual(e.get(k, "0"), "0", k)
@@ -248,11 +250,12 @@ class EffectiveSettingsTests(unittest.TestCase):
     def test_ondemand_is_the_complete_first_scan(self):
         e = policy.effective_settings(self.S, policy.PROFILES["complete"])
         for k in ("passive_enabled", "fast_enabled", "active_enabled", "enrich_enabled", "udp_enabled", "katana_enabled",
-                  "mirror_enabled", "screenshot_enabled", "snapshot_enabled", "nuclei_enabled", "subfinder_enabled",
+                  "mirror_enabled", "screenshot_enabled", "snapshot_enabled", "subfinder_enabled",
                   "dnsx_enabled", "takeover_enabled", "osint_wappalyzer_enabled", *[f"{t}_enabled" for t in policy.DEFAULT_WEB_TOOLS]):
             self.assertEqual(e[k], "1", k)
         self.assertEqual(e["whatweb_enabled"], "0")   # opt-in: httpx -td identifies the stack already
         self.assertEqual(e["bbot_enabled"], "0")
+        self.assertEqual(e["nuclei_enabled"], "0")   # removed (egress.py)
         self.assertEqual((e["policy_sweep"], e["policy_deep"], e["policy_identity"]), ("full", "due", "1"))
         # a narrowed on-demand policy still narrows: the keyless OSINT sources follow the "osint" passive tool
         narrow = policy.effective_settings(self.S, dict(policy.PROFILES["complete"], passive=["internetdb"]))
@@ -275,8 +278,7 @@ class EffectiveSettingsTests(unittest.TestCase):
     def test_the_discovery_engine_choice_reaches_the_sweep(self):
         get = lambda eng: policy.effective_settings(self.S, dict(policy.DEFAULTS["weekly"], engines=list(eng)))["tcp_discovery_engine"]
         self.assertEqual(get(("masscan",)), "masscan")
-        self.assertEqual(get(("naabu",)), "naabu")
-        self.assertEqual(get(("masscan", "naabu")), "both")
+        self.assertEqual(get(()), "masscan")   # naabu was replaced by masscan + nmap
 
     def test_the_full_sweep_is_a_setting_the_pipeline_reads(self):
         self.assertEqual(policy.effective_settings(self.S, dict(policy.DEFAULTS["weekly"], ports="auto"))["policy_sweep"], "auto")
@@ -287,9 +289,9 @@ class EffectiveSettingsTests(unittest.TestCase):
     def test_the_policy_decides_not_a_stale_settings_switch(self):
         """Settings lost its per-tool switches; a value an older Settings page left behind must neither block a tool
         the policy runs nor run one the policy leaves off."""
-        e = policy.effective_settings(dict(self.S, nikto_enabled="0", bbot_enabled="0"), dict(policy.PROFILES["complete"], bbot=True))
+        e = policy.effective_settings(dict(self.S, nikto_enabled="0", bbot_enabled="1"), dict(policy.PROFILES["complete"], bbot=True))
         self.assertEqual(e["nikto_enabled"], "1")
-        self.assertEqual(e["bbot_enabled"], "1")
+        self.assertEqual(e["bbot_enabled"], "0")      # BBOT is removed (egress.py): never on, whatever is stored
         e = policy.effective_settings(dict(self.S, bbot_enabled="1", nikto_enabled="1"), dict(policy.DEFAULTS["weekly"], web=["httpx"]))
         self.assertEqual(e["bbot_enabled"], "0")      # off in every default policy
         self.assertEqual(e["nikto_enabled"], "0")

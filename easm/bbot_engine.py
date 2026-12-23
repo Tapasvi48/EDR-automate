@@ -122,7 +122,11 @@ def ensure_schema(conn=None):
 
 
 def exe():
-    """Path of the bbot binary, or None."""
+    """Path of the bbot binary, or None. Always None: BBOT has an interactsh (OAST) module, and a tool that can call
+    such a service is not used (egress.BANNED_TOOLS), so the engine stays off even where bbot is installed."""
+    from . import egress
+    if egress.banned("bbot"):
+        return None
     try:
         from . import sources
         p = sources.tool_exe("bbot")

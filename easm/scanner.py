@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from concurrent.futures import as_completed
 from .jobctx import JobPool as ThreadPoolExecutor   # pool tasks inherit the scan job (artifact attribution)
 
-from . import db, enrich, evidence, intel, jobctx, notify, osmap, procutil, sources, takeover
+from . import db, egress, enrich, evidence, intel, jobctx, notify, osmap, procutil, sources, takeover
 from .cache import cached_call
 
 # ---- port risk weighting: which exposed services matter most on the public internet ----
@@ -306,7 +306,7 @@ def _sandbox_cmd(cmd):
     return ["docker", "run", *flags, img, *cmd]
 
 
-_ENRICH_ENGINES = {"httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f", "cdncheck", "screenshot"}
+_ENRICH_ENGINES = {"curl", "openssl", "httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f", "screenshot"}
 _HEAVY_TOOLS = {"nmap", "masscan", "naabu", "nuclei"}
 _TOOL_SEM = {"sem": None}
 _TOOL_SEM_LOCK = threading.Lock()
@@ -544,6 +544,8 @@ _WHICH = {}   # tool → (found?, when looked up). A scan asks `have("nmap")` / 
 
 def have(tool):
     """Is `tool` on PATH? Cached for 10 minutes: the tool set only changes when the image is rebuilt."""
+    if egress.banned(tool):   # can call OAST / webhook / paste services: never used, even when installed (egress.py)
+        return False
     hit = _WHICH.get(tool)
     if hit is None or time.time() - hit[1] > 600:
         hit = _WHICH[tool] = (shutil.which(tool) is not None, time.time())
@@ -1552,6 +1554,7 @@ def _nmap_udp(value, s, phase, cancel_event=None, errors=None):
 
 
 _CONFIRMERS = {"nmap", "nessus", "openvas", "greenbone", "osp", "httpx", "tlsx", "sslscan", "testssl", "nuclei",
+               "curl", "openssl", "hakrawler",
                "whatweb", "wafw00f", "katana", "nikto", "cdncheck", "telecom"}
 _DISCOVERY_ONLY = {"masscan", "naabu", "bbot_portscan"}
 
@@ -2062,7 +2065,7 @@ def _host_full_swept(ip, s):
 # The slow, per-service engines. They are what a repeat scan skips when nothing about the host changed
 # (deep_recheck_hours), and their silence must never close a finding — so a skipped host gets this whole set
 # recorded as "did not answer this scan".
-_DEEP_ENGINES = _ENRICH_ENGINES | {"nuclei", "katana", "bbot_active"}
+_DEEP_ENGINES = _ENRICH_ENGINES | {"nuclei", "katana", "hakrawler", "bbot_active"}
 
 
 def deep_fingerprint(ports):
@@ -2708,8 +2711,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
 
         # ---------------- recon: sub-domains of domain targets (intelligence only — never scanned automatically) ----------------
         passive_sources = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",")}
-        recon_on = (s.get("subfinder_enabled", "1") == "1" and sources.tool_exe("subfinder")) or \
-                   (s.get("amass_enabled", "1") == "1" and sources.tool_exe("amass")) or "crtsh" in passive_sources
+        # assetfinder took subfinder's place (the setting kept its name); amass is not used (egress.py)
+        recon_on = (s.get("subfinder_enabled", "1") == "1" and sources.tool_exe("assetfinder")) or "crtsh" in passive_sources
 
         def _recon_pass(report):
             """Name/DNS/takeover recon of the domain seeds. `report(msg)` names the current phase for the timeline."""
@@ -2725,8 +2728,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     notes.append(f"{len(found)} sub-domains of {t['value']}")
                 if n_id:
                     notes.append(f"{n_id} e-mail identities from OSINT")
-                if s.get("dnsx_enabled", "1") == "1" and sources.tool_exe("dnsx"):
-                    _store_dns(tid, recs)   # every name's records, from the one dnsx pass in enrich.subdomains
+                if s.get("dnsx_enabled", "1") == "1" and sources.tool_exe("dig"):
+                    _store_dns(tid, recs)   # every name's records, from the one dig pass in enrich.subdomains
                     if recs:
                         notes.append(f"{len(recs)} DNS records")
                     # subdomain-takeover check on the CNAMEs we just resolved (dangling → claimable service)
@@ -3104,11 +3107,11 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 deep_workers = max(1, min(32, int(s.get("deep_workers") or 10) // inner_div))
                 # katana: crawl live web hosts for extra endpoints (concurrent), then feed them to nuclei
                 crawl_urls = {}
-                if s.get("katana_enabled", "1") == "1" and sources.tool_exe("katana"):
+                if s.get("katana_enabled", "1") == "1" and sources.tool_exe("hakrawler"):
                     web_hosts = [ip for ip in tips if ip not in skip_deep and merged.get(ip)
                                  and enrich.web_targets(merged[ip]["ports"])]
                     if web_hosts:
-                        STATUS.update(total=max(1, len(web_hosts)), done=0, phase=f"crawl · katana · {len(web_hosts)} hosts · {deep_workers} workers")
+                        STATUS.update(total=max(1, len(web_hosts)), done=0, phase=f"crawl · hakrawler · {len(web_hosts)} hosts · {deep_workers} workers")
                         def _crawl(ip):
                             bases = [f"{sch}://{ip}:{p}" for p, sch in enrich.web_targets(merged[ip]["ports"])]
                             return ip, enrich.katana_crawl(bases, s)
@@ -3534,9 +3537,14 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             if s.get("nuclei_enabled", "1") == "1" and have("nuclei") and sources.nuclei_templates():
                 ran.add("nuclei")
             if s.get("enrich_enabled", "1") == "1":
-                for eng in ("httpx", "tlsx", "sslscan", "testssl", "whatweb", "wafw00f", "cdncheck", "katana", "nikto"):
+                for eng in ("sslscan", "testssl", "whatweb", "wafw00f", "nikto"):
                     if s.get(f"{eng}_enabled", "1") == "1" and sources.tool_exe(eng):
                         ran.add(eng)
+                # the standard tools that replaced httpx / tlsx / katana (egress.py). The old names are credited too, so
+                # a header or certificate finding an older scan stored under httpx / tlsx can still close.
+                for old, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler")):
+                    if s.get(f"{old}_enabled", "1") == "1" and sources.tool_exe(tool):
+                        ran.update({old, tool})
                 if s.get("screenshot_enabled", "1") == "1":
                     ran.add("screenshot")
 
@@ -3937,9 +3945,9 @@ def command_preview(pol, s=None):
         add("passive", "reputation", f"GET {' / '.join(feeds) or 'no feed chosen'} for {host}",
             "only the chosen feeds that have a key or keyless access", "http")
     if "subfinder" in passive:
-        add("passive", "subfinder", ["subfinder", "-d", "example.com", "-silent", "-timeout", "20", "-max-time", "2"], "domain seeds only")
+        add("passive", "assetfinder", ["assetfinder", "--subs-only", "example.com"], "domain seeds only")
     if "dnsx" in passive:
-        add("passive", "dnsx", ["dnsx", "-silent", "-json", "-a", "-resp", "-retry", "1"], "names on stdin")
+        add("passive", "dig", ["dig", "-f", "<names × A AAAA CNAME MX NS TXT>"], "a few batches in parallel, this machine's resolver")
     if "takeover" in passive:
         add("passive", "takeover", "resolve each sub-domain's CNAME and match it against known takeover fingerprints", "", "http")
     if "osint" in passive:
@@ -3969,15 +3977,12 @@ def command_preview(pol, s=None):
         add("udp", "nmap", _nmap_udp_cmd(host, s)[0], "major UDP services")
     if pol.get("katana"):
         kt = max(10, int(s.get("katana_timeout") or 90) - 15)
-        add("katana", "katana", ["katana", "-list", "<web-urls.txt>", "-silent", "-jc", "-d", "2", "-c", "10", "-timeout", "10", "-rl", "80",
-                                 "-ct", f"{kt}s"])
-    if pol.get("nuclei"):
-        add("nuclei", "nuclei", nuclei_cmd("<web-urls+crawled-pages.txt>", "<findings.jsonl>", "web", s), "web pass · non-intrusive templates")
-        add("nuclei", "nuclei", nuclei_cmd("<ip:port of the other services.txt>", "<findings.jsonl>", "network", s),
-            "network pass · SSH / FTP / SMTP / TLS templates only")
+        add("katana", "hakrawler", ["hakrawler", "-d", "2", "-t", "8", "-insecure", "-u", "-timeout", f"{kt}"], "web URLs on stdin, same site only")
     web = {
-        "httpx": ["httpx", "-silent", "-json", "-irh", "-title", "-sc", "-server", "-td", "-cdn", "-fr", "-timeout", "8", "-retries", "1", "-rl", "40"],
-        "tlsx": ["tlsx", "-u", f"{host}:443", "-json", "-silent", "-tv", "-cipher", "-ex", "-ss", "-mm", "-timeout", "8", "-retry", "1"],
+        "httpx": ["curl", "-sk", "-L", "--max-redirs", "3", "--max-time", "8", "-D", "<headers>", "-o", "<body>", url + "/",
+                  "&&", "whatweb", "--log-json=-", "--no-errors", "-a", "1", url],
+        "tlsx": ["openssl", "s_client", "-connect", f"{host}:443", "-showcerts", "|", "openssl", "x509", "-noout", "-subject",
+                 "-issuer", "-enddate", "-ext", "subjectAltName"],
         "sslscan": ["sslscan", "--no-colour", "--no-failed", "--xml=-", f"{host}:443"],
         "testssl": ["testssl", "--fast", "--quiet", "--warnings", "off", "--connect-timeout", "5", "--openssl-timeout", "5",
                     "--jsonfile-pretty", "<report.json>", f"{host}:443"],
@@ -3987,18 +3992,18 @@ def command_preview(pol, s=None):
     }
     for t in pol.get("web") or []:
         if t in web:
-            add("web", t, web[t], {"httpx": "web URLs on stdin", "nikto": "first two web ports of each host"}.get(t, ""))
+            add("web", {"httpx": "curl + whatweb", "tlsx": "openssl"}.get(t, t), web[t],
+                {"httpx": "each web port", "nikto": "first two web ports of each host"}.get(t, ""))
     if pol.get("screenshots", pol.get("mirror")):
-        add("screenshots", "httpx", ["httpx", "-silent", "-json", "-ss", "-system-chrome", "-esb", "-srd", "<screenshots-dir>", "-st", "12", "-sid", "1",
-                                     "-no-screenshot-full-page", "-timeout", "12", "-retries", "0", "-rl", "20"], "screenshot of each service's home page")
+        add("screenshots", "chromium", ["chromium", "--headless=new", "--disable-background-networking", "--disable-component-update",
+                                        "--host-resolver-rules=MAP * ~NOTFOUND", "--window-size=1280,800", "--screenshot=<file>", url + "/"],
+            "screenshot of each service's home page; nothing but the target is contacted")
     if pol.get("mirror"):
         add("mirror", "mirror", f"GET each page linked from https://{host}/ (same host, 3 clicks deep, up to "
                                 f"{s.get('mirror_pages_per_host') or 100} pages), keep its HTML, then screenshot up to "
                                 f"{s.get('page_shots_per_host') or 8} of them", "site mirror", "http")
     if pol.get("identity"):
         add("identity", "rdap", f"GET https://rdap.org/ip/{host} · RIPEstat routing for the ASN", "owner / ASN / country", "http")
-    if pol.get("bbot"):
-        add("bbot", "bbot", ["bbot", "-t", "example.com", "-rf", "passive", "--json"], "only when Settings → BBOT is on")
     if pol.get("deep") != "off":
         add("deep", (s.get("deep_scan_engine") or "nessus").split(",")[0],
             "Nessus / OpenVAS REST API: create a scan for the live hosts, launch it, poll, import the results",

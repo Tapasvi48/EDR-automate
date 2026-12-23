@@ -24,8 +24,10 @@ CADENCE_LEAD = {"ondemand": "Scan now", "weekly": "Every week"}
 WEEK_DAYS = 7
 
 PASSIVE_TOOLS = ("internetdb", "crtsh", "reputation", "subfinder", "dnsx", "takeover", "osint")
-PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "Reputation feeds", "subfinder": "subfinder",
-                 "dnsx": "dnsx", "takeover": "Takeover check", "osint": "OSINT sources"}
+# The tokens "subfinder" and "dnsx" stay (stored policies); they now run assetfinder and dig, which replaced the
+# ProjectDiscovery tools (egress.py).
+PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "Reputation feeds", "subfinder": "assetfinder",
+                 "dnsx": "dig", "takeover": "Takeover check", "osint": "OSINT sources"}
 REPUTATION_TOKENS = ("alienvault", "virustotal", "abuseipdb", "leakix", "urlhaus")
 REPUTATION_LABEL = {"virustotal": "VirusTotal", "alienvault": "AlienVault OTX", "abuseipdb": "AbuseIPDB", "leakix": "LeakIX",
                     "urlhaus": "URLhaus"}
@@ -38,8 +40,14 @@ OSINT_LABEL = {"hackertarget": "HackerTarget", "wayback": "Wayback Machine", "ce
 OSINT_SWITCH = {"hackertarget": "osint_hackertarget", "wayback": "osint_wayback", "certspotter": "osint_certspotter",
                 "anubis": "osint_anubis", "rapiddns": "osint_rapiddns", "alienvault": "osint_alienvault", "gau": "gau_enabled"}
 OSINT_KEYED = {"urlscan": "urlscan_key", "securitytrails": "securitytrails_key", "chaos": "chaos_key"}
-ENGINES = ("masscan", "naabu")
+# naabu (ProjectDiscovery) was swapped for the standard tools: masscan sweeps, nmap verifies (and sweeps when masscan
+# is missing). A stored or posted policy that still names naabu has it dropped quietly.
+ENGINES = ("masscan",)
+REMOVED_TOKENS = {"naabu"}
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f")
+# "httpx" and "tlsx" stay as tokens (stored policies) and now run curl + whatweb and openssl (egress.py)
+WEB_LABEL = {"httpx": "curl + whatweb", "tlsx": "openssl", "sslscan": "sslscan", "testssl": "testssl", "nikto": "nikto",
+             "whatweb": "whatweb (deeper)", "wafw00f": "wafw00f"}
 # whatweb is off by default: httpx -td already identifies the technology stack (Wappalyzer fingerprints) from the same
 # response, and whatweb added up to 40 s per host for the same answer. It stays selectable per policy.
 DEFAULT_WEB_TOOLS = [t for t in WEB_TOOLS if t != "whatweb"]
@@ -49,7 +57,7 @@ DEEP_CHOICES = ("off", "due", "on")
 # step key → how the UI shows it. `type`: bool | ports | tools | deep
 STEPS = [
     {"key": "passive", "label": "Passive recon", "type": "tools", "tools": list(PASSIVE_TOOLS), "tool_labels": PASSIVE_LABEL,
-     "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, subfinder + dnsx sub-domains, "
+     "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, assetfinder + dig sub-domains, "
              "takeover check and the keyless OSINT sources."},
     {"key": "reputation_feeds", "label": "Reputation feeds", "type": "tools", "tools": list(REPUTATION_TOKENS),
      "tool_labels": REPUTATION_LABEL, "sub_of": "passive",
@@ -61,24 +69,25 @@ STEPS = [
      "what": "Top ports (plus every port already known open), an automatic choice (top ports, with a full 65,535 sweep "
              "when the seed is due for one), or all 65,535 — one pass over every address of a range up to 256 addresses; on a larger range only on hosts that answer a top port or that an earlier scan or Shodan already knows."},
     {"key": "engines", "label": "Discovery engine", "type": "tools", "tools": list(ENGINES),
-     "what": "masscan is the fastest raw SYN sweep; adding naabu double-checks it but halves each engine's packet rate."},
+     "what": "masscan raw SYN sweep; nmap verifies what it finds (and sweeps by itself when masscan is missing)."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
      "what": "nmap -sV on the ports the sweep found, the ports passive sources claim and the ports already known open — "
              "confirms, versions and closes; safe NSE scripts add version-matched CVEs with CVSS (vulners), Heartbleed "
              "and SMBv1."},
     {"key": "udp", "label": "UDP", "type": "bool", "what": "nmap UDP probe of the major UDP services (DNS, SNMP, IKE, SIP, …)."},
-    {"key": "katana", "label": "Katana crawl", "type": "bool", "what": "Crawls each web service for extra pages to test."},
-    {"key": "nuclei", "label": "Nuclei", "type": "bool", "what": "Non-intrusive nuclei templates on web and network services."},
-    {"key": "web", "label": "Web / TLS", "type": "tools", "tools": list(WEB_TOOLS),
-     "what": "httpx fingerprint, TLS audit (tlsx, sslscan, testssl), nikto safe checks, whatweb, wafw00f."},
+    {"key": "katana", "label": "hakrawler crawl", "type": "bool", "what": "Crawls each web service for extra same-site pages (hakrawler)."},
+    {"key": "nuclei", "label": "Nuclei (removed)", "type": "bool", "removed": True,
+     "what": "Not used: nuclei carries an interactsh (OAST) client and templates that send interact.sh / oast.* payloads."},
+    {"key": "web", "label": "Web / TLS", "type": "tools", "tools": list(WEB_TOOLS), "tool_labels": WEB_LABEL,
+     "what": "curl + whatweb fingerprint, TLS audit (openssl, sslscan, testssl), nikto safe checks, wafw00f."},
     {"key": "screenshots", "label": "Landing-page screenshots", "type": "bool",
      "what": "One screenshot and one HTML snapshot of each web service's home page."},
     {"key": "mirror", "label": "Site mirror & page screenshots", "type": "bool",
      "what": "Follows each site's own links (up to mirror_pages_per_host pages), keeps their HTML and screenshots the "
              "crawled pages. Slow: off in the Standard profile."},
     {"key": "identity", "label": "Identity", "type": "bool", "what": "ASN / whois owner for hosts that lack it (cached a day)."},
-    {"key": "bbot", "label": "BBOT", "type": "bool",
-     "what": "Optional BBOT recursive recon (slow — off by default). Its preset and active modules are in Settings."},
+    {"key": "bbot", "label": "BBOT (removed)", "type": "bool", "removed": True,
+     "what": "Not used: BBOT has an interactsh (OAST) module."},
     {"key": "deep", "label": "Deep scan (Nessus / OpenVAS)", "type": "deep",
      "what": "off · when due (Settings: first-scan / every-14-days deep toggles) · on every run of this policy."},
 ]
@@ -87,14 +96,15 @@ BOOL_STEPS = tuple(st["key"] for st in STEPS if st["type"] == "bool")
 TOOL_STEPS = {"passive": PASSIVE_TOOLS, "engines": ENGINES, "web": WEB_TOOLS,
               "reputation_feeds": REPUTATION_TOKENS, "osint_sources": OSINT_SOURCES}
 # steps that work on what nmap verified: without verification there is nothing for them to run on
-NEEDS_VERIFY = ("udp", "katana", "nuclei", "web", "screenshots", "mirror")
+NEEDS_VERIFY = ("udp", "katana", "web", "screenshots", "mirror")
+REMOVED_STEPS = tuple(st["key"] for st in STEPS if st.get("removed"))
 
 # Scan profiles: a whole policy in one click (Scan Policies → Profile). Both policies start on Standard.
 PROFILE_LABEL = {"standard": "Standard", "complete": "Complete"}
 PROFILE_NOTE = {
     "standard": "Fast and enough for a normal external scan: every passive source except the slow URL archives, the top "
                 "1,000 ports plus the major ports and every port seen open before (a full 65,535 sweep for new hosts and "
-                "every full_sweep_days), nmap verification, UDP, a short crawl, nuclei, httpx / tlsx / sslscan and "
+                "every full_sweep_days), nmap verification, UDP, a short crawl, curl + whatweb / openssl / sslscan and "
                 "landing-page screenshots. No testssl, nikto, whatweb, wafw00f, site mirror or deep scan.",
     "complete": "Everything: all 65,535 ports on every scan, every web / TLS tool (testssl, nikto, wafw00f), the site "
                 "mirror with page screenshots, and a deep scan when one is due. Several times slower than Standard.",
@@ -103,17 +113,17 @@ FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the U
 STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan"]
 PROFILES = {
     "standard": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "udp": True,
-                 "katana": True, "nuclei": True, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,
+                 "katana": True, "nuclei": False, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,
                  "identity": True, "bbot": False, "deep": "off", "reputation_feeds": list(REPUTATION_TOKENS),
                  "osint_sources": list(FAST_OSINT)},
     "complete": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
-                 "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "screenshots": True, "mirror": True,
+                 "katana": True, "nuclei": False, "web": list(DEFAULT_WEB_TOOLS), "screenshots": True, "mirror": True,
                  "identity": True, "bbot": False, "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS),
                  "osint_sources": list(OSINT_SOURCES)},
 }
 # The policies this version used to ship as the default for both cadences (now the Complete profile). A stored policy
 # that is still exactly this was never customised: it moves to Standard once (see `get_all`).
-_OLD_DEFAULT = {k: v for k, v in PROFILES["complete"].items() if k != "screenshots"}
+_OLD_DEFAULT = {**{k: v for k, v in PROFILES["complete"].items() if k != "screenshots"}, "nuclei": True}   # as shipped then
 
 DEFAULTS = {"ondemand": json.loads(json.dumps(PROFILES["standard"])), "weekly": json.loads(json.dumps(PROFILES["standard"]))}
 DEFAULT_NOTES = {
@@ -166,6 +176,8 @@ def validate(pol):
         if not isinstance(pol[k], bool):
             errs.append(f"{k} must be true or false")
         out[k] = pol[k]
+    for k in REMOVED_STEPS:   # a removed engine switched on in a stored or posted policy is ignored, not an error
+        out[k] = False
     if pol["ports"] not in PORT_CHOICES:
         errs.append("ports must be one of " + ", ".join(PORT_CHOICES))
     # top: the top ports + the major ports + every port seen open before · auto: the same, plus a full 65,535 sweep
@@ -177,6 +189,8 @@ def validate(pol):
     out["deep"] = pol["deep"]
     for k, allowed in TOOL_STEPS.items():
         v = pol[k]
+        if isinstance(v, list):   # a removed tool (naabu) in a stored or posted policy is dropped, not an error
+            v = [t for t in v if t not in REMOVED_TOKENS]
         if not isinstance(v, list) or any(not isinstance(t, str) or t not in allowed for t in v):
             errs.append(f"{k} must be a list of: " + ", ".join(allowed))
             v = []
@@ -184,7 +198,7 @@ def validate(pol):
     if errs:
         return None, errs
     if out["ports"] != "off" and not out["engines"]:
-        errs.append("a port sweep needs a discovery engine (masscan or naabu)")
+        errs.append("a port sweep needs a discovery engine (masscan)")
     if out["verify"] and out["ports"] == "off":
         errs.append("nmap verification needs a port sweep (off is not a sweep)")
     if not out["verify"]:
@@ -290,7 +304,7 @@ def effective_settings(s, pol):
     e["passive_sources"] = ",".join([t for t in ("internetdb", "crtsh") if t in passive]
                                     + ([t for t in REPUTATION_TOKENS if t in feeds] if "reputation" in passive else []))
     gate("subfinder" in passive, "subfinder_enabled")
-    e["amass_enabled"] = "0"   # not bundled, slow, and subfinder + the OSINT sources cover it
+    e["amass_enabled"] = "0"   # not used: has a Pastebin source (egress.py)
     gate("dnsx" in passive, "dnsx_enabled")
     gate("takeover" in passive, "takeover_enabled")
     chosen = set(pol.get("osint_sources", list(OSINT_SOURCES))) if "osint" in passive else set()
@@ -303,13 +317,13 @@ def effective_settings(s, pol):
             e[key] = ""
     gate(pol["ports"] != "off", "fast_enabled")
     eng = pol["engines"]
-    e["tcp_discovery_engine"] = "both" if len(eng) == 2 else (eng[0] if eng else "masscan")
+    e["tcp_discovery_engine"] = eng[0] if eng else "masscan"
     if pol["ports"] != "off" or pol["verify"] or pol["udp"]:
         e["nmap_enabled"] = "1"   # verification, UDP and the ping stage of a full sweep all need nmap
     gate(pol["verify"], "active_enabled")
     gate(pol["udp"], "udp_enabled")
     gate(pol["katana"], "katana_enabled")
-    gate(pol["nuclei"], "nuclei_enabled")
+    e["nuclei_enabled"] = "0"   # removed: can call OAST services (egress.BANNED_TOOLS)
     web = set(pol["web"])
     gate(bool(web), "enrich_enabled")
     for t in WEB_TOOLS:
@@ -320,7 +334,7 @@ def effective_settings(s, pol):
     gate(pol["mirror"], "mirror_enabled")
     if not pol["mirror"]:
         e["page_shots_per_host"] = "0"   # crawled-page screenshots belong to the mirror step (one Chromium per page)
-    gate(pol["bbot"], "bbot_enabled")
+    e["bbot_enabled"] = "0"     # removed: can call OAST services (egress.BANNED_TOOLS)
     e["policy_sweep"] = pol["ports"]
     e["policy_deep"] = pol["deep"]
     e["policy_identity"] = "1" if pol["identity"] else "0"
@@ -343,19 +357,17 @@ def summary(cadence, pol, s=None):
         parts.append(f"a full 65,535-port sweep of the live hosts with {eng}")
     if pol["verify"]:
         parts.append("nmap verification")
-    for k, name in (("udp", "UDP"), ("katana", "katana crawl"), ("nuclei", "nuclei")):
+    for k, name in (("udp", "UDP"), ("katana", "hakrawler crawl")):
         if pol[k]:
             parts.append(name)
     if pol["web"]:
-        parts.append("web / TLS (" + ", ".join(pol["web"]) + ")")
+        parts.append("web / TLS (" + ", ".join(WEB_LABEL.get(t, t) for t in pol["web"]) + ")")
     if pol.get("screenshots", pol["mirror"]):
         parts.append("landing-page screenshots")
     if pol["mirror"]:
         parts.append("site mirror with page screenshots")
     if pol["identity"]:
         parts.append("identity")
-    if pol["bbot"]:
-        parts.append("BBOT")
     if pol["deep"] == "on":
         parts.append("a deep scan")
     elif pol["deep"] == "due":
