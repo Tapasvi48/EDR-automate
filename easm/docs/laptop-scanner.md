@@ -18,7 +18,7 @@ The VM needs Docker Engine with the compose plugin already installed. Nothing el
    powershell -ExecutionPolicy Bypass -File easm\scripts\make-offline-bundle.ps1      (Windows)
    easm/scripts/make-offline-bundle.sh                                               (macOS / Linux)
    ```
-   It builds the console image (GUI, every scan tool, the nuclei templates) for `linux/amd64`, adds the `caddy:2`
+   It builds the console image (GUI and every scan tool) for `linux/amd64`, adds the `caddy:2`
    HTTPS proxy, and writes the folder `easm-offline` with `easm-images.tar` (several GB) and
    `edr-automate-src.tar.gz` (the committed code). Only committed code goes in.
 2. **Copy** the `easm-offline` folder to the VM, e.g. `scp -r easm-offline <user>@<vm ip>:~/`.
@@ -31,7 +31,7 @@ The VM needs Docker Engine with the compose plugin already installed. Nothing el
    ```
    It loads the images and starts them with no build and no download (`--pull never`), then prints the address,
    the first-run password and `easm/vm-console-ca.crt`, as below. Add `--http` for plain HTTP on 8770.
-   `EASM_OFFLINE=1` is set, so the console never reaches out on its own: no nuclei template refresh and no CVE score
+   `EASM_OFFLINE=1` is set, so the console never reaches out on its own: no CVE score
    look-ups. Findings synced from the laptop arrive already scored.
 
 To update the VM later, build a new bundle on the laptop and run the same three VM commands into a new folder (the
@@ -105,13 +105,61 @@ If the VPN drops or the VM is restarting, the result is kept on the laptop and s
   Results through Zscaler describe Zscaler where it intercepts. A scanner outside the proxy (for example on the VM,
   `deploy/scanner/docker-compose.same-host.yml`) gives the faithful picture.
 
-## No out-of-band callbacks
+## Tools: no ProjectDiscovery, nothing that can call back
 
-No scan step uses an out-of-band callback service (interact.sh / OAST): nuclei runs with `-ni` and never loads templates
-tagged `oast` or `interactsh`; BBOT (off by default) runs with `interactsh_disable=true` and without the modules built on
-it (`generic_ssrf`, `host_header`, `lightfuzz`, `dotnetnuke`, its own `nuclei`). The remaining outside lookups are
-the passive sources you choose on Scan Policies (InternetDB, crt.sh, RDAP, reputation feeds …) and nmap's `vulners`
-script, which asks vulners.com about a product version, not the target.
+No ProjectDiscovery tool is installed or run, and no tool that is able to call an OAST / interactsh, webhook or paste
+service (easm/egress.py keeps the list; the tool lookup and the process runner both refuse them, even where one is
+installed on a laptop).
+
+| Was | Now | Notes |
+|---|---|---|
+| naabu | masscan, then nmap | nmap also sweeps when masscan is missing |
+| httpx | curl + whatweb | curl: status, title, server, headers (security-header findings); whatweb: technologies |
+| httpx -ss | Chromium, headless | background services off; only the target's own host is contacted |
+| tlsx | openssl + sslscan | certificate, SANs, TLS version and cipher; sslscan grades protocols and ciphers |
+| dnsx | dig | system resolver, A / AAAA / CNAME / MX / NS / TXT |
+| subfinder | assetfinder | plus crt.sh and the keyless OSINT feeds |
+| katana | hakrawler | same site only |
+| mapcidr | Python's ipaddress | range sharding |
+| asnmap | RIPEstat | AS numbers and IPs; organisation names are no longer expanded |
+| nuclei | none | removed: interactsh client, and templates that send interact.sh / oast.* payloads |
+| cdncheck | none | CDN names now come from response headers; a CDN address is no longer spotted before the port sweep |
+| BBOT, amass, theHarvester | none | removed: BBOT has an interactsh module, amass a Pastebin source |
+
+What is lost with nuclei: its template checks (CVE-specific checks, exposed panels and files, misconfigurations,
+takeover templates). nmap (version-matched CVEs via vulners), nikto, sslscan / testssl and a Nessus / OpenVAS deep scan
+remain. Older nuclei findings stay open until you close them, because nothing re-measures them.
+
+As an extra layer, the images run a local DNS filter (dnsmasq, started by `easm/egress-entrypoint.sh`): the webhook /
+OAST / paste domains (webhook-test.com, requestbin, pipedream, interact.sh, oast.*, pastebin.com and the rest) and all
+their sub-domains resolve to 0.0.0.0 inside the container. `python -m easm.egress list` prints the list;
+`EASM_EGRESS_BLOCK_EXTRA` adds more; `EASM_EGRESS_FILTER=0` turns the filter off.
+
+## The prebuilt image on Docker Hub (aether-scan)
+
+`.github/workflows/aether-scan-image.yml` builds the single image (web console + every scan tool) on GitHub and pushes
+it to Docker Hub as `<your Docker Hub user>/aether-scan`.
+
+1. Docker Hub → Account settings → Personal access tokens → Generate new token, with Read & Write.
+2. GitHub → Tapasvi48/EDR-automate → Settings → Secrets and variables → Actions → New repository secret:
+   `DOCKERHUB_USERNAME` (your Docker Hub user name) and `DOCKERHUB_TOKEN` (the token).
+3. Start a build by pushing a tag from the cloned folder:
+   ```
+   git checkout easm-laptop-scanner-fast
+   git tag aether-scan-v1
+   git push origin aether-scan-v1
+   ```
+   (Once the workflow is on the main branch, Actions → "aether-scan image" → Run workflow works too.)
+4. Use it, with no build:
+   ```
+   powershell -ExecutionPolicy Bypass -File easm\scripts\laptop.ps1 -Hub <user>      (laptop, Windows)
+   easm/scripts/vm.sh --hub <user>                                                    (VM with internet)
+   EASM_HUB_USER=<user> easm/scripts/make-offline-bundle.sh                           (bundle for an offline VM)
+   ```
+   or directly: `docker pull <user>/aether-scan:latest`, then
+   `DOCKERHUB_USER=<user> docker compose -f easm/docker-compose.hub.yml up -d`.
+
+GitHub's own registry (ghcr.io) would need no extra secret, if you'd rather not use Docker Hub.
 
 ## Speed: the Standard profile and the time limits
 
@@ -120,7 +168,7 @@ Scan Policies → **Profile** sets a whole policy in one click. Both policies no
 | | Standard (default) | Complete (the old default) |
 |---|---|---|
 | Ports | top 1,000 + major + every port seen open before; all 65,535 for a host seen for the first time and every `full_sweep_days` | all 65,535 on every scan |
-| Web / TLS | httpx, tlsx, sslscan | + testssl, nikto, wafw00f |
+| Web / TLS | curl + whatweb, openssl, sslscan | + testssl, nikto, wafw00f |
 | Screenshots | home page of each web service | + site mirror and up to 8 crawled-page screenshots per host |
 | Passive | every source except the Wayback / gau URL archives | every source |
 | Deep scan | off | when due |

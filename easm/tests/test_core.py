@@ -126,7 +126,7 @@ class EngineFailureAccountingTests(unittest.TestCase):
         self.assertEqual(out["failed"], {"nikto"})
         with mock.patch.object(enrich, "tls_probe", side_effect=RuntimeError("boom")):
             rec = {"ports": [{"port": 443, "proto": "tcp", "service": "https", "product": "", "version": ""}]}
-            out = enrich.enrich_host(self.IP, rec, {"tlsx_enabled": "1"}, "", allow_shot=False)
+            out = enrich.enrich_host(self.IP, rec, {"tlsx_enabled": "1", "nikto_enabled": "0", "httpx_enabled": "0"}, "", allow_shot=False)
         self.assertEqual(out["failed"], {"openssl", "tlsx", "sslscan", "testssl"})
 
     def test_a_host_with_answering_engines_reports_no_failure(self):

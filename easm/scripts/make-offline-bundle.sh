@@ -5,6 +5,7 @@
 #   easm/scripts/make-offline-bundle.sh                  writes ./easm-offline/
 #   easm/scripts/make-offline-bundle.sh /path/to/out     another folder
 #   EASM_PLATFORM=linux/arm64 easm/scripts/make-offline-bundle.sh   only for an ARM VM (default linux/amd64)
+#   EASM_HUB_USER=<user> easm/scripts/make-offline-bundle.sh   take the prebuilt <user>/aether-scan from Docker Hub, no build
 #
 # The folder holds:
 #   easm-images.tar           the console image (GUI + every scan tool + nuclei templates) and the caddy:2 HTTPS proxy
@@ -23,8 +24,14 @@ if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
 fi
 mkdir -p "$OUT"
 export DOCKER_DEFAULT_PLATFORM="$PLATFORM"
-echo "building the console image for $PLATFORM (the first build takes a while)..."
-docker compose -f easm/docker-compose.yml build
+if [ -n "${EASM_HUB_USER:-}" ]; then
+  echo "pulling $EASM_HUB_USER/aether-scan:latest for $PLATFORM..."
+  docker pull --platform "$PLATFORM" "$EASM_HUB_USER/aether-scan:latest"
+  docker tag "$EASM_HUB_USER/aether-scan:latest" aether-easm:latest   # the name the VM's compose file runs
+else
+  echo "building the console image for $PLATFORM (the first build takes a while)..."
+  docker compose -f easm/docker-compose.yml build
+fi
 docker pull --platform "$PLATFORM" caddy:2
 echo "saving the images (several GB)..."
 docker save -o "$OUT/easm-images.tar" aether-easm:latest caddy:2

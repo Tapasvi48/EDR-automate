@@ -210,11 +210,12 @@ def _whatweb_tech(urls, timeout=40):
     exe = sources.tool_exe("whatweb")
     if not exe or not urls:
         return {}
-    out = _run([exe, "--log-json=-", "--no-errors", "-a", "1", "--open-timeout", "8", "--read-timeout", "8", *urls],
+    out = _run([exe, "-q", "--color=never", "--log-json=-", "--no-errors", "-a", "1", "--open-timeout", "8", "--read-timeout", "8",
+                *urls],
                timeout=timeout + 10 * len(urls), engine="whatweb")
     drop = {"HTTPServer", "Title", "IP", "Country", "RedirectLocation", "UncommonHeaders", "Strict-Transport-Security",
             "X-Frame-Options", "Content-Security-Policy", "X-XSS-Protection", "HttpOnly", "Cookies", "Email", "Script",
-            "Meta-Refresh-Redirect", "HTML5", "PasswordField", "Frame", "Via-Proxy"}
+            "Meta-Refresh-Redirect", "HTML5", "PasswordField", "Frame", "Via-Proxy", "MetaGenerator", "X-Powered-By"}
     res = {}
     try:
         data = json.loads(out.strip() or "[]")

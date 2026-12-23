@@ -5,6 +5,7 @@
 #   easm/scripts/vm.sh --http        plain http://<vm>:8770 (only on a network you trust: the scanner token and the
 #                                    results cross it unencrypted)
 #   EASM_VM_ADDRESS=10.20.30.40 easm/scripts/vm.sh     the address the laptop uses, when the first IP is not it
+#   easm/scripts/vm.sh --hub <user>  pull the prebuilt image <user>/aether-scan from Docker Hub instead of building
 #   easm/scripts/vm.sh --offline ../easm-images.tar      a VM with no internet: load the images that
 #                                    easm/scripts/make-offline-bundle.sh (or .ps1) saved on the laptop, start them with
 #                                    no build and no download (combine with --http if you like)
@@ -16,12 +17,14 @@ set -eu
 cd "$(dirname "$0")/../.."
 MODE=https
 IMAGES=""
+HUB=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --http) MODE=http ;;
+    --hub) shift; HUB="${1:-}"; [ -n "$HUB" ] || { echo "--hub needs your Docker Hub user name"; exit 1; } ;;
     --offline) shift; IMAGES="${1:-}"
                [ -n "$IMAGES" ] || { echo "--offline needs the images file: $0 --offline ../easm-images.tar"; exit 1; } ;;
-    *) echo "unknown option: $1 (use --http and/or --offline <images.tar>)"; exit 1 ;;
+    *) echo "unknown option: $1 (use --http, --hub <user> and/or --offline <images.tar>)"; exit 1 ;;
   esac
   shift
 done
@@ -55,11 +58,15 @@ else
   setenv EASM_TRUST_PROXY 0
 fi
 if [ -n "$IMAGES" ]; then setenv EASM_OFFLINE 1; else setenv EASM_OFFLINE 0; fi
+if [ -n "$HUB" ]; then setenv EASM_IMAGE "$HUB/aether-scan:latest"; fi
 chmod 600 easm/.env
 
 if [ -n "$IMAGES" ]; then
   # nothing is built or downloaded: the image came from the bundle
   docker compose --env-file easm/.env -f easm/docker-compose.yml up -d --no-build --pull never
+elif [ -n "$HUB" ]; then
+  docker compose --env-file easm/.env -f easm/docker-compose.yml pull
+  docker compose --env-file easm/.env -f easm/docker-compose.yml up -d --no-build
 else
   docker compose --env-file easm/.env -f easm/docker-compose.yml up -d --build
 fi
