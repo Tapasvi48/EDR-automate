@@ -1281,12 +1281,15 @@ def scan_artifact_runs(limit: int = 100):
     rows = db.rows("""SELECT a.scan_id, MAX(a.job_id) job_id, COUNT(*) n, GROUP_CONCAT(DISTINCT a.tool) tools,
                              SUM(CASE WHEN a.timed_out=1 OR a.cancelled=1 OR (a.exit_code IS NOT NULL AND a.exit_code<>0) THEN 1 ELSE 0 END) errors,
                              MIN(a.created_at) first_at, MAX(a.created_at) last_at, SUM(a.duration_ms) ms,
-                             s.scope, s.status, s.policy, s.trigger
+                             s.scope, s.status, s.policy, s.trigger, s.tool runner, s.started_at, s.finished_at
                       FROM scan_artifacts a LEFT JOIN scans s ON s.id = a.scan_id
                       WHERE a.scan_id IS NOT NULL GROUP BY a.scan_id ORDER BY MAX(a.id) DESC LIMIT ?""",
                    (max(1, min(int(limit or 100), 500)),))
     for r in rows:
         r["tools"] = sorted({t for t in (r.get("tools") or "").split(",") if t})
+        # where the commands ran: "remote:<scanner>" for a scanner's (or a synced laptop console's) run, else here
+        runner = str(r.pop("runner", "") or "")
+        r["scanner"] = runner[7:] if runner.startswith("remote:") else ""
     return {"rows": rows}
 
 
@@ -3401,6 +3404,7 @@ _NUM_SETTINGS = {
     "openvas_port": (1, 65535), "rate_limit": (10, 100000), "host_timeout": (10, 7200),
     "nuclei_web_timeout": (30, 3600), "nuclei_net_timeout": (15, 3600), "nuclei_parallel": (1, 16),
     "testssl_timeout": (20, 1800), "katana_timeout": (15, 1800), "udp_host_timeout": (15, 3600),
+    "nuclei_crawled_urls": (0, 1), "nuclei_system_resolvers": (0, 1),
     "passive_max_ips": (0, 1048576), "max_scope": (1, 16777216), "screenshot_cap": (0, 10000),
     "page_shots_per_host": (0, 100), "max_concurrent_scans": (1, 16), "nvd_max_lookups": (0, 1000),
     "port_close_misses": (1, 10), "max_tool_procs": (1, 64), "mirror_pages_per_host": (0, 2000),

@@ -16,6 +16,7 @@ services:
       - "127.0.0.1:8770:8770"     # bind to localhost; put a reverse proxy in front for remote access
     volumes:
       - easm-data:/data           # SQLite DB + captured screenshots live here
+      # - ./certs:/certs:ro       # the Zscaler root CA and / or the VM console's CA (.crt / .cer / .pem)
     # raw-socket capabilities so nmap SYN scans and masscan work inside the sandbox
     cap_add:
       - NET_RAW
@@ -30,6 +31,14 @@ services:
       EASM_COOKIE_SECURE: ${EASM_COOKIE_SECURE:-auto}   # set 1 behind an HTTPS reverse proxy
       # the address users open; it fixes the redirect URI a single sign-on provider must accept (easm/docs/sso-entra.md)
       EASM_PUBLIC_URL: ${EASM_PUBLIC_URL:-}
+      # Running this console on a laptop and pushing each finished scan to the central console on the VM (over the
+      # VPN): make a scanner for this laptop on the VM (Scanners → Add scanner) and set these three. Empty = no sync.
+      # See easm/docs/laptop-scanner.md
+      EASM_SYNC_URL: ${EASM_SYNC_URL:-}
+      EASM_SYNC_NODE_ID: ${EASM_SYNC_NODE_ID:-}
+      EASM_SYNC_TOKEN: ${EASM_SYNC_TOKEN:-}
+      EASM_CENTRAL_CA: ${EASM_CENTRAL_CA:-}          # CA of the VM console's certificate, e.g. /certs/vm-ca.crt
+      EASM_EXTRA_CA_FILE: ${EASM_EXTRA_CA_FILE:-}    # Zscaler root CA on a corporate laptop, e.g. /certs/zscaler-root.crt
 
 volumes:
   easm-data:

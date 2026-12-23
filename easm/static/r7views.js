@@ -1413,16 +1413,19 @@
 
   // local engines: settings switch + icon + connector category. label/what/version come from /integrations tools.
   const R7_ENGINE = {
-    nmap: { sw: "nmap_enabled", i: "target", cat: "Port & Service Discovery", fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)")] },
+    nmap: { sw: "nmap_enabled", i: "target", cat: "Port & Service Discovery", fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)"), r7f("udp_host_timeout", "UDP per-host timeout (seconds)")] },
     naabu: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Runs in the fast discovery phase — switch it with “Fast port discovery” in Settings → Scan pipeline." },
     masscan: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Chosen automatically for large ranges in the fast discovery phase (needs root)." },
-    nuclei: { sw: "nuclei_enabled", i: "bug", cat: "Vulnerability Scanning" },
+    nuclei: { sw: "nuclei_enabled", i: "bug", cat: "Vulnerability Scanning", note: "Never calls an out-of-band service (interact.sh / OAST): -ni, and templates tagged oast or interactsh are not loaded.",
+      fields: [r7f("nuclei_web_timeout", "Web pass limit per host (seconds)"), r7f("nuclei_net_timeout", "Network pass limit per host (seconds)"),
+               r7f("nuclei_parallel", "nuclei runs at once"), r7f("nuclei_crawled_urls", "Also test crawled pages (0 / 1, slow)")] },
     nikto: { sw: "nikto_enabled", i: "shield-warning", cat: "Vulnerability Scanning", note: "Bounded, safe web-server checks on up to two web ports per host." },
     httpx: { sw: "httpx_enabled", i: "globe-hemisphere-west", cat: "Web & TLS Fingerprinting" },
     tlsx: { sw: "tlsx_enabled", i: "certificate", cat: "Web & TLS Fingerprinting" },
     sslscan: { sw: "sslscan_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting" },
-    testssl: { sw: "testssl_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting" },
-    katana: { sw: "katana_enabled", i: "path", cat: "Web & TLS Fingerprinting", note: "Crawls live web services for endpoints and feeds them to nuclei." },
+    testssl: { sw: "testssl_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting", fields: [r7f("testssl_timeout", "Time limit per run (seconds)")] },
+    katana: { sw: "katana_enabled", i: "path", cat: "Web & TLS Fingerprinting", note: "Crawls live web services for endpoints (the site mirror and, when switched on, nuclei use them).",
+      fields: [r7f("katana_timeout", "Crawl time per host (seconds)")] },
     whatweb: { sw: "whatweb_enabled", i: "tag", cat: "Web & TLS Fingerprinting" },
     wafw00f: { sw: "wafw00f_enabled", i: "shield-check", cat: "Web & TLS Fingerprinting" },
     cdncheck: { sw: "cdncheck_enabled", i: "cloud", cat: "Web & TLS Fingerprinting" },

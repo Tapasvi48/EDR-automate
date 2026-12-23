@@ -2916,6 +2916,7 @@ const VIEWS = {
     const routeKey = state.routeQuery.job ? `job:${state.routeQuery.job}` : state.routeQuery.scan ? `scan:${state.routeQuery.scan}` : "";
     state.artKey = routeKey || state.artKey || "";
     state.artQ = state.artQ || ""; state.artStage = state.artStage || ""; state.artStatus = state.artStatus || "";
+    state.artView = state.artView || "table"; state.artHost = state.artHost || "";
     const isAdmin = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
     const DOC = (window.TOOLDOC || { tools: {}, parse: () => ({ exe: "", what: "", items: [] }) });
     let timer = null;
@@ -2927,6 +2928,14 @@ const VIEWS = {
       : bad(r) ? [`exit ${r.exit_code}`, "#b3261e", "#fbe9e1"] : r.exit_code === null || r.exit_code === undefined ? ["running", "#1e50c9", "#eef3fb"] : ["ok", "#1e7f4f", "#dcefe4"];
     const pill = (r) => { const [t, c, b] = stateOf(r); return `<span class="inline-flex items-center rounded px-1.5 py-px text-[10.5px] font-medium shrink-0" style="color:${c};background:${b}">${t}</span>`; };
     const secs = (ms) => { const s = (ms || 0) / 1000; return s < 1 ? `${Math.round(ms || 0)} ms` : s < 60 ? `${s.toFixed(1)} s` : fmtDur(Math.round(s)); };
+    /* when a command started and ended (created_at is written when it ends) */
+    const endOf = (r) => { const t = Date.parse(r.created_at || r.at || ""); return isNaN(t) ? null : t; };
+    const startOf = (r) => { const e = endOf(r); return e === null ? null : e - (r.duration_ms || 0); };
+    /* a TLS / web answer that came from the scanner's own TLS-inspecting proxy (Zscaler …), not from the target */
+    const PROXY_RX = /zscaler|netskope|forcepoint|websense|blue ?coat|palo ?alto networks|fortigate|cisco umbrella|skyhigh/i;
+    const proxied = (r) => ["tlsx", "sslscan", "testssl", "testssl.sh", "httpx", "nuclei"].includes(String(r.tool || "").toLowerCase()) && PROXY_RX.test(String(r.output || ""));
+    const hostOf = (r) => { const t = String(r.ip || "") || ""; if (t) return t.split("/")[0];
+      const m = /(\d{1,3}(?:\.\d{1,3}){3})/.exec(String(r.command || "")); return m ? m[1] : ""; };
     /* stored output = optional "stdin (n lines):" block, then "stdout:" and "stderr:" blocks */
     const sections = (text) => {
       const out = []; const re = /^(stdin \([^)]*\)|stdout|stderr):$/gm; let m, last = null, lastIdx = 0;
@@ -3001,7 +3010,8 @@ const VIEWS = {
     };
 
     const visible = () => cache.rows.filter((r) => (!state.artStage || stageOf(r) === state.artStage)
-      && (!state.artStatus || (state.artStatus === "bad" ? bad(r) : !bad(r)))
+      && (!state.artHost || hostOf(r) === state.artHost)
+      && (!state.artStatus || (state.artStatus === "bad" ? bad(r) : state.artStatus === "slow" ? !!r.timed_out : !bad(r)))
       && (!state.artQ || `${r.tool || ""} ${r.command || ""} ${r.output || ""} ${r.ip || ""}`.toLowerCase().includes(state.artQ.toLowerCase())));
     const keyOf = (r) => String(r.id ?? cache.rows.indexOf(r));
 
@@ -3044,7 +3054,7 @@ const VIEWS = {
             return `<tr data-row="${k}" class="cursor-pointer transition-colors ${on ? "bg-[#f3f7fe]" : "hover:bg-[#f7f9fc]"}">
               <td class="pl-4 pr-2 py-2.5 w-[150px]"><span class="inline-flex items-center gap-2">${engIcon(r.tool, "15px")}<span class="text-[12.5px] font-semibold">${esc(r.tool || "tool")}</span></span></td>
               <td class="px-2 py-2.5 font-mono text-[11.5px] text-fg2 max-w-[200px] overflow-hidden"><span class="block truncate" title="${esc(targetOf(r))}">${esc(targetOf(r))}</span></td>
-              <td class="px-2 py-2.5 text-[12px] min-w-0 overflow-hidden"><span class="block truncate ${res.n ? "text-fg" : "text-muted"}" title="${esc(res.text)}">${esc(res.text)}</span>${fn ? `<span class="block truncate text-[11px] mt-0.5">${fn}</span>` : ""}</td>
+              <td class="px-2 py-2.5 text-[12px] min-w-0 overflow-hidden"><span class="block truncate ${res.n ? "text-fg" : "text-muted"}" title="${esc(res.text)}">${proxied(r) ? `<span class="inline-flex items-center rounded px-1.5 py-px mr-1.5 text-[10.5px] font-medium" style="color:#9a6200;background:#fff3dc" title="The answer came from the scanner's own TLS-inspecting proxy, not from the target">proxy</span>` : ""}${esc(res.text)}</span>${fn ? `<span class="block truncate text-[11px] mt-0.5">${fn}</span>` : ""}</td>
               <td class="px-2 py-2.5 text-[11.5px] text-muted tnum whitespace-nowrap text-right">${secs(r.duration_ms)}</td>
               <td class="pl-2 pr-4 py-2.5 text-right whitespace-nowrap">${pill(r)} ${ph("caret-right", "text-[11px] text-muted ml-1")}</td></tr>`; }).join("")}</tbody>`;
       }).join("");
@@ -3055,15 +3065,64 @@ const VIEWS = {
       return tab("", "All", "", fmt(cache.rows.length), cache.rows.filter(bad).length)
         + STAGES.filter(([k]) => cnt[k]).map(([k, l, i]) => tab(k, l, i, cnt[k], failed[k])).join("");
     };
+    const span = () => { const st = cache.rows.map(startOf).filter((x) => x !== null), en = cache.rows.map(endOf).filter((x) => x !== null);
+      return st.length ? { t0: Math.min(...st), t1: Math.max(...en) } : null; };
     const summary = () => {
       const rows = cache.rows, nbad = rows.filter(bad).length, ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0);
-      const bytes = rows.reduce((a, r) => a + (r.bytes_out || 0), 0);
-      const kb = bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
-      const tile = (icon, label, value, tone = "text-fg") => `<div class="card px-4 py-3 flex items-center gap-3"><span class="size-9 rounded-lg grid place-items-center bg-surface2 text-fg2 shrink-0">${ph(icon, "text-[17px]")}</span><div class="min-w-0"><div class="text-[11.5px] text-muted">${label}</div><div class="text-[18px] font-semibold tnum leading-tight ${tone}">${value}</div></div></div>`;
-      return tile("terminal-window", "Commands run", fmt(rows.length)) + tile(nbad ? "warning-circle" : "check-circle", "Failed", fmt(nbad), nbad ? "text-crit" : "text-good")
-        + tile("timer", "Tool time", secs(ms)) + tile("database", "Output captured", kb);
+      const nslow = rows.filter((r) => r.timed_out).length, sp = span();
+      const tile = (icon, label, value, tone = "text-fg", sub = "", attrs = "") => `<div class="card px-4 py-3 flex items-center gap-3" ${attrs}><span class="size-9 rounded-lg grid place-items-center bg-surface2 text-fg2 shrink-0">${ph(icon, "text-[17px]")}</span><div class="min-w-0"><div class="text-[11.5px] text-muted">${label}</div><div class="text-[18px] font-semibold tnum leading-tight ${tone}">${value}</div>${sub ? `<div class="text-[11px] text-muted truncate">${sub}</div>` : ""}</div></div>`;
+      return tile("terminal-window", "Commands run", fmt(rows.length), "text-fg", `${plural(new Set(rows.map((r) => r.tool)).size, "tool")}`)
+        + tile(nbad ? "warning-circle" : "check-circle", "Failed", fmt(nbad), nbad ? "text-crit" : "text-good", nbad ? "click to show them" : "", nbad ? `data-astatus-tile="bad" role="button" style="cursor:pointer"` : "")
+        + tile("hourglass-high", "Hit their time limit", fmt(nslow), nslow ? "text-[#9a6200]" : "text-good", nslow ? "click to show them" : "kept what they found so far", nslow ? `data-astatus-tile="slow" role="button" style="cursor:pointer"` : "")
+        + tile("timer", "Wall clock", sp ? secs(sp.t1 - sp.t0) : "—", "text-fg", `${secs(ms)} of tool time in parallel`);
     };
+    /* the commands that cost the run most, as a share of its wall clock */
+    const slowest = () => {
+      const sp = span(); const rows = [...cache.rows].filter((r) => r.duration_ms).sort((a, b) => (b.duration_ms || 0) - (a.duration_ms || 0)).slice(0, 5);
+      if (!rows.length || !sp) return "";
+      const wall = Math.max(1, sp.t1 - sp.t0);
+      return `<div class="px-4 py-3 border-b border-border/60"><div class="text-[12px] font-semibold text-fg mb-2 flex items-center gap-1.5">${ph("gauge", "text-[14px] text-[#2f6bed]")}Slowest commands</div>
+        <div class="space-y-1.5">${rows.map((r) => { const pc = Math.min(100, Math.round(100 * (r.duration_ms || 0) / wall)), [, col] = stateOf(r);
+          return `<button type="button" data-row="${keyOf(r)}" class="w-full grid grid-cols-[110px_minmax(0,1fr)_200px_70px] items-center gap-3 text-left rounded-md px-1.5 py-1 hover:bg-[#f7f9fc]">
+            <span class="inline-flex items-center gap-1.5 text-[12px] font-medium truncate">${engIcon(r.tool, "13px")}${esc(r.tool || "")}</span>
+            <span class="font-mono text-[11px] text-muted truncate" title="${esc(targetOf(r))}">${esc(targetOf(r))}</span>
+            <span class="h-2 rounded-full bg-surface2 overflow-hidden"><span class="block h-full rounded-full" style="width:${Math.max(2, pc)}%;background:${r.timed_out ? "#d99a1e" : bad(r) ? "#d9534f" : "#2f6bed"}"></span></span>
+            <span class="text-[11.5px] tnum text-right" style="color:${col}">${secs(r.duration_ms)}</span></button>`; }).join("")}</div></div>`;
+    };
+    /* every command as a bar on the run's clock, one lane per stage: what ran in parallel and what held the run up */
+    const timelineHtml = () => {
+      const shown = visible().filter((r) => startOf(r) !== null), sp = span();
+      if (!shown.length || !sp) return `<div class="px-4 py-10 text-center text-[12.5px] text-muted">No command with a recorded time matches these filters.</div>`;
+      const wall = Math.max(1, sp.t1 - sp.t0), order = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
+      const groups = {}; shown.forEach((r) => (groups[stageOf(r)] = groups[stageOf(r)] || []).push(r));
+      const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => `<span class="absolute top-0 text-[10.5px] text-muted tnum" style="left:${f * 100}%;transform:translateX(${f === 1 ? "-100%" : f ? "-50%" : "0"})">${secs(f * wall)}</span>`).join("");
+      return `<div class="px-4 py-3"><div class="grid grid-cols-[150px_minmax(0,1fr)] gap-3"><div></div><div class="relative h-4">${ticks}</div></div>
+        ${Object.keys(groups).sort((a, b) => order[a] - order[b]).map((g) => {
+          const [, label, icon] = STAGES.find(([k]) => k === g);
+          const rows = groups[g].sort((a, b) => startOf(a) - startOf(b));
+          /* pack overlapping commands into sub-lanes so none hides another */
+          const lanes = []; rows.forEach((r) => { const s0 = startOf(r); let i = lanes.findIndex((end) => end <= s0); if (i < 0) { i = lanes.length; lanes.push(0); } lanes[i] = endOf(r); r._lane = i; });
+          const h = Math.max(1, lanes.length) * 14 + 6;
+          return `<div class="grid grid-cols-[150px_minmax(0,1fr)] gap-3 items-start py-1.5 border-t border-border/40">
+            <div class="text-[11.5px] font-medium text-fg2 inline-flex items-center gap-1.5 pt-0.5">${ph(icon, "text-[13px] text-[#2f6bed]")}${label}<span class="text-muted font-normal">${rows.length}</span></div>
+            <div class="relative rounded bg-[#f7f9fc]" style="height:${h}px">${rows.map((r) => {
+              const l = 100 * (startOf(r) - sp.t0) / wall, w = Math.max(0.4, 100 * (r.duration_ms || 0) / wall);
+              const col = r.cancelled ? "#9aa1ab" : r.timed_out ? "#d99a1e" : bad(r) ? "#d9534f" : "#2f6bed";
+              return `<button type="button" data-row="${keyOf(r)}" title="${esc(`${r.tool} · ${targetOf(r)} · ${secs(r.duration_ms)}${r.timed_out ? " · hit its time limit" : bad(r) ? " · failed" : ""}`)}"
+                class="absolute rounded-sm hover:ring-2 hover:ring-[#2f6bed]/40" style="left:${l}%;width:${w}%;top:${3 + r._lane * 14}px;height:10px;background:${col}"></button>`; }).join("")}</div></div>`;
+        }).join("")}
+        <div class="mt-2 flex flex-wrap gap-3 text-[11px] text-muted">${[["#2f6bed", "ok"], ["#d99a1e", "hit its time limit"], ["#d9534f", "failed"], ["#9aa1ab", "cancelled"]].map(([c, l]) => `<span class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-sm" style="background:${c}"></span>${l}</span>`).join("")}</div></div>`;
+    };
+    const hostOptions = () => { const hs = [...new Set(cache.rows.map(hostOf).filter(Boolean))].sort((a, b) => (typeof ipaddrNum === "function" ? ipaddrNum(a) - ipaddrNum(b) : a.localeCompare(b, undefined, { numeric: true })));
+      if (state.artHost && !hs.includes(state.artHost)) state.artHost = "";
+      return `<option value="">All hosts (${hs.length})</option>` + hs.map((h) => `<option value="${esc(h)}" ${h === state.artHost ? "selected" : ""}>${esc(h)}</option>`).join(""); };
     const paint = () => {
+      const tl = $("#art-timeline", v), tw = $("#art-tablewrap", v), sl = $("#art-slow", v);
+      if (tl && tw) { tl.classList.toggle("hidden", state.artView !== "timeline"); tw.classList.toggle("hidden", state.artView === "timeline"); }
+      if (tl && state.artView === "timeline") tl.innerHTML = timelineHtml();
+      if (sl) sl.innerHTML = slowest();
+      const hs = $("#art-host", v); if (hs) hs.innerHTML = hostOptions();
+      v.querySelectorAll("[data-aview]").forEach((x) => { const on = x.dataset.aview === state.artView; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
       const t = $("#art-table", v); if (t) t.innerHTML = `<colgroup><col style="width:170px"><col style="width:190px"><col><col style="width:80px"><col style="width:110px"></colgroup>
         <thead><tr class="border-b border-border text-left text-[11.5px] text-muted bg-[#fafbfc]"><th class="pl-4 py-2.5 font-medium">Tool</th><th class="px-2 py-2.5 font-medium">Target</th><th class="px-2 py-2.5 font-medium">What it found</th><th class="px-2 py-2.5 font-medium text-right">Time</th><th class="pl-2 pr-4 py-2.5 font-medium text-right">Status</th></tr></thead>${tableHtml()}`;
       const c = $("#art-stages", v); if (c) c.innerHTML = stageChips();
@@ -3113,6 +3172,9 @@ const VIEWS = {
     };
     const bindRows = () => {
       v.querySelectorAll("[data-row]").forEach((b) => b.onclick = () => openDrawer(b.dataset.row));
+      v.querySelectorAll("[data-astatus-tile]").forEach((b) => b.onclick = () => { state.artStatus = b.dataset.astatusTile;
+        v.querySelectorAll("[data-astatus]").forEach((x) => { const on = x.dataset.astatus === state.artStatus; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
+        paint(); });
       v.querySelectorAll("[data-stage]").forEach((b) => b.onclick = () => { state.artStage = b.dataset.stage; paint(); });
       v.querySelectorAll("[data-otab]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); cache.tab[b.dataset.otab] = b.dataset.t; paint(); });
       v.querySelectorAll("[data-copy-cmd]").forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText(rowBy(b.dataset.copyCmd)?.command || ""); toast("Command copied"); } catch (e) { toast("Copy failed", true); } });
@@ -3138,7 +3200,7 @@ const VIEWS = {
       cache.runs = runs.rows || [];
       const opts = [
         ...jobs.map((j) => ({ key: `job:${j.job_id}`, label: `● Running · ${j.target || "scan"} (job ${j.job_id})`, live: true })),
-        ...cache.runs.map((r) => ({ key: `scan:${r.scan_id}`, label: `Run #${r.scan_id} · ${r.scope || "scan"} · ${fmt(r.n)} command${r.n === 1 ? "" : "s"}${r.errors ? ` · ${r.errors} failed` : ""} · ${r.last_at ? rel(r.last_at) : ""}`, live: false })),
+        ...cache.runs.map((r) => ({ key: `scan:${r.scan_id}`, scanner: r.scanner || "", label: `Run #${r.scan_id} · ${r.scope || "scan"}${r.scanner ? ` · ${r.trigger === "sync" ? "synced from" : "on"} ${r.scanner}` : ""} · ${fmt(r.n)} command${r.n === 1 ? "" : "s"}${r.errors ? ` · ${r.errors} failed` : ""} · ${r.last_at ? rel(r.last_at) : ""}`, live: false })),
       ];
       if (!opts.some((o) => o.key === state.artKey)) state.artKey = opts[0]?.key || "";
       cache.sel = opts.find((o) => o.key === state.artKey);
@@ -3153,14 +3215,20 @@ const VIEWS = {
           ${cache.liveJob ? `<span class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[#eef3fb] text-[12px] font-medium text-[#1e50c9]"><span class="size-2 rounded-full bg-[#2f6bed] animate-pulse"></span>Live</span>` : ""}
           <div class="ml-auto flex flex-wrap items-center gap-2">
             <label class="relative">${ph("magnifying-glass", "absolute left-2.5 top-1/2 -translate-y-1/2 text-[14px] text-muted pointer-events-none")}<input id="art-q" value="${esc(state.artQ)}" placeholder="Search commands and output" class="h-9 w-[240px] rounded-lg border border-border bg-white pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></label>
-            <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Result">${[["", "All"], ["ok", "Succeeded"], ["bad", "Failed"]].map(([k, l]) => `<button type="button" data-astatus="${k}" class="px-3 rounded-md text-[12px] font-medium transition-colors ${state.artStatus === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
+            <select id="art-host" class="h-9 rounded-lg border border-border bg-white px-2 text-[12.5px] max-w-[180px]" aria-label="Host"></select>
+            <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Result">${[["", "All"], ["ok", "Succeeded"], ["bad", "Failed"], ["slow", "Timed out"]].map(([k, l]) => `<button type="button" data-astatus="${k}" class="px-3 rounded-md text-[12px] font-medium transition-colors ${state.artStatus === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
+            <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="View">${[["table", "Table", "list-bullets"], ["timeline", "Timeline", "chart-bar-horizontal"]].map(([k, l, i]) => `<button type="button" data-aview="${k}" class="px-3 rounded-md text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors ${state.artView === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${ph(i, "text-[13px]")}${l}</button>`).join("")}</div>
+            <button id="art-export" class="btn btn-ghost size-9 grid place-items-center" title="Download these commands (JSON)" aria-label="Download">${ph("download-simple", "text-[14px]")}</button>
             <button id="art-refresh" class="btn btn-ghost size-9 grid place-items-center" title="Refresh" aria-label="Refresh">${ph("arrows-clockwise", "text-[14px]")}</button>
             ${isAdmin && cache.sel && !cache.sel.live && cache.rows.length ? `<button id="art-del-run" class="btn btn-ghost size-9 grid place-items-center text-crit" title="Delete this run's commands" aria-label="Delete run">${ph("trash", "text-[15px]")}</button>` : ""}
           </div></section>
         <div id="art-sum" class="grid grid-cols-2 lg:grid-cols-4 gap-3"></div>
+        ${cache.sel && cache.sel.scanner ? `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px]">${ph("broadcast", "text-[15px] text-[#2f6bed]")}<span>These commands ran on the scanner <b>${esc(cache.sel.scanner)}</b> and were uploaded with its result. Times are that machine's clock.</span></div>` : ""}
         <section class="card overflow-hidden">
+          <div id="art-slow"></div>
           <div id="art-stages" class="flex items-center gap-1 px-2 border-b border-border overflow-x-auto overflow-y-hidden"></div>
-          <div class="overflow-x-auto"><table id="art-table" data-native-filters="1" class="w-full min-w-[760px] table-fixed text-[12.5px]"></table></div></section>
+          <div id="art-timeline" class="hidden"></div>
+          <div id="art-tablewrap" class="overflow-x-auto"><table id="art-table" data-native-filters="1" class="w-full min-w-[760px] table-fixed text-[12.5px]"></table></div></section>
         <p class="flex items-start gap-1.5 text-[11.5px] text-muted leading-relaxed">${ph("info", "text-[13px] mt-px shrink-0")}<span>Kept ${esc(String((state.settings || {}).artifact_retention_days || 30))} days, output tail only. API lookups (InternetDB, VirusTotal …) are listed on each asset. Deleting a run removes its command trail; ports and findings stay.</span></p></div>`;
       paint();
       $("#art-run", v).onchange = (e) => { state.artKey = e.target.value; const [kind, id] = e.target.value.split(":"); history.replaceState(null, "", `#artifacts?${kind}=${id}`); state.routeQuery = { [kind]: id }; cache.open.clear(); load(); };
@@ -3169,6 +3237,12 @@ const VIEWS = {
         paint(); });
       $("#art-q", v).oninput = (e) => { state.artQ = e.target.value.trim(); paint(); };
       $("#art-refresh", v).onclick = () => load();
+      $("#art-host", v).onchange = (e) => { state.artHost = e.target.value; paint(); };
+      v.querySelectorAll("[data-aview]").forEach((b) => b.onclick = () => { state.artView = b.dataset.aview; paint(); });
+      $("#art-export", v).onclick = () => {
+        const blob = new Blob([JSON.stringify(visible().map(({ _lane, ...r }) => r), null, 2)], { type: "application/json" });
+        const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `scan-artifacts-${(cache.sel || {}).key || "run"}.json`.replace(":", "-");
+        document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500); };
       const dr = $("#art-del-run", v); if (dr) dr.onclick = async () => {
         const sid = cache.sel.key.slice(5);
         if (!(await askConfirm({ title: `Delete the commands of run #${sid}?`, body: `${fmt(cache.rows.length)} recorded command(s) and their output are removed. Ports, findings and the scan itself are not affected.`, verb: "Delete run", danger: true, icon: "trash" }))) return;

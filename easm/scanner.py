@@ -918,9 +918,12 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=Non
     web = enrich.web_targets(mine)
     web_ports = {n for n, _ in web}
     urls = [f"{sch}://{ip}:{n}" for n, sch in web]
-    if extra_urls and urls:
+    if extra_urls and urls and str((s or {}).get("nuclei_crawled_urls", "0")) == "1":
         # scope guard: crawled URLs that point at another host are dropped, never scanned. Each crawled URL is a
         # whole extra nuclei target (every template again), so static assets are dropped and the rest capped.
+        # Off by default (`nuclei_crawled_urls`): with 25 crawled pages one host's web pass ran every template 26
+        # times and reached its time limit — the "nuclei runs 8 minutes, then times out" case. Nearly every template
+        # requests its own path from the site root, so a crawled page adds the same requests again, not new checks.
         urls += nuclei_crawl_targets(_same_host_urls(ip, [u for u in extra_urls if str(u).lower().startswith("http")]))
     urls = list(dict.fromkeys(urls))[:1500]
     net = [f"{ip}:{p['port']}" for p in mine if p.get("proto", "tcp") == "tcp" and p.get("port") and p["port"] not in web_ports]

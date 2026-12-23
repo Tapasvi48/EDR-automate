@@ -209,3 +209,6 @@ cannot reach `https://domain.com`.
 | `EASM_NETCHECK_TCP` | scanner | `ip:port` pairs that must be closed (default `1.1.1.1:47123,8.8.8.8:47123`) |
 | `EASM_PUBLIC_URL` | console | The https address people and scanners use |
 | `EASM_TRUST_PROXY` | console | `1` behind Caddy / nginx, so cookies stay Secure and client IPs are right |
+
+Scanning from a laptop and sending results to the VM console (scanner or a whole synced console), the time
+limits and the Standard profile: see [laptop-scanner.md](laptop-scanner.md).

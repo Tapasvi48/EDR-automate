@@ -1,0 +1,127 @@
+# Scanning from a laptop, results on the VM console
+
+Two ways to scan from a work laptop and keep every result on the central console (the VM you reach over the VPN).
+Both send the same data and the VM treats it the same way: its own baseline diff, Events, alerts, and the usual rules
+on what may close a finding.
+
+| | A. Scanner on the laptop | B. Whole console on the laptop, synced |
+|---|---|---|
+| What runs on the laptop | `python -m easm.agent` (the scanner image) | the full console (`easm/docker-compose.yml`) |
+| Where you start scans | on the VM: Scan Console → Run on → the laptop | on the laptop's own console |
+| How results reach the VM | the scanner uploads each job's result | each finished scan is pushed (`easm/sync.py`) |
+| Laptop UI | none | full UI, local data kept |
+| Choose it when | the VM should decide what is scanned | you want to work on the laptop and only report to the VM |
+
+## What a laptop scan sends to the VM
+
+Hosts, ports (open, unverified and passive claims), findings, web fingerprints, TLS, sub-domains, DNS records,
+takeover candidates, e-mail identities, the passive host profile (RDAP owner / routing / InternetDB), reputation verdicts,
+whois, CDN, landing-page screenshots and HTML snapshots, mirrored pages, engine failures and every command artifact.
+Results are gzip-compressed. Screenshots and page files go up to `EASM_NODE_MEDIA_MB` (40) per scan, smallest first;
+a row whose file did not fit keeps its other facts.
+
+If the VPN drops or the VM is restarting, the result is kept on the laptop and sent again automatically:
+
+- scanner (A): retried with backoff, then saved as `unsent-job-<id>.json` beside its database and re-sent once the VM
+  answers again;
+- synced console (B): the scan stays pending and goes up, in order, on the next round (every `EASM_SYNC_SECONDS`, 60).
+
+## Network: VPN, Zscaler and the VM's certificate
+
+- **Console URL.** Use the address the laptop reaches over the VPN, e.g. `https://10.20.30.40` or
+  `https://easm-vm.corp.example`. If the laptop has an `HTTPS_PROXY` set (Zscaler Client Connector usually does not),
+  add the VM's address to `NO_PROXY` so the upload goes over the VPN as your other internal traffic does.
+- **VM certificate.** An internal or self-signed certificate on the VM: put its CA file in `./certs` and set
+  `EASM_CENTRAL_CA=/certs/<file>`. `EASM_NODE_INSECURE=1` skips the check and is for a first test only.
+- **Zscaler.** Trust its root CA with `EASM_EXTRA_CA_FILE=/certs/zscaler-root.crt` so the tools do not fail on
+  certificate errors. Zscaler can still answer web ports itself and re-sign TLS. The scanner now:
+  - checks for interception before each job (`EASM_NETCHECK=warn|strict|off`) and marks the scan;
+  - recognises a TLS certificate issued by Zscaler (or Netskope, Palo Alto, Fortinet …) on a target port, keeps no TLS
+    finding or grade for it, does not run testssl against it, and leaves earlier real TLS findings open. The scan
+    message says "TLS intercepted by Zscaler on N port(s)" and the Scan Artifacts page tags those commands "proxy".
+  Results through Zscaler describe Zscaler where it intercepts. A scanner outside the proxy (for example on the VM,
+  `deploy/scanner/docker-compose.same-host.yml`) gives the faithful picture.
+
+## No out-of-band callbacks
+
+No scan step uses an out-of-band callback service (interact.sh / OAST): nuclei runs with `-ni` and never loads templates
+tagged `oast` or `interactsh`; BBOT (off by default) runs with `interactsh_disable=true` and without the modules built on
+it (`generic_ssrf`, `host_header`, `lightfuzz`, `dotnetnuke`, its own `nuclei`). The remaining outside lookups are
+the passive sources you choose on Scan Policies (InternetDB, crt.sh, RDAP, reputation feeds …) and nmap's `vulners`
+script, which asks vulners.com about a product version, not the target.
+
+## Speed: the Standard profile and the time limits
+
+Scan Policies → **Profile** sets a whole policy in one click. Both policies now start on **Standard**:
+
+| | Standard (default) | Complete (the old default) |
+|---|---|---|
+| Ports | top 1,000 + major + every port seen open before; all 65,535 for a host seen for the first time and every `full_sweep_days` | all 65,535 on every scan |
+| Web / TLS | httpx, tlsx, sslscan | + testssl, nikto, wafw00f |
+| Screenshots | home page of each web service | + site mirror and up to 8 crawled-page screenshots per host |
+| Passive | every source except the Wayback / gau URL archives | every source |
+| Deep scan | off | when due |
+
+A policy saved untouched from the old default moves to Standard by itself; a policy you changed stays as it was.
+
+Every step has a time limit. When it runs out the tool **and every helper it started** is ended (testssl's openssl
+processes, httpx's Chromium used to live on as orphans and slow the rest of the scan), what it found so far is kept,
+the engine is recorded as "no answer" so it closes nothing, and the scan goes on.
+
+| Setting | Default | Was |
+|---|---|---|
+| `nuclei_web_timeout` | 300 s per host | 480 s |
+| `nuclei_net_timeout` | 120 s per host | 480 s |
+| `nuclei_parallel` | 4 nuclei runs at once | one per deep worker (6-10) |
+| `nuclei_crawled_urls` | 0: base URL of each web service | base URL + up to 25 crawled pages |
+| `testssl_timeout` | 90 s, plus 5 s per connect / openssl call | 45 s with no per-call limit (hung on an intercepted port) |
+| `katana_timeout` | 90 s (katana stops itself and keeps its URLs) | 180 s (killed, URLs lost) |
+| `udp_host_timeout` | 180 s | 420 s |
+
+The nuclei pass that ran about 8 minutes and then timed out had one main cause: every page katana crawled (up to 25
+per host) was handed to nuclei as a target of its own, so one host's web pass ran every template up to 26 times and
+always reached its limit. Nearly every template requests its own path from the site root, so a crawled page repeated
+the same requests rather than adding checks. nuclei now tests each web service's base URL only
+(`nuclei_crawled_urls` = 1 brings the crawled pages back). It also loads only what can match: the web pass loads HTTP
+and TLS templates, the network pass TCP, TLS and JavaScript ones, and DNS goes to the laptop's own resolvers
+(`nuclei_system_resolvers`, on) rather than public ones a corporate network may block. A pass that still reaches its
+limit keeps the findings it already printed, and the scan says which hosts it was.
+
+## A. Scanner on the laptop
+
+1. On the VM console: **Scanners → Add scanner** ("Tapasvi laptop"). Download its env file and `docker-compose.yml`
+   into one folder on the laptop.
+2. In the env file set `EASM_CENTRAL_URL` to the VM address over the VPN, and if needed `EASM_CENTRAL_CA` and
+   `EASM_EXTRA_CA_FILE` (put the files in `./certs` and uncomment the `/certs` mount in the compose file).
+3. Build or pull the scanner image from this branch, then:
+   ```
+   docker compose up -d
+   docker compose exec scanner python -m easm.agent --check
+   ```
+4. On the VM: Scan Console → **Run on** → the laptop. Results appear on the VM when the job finishes.
+
+## B. Whole console on the laptop, synced to the VM
+
+1. On the VM console: **Scanners → Add scanner** ("Tapasvi laptop console"). Note its id and token.
+2. On the laptop, next to `easm/docker-compose.yml`, create `.env`:
+   ```
+   EASM_SYNC_URL=https://<vm address over the VPN>
+   EASM_SYNC_NODE_ID=<id>
+   EASM_SYNC_TOKEN=<token>
+   EASM_CENTRAL_CA=/certs/vm-ca.crt          # if the VM certificate is internal / self-signed
+   EASM_EXTRA_CA_FILE=/certs/zscaler-root.crt
+   ```
+   and uncomment the `./certs:/certs:ro` volume.
+3. `docker compose -f easm/docker-compose.yml up -d --build`, then check the link:
+   `docker exec aether-easm python -m easm.sync --check`.
+4. Scan on the laptop as usual. Each scan that finishes from now on goes to the VM within a minute.
+   `python -m easm.sync --status` (or `GET /api/easm/sync/status`) shows pending / pushed scans and the last error;
+   `python -m easm.sync --all` also pushes the scans that finished before sync was switched on, oldest first.
+
+Rules the VM applies to a pushed scan:
+
+- it is ingested once (a retried push is answered as a duplicate) and in order; a scan older than one already applied
+  for the same seed is refused, so it cannot undo newer results;
+- the seed is matched by its value; a seed the VM does not have is created, pinned to the laptop's scanner entry and
+  with no schedule of its own, so the VM never starts scans of it by itself;
+- nothing on the VM is overwritten wholesale and nothing travels back to the laptop. It is not a database copy.

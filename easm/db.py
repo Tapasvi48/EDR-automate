@@ -393,6 +393,8 @@ DEFAULT_SETTINGS = {
     "nuclei_web_timeout": "300",           # one host's nuclei web pass (s)
     "nuclei_net_timeout": "120",           # one host's nuclei network pass (SSH, FTP, SMTP, TLS ... services) (s)
     "nuclei_parallel": "4",                # nuclei runs at once in this scanner (each already sends -rate-limit requests/s)
+    "nuclei_crawled_urls": "0",            # 1 = also give nuclei up to 25 crawled pages per host (each runs every template again)
+    "nuclei_system_resolvers": "1",        # nuclei resolves names with this machine's own DNS servers, not public ones
     "testssl_timeout": "90",               # one testssl.sh run (s); each connect / openssl call also has its own 5 s limit
     "katana_timeout": "90",                # one host's katana crawl (s)
     "udp_host_timeout": "180",             # nmap --host-timeout for the UDP pass (s); UDP on a filtered host is the slowest probe
