@@ -7,8 +7,9 @@
 #   * or Actions -> "aether-scan image" -> Run workflow (this button appears once the file is on the default branch)
 #
 # Needs two repository secrets (Settings -> Secrets and variables -> Actions -> New repository secret):
-#   DOCKERHUB_USERNAME   your Docker Hub user name
-#   DOCKERHUB_TOKEN      a Docker Hub access token with Read & Write (Docker Hub -> Account settings -> Personal access tokens)
+#   DOCKERHUB_USERNAME   your Docker Hub user name        (DOCKER_USERNAME works too; the user name may also be a variable)
+#   DOCKERHUB_TOKEN      a Docker Hub access token with Read & Write (DOCKER_TOKEN works too)
+#                        (Docker Hub -> Account settings -> Personal access tokens)
 #
 # Pushes <user>/aether-scan:latest and <user>/aether-scan:<tag or short commit>. The image holds no ProjectDiscovery
 # tool and no tool that can call OAST / webhook / paste services (easm/egress.py).
@@ -31,6 +32,9 @@ permissions:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    env:
+      HUB_USER: ${{ secrets.DOCKERHUB_USERNAME || secrets.DOCKER_USERNAME || vars.DOCKERHUB_USERNAME || vars.DOCKER_USERNAME }}
+      HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN || secrets.DOCKER_TOKEN }}
     timeout-minutes: 120
     steps:
       - name: Free disk space (the image is several GB)
@@ -39,21 +43,17 @@ jobs:
           df -h /
 
       - name: Check the secrets are set
-        env:
-          U: ${{ secrets.DOCKERHUB_USERNAME }}
-          T: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          if [ -z "$U" ] || [ -z "$T" ]; then
-            echo "::error::Add the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN first (Settings -> Secrets and variables -> Actions)."
-            exit 1
-          fi
+          [ -n "$HUB_USER" ] || echo "::error::No Docker Hub user name: add the Actions repository secret DOCKERHUB_USERNAME (or DOCKER_USERNAME)."
+          [ -n "$HUB_TOKEN" ] || echo "::error::No Docker Hub token: add the Actions repository secret DOCKERHUB_TOKEN (or DOCKER_TOKEN)."
+          [ -n "$HUB_USER" ] && [ -n "$HUB_TOKEN" ]
 
       - uses: actions/checkout@v4
 
       - name: Tags
         id: meta
         env:
-          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          U: ${{ env.HUB_USER }}
         run: |
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then ref="${GITHUB_REF_NAME#aether-scan-}"
           else ref="$(tr -cd 'A-Za-z0-9._-' < easm/IMAGE_VERSION)"; [ -n "$ref" ] || ref="$(echo "$GITHUB_SHA" | cut -c1-7)"; fi
@@ -63,8 +63,8 @@ jobs:
 
       - uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: ${{ env.HUB_USER }}
+          password: ${{ env.HUB_TOKEN }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -78,7 +78,7 @@ jobs:
 
       - name: Smoke test the pushed image
         env:
-          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          U: ${{ env.HUB_USER }}
         run: |
           docker run --rm --entrypoint sh "$U/aether-scan:latest" -c '
             set -e
