@@ -82,7 +82,9 @@ The nuclei pass that ran about 8 minutes and then timed out had one main cause: 
 per host) was handed to nuclei as a target of its own, so one host's web pass ran every template up to 26 times and
 always reached its limit. Nearly every template requests its own path from the site root, so a crawled page repeated
 the same requests rather than adding checks. nuclei now tests each web service's base URL only
-(`nuclei_crawled_urls` = 1 brings the crawled pages back). It also loads only what can match: the web pass loads HTTP
+(`nuclei_crawled_urls` = 1 brings the crawled pages back). Measured here with nuclei 3.11.1 and a 2,700-template set against a local test web server, same flags otherwise: the
+old pass over one base URL plus 25 crawled pages ran into its 480 s limit (the 8 minutes you saw); the new pass over the
+base URL took 29 s (the old one over the base URL alone: 30 s). It also loads only what can match: the web pass loads HTTP
 and TLS templates, the network pass TCP, TLS and JavaScript ones, and DNS goes to the laptop's own resolvers
 (`nuclei_system_resolvers`, on) rather than public ones a corporate network may block. A pass that still reaches its
 limit keeps the findings it already printed, and the scan says which hosts it was.
