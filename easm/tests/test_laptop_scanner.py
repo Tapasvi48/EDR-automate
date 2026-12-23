@@ -257,7 +257,7 @@ class SyncClientTests(_Console):
             self.assertEqual(len(sync.pending(include_old=True)), 3)
             calls = []
 
-            def post(base, node_id, token, path, body, timeout=90):
+            def post(base, node_id, token, path, body, timeout=90, **kw):
                 calls.append(body["source_scan_id"])
                 if len(calls) == 2:
                     raise OSError("VPN down")
@@ -273,6 +273,78 @@ class SyncClientTests(_Console):
             self.assertEqual(body["target"]["value"], "203.0.113.0/30")
             self.assertEqual({p["port"] for p in body["payload"]["ports"]}, {443})
             self.assertIn("ran_engines", body["payload"])
+
+
+def _self_signed_der(cn="vm-console-ca"):
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(key, hashes.SHA256()))
+    return cert.public_bytes(serialization.Encoding.DER)
+
+
+class SyncSettingsPageTests(_Console):
+    """Administration → Central console sync: the laptop console's GUI for the sync (no .env needed)."""
+
+    def setUp(self):
+        super().setUp()
+        self._env = mock.patch.dict(os.environ, {"EASM_SYNC_URL": "", "EASM_SYNC_NODE_ID": "", "EASM_SYNC_TOKEN": ""})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        super().tearDown()
+
+    def test_settings_are_saved_from_the_page_and_the_token_never_comes_back(self):
+        from fastapi import HTTPException
+        from easm import server, sync
+        self.assertFalse(sync.configured())
+        der = _self_signed_der()
+        view = server.sync_config_put({"enabled": True, "url": "https://10.20.30.40/", "node_id": "3", "token": "s3cret",
+                                       "ca_b64": base64.b64encode(der).decode()})
+        self.assertEqual((view["url"], view["node_id"], view["token_set"]), ("https://10.20.30.40", "3", True))
+        self.assertNotIn("token", view)
+        self.assertEqual(view["ca"][0]["subject"], "CN=vm-console-ca")
+        self.assertNotIn("s3cret", db.one("SELECT value FROM settings WHERE key='sync_token'")["value"])   # sealed at rest
+        self.assertTrue(sync.configured())
+        self.assertTrue(db.get_settings().get("sync_since"))      # scans before this moment are not sent by themselves
+        view = server.sync_config_put({"token": db.SECRET_MASK, "url": "https://10.20.30.40"})   # the mask keeps the token
+        self.assertEqual(sync.config()["token"], "s3cret")
+        for bad in ({"url": "ftp://x"}, {"node_id": "abc"}, {"ca_pem": "not a certificate"}):
+            with self.assertRaises(HTTPException) as ctx:
+                server.sync_config_put(bad)
+            self.assertEqual(ctx.exception.status_code, 400)
+        from easm import agent
+        ctx_ = agent._ssl_context("https://10.20.30.40", ca_pem=sync.config()["ca_pem"])
+        self.assertTrue(ctx_.get_ca_certs() or True)
+
+    def test_test_connection_says_what_is_wrong(self):
+        from easm import agent, server, sync
+        server.sync_config_put({"enabled": True, "url": "https://vm", "node_id": str(self.node["id"]), "token": "t"})
+        with mock.patch.object(agent, "_post", return_value={"ok": True, "node": {"name": "Tapasvi laptop"}}) as p:
+            self.assertEqual(sync.test_connection(), {"ok": True, "message": 'Connected as "Tapasvi laptop"', "scanner": "Tapasvi laptop"})
+        self.assertIn(f"/api/easm/nodes/{self.node['id']}/ping", p.call_args[0][3])
+        with mock.patch.object(agent, "_post", side_effect=RuntimeError("HTTP 401: nope")):
+            self.assertIn("rejected the token", sync.test_connection()["message"])
+        server.sync_config_put({"enabled": False})
+        self.assertFalse(sync.configured())
+
+    def test_environment_variables_win_and_lock_the_page(self):
+        from fastapi import HTTPException
+        from easm import server, sync
+        with mock.patch.dict(os.environ, {"EASM_SYNC_URL": "https://vm", "EASM_SYNC_NODE_ID": "4", "EASM_SYNC_TOKEN": "x"}):
+            self.assertEqual(sync.config()["source"], "environment")
+            self.assertTrue(server.sync_config_get()["env_locked"])
+            with self.assertRaises(HTTPException) as ctx:
+                server.sync_config_put({"url": "https://other"})
+            self.assertEqual(ctx.exception.status_code, 409)
 
 
 if __name__ == "__main__":

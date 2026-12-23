@@ -117,16 +117,25 @@ def _config():
     return base, int(node_id), token
 
 
-def _ssl_context(base):
+def _ssl_context(base, ca_pem=None, insecure=None):
     """TLS for the console link. EASM_CENTRAL_CA names the CA that signed the console's certificate (a VM behind a VPN
     usually has an internal or self-signed one): it is trusted in addition to the system / EASM_EXTRA_CA_FILE bundle.
-    EASM_NODE_INSECURE=1 skips verification and is for a first test only."""
+    `ca_pem` does the same with the certificate text itself (the sync settings page). EASM_NODE_INSECURE=1 (or
+    `insecure`) skips verification and is for a first test only."""
     if not base.lower().startswith("https"):
         return None
-    if os.environ.get("EASM_NODE_INSECURE") == "1":
+    if insecure or (insecure is None and os.environ.get("EASM_NODE_INSECURE") == "1"):
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    if ca_pem:
+        ctx = ssl.create_default_context()
+        ders = nettrust.certs_from_bytes(ca_pem.encode() if isinstance(ca_pem, str) else ca_pem)
+        if not ders:
+            raise RuntimeError("the central console's CA certificate could not be read")
+        for der in ders:
+            ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
         return ctx
     ca = os.environ.get("EASM_CENTRAL_CA", "").strip()
     if not ca:
@@ -140,7 +149,7 @@ def _ssl_context(base):
     return ctx
 
 
-def _post(base, node_id, token, path, body, timeout=90):
+def _post(base, node_id, token, path, body, timeout=90, ca_pem=None, insecure=None):
     raw = json.dumps(body).encode("utf-8")
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token,
                "User-Agent": f"aether-scanner/{VERSION}"}
@@ -149,7 +158,7 @@ def _post(base, node_id, token, path, body, timeout=90):
         raw = gzip.compress(raw, compresslevel=6)
         headers["Content-Encoding"] = "gzip"
     req = urllib.request.Request(base + path, method="POST", data=raw, headers=headers)
-    ctx = _ssl_context(base)
+    ctx = _ssl_context(base, ca_pem, insecure)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:  # noqa: S310 - user-configured console
             return json.loads(resp.read().decode("utf-8") or "{}")

@@ -5,7 +5,8 @@
     EASM_SYNC_TOKEN=...                          (that scanner's token, shown once)
     EASM_CENTRAL_CA=/certs/vm-ca.crt             (optional: the CA that signed the VM console's certificate)
 
-With these set, the laptop console starts a background sync (server startup) that every EASM_SYNC_SECONDS (60) looks
+The same four values can be set in the console itself: Administration → Central console sync (environment variables,
+when all three are set, win). The console runs a background sync that every EASM_SYNC_SECONDS (60) looks
 for local scans that finished since sync was switched on and pushes each one, oldest first, to
 POST /api/easm/nodes/<id>/push. The VM ingests it exactly like a remote scanner's result: its own baseline diff,
 Events and alerts, and the usual rules on what may close a finding. It is not a database copy:
@@ -42,15 +43,55 @@ _STATE = {"thread": None, "last": None, "last_error": ""}
 _LOCK = threading.Lock()
 
 
-def configured():
-    return all(os.environ.get(k, "").strip() for k in ("EASM_SYNC_URL", "EASM_SYNC_NODE_ID", "EASM_SYNC_TOKEN"))
+_ENV_KEYS = ("EASM_SYNC_URL", "EASM_SYNC_NODE_ID", "EASM_SYNC_TOKEN")
+_WAKE = threading.Event()
+
+
+def env_locked():
+    """True when the sync is set by environment variables (they win over the settings page)."""
+    return all(os.environ.get(k, "").strip() for k in _ENV_KEYS)
+
+
+def config():
+    """The sync settings in force: EASM_SYNC_* when all three are set, else the console's own settings (Administration →
+    Central console sync). -> {enabled, url, node_id, token, ca_pem, insecure, source}"""
+    if env_locked():
+        ca_pem = ""
+        ca = os.environ.get("EASM_CENTRAL_CA", "").strip()
+        return {"enabled": True, "url": os.environ["EASM_SYNC_URL"].strip().rstrip("/"),
+                "node_id": os.environ["EASM_SYNC_NODE_ID"].strip(), "token": os.environ["EASM_SYNC_TOKEN"].strip(),
+                "ca_pem": ca_pem, "ca_file": ca, "insecure": os.environ.get("EASM_NODE_INSECURE") == "1", "source": "environment"}
+    s = db.get_settings()
+    return {"enabled": s.get("sync_enabled") == "1", "url": str(s.get("sync_url") or "").strip().rstrip("/"),
+            "node_id": str(s.get("sync_node_id") or "").strip(), "token": str(s.get("sync_token") or "").strip(),
+            "ca_pem": str(s.get("sync_ca_pem") or ""), "ca_file": "", "insecure": s.get("sync_insecure") == "1",
+            "source": "settings"}
+
+
+def configured(cfg=None):
+    cfg = cfg or config()
+    return bool(cfg["enabled"] and cfg["url"] and str(cfg["node_id"]).isdigit() and cfg["token"])
 
 
 def _config():
-    if not configured():
-        raise SystemExit("Set EASM_SYNC_URL, EASM_SYNC_NODE_ID and EASM_SYNC_TOKEN (a scanner made on the VM console)")
-    return (os.environ["EASM_SYNC_URL"].strip().rstrip("/"), int(os.environ["EASM_SYNC_NODE_ID"].strip()),
-            os.environ["EASM_SYNC_TOKEN"].strip())
+    cfg = config()
+    if not configured(cfg):
+        raise SystemExit("Sync is not set up: Administration → Central console sync, or EASM_SYNC_URL / _NODE_ID / _TOKEN")
+    return cfg["url"], int(cfg["node_id"]), cfg["token"]
+
+
+def _post(path, body, timeout=90, cfg=None):
+    cfg = cfg or config()
+    agent = _agent()
+    if cfg.get("ca_file") and not cfg.get("ca_pem"):
+        return agent._post(cfg["url"], int(cfg["node_id"]), cfg["token"], path, body, timeout, insecure=cfg["insecure"])
+    return agent._post(cfg["url"], int(cfg["node_id"]), cfg["token"], path, body, timeout,
+                       ca_pem=cfg.get("ca_pem") or None, insecure=cfg["insecure"])
+
+
+def wake():
+    """Run the next sync round now instead of at the end of the interval."""
+    _WAKE.set()
 
 
 def _agent():
@@ -63,7 +104,7 @@ def _agent():
 def ensure():
     c = db.get_conn()
     c.executescript(SCHEMA)
-    if not db.get_settings().get("sync_since"):
+    if configured() and not db.get_settings().get("sync_since"):
         # sync starts from now: scans that finished before it was switched on are pushed only with --all
         db.set_settings({"sync_since": db.iso()})
     c.commit()
@@ -132,15 +173,15 @@ def run_once(include_old=False, log=print):
     """Push every pending scan, oldest first. Stops at the first connection failure (the rest waits for the next
     round, in order). -> {"pushed": n, "refused": n, "failed": n}"""
     ensure()
-    base, node_id, token = _config()
-    agent = _agent()
+    base, node_id, _token = _config()
+    cfg = config()
     out = {"pushed": 0, "refused": 0, "failed": 0}
     with _LOCK:
         for row in pending(include_old):
             sid = int(row["id"])
             try:
                 body = build(row)
-                res = agent._post(base, node_id, token, f"/api/easm/nodes/{node_id}/push", body, timeout=600)
+                res = _post(f"/api/easm/nodes/{node_id}/push", body, timeout=600, cfg=cfg)
             except RuntimeError as exc:   # the VM answered with an HTTP error
                 msg = str(exc)
                 if "HTTP 409" in msg and "newer scan" in msg or "HTTP 400" in msg:
@@ -177,44 +218,65 @@ def status():
     ensure()
     rows = db.rows("SELECT status, COUNT(*) n FROM sync_state GROUP BY status")
     counts = {r["status"]: r["n"] for r in rows}
-    return {"configured": configured(), "url": os.environ.get("EASM_SYNC_URL", ""), "since": db.get_settings().get("sync_since"),
+    cfg = config()
+    return {"configured": configured(cfg), "source": cfg["source"], "url": cfg["url"], "since": db.get_settings().get("sync_since"),
             "pending": len(pending()), "pushed": counts.get("pushed", 0), "refused": counts.get("refused", 0),
             "failed_attempts": counts.get("failed", 0), "last_round": _STATE["last"], "last_error": _STATE["last_error"],
             "recent": db.rows("SELECT scan_id, status, remote_scan_id, message, updated_at FROM sync_state ORDER BY updated_at DESC LIMIT 20")}
 
 
 def start():
-    """Background sync for a laptop console (server startup). Does nothing unless EASM_SYNC_* is set."""
-    if not configured() or (_STATE["thread"] and _STATE["thread"].is_alive()):
+    """The background sync of a console (server startup). It runs whether or not the sync is set up yet, so switching it
+    on in Administration → Central console sync takes effect without a restart; while it is off a round does nothing."""
+    if _STATE["thread"] and _STATE["thread"].is_alive():
         return False
 
     def loop():
         while True:
             try:
-                run_once(log=lambda m: print("[sync] " + m, flush=True))
+                if configured():
+                    run_once(log=lambda m: print("[sync] " + m, flush=True))
             except SystemExit:
-                return
+                pass
             except Exception as exc:  # noqa: BLE001 - never let the sync thread die
                 _STATE["last_error"] = str(exc)[:200]
-            time.sleep(INTERVAL)
+            _WAKE.wait(INTERVAL)
+            _WAKE.clear()
     th = threading.Thread(target=loop, daemon=True, name="easm-sync")
     th.start()
     _STATE["thread"] = th
     return True
 
 
-def check():
-    base, node_id, token = _config()
-    agent = _agent()
-    print(f"console : {base}")
-    print(f"scanner : #{node_id}")
+def test_connection():
+    """Reach the central console with the saved settings and prove the token. -> {ok, message, scanner}"""
+    cfg = config()
+    if not (cfg["url"] and str(cfg["node_id"]).isdigit() and cfg["token"]):
+        return {"ok": False, "message": "Enter the central console URL, the scanner id and its token first."}
     try:
-        res = agent._post(base, node_id, token, f"/api/easm/nodes/{node_id}/ping", agent._meta(), timeout=20)
-    except Exception as exc:  # noqa: BLE001
-        print(f"FAILED  : {exc}")
-        return 1
-    print(f"OK      : connected as \"{(res.get('node') or {}).get('name')}\"")
-    return 0
+        res = _post(f"/api/easm/nodes/{int(cfg['node_id'])}/ping", _agent()._meta(), timeout=20, cfg=cfg)
+    except Exception as exc:  # noqa: BLE001 - shown to the operator as is
+        msg = str(exc)
+        if "HTTP 401" in msg or "HTTP 403" in msg:
+            msg = "The central console rejected the token (wrong scanner id or token, or the token was rotated)."
+        elif "Tunnel connection failed" in msg or "407" in msg:
+            msg = ("A proxy from HTTPS_PROXY answered instead of the central console. Add the console's address to NO_PROXY "
+                   "in this console's environment so it goes over the VPN. " + msg[:120])
+        elif "CERTIFICATE_VERIFY_FAILED" in msg:
+            msg = ("The central console's certificate is not trusted. Add the CA that signed it below, or the Zscaler root "
+                   "CA if Zscaler inspects this link. " + msg[:120])
+        return {"ok": False, "message": msg[:400]}
+    name = (res.get("node") or {}).get("name") or ""
+    return {"ok": True, "message": f'Connected as "{name}"', "scanner": name}
+
+
+def check():
+    cfg = config()
+    print(f"console : {cfg['url'] or '(not set)'}  ({cfg['source']})")
+    print(f"scanner : #{cfg['node_id'] or '?'}")
+    res = test_connection()
+    print(("OK      : " if res["ok"] else "FAILED  : ") + res["message"])
+    return 0 if res["ok"] else 1
 
 
 def main(argv=None):

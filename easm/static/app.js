@@ -371,6 +371,7 @@ const NAV = [
   ["connectors", "Connectors", "Administration", "plug", "Scan engines, data sources and alert delivery."],
   ["scanners", "Scanners", "Administration", "hard-drives", "Scanner workers that run scans from a machine you control."],
   ["settings", "Settings", "Administration", "gear-six", "Scan pipeline depth, throughput limits and deviation alerts."],
+  ["sync", "Central console sync", "Administration", "arrows-left-right", "Send every scan that finishes on this console to the central console (e.g. the VM, over the VPN)."],
   ["ai", "AI Center", "FireCompass", "sparkle", "ML risk scoring, prioritisation and anomaly signal for the whole surface."],
   ["vector", "Vector Command", "FireCompass", "brain", "Continuous validation of reachable attack paths."],
   ["anomaly", "Anomaly", "FireCompass", "activity", "Change-rate outlier detection feeding the deviation stream."],

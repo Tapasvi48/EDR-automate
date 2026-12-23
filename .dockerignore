@@ -10,3 +10,5 @@ frontend/out
 # local databases, keys and backups never go into an image (the app reads /data)
 easm/data
 easm/backups
+# certificates are mounted at run time (/certs), never baked into an image
+easm/certs

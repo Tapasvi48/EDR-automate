@@ -6,9 +6,9 @@ on what may close a finding.
 
 | | A. Scanner on the laptop | B. Whole console on the laptop, synced |
 |---|---|---|
-| What runs on the laptop | `python -m easm.agent` (the scanner image) | the full console (`easm/docker-compose.yml`) |
+| What runs on the laptop | `python -m easm.agent` (the scanner image) | the full console with its scanner (`easm/scripts/laptop.sh`) |
 | Where you start scans | on the VM: Scan Console → Run on → the laptop | on the laptop's own console |
-| How results reach the VM | the scanner uploads each job's result | each finished scan is pushed (`easm/sync.py`) |
+| How results reach the VM | the scanner uploads each job's result | each finished scan is pushed (Administration → Central console sync) |
 | Laptop UI | none | full UI, local data kept |
 | Choose it when | the VM should decide what is scanned | you want to work on the laptop and only report to the VM |
 
@@ -104,21 +104,29 @@ limit keeps the findings it already printed, and the scan says which hosts it wa
 
 ## B. Whole console on the laptop, synced to the VM
 
-1. On the VM console: **Scanners → Add scanner** ("Tapasvi laptop console"). Note its id and token.
-2. On the laptop, next to `easm/docker-compose.yml`, create `.env`:
+The console image already holds every scan tool, so one container is both the GUI and the scanner.
+
+1. **Start it** (from the repository root, on the `easm-laptop-scanner-fast` branch):
    ```
-   EASM_SYNC_URL=https://<vm address over the VPN>
-   EASM_SYNC_NODE_ID=<id>
-   EASM_SYNC_TOKEN=<token>
-   EASM_CENTRAL_CA=/certs/vm-ca.crt          # if the VM certificate is internal / self-signed
-   EASM_EXTRA_CA_FILE=/certs/zscaler-root.crt
+   easm/scripts/laptop.sh                                          # macOS / Linux / WSL
+   powershell -ExecutionPolicy Bypass -File easm\scripts\laptop.ps1   # Windows, Docker Desktop
    ```
-   and uncomment the `./certs:/certs:ro` volume.
-3. `docker compose -f easm/docker-compose.yml up -d --build`, then check the link:
-   `docker exec aether-easm python -m easm.sync --check`.
-4. Scan on the laptop as usual. Each scan that finishes from now on goes to the VM within a minute.
-   `python -m easm.sync --status` (or `GET /api/easm/sync/status`) shows pending / pushed scans and the last error;
-   `python -m easm.sync --all` also pushes the scans that finished before sync was switched on, oldest first.
+   It builds the image the first time, starts the container and prints `http://127.0.0.1:8770` and, on the first run,
+   the one-time admin password. Behind Zscaler, put its root CA in `easm/certs` first (any `.crt`, `.cer` or `.pem`
+   there is trusted by the console and every scan tool). Same thing by hand:
+   `docker compose -f easm/docker-compose.yml up -d --build`.
+2. **On the VM console:** Scanners → Add scanner (for example "Tapasvi laptop"). Note its id and token
+   (`EASM_NODE_ID`, `EASM_NODE_TOKEN` in the env file it shows).
+3. **On the laptop console:** Administration → **Central console sync**. Fill in the VM URL (as the laptop reaches it
+   over the VPN), the scanner id and the token; upload the CA of the VM's certificate if it is internal or self-signed;
+   switch on "Send finished scans to the central console"; **Save**, then **Test connection**.
+4. Scan on the laptop as usual. Each scan that finishes from now on goes to the VM within a minute. The page shows
+   what is waiting, what was sent (with its scan number on the VM) and the last problem. **Sync now** sends at once;
+   **Send earlier scans too** also sends the scans from before the sync was switched on, oldest first.
+
+The same settings can come from the environment instead (`EASM_SYNC_URL`, `EASM_SYNC_NODE_ID`, `EASM_SYNC_TOKEN`,
+`EASM_CENTRAL_CA` in `easm/.env`); when all three are set they win and the page shows them read-only. From a shell:
+`docker exec aether-easm python -m easm.sync --check` (or `--status`, `--all`).
 
 Rules the VM applies to a pushed scan:
 

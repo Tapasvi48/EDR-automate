@@ -393,6 +393,13 @@ DEFAULT_SETTINGS = {
     "nuclei_web_timeout": "300",           # one host's nuclei web pass (s)
     "nuclei_net_timeout": "120",           # one host's nuclei network pass (SSH, FTP, SMTP, TLS ... services) (s)
     "nuclei_parallel": "4",                # nuclei runs at once in this scanner (each already sends -rate-limit requests/s)
+    # ---- sync to a central console (a console on a laptop that sends its finished scans to the VM, easm/sync.py) ----
+    "sync_enabled": "0",                   # 1 = send each finished scan to the central console below
+    "sync_url": "",                        # the central console, e.g. https://10.20.30.40 (over the VPN)
+    "sync_node_id": "",                    # the scanner entry made for this laptop on the central console
+    "sync_token": "",                      # that scanner's token (sealed at rest, never returned by the API)
+    "sync_ca_pem": "",                     # CA certificate(s) of the central console's HTTPS certificate (PEM)
+    "sync_insecure": "0",                  # 1 = do not verify the central console's certificate (testing only)
     "nuclei_crawled_urls": "0",            # 1 = also give nuclei up to 25 crawled pages per host (each runs every template again)
     "nuclei_system_resolvers": "1",        # nuclei resolves names with this machine's own DNS servers, not public ones
     "testssl_timeout": "90",               # one testssl.sh run (s); each connect / openssl call also has its own 5 s limit
@@ -466,6 +473,8 @@ SECRET_SETTINGS = frozenset({
     "jira_token", "servicenow_pass", "siem_webhook_url", "siem_webhook_secret",
     # single sign-on (easm/sso.py)
     "sso_client_secret",
+    # the central console's scanner token used by the sync (easm/sync.py)
+    "sync_token",
 })
 SECRET_MASK = "********"
 

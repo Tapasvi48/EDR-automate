@@ -1,5 +1,9 @@
-# Aether EASM — run the app with its full scan tool chain, sandboxed in a container.
+# Aether EASM — run the app with its full scan tool chain, sandboxed in a container: the web console AND the scanner
+# in one container (this is how to run it on a laptop).
 #   docker compose -f easm/docker-compose.yml up -d --build
+#   or, from the repository root: easm/scripts/laptop.sh  (Windows: powershell -File easm\scripts\laptop.ps1)
+# Sending the laptop's scans to the central console (the VM): open http://127.0.0.1:8770 → Administration →
+# Central console sync. See easm/docs/laptop-scanner.md
 # The build context is the repo root so the image can copy easm/ and requirements.txt.
 services:
   aether-easm:
@@ -16,7 +20,9 @@ services:
       - "127.0.0.1:8770:8770"     # bind to localhost; put a reverse proxy in front for remote access
     volumes:
       - easm-data:/data           # SQLite DB + captured screenshots live here
-      # - ./certs:/certs:ro       # the Zscaler root CA and / or the VM console's CA (.crt / .cer / .pem)
+      # Every .crt / .cer / .pem put in easm/certs is trusted by the console and all its scan tools: the Zscaler root CA
+      # on a corporate laptop, the CA of the central console's certificate. Empty folder = nothing changes.
+      - ./certs:/certs:ro
     # raw-socket capabilities so nmap SYN scans and masscan work inside the sandbox
     cap_add:
       - NET_RAW

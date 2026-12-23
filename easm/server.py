@@ -103,10 +103,10 @@ def _startup():
     integrations.ensure()
     attribution.ensure()
     integrations.start_scheduler()
-    # a console on a laptop with EASM_SYNC_* set pushes each finished scan to the central console (easm/sync.py)
-    if sync.configured():
-        sync.ensure()
-        sync.start()
+    # a console on a laptop pushes each finished scan to the central console once its sync is set up (easm/sync.py:
+    # Administration → Central console sync, or EASM_SYNC_*). The loop idles until then.
+    sync.ensure()
+    sync.start()
     # probe the installed tools once now, in the background, so the first Settings / Connectors view after a restart
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
@@ -1083,9 +1083,90 @@ def node_push(request: Request, node_id: int, data: dict = Body(default={})):
 @app.get("/api/easm/sync/status")
 def sync_status():
     """This console's push-to-central sync (easm/sync.py): pending / pushed scans and the last error."""
-    if not sync.configured():
-        return {"configured": False}
     return sync.status()
+
+
+def _sync_config_view():
+    cfg = sync.config()
+    ders = nettrust.certs_from_bytes(cfg["ca_pem"].encode()) if cfg.get("ca_pem") else []
+    return {"enabled": cfg["enabled"], "url": cfg["url"], "node_id": cfg["node_id"],
+            "token_set": bool(cfg["token"]), "insecure": cfg["insecure"], "source": cfg["source"],
+            "env_locked": sync.env_locked(), "ca_file": cfg.get("ca_file") or "",
+            "ca": [{"subject": nettrust.cert_subject(d), "issuer": nettrust.cert_issuer(d)} for d in ders]}
+
+
+@app.get("/api/easm/sync/config")
+def sync_config_get():
+    """The central-console sync settings (the token is never returned, only whether one is set)."""
+    return _sync_config_view()
+
+
+@app.put("/api/easm/sync/config")
+def sync_config_put(data: dict = Body(default={})):
+    """Save the central-console sync settings (admin). Send only what changes; an empty token keeps the saved one."""
+    if sync.env_locked():
+        raise HTTPException(409, "The sync is set by EASM_SYNC_* environment variables on this console; change them there")
+    upd = {}
+    if "url" in data:
+        url = str(data.get("url") or "").strip().rstrip("/")
+        if url and not re.match(r"^https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?$", url, re.I):
+            raise HTTPException(400, "The central console URL must look like https://10.20.30.40 or https://easm.corp.example")
+        upd["sync_url"] = url
+    if "node_id" in data:
+        nid = str(data.get("node_id") or "").strip()
+        if nid and not nid.isdigit():
+            raise HTTPException(400, "The scanner id is a number (Scanners page on the central console)")
+        upd["sync_node_id"] = nid
+    tok = str(data.get("token") or "").strip()
+    if tok and tok != db.SECRET_MASK:
+        upd["sync_token"] = tok
+    if data.get("clear_token"):
+        upd["sync_token"] = ""
+    if "ca_b64" in data:   # an uploaded file, any format (PEM, DER, a Windows .cer export), base64 so DER survives
+        import base64 as _b64
+        try:
+            data["ca_pem"] = _b64.b64decode(str(data.get("ca_b64") or ""), validate=False)
+        except ValueError:
+            raise HTTPException(400, "That file could not be read")
+    if "ca_pem" in data:
+        raw = data.get("ca_pem") or b""
+        raw = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "ignore")
+        if raw.strip():
+            ders = nettrust.certs_from_bytes(raw)
+            if not ders:
+                raise HTTPException(400, "No certificate found in that file (PEM, DER or a Windows .cer export)")
+            upd["sync_ca_pem"] = "".join(nettrust._to_pem(d) for d in ders)
+        else:
+            upd["sync_ca_pem"] = ""
+    if "insecure" in data:
+        upd["sync_insecure"] = "1" if data.get("insecure") else "0"
+    if "enabled" in data:
+        upd["sync_enabled"] = "1" if data.get("enabled") else "0"
+    if upd:
+        db.set_settings(upd)
+    sync.ensure()
+    if sync.configured():
+        sync.wake()
+    return _sync_config_view()
+
+
+@app.post("/api/easm/sync/test")
+def sync_test():
+    """Reach the central console with the saved sync settings and prove the token."""
+    return sync.test_connection()
+
+
+@app.post("/api/easm/sync/run")
+def sync_run(data: dict = Body(default={})):
+    """Send what is pending now. `all`: also the scans that finished before the sync was switched on."""
+    if not sync.configured():
+        raise HTTPException(409, "Switch the sync on and save the central console's URL, scanner id and token first")
+    if data.get("all"):
+        threading.Thread(target=lambda: _quiet(lambda: sync.run_once(include_old=True, log=lambda m: None)),
+                         daemon=True, name="easm-sync-all").start()
+    else:
+        sync.wake()
+    return {"ok": True, "pending": len(sync.pending(include_old=bool(data.get("all"))))}
 
 
 @app.post("/api/easm/scan")
