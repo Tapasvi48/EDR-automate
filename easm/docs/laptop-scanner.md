@@ -1,5 +1,28 @@
 # Scanning from a laptop, results on the VM console
 
+## Quick start (laptop connects straight to the VM)
+
+1. **VM** (Linux, Docker), from the repository root on the `easm-laptop-scanner-fast` branch:
+   ```
+   easm/scripts/vm.sh
+   ```
+   It starts the central console behind HTTPS on port 443 and prints its address (`https://<vm ip>`), the first-run
+   admin password and the file `easm/vm-console-ca.crt`. Allow TCP 443 from the laptop. (`easm/scripts/vm.sh --http`
+   instead serves plain `http://<vm ip>:8770`, with no certificate step, for a network you trust.)
+2. **VM console in the browser:** sign in, Scanners → Add scanner ("Tapasvi laptop"), note its id and token.
+3. **Laptop** (Docker Desktop), from the repository root on the same branch:
+   ```
+   powershell -ExecutionPolicy Bypass -File easm\scripts\laptop.ps1      (Windows)
+   easm/scripts/laptop.sh                                               (macOS / Linux)
+   ```
+   It starts the laptop console with its scanner at `http://127.0.0.1:8770` and prints its first-run password.
+4. **Laptop console:** Administration → Central console sync. VM URL, scanner id, token; upload `vm-console-ca.crt`
+   (copied from the VM); switch the sync on; Save; Test connection.
+5. Scan on the laptop. Each finished scan appears on the VM within a minute.
+
+Nothing needs to go in `easm/certs` on a direct connection. It is only for the root CA of an inspecting proxy such
+as Zscaler.
+
 Two ways to scan from a work laptop and keep every result on the central console (the VM you reach over the VPN).
 Both send the same data and the VM treats it the same way: its own baseline diff, Events, alerts, and the usual rules
 on what may close a finding.

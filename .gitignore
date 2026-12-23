@@ -39,3 +39,6 @@ skills-lock.json
 # vendored scanner binaries (pulled by easm/scripts/vendor-pd-tools.sh, not committed)
 easm/vendor/
 .venv-easm/
+
+# EASM: the central console CA certificate exported by easm/scripts/vm.sh
+easm/vm-console-ca.crt

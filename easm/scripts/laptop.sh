@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.."
 [ "${1:-}" = "--pull" ] && git pull --ff-only
 mkdir -p easm/certs
 if ! ls easm/certs/*.crt easm/certs/*.cer easm/certs/*.pem >/dev/null 2>&1; then
-  echo "note: no certificate in easm/certs. Behind Zscaler, put its root CA there (zscaler-root.crt) and run this again."
+  echo "(easm/certs is empty: fine on a direct connection. Only behind Zscaler or another inspecting proxy, put its root CA there.)"
 fi
 docker compose -f easm/docker-compose.yml up -d --build
 printf "waiting for the console"

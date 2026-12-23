@@ -9,7 +9,7 @@ Set-Location (Join-Path $PSScriptRoot "..\..")
 if ($Pull) { git pull --ff-only }
 New-Item -ItemType Directory -Force -Path "easm\certs" | Out-Null
 $certs = Get-ChildItem "easm\certs" -Include *.crt,*.cer,*.pem -Recurse -ErrorAction SilentlyContinue
-if (-not $certs) { Write-Host "note: no certificate in easm\certs. Behind Zscaler, put its root CA there (zscaler-root.crt) and run this again." }
+if (-not $certs) { Write-Host "(easm\certs is empty: fine on a direct connection. Only behind Zscaler or another inspecting proxy, put its root CA there.)" }
 docker compose -f easm/docker-compose.yml up -d --build
 if ($LASTEXITCODE -ne 0) { throw "docker compose failed" }
 Write-Host -NoNewline "waiting for the console"

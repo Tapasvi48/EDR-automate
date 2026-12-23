@@ -17,7 +17,9 @@ services:
     # headless Chrome (page screenshots) crashes with Docker's default 64 MB /dev/shm — give it room
     shm_size: "1gb"
     ports:
-      - "127.0.0.1:8770:8770"     # bind to localhost; put a reverse proxy in front for remote access
+      # localhost by default. On the VM easm/scripts/vm.sh keeps it on localhost behind the HTTPS proxy (port 443), or
+      # with --http sets EASM_BIND=0.0.0.0 in easm/.env so the laptop reaches http://<vm>:8770 directly.
+      - "${EASM_BIND:-127.0.0.1}:8770:8770"
     volumes:
       - easm-data:/data           # SQLite DB + captured screenshots live here
       # Every .crt / .cer / .pem put in easm/certs is trusted by the console and all its scan tools: the Zscaler root CA
@@ -37,6 +39,7 @@ services:
       EASM_COOKIE_SECURE: ${EASM_COOKIE_SECURE:-auto}   # set 1 behind an HTTPS reverse proxy
       # the address users open; it fixes the redirect URI a single sign-on provider must accept (easm/docs/sso-entra.md)
       EASM_PUBLIC_URL: ${EASM_PUBLIC_URL:-}
+      EASM_TRUST_PROXY: ${EASM_TRUST_PROXY:-0}     # 1 behind the HTTPS proxy (easm/deploy/proxy), set by easm/scripts/vm.sh
       # Running this console on a laptop and pushing each finished scan to the central console on the VM (over the
       # VPN): make a scanner for this laptop on the VM (Scanners → Add scanner) and set these three. Empty = no sync.
       # See easm/docs/laptop-scanner.md
