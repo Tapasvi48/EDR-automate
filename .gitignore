@@ -42,3 +42,6 @@ easm/vendor/
 
 # EASM: the central console CA certificate exported by easm/scripts/vm.sh
 easm/vm-console-ca.crt
+
+# offline VM bundle (easm/scripts/make-offline-bundle.*)
+easm-offline/

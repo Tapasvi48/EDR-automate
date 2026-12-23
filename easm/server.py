@@ -110,7 +110,8 @@ def _startup():
     # probe the installed tools once now, in the background, so the first Settings / Connectors view after a restart
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
-    threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings), _quiet(sources.backfill_cves)), daemon=True,
+    threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings),
+                                     None if scanner.offline() else _quiet(sources.backfill_cves)), daemon=True,
                      name="findings-upkeep").start()
 
 

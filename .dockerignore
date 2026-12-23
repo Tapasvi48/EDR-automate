@@ -13,3 +13,5 @@ easm/backups
 # certificates are mounted at run time (/certs), never baked into an image
 easm/certs
 **/.env
+
+easm-offline

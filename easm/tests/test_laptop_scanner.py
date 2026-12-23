@@ -349,3 +349,15 @@ class SyncSettingsPageTests(_Console):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OfflineMode(unittest.TestCase):
+    def test_offline_flag_reads_env(self):
+        from easm import scanner
+        with mock.patch.dict(os.environ, {"EASM_OFFLINE": "1"}):
+            self.assertTrue(scanner.offline())
+        with mock.patch.dict(os.environ, {"EASM_OFFLINE": "0"}):
+            self.assertFalse(scanner.offline())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EASM_OFFLINE", None)
+            self.assertFalse(scanner.offline())

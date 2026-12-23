@@ -40,6 +40,7 @@ services:
       # the address users open; it fixes the redirect URI a single sign-on provider must accept (easm/docs/sso-entra.md)
       EASM_PUBLIC_URL: ${EASM_PUBLIC_URL:-}
       EASM_TRUST_PROXY: ${EASM_TRUST_PROXY:-0}     # 1 behind the HTTPS proxy (easm/deploy/proxy), set by easm/scripts/vm.sh
+      EASM_OFFLINE: ${EASM_OFFLINE:-0}             # 1 on a VM with no internet (vm.sh --offline): no template refresh or CVE look-ups
       # Running this console on a laptop and pushing each finished scan to the central console on the VM (over the
       # VPN): make a scanner for this laptop on the VM (Scanners → Add scanner) and set these three. Empty = no sync.
       # See easm/docs/laptop-scanner.md

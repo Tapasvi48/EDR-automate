@@ -1,8 +1,48 @@
 # Scanning from a laptop, results on the VM console
 
+## Get the code
+
+```
+git clone -b easm-laptop-scanner-fast https://github.com/Tapasvi48/EDR-automate.git
+cd EDR-automate
+```
+Every script below runs from this folder (the one that holds `easm/`). A `fatal: not a git repository` error means
+the command ran somewhere else.
+
+## VM with no internet (offline install)
+
+The VM needs Docker Engine with the compose plugin already installed. Nothing else is downloaded on it.
+
+1. **Laptop** (internet, Docker Desktop, git), in the cloned folder:
+   ```
+   powershell -ExecutionPolicy Bypass -File easm\scripts\make-offline-bundle.ps1      (Windows)
+   easm/scripts/make-offline-bundle.sh                                               (macOS / Linux)
+   ```
+   It builds the console image (GUI, every scan tool, the nuclei templates) for `linux/amd64`, adds the `caddy:2`
+   HTTPS proxy, and writes the folder `easm-offline` with `easm-images.tar` (several GB) and
+   `edr-automate-src.tar.gz` (the committed code). Only committed code goes in.
+2. **Copy** the `easm-offline` folder to the VM, e.g. `scp -r easm-offline <user>@<vm ip>:~/`.
+3. **VM:**
+   ```
+   cd ~
+   mkdir edr-automate && tar -xzf easm-offline/edr-automate-src.tar.gz -C edr-automate
+   cd edr-automate
+   easm/scripts/vm.sh --offline ../easm-offline/easm-images.tar
+   ```
+   It loads the images and starts them with no build and no download (`--pull never`), then prints the address,
+   the first-run password and `easm/vm-console-ca.crt`, as below. Add `--http` for plain HTTP on 8770.
+   `EASM_OFFLINE=1` is set, so the console never reaches out on its own: no nuclei template refresh and no CVE score
+   look-ups. Findings synced from the laptop arrive already scored.
+
+To update the VM later, build a new bundle on the laptop and run the same three VM commands into a new folder (the
+data lives in a Docker volume and is kept).
+
+The console's web page loads its styles and icons in your browser from public CDNs, so open it from the laptop
+browser (which has internet), not from a browser on the VM.
+
 ## Quick start (laptop connects straight to the VM)
 
-1. **VM** (Linux, Docker), from the repository root on the `easm-laptop-scanner-fast` branch:
+1. **VM** (Linux, Docker), from the cloned folder:
    ```
    easm/scripts/vm.sh
    ```
@@ -10,7 +50,7 @@
    admin password and the file `easm/vm-console-ca.crt`. Allow TCP 443 from the laptop. (`easm/scripts/vm.sh --http`
    instead serves plain `http://<vm ip>:8770`, with no certificate step, for a network you trust.)
 2. **VM console in the browser:** sign in, Scanners → Add scanner ("Tapasvi laptop"), note its id and token.
-3. **Laptop** (Docker Desktop), from the repository root on the same branch:
+3. **Laptop** (Docker Desktop), from the cloned folder:
    ```
    powershell -ExecutionPolicy Bypass -File easm\scripts\laptop.ps1      (Windows)
    easm/scripts/laptop.sh                                               (macOS / Linux)

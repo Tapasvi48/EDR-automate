@@ -3856,6 +3856,13 @@ def scheduler_tick(now=None):
 _SCHED = {"started": False}
 
 
+def offline():
+    """EASM_OFFLINE=1: this console has no internet (an offline VM install, scripts/vm.sh --offline). Nothing then
+    reaches out on its own: no nuclei template refresh, no CVE score backfill at start-up. Scans and the laptop sync
+    keep working; the templates are the ones baked into the image."""
+    return os.environ.get("EASM_OFFLINE", "0").strip().lower() in ("1", "true", "yes")
+
+
 def start_scheduler():
     """Start the background scheduler once per process (a second startup event — reload, tests — must not run two
     loops that race each other for the same due seeds)."""
@@ -3867,7 +3874,7 @@ def start_scheduler():
     def refresh_nuclei_templates():
         """nuclei's detection content is baked into the image at build time and goes stale: new CVE templates land
         every week. Refresh it once at start-up (after a delay) and then every `nuclei_template_days` (default 7)."""
-        if not have("nuclei") or db.get_settings().get("nuclei_template_update", "1") != "1":
+        if not have("nuclei") or offline() or db.get_settings().get("nuclei_template_update", "1") != "1":
             return
         try:
             p = subprocess.run(["nuclei", "-update-templates", "-silent"], capture_output=True, text=True, timeout=900,
