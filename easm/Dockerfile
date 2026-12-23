@@ -41,7 +41,9 @@ COPY easm/requirements.txt requirements.txt
 # Retry loop + long per-request timeout so a transient DNS/network blip on this link does not fail the build.
 RUN for i in 1 2 3 4 5 6; do \
       pip install --no-cache-dir --timeout 120 --retries 10 -r requirements.txt && break || { echo "pip retry $i"; sleep 15; }; \
-    done
+    done \
+ # the Python httpx library (a dependency) ships an "httpx" command; drop it so nothing named httpx is on PATH
+ && rm -f /usr/local/bin/httpx
 
 # ---- 2b. toolbase: pybase + every scan tool except Chromium ----
 FROM pybase AS toolbase
