@@ -83,6 +83,7 @@ app.include_router(auth.router)
 app.include_router(sso.router)
 app.include_router(ui_certweb.router)   # certificates + web exposure views (read-only)
 from . import ui_scanlive as _ui_scanlive; app.include_router(_ui_scanlive.router)   # scan timing per stage / tool / host
+from . import ui_risks as _ui_risks; app.include_router(_ui_risks.router)   # Risks: findings and exposures grouped by risk type (read-only)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 

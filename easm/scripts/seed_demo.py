@@ -230,6 +230,53 @@ def seed_artifacts(c, rnd, sid, t0, ips, scope, scale=1.0, until=None):
     return t0 + timedelta(seconds=last)
 
 
+# remediation guidance the scanners attach to a finding (Risks view, Remediation hub)
+REMEDIATION = {
+    "CVE-2023-44487": "Upgrade the web server / reverse proxy to a release with the HTTP/2 Rapid Reset fix, or cap concurrent streams per connection.",
+    "CVE-2024-6387": "Upgrade OpenSSH to 9.8p1 or later; until then set LoginGraceTime 0 in sshd_config.",
+    "CVE-2021-44228": "Upgrade Log4j to 2.17.1 or later in the Jetty application and redeploy; remove the JndiLookup class from older jars.",
+    "CVE-2023-38408": "Upgrade OpenSSH to 9.3p2 or later and disable agent forwarding to untrusted hosts.",
+    "CVE-2022-0778": "Upgrade OpenSSL to 1.1.1n / 3.0.2 or later and restart every service linked against it.",
+    "SSL-WEAK-CIPHERS": "Disable RC4, 3DES, NULL and export cipher suites; offer TLS 1.2+ AEAD suites only.",
+    "TLS-EXPIRED": "Renew the certificate and install the full chain on every endpoint that serves it.",
+    "HTTP-MISSING-HSTS": "Send Strict-Transport-Security: max-age=31536000; includeSubDomains on every HTTPS response.",
+    "SNMP-PUBLIC": "Disable SNMP v1/v2c or change the community string, and allow SNMP only from the management network.",
+    "REDIS-NOAUTH": "Bind Redis to an internal address, enable requirepass / ACLs and block TCP 6379 at the edge.",
+    "CVE-2021-41773": "Upgrade Apache httpd to 2.4.51 or later and set 'Require all denied' on the file-system root.",
+    "TELNET-OPEN": "Disable Telnet and manage the device over SSH from the management network only.",
+    "CVE-2023-20198": "Disable the IOS XE HTTP/HTTPS server (no ip http server / no ip http secure-server) and apply Cisco's fixed release.",
+    "INFO-SERVER-BANNER": "Hide the product version in the Server header (server_tokens off / ServerTokens Prod).",
+}
+TAKEOVERS = [("shop.demo.example", "demo-shop.azurewebsites.net", "Azure App Service", "confirmed", "open"),
+             ("promo.demo.example", "demo-promo.s3-website.ap-south-1.amazonaws.com", "AWS S3", "confirmed", "open"),
+             ("help.demo.example", "demotelco.zendesk.com", "Zendesk", "potential", "open"),
+             ("careers.demo.example", "demo-careers.herokuapp.com", "Heroku", "confirmed", "acknowledged"),
+             ("blog-old.demo.example", "demotelco.ghost.io", "Ghost", "potential", "open"),
+             ("status.demo.example", "demotelco.statuspage.io", "Statuspage", "potential", "ignored"),
+             ("events.demo.example", "demo-events.netlify.app", "Netlify", "confirmed", "resolved")]
+
+
+def seed_risk_extras(c, rnd, now, s2):
+    """What the Risks view needs on top of the rows above (own RNG, so every other demo row stays as it was):
+    remediation text on findings, a few findings and services first seen in the latest scan ("new since last scan"),
+    and sub-domain takeover candidates."""
+    for vid, text in REMEDIATION.items():
+        c.execute("UPDATE vulns SET remediation=? WHERE vuln_id=?", (text, vid))
+    for (vid,) in c.execute("SELECT id FROM vulns WHERE status='open' ORDER BY id").fetchall():
+        if rnd.random() < .07:
+            c.execute("UPDATE vulns SET first_seen=? WHERE id=?", (iso(s2 + timedelta(minutes=rnd.randint(2, 38))), vid))
+    for (ip, port) in c.execute("SELECT ip, port FROM ports ORDER BY ip, port").fetchall():
+        if rnd.random() < .03:
+            c.execute("UPDATE ports SET first_seen=? WHERE ip=? AND port=?", (iso(s2 + timedelta(minutes=rnd.randint(2, 38))), ip, port))
+    for host, cname, svc, conf, state in TAKEOVERS:
+        first = now - timedelta(days=rnd.randint(2, 60))
+        ev = (f"CNAME target {cname} does not resolve (NXDOMAIN)" if conf == "confirmed"
+              else f"Sub-domain points at {svc} ({cname}); could not confirm the resource is claimed")
+        c.execute("INSERT OR IGNORE INTO takeovers(target_id,host,cname,service,severity,status,confidence,state,evidence,first_seen,last_seen,last_scan_id) "
+                  "VALUES(1,?,?,?,?,?,?,?,?,?,?,2)", (host, cname, svc, "high" if conf == "confirmed" else "low", "vulnerable",
+                                                     conf, state, ev, iso(first), iso(s2)))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--hosts", type=int, default=1500)
@@ -314,6 +361,7 @@ def main(argv=None):
                   "VALUES(3,4,'198.18.12.0/22','full','standard','ok',?,?,1022,?,?,40,3,'masscan+nmap','schedule')",
                   (iso(now - timedelta(days=2)), iso(now - timedelta(days=2) + timedelta(minutes=26)), len(infra), len(infra) * 2))
         seed_artifacts(c, random.Random(a.seed + 3), 4, s3, infra, "198.18.12.0/22", until=now)
+    seed_risk_extras(c, random.Random(a.seed + 4), now, s2)
     c.commit()
     print(f"demo data: {a.hosts} hosts, {nports} open ports, {nvulns} findings in {db.DB_PATH}")
 
