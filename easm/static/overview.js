@@ -16,6 +16,8 @@
   const icon = (i, cls) => `<span class="text-accent inline-flex">${ph(i, cls || "text-[22px]")}</span>`;
   const qsv = (o) => Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => `${k}=${encodeURIComponent(v).replace(/%7C/gi, "|")}`).join("&");
   const href = (route, o) => { const q = qsv(o || {}); return `#${route}${q ? "?" + q : ""}`; };
+  // findings links open the list in this page's Active / Passive / All mode (active.js), so it holds the rows counted
+  const FM = () => (window.FMODE ? FMODE.get("overview") : "all");
   const safeHref = (h) => (/^#[a-z]/.test(String(h || "")) ? esc(h) : "#overview");
 
   /* ---------------------------------------------------------------- small pieces */
@@ -243,9 +245,9 @@
       <td class="pl-5 pr-2 py-2"><a href="${href("assets", { target: s.id })}" class="block text-[12.5px] font-medium text-fg hover:text-accent truncate max-w-[150px]" title="${esc(s.label || s.value)}">${esc(s.label || s.value)}</a><span class="block font-mono text-[11px] text-muted truncate max-w-[150px]">${esc(s.value)}</span></td>
       <td class="px-2 py-2 text-right"><a href="${href("qips", { target: s.id })}" class="tnum text-[12.5px] text-fg2 hover:text-accent">${fmt(s.hosts)}</a></td>
       <td class="px-2 py-2 text-right"><a href="${href("qservices", { target: s.id })}" class="tnum text-[12.5px] text-fg2 hover:text-accent">${fmt(s.services)}</a></td>
-      <td class="pl-2 pr-5 py-2 text-right whitespace-nowrap"><a href="${href("vulns", { target: s.id, evidence: "all" })}" class="block tnum text-[12.5px] font-medium text-fg hover:text-accent">${fmt(s.findings)}</a>
-        ${s.critical ? `<a href="${href("vulns", { target: s.id, severity: "critical", evidence: "all" })}" class="mt-0.5 inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum bg-crit/10 text-crit hover:bg-crit/20" title="Critical findings">${fmt(s.critical)} C</a>` : ""}
-        ${s.kev ? `<a href="${href("vulns", { target: s.id, kev: 1, evidence: "all" })}" class="ml-0.5 inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum bg-serious/10 text-serious hover:bg-serious/20" title="Known-exploited (KEV)">${fmt(s.kev)} KEV</a>` : ""}</td></tr>`;
+      <td class="pl-2 pr-5 py-2 text-right whitespace-nowrap"><a href="${href("vulns", { target: s.id, mode: FM() })}" class="block tnum text-[12.5px] font-medium text-fg hover:text-accent">${fmt(s.findings)}</a>
+        ${s.critical ? `<a href="${href("vulns", { target: s.id, severity: "critical", mode: FM() })}" class="mt-0.5 inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum bg-crit/10 text-crit hover:bg-crit/20" title="Critical findings">${fmt(s.critical)} C</a>` : ""}
+        ${s.kev ? `<a href="${href("vulns", { target: s.id, kev: 1, mode: FM() })}" class="ml-0.5 inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum bg-serious/10 text-serious hover:bg-serious/20" title="Known-exploited (KEV)">${fmt(s.kev)} KEV</a>` : ""}</td></tr>`;
     return `<div class="r7card overflow-hidden flex flex-col">
       <div class="px-5 pt-4 pb-3 border-b border-border/70 flex items-center gap-2">${icon("crosshair", "text-[18px]")}<span class="text-[15px] font-semibold text-fg">By seed</span>
         <a href="#attacksurface?tab=seeds" class="ml-auto text-[12px] text-accent font-medium hover:underline">Seeds</a></div>
@@ -285,7 +287,7 @@
       <div class="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-border/70">
         ${cell("hosts", "Live hosts", "#qips", "text-accent", null, "hard-drives")}
         ${cell("ports", "Open ports", "#qservices", "text-info", null, "plugs-connected")}
-        ${cell("findings", "Open findings", href("vulns", { evidence: "all" }), "text-crit", true, "warning")}</div>
+        ${cell("findings", "Open findings", href("vulns", { mode: FM() }), "text-crit", true, "warning")}</div>
       <div class="px-5 py-2.5 border-t border-border/70 bg-surface2/40 flex flex-wrap items-center gap-x-6 gap-y-1.5 text-[12px] text-fg2">
         <span class="eyebrow">Source</span>
         <a href="${href("qservices", { evidence: "active" })}" class="inline-flex flex-wrap items-center gap-1.5 text-good hover:underline" title="Services an engine we ran (nmap, curl, openssl…) measured">${ph("check-circle", "text-[14px]")} Active · ${num(P.active, "services")} · ${num(V.active, "findings")}</a>
@@ -302,7 +304,7 @@
     const c = (n, label, go) => `<a href="${go}" class="group inline-flex items-baseline gap-1.5"><span class="text-[18px] font-semibold tnum text-fg">${fmt(n0(n))}</span><span class="text-[12.5px] text-fg2 group-hover:text-accent">${label} ›</span></a>`;
     return `<div class="r7card px-5 py-3.5 flex flex-wrap items-center gap-x-8 gap-y-2">
       <span class="inline-flex items-center gap-2 text-[14px] font-medium text-fg">${icon("buildings", "text-[19px]")}Internal Attack Surface</span>
-      ${c(I.targets, "Seeds", "#attacksurface?tab=seeds")}${c(I.hosts, "Live hosts", "#assets")}${c(I.open_ports, "Open ports", "#qservices")}${c(I.vulns, "Open findings", href("vulns", { evidence: "all" }))}</div>`;
+      ${c(I.targets, "Seeds", "#attacksurface?tab=seeds")}${c(I.hosts, "Live hosts", "#assets")}${c(I.open_ports, "Open ports", "#qservices")}${c(I.vulns, "Open findings", href("vulns", { mode: FM() }))}</div>`;
   }
 
   /* ---------------------------------------------------------------- view */
@@ -327,7 +329,7 @@
       ${hero(inv, X.since)}
       ${secHead("Priority Actions", "#dashboards", "View Dashboards")}
       <div class="grid grid-cols-1 md:grid-cols-3 ${edrCard ? "xl:grid-cols-4" : ""} gap-4 sm:gap-5">
-        ${actionCard("shield-warning", kev, "Known-exploited vulnerabilities", "Remediate the CISA KEV findings on your surface first", href("vulns", { kev: 1, evidence: "all" }), kev ? "text-crit" : "text-fg")}
+        ${actionCard("shield-warning", kev, "Known-exploited vulnerabilities", `Remediate the CISA KEV findings on your surface first${ov.finding_modes && ov.mode !== "all" ? ` · counts ${ov.mode === "passive" ? "passive" : "active"} findings (${fmt(ov.finding_modes[ov.mode === "passive" ? "passive" : "active"])} of ${fmt(ov.finding_modes.all)} open)` : ""}`, href("vulns", { kev: 1, mode: FM() }), kev ? "text-crit" : "text-fg")}
         ${actionCard("plugs-connected", n0(ov.risky_ports), "High-risk services exposed", "Restrict remote desktop, databases and cleartext logins scoring 80 or more", href("qservices", { risky: 1 }))}
         ${actionCard("certificate", n0(C.expired), "Certificates expired", `Renew TLS certificates past their expiry date${n0(C.soon) ? ` · ${fmt(C.soon)} more expire within 30 days` : ""}`, href("certificates", { bucket: "expired" }))}
         ${edrCard}

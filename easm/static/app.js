@@ -6,6 +6,7 @@ const el = (h) => { const t = document.createElement("template"); t.innerHTML = 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmt = (n) => (n ?? 0).toLocaleString();
 const api = async (path, opts) => {
+  if (typeof fmodePath === "function") path = fmodePath(path, opts);   // active.js: the page's Active / Passive / All
   // auth.js adds the CSRF header to writes and sends the reader back to the sign-in page when the session ends
   const r = await fetch("/api/easm" + path, { headers: { "Content-Type": "application/json", ...(typeof authHeaders === "function" ? authHeaders() : {}) }, ...opts, body: opts?.body ? JSON.stringify(opts.body) : undefined });
   if (r.status === 401 && typeof onAuthLost === "function") onAuthLost();
@@ -722,6 +723,7 @@ function setActive() {
   if (pt) pt.textContent = f ? f[1] : fb ? fb[0] : listed ? listed.label : "";
   if (ps) ps.textContent = f ? f[4] : fb ? fb[1] : "";
   setPageActions(PAGE_ACTIONS[state.route] ? PAGE_ACTIONS[state.route]() : "");
+  if (typeof fmodeHead === "function") fmodeHead();   // active.js: Active / Passive / All switch in the title row
   expandToRoute();
 }
 /* the right-hand slot of the page title row (the primary action of the page, like "+ Seeds"). A view may fill it with
@@ -742,7 +744,7 @@ async function pollStatus() {
   try {
     const s = await api("/scan/status"); state.scan = s; renderProgress(s);
     const dp = $("#dash-scan"); if (dp) renderJobs(dp, (s.jobs || []).filter((j) => j.running));
-    const ov = await api("/overview").catch(() => null);
+    const ov = await api("/overview?mode=active").catch(() => null);   // the nav badge counts active findings
     if (ov) {
       const sub = $("#ws-sub"); if (sub) sub.textContent = `${fmt(ov.targets.n || 0)} seed${(ov.targets.n || 0) === 1 ? "" : "s"} · ${fmt(ov.hosts_up)} live`;
       setBadge("alerts", ov.alerts_open, "crit"); setBadge("vulns", (ov.vulns.critical || 0) + (ov.vulns.high || 0), "serious");
@@ -3653,7 +3655,9 @@ const VIEWS = {
     if (_rqv.severity) { F.severity = list_(_rqv.severity); F.page = 1; }
     if (_rqv.status) { F.status = _rqv.status === "all" ? [] : list_(_rqv.status); F.page = 1; }
     if (_rqv.source) { F.engines = list_(_rqv.source); F.page = 1; }
-    if (_rqv.evidence != null) { F.evidence = _rqv.evidence === "all" ? "" : _rqv.evidence; F.page = 1; }
+    // Active / Passive / All (active.js): the URL's mode=, else this page's remembered choice, else active
+    if (window.FMODE) { const m = FMODE.get("vulns"); F.evidence = m === "all" ? "" : m; }
+    else if (_rqv.evidence != null) { F.evidence = _rqv.evidence === "all" ? "" : _rqv.evidence; F.page = 1; }
     if (_rqv.category) { F.category = list_(_rqv.category); F.page = 1; }
     if (_rqv.cve) { F.cve = _rqv.cve; F.page = 1; }
     if (_rqv.cve_id) { F.cveid = String(_rqv.cve_id).toUpperCase(); F.page = 1; }
@@ -3692,12 +3696,12 @@ const VIEWS = {
     // every filter as URL / API parameters (the column filters, the evidence toggle and the explorer facets)
     const vParams = () => {
       const o = { q: F.q, status: F.status.length === 1 && F.status[0] === "open" ? "" : (F.status.length ? F.status : "all"), severity: F.severity, source: F.engines,
-        category: F.category, exploit: F.exploit, evidence: F.evidence === "active" ? "" : (F.evidence || "all"), cve: F.cve, cvss_min: F.cvss, cve_id: F.cveid,
+        category: F.category, exploit: F.exploit, mode: F.evidence === "active" ? "" : (F.evidence || "all"), cve: F.cve, cvss_min: F.cvss, cve_id: F.cveid,
         asset: F.asset, first_days: F.first, last_days: F.last, sort: F.sort, dir: F.sort ? F.dir : "" };
       VFACETS.forEach((k) => { o[k] = F.ex[k] || []; });
       return o;
     };
-    const vApi = (o) => { const a = { ...o, status: o.status || "open", evidence: o.evidence || "active" }; if (a.severity && a.severity.length) a.severity = a.severity.map((x) => (x === "info" ? "info|unknown" : x)); return a; };
+    const vApi = (o) => { const a = { ...o, status: o.status || "open", mode: o.mode || "active" }; if (a.severity && a.severity.length) a.severity = a.severity.map((x) => (x === "info" ? "info|unknown" : x)); return a; };
     const paintVFacets = (d) => EX.facetBar($("#v-facets"), { keys: VFACETS, facets: vFacets, get: (k) => F.ex[k] || [], set: (k, vals) => { F.ex[k] = vals; F.page = 1; refresh(); },
       total: d.total, totalAll: d.total_all, noun: `${F.status.length === 1 ? (F.status[0] === "open" ? "open " : F.status[0] === "fixed" ? "fixed " : "") : ""}findings`, took: d.took_ms,
       clearAll: () => { F.ex = {}; F.page = 1; refresh(); } });
@@ -3762,12 +3766,20 @@ const VIEWS = {
         if (k === "kev") F.exploit = F.exploit.length === 1 && F.exploit[0] === "kev" ? [] : ["kev"];
         else F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k];
         F.page = 1; refresh(); });
-      const es = d.evidence || {};
-      const passiveElsewhere = F.evidence === "active" && !d.rows.length && (es.passive || 0) > 0;
+      const es = d.evidence || {}, ms = d.modes || null;
+      const passiveElsewhere = F.evidence === "active" && !d.rows.length && ((ms ? ms.passive : es.passive) || 0) > 0;
       $("#v-total").textContent = fmt(d.total);
+      // Active / Passive / All (active.js): counts of every filter except the mode; a switch re-renders the page so the
+      // header tiles, the funnel and this table all follow it
+      if (window.FMODE) {
+        $("#v-ev").className = "inline-flex";
+        $("#v-ev").innerHTML = FMODE.seg(F.evidence || "all", ms, "data-ev", "h-9");
+        $("#v-ev").querySelectorAll("[data-ev]").forEach((b) => b.onclick = () => { if (b.dataset.ev !== (F.evidence || "all")) FMODE.set(b.dataset.ev); });
+      } else {
       $("#v-ev").innerHTML = [["", "All", es.active != null && es.passive != null ? (es.active || 0) + (es.passive || 0) : null], ["active", "Active", es.active], ["passive", "Passive", es.passive]].map(([k, l, n]) =>
         `<button type="button" data-ev="${k}" title="${k === "active" ? "Confirmed by our own scanners" : k === "passive" ? "Reported by third-party intelligence, not confirmed by a scan" : "Every source"}" class="px-3 rounded-md text-[12.5px] font-medium transition-colors ${F.evidence === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}${n != null ? `<span class="ml-1.5 tnum text-[11px] ${F.evidence === k ? "text-muted" : "text-muted/70"}">${fmt(n)}</span>` : ""}</button>`).join("");
       $("#v-ev").querySelectorAll("[data-ev]").forEach((b) => b.onclick = () => { F.evidence = b.dataset.ev; F.page = 1; refresh(); });
+      }
       // every filter that is set, as one removable chip each; the defaults (open, active) are not repeated here
       const chipB = (label, clear) => ({ label, clear });
       const chips = [
@@ -3814,7 +3826,7 @@ const VIEWS = {
           <td class="px-2 py-3.5"><div class="flex flex-wrap items-start gap-1.5">${srcCell(r)}</div></td>
           <td class="pl-2 pr-5 py-3.5"><select data-vuln="${r.id}" class="h-8 w-full max-w-full rounded-lg border px-2 text-[12px] outline-none cursor-pointer ${stCls}">${[["open", "Open"], ["in-progress", "In Progress"], ["fixed", "Fixed"]].map(([s, l]) => `<option ${s === stNorm ? "selected" : ""} value="${s}">${l}</option>`).join("")}</select></td></tr>`; };
       $("#v-body").innerHTML = d.rows.map(rowTr).join("") || emptyRow(11,
-        passiveElsewhere ? `No active findings match. ${fmt(es.passive)} passive finding${es.passive === 1 ? "" : "s"} are reported by third-party intelligence but not confirmed by our scans — choose Passive to review them.`
+        passiveElsewhere ? (() => { const np = ms ? ms.passive : es.passive; return `No active findings match. ${fmt(np)} passive finding${np === 1 ? " is" : "s are"} not proved by an active check (version-to-CVE matches or third-party intelligence) — choose Passive to review them.`; })()
           : any ? "No findings match these filters." : "No findings yet.", any ? null : ["Run a scan", "#dashboard"]);
       $("#v-body").querySelectorAll("[data-cvef]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); F.cveid = F.cveid === b.dataset.cvef ? "" : b.dataset.cvef; F.page = 1; refresh(); });
       // multi-select + bulk status
