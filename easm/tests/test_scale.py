@@ -548,3 +548,25 @@ class SyncBatchTests(Base):
         self.assertEqual({p["port"] for p in body["payload"]["ports"]}, {22})
         sync._mark(rows[0]["id"], "pushed")
         self.assertEqual([r["target_id"] for r in sync.pending(include_old=True)], [b])
+
+    def test_finished_batches_do_not_starve_newer_ones(self):
+        """More than `limit` fully pushed batch scans used to fill the LIMIT of the batch query, so a newer batch
+        never came up again: it must still be pending."""
+        from easm import sync
+        a = self.add("203.0.113.1")
+        c = self.c
+        sync.ensure()
+        old = []
+        for _ in range(4):
+            sid = c.execute("""INSERT INTO scans(target_id, scope, kind, status, started_at, finished_at, trigger, target_ids)
+                               VALUES (NULL, 'batch', 'full', 'ok', ?, ?, 'scheduled', ?)""",
+                            (db.iso(), db.iso(), f"[{a}]")).lastrowid
+            old.append(sid)
+            sync._mark(sync.batch_push_id(sid, 0), "pushed")
+        new = c.execute("""INSERT INTO scans(target_id, scope, kind, status, started_at, finished_at, trigger, target_ids)
+                           VALUES (NULL, 'batch', 'full', 'ok', ?, ?, 'scheduled', ?)""",
+                        (db.iso(), db.iso(), f"[{a}]")).lastrowid
+        c.commit()
+        self.assertEqual([r["local_scan_id"] for r in sync.pending(include_old=True, limit=2)], [new])
+        self.assertEqual([r["local_scan_id"] for r in sync.pending(include_old=True, limit=2)], [new])
+        self.assertEqual(sync.status()["pushed"], 4)    # the batch-done marks are not counted as pushes

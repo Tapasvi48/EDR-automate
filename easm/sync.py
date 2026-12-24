@@ -134,18 +134,38 @@ def pending(include_old=False, limit=50):
                         AND COALESCE(st.status, '') NOT IN ('pushed', 'refused')
                         AND COALESCE(s.finished_at, '') >= ?
                       ORDER BY s.id LIMIT ?""", (since, int(limit)))
-    for b in db.rows("""SELECT s.id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
-                               s.target_ids
-                        FROM scans s
-                        WHERE s.target_id IS NULL AND COALESCE(s.target_ids, '') NOT IN ('', '[]')
-                          AND s.status IN ('ok', 'cancelled') AND s.finished_at IS NOT NULL
-                          AND COALESCE(s.trigger, '') NOT IN ('remote', 'engine-retry') AND s.kind IN ('full', 'fast', 'passive')
-                          AND COALESCE(s.finished_at, '') >= ?
-                        ORDER BY s.id LIMIT ?""", (since, int(limit))):
+    # A batch whose seeds have all gone up (or were refused / deleted) is marked 'batch-done' under its own scan id
+    # (never a push id: those are a seed scan's id or >= BATCH_BASE). Without that mark every finished batch stayed a
+    # candidate, so once `limit` old batches existed one page of them was all the query returned and no newer batch
+    # ever synced. Pages are read until `limit` seed rows are found or the batches run out.
+    batch_rows, after = [], 0
+    while len(batch_rows) < int(limit):
+        page = db.rows("""SELECT s.id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
+                                 s.target_ids
+                          FROM scans s LEFT JOIN sync_state bd ON bd.scan_id = s.id
+                          WHERE s.target_id IS NULL AND COALESCE(s.target_ids, '') NOT IN ('', '[]')
+                            AND s.status IN ('ok', 'cancelled') AND s.finished_at IS NOT NULL
+                            AND COALESCE(s.trigger, '') NOT IN ('remote', 'engine-retry') AND s.kind IN ('full', 'fast', 'passive')
+                            AND COALESCE(s.finished_at, '') >= ? AND COALESCE(bd.status, '') <> 'batch-done' AND s.id > ?
+                          ORDER BY s.id LIMIT ?""", (since, after, int(limit)))
+        if not page:
+            break
+        after = page[-1]["id"]
+        batch_rows += _batch_seed_rows(page)
+    rows += batch_rows
+    rows.sort(key=lambda r: (int(r.get("local_scan_id") or r["id"]), int(r["id"])))
+    return rows[:int(limit)]
+
+
+def _batch_seed_rows(batches):
+    """The pending per-seed rows of these batch scans; a batch with none left is marked batch-done."""
+    rows = []
+    for b in batches:
         try:
             tids = sorted({int(x) for x in json.loads(b["target_ids"] or "[]")})
         except (TypeError, ValueError):
             continue
+        open_seeds = 0
         for idx, tid in enumerate(tids):
             pid = batch_push_id(b["id"], idx)
             st = db.one("SELECT status, attempts FROM sync_state WHERE scan_id=?", (pid,)) or {}
@@ -154,12 +174,16 @@ def pending(include_old=False, limit=50):
             t = db.one("SELECT value, label, max_ips FROM targets WHERE id=?", (tid,))
             if not t:
                 continue   # the seed was deleted since
+            open_seeds += 1
             rows.append({**{k: b[k] for k in ("kind", "status", "started_at", "finished_at", "message", "policy",
                                               "asset_ips")},
                          **t, "id": pid, "local_scan_id": b["id"], "target_id": tid,
                          "attempts": int(st.get("attempts") or 0)})
-    rows.sort(key=lambda r: (int(r.get("local_scan_id") or r["id"]), int(r["id"])))
-    return rows[:int(limit)]
+        if not open_seeds:
+            db.get_conn().execute("""INSERT INTO sync_state(scan_id, status, attempts, message, updated_at)
+                                     VALUES (?, 'batch-done', 0, 'every seed of this batch scan went up', ?)
+                                     ON CONFLICT(scan_id) DO UPDATE SET status='batch-done'""", (int(b["id"]), db.iso()))
+    return rows
 
 
 def _settings_for(row):
@@ -268,7 +292,8 @@ def status():
     return {"configured": configured(cfg), "source": cfg["source"], "url": cfg["url"], "since": db.get_settings().get("sync_since"),
             "pending": len(pending()), "pushed": counts.get("pushed", 0), "refused": counts.get("refused", 0),
             "failed_attempts": counts.get("failed", 0), "last_round": _STATE["last"], "last_error": _STATE["last_error"],
-            "recent": db.rows("SELECT scan_id, status, remote_scan_id, message, updated_at FROM sync_state ORDER BY updated_at DESC LIMIT 20")}
+            "recent": db.rows("""SELECT scan_id, status, remote_scan_id, message, updated_at FROM sync_state
+                                WHERE status <> 'batch-done' ORDER BY updated_at DESC LIMIT 20""")}
 
 
 def start():
