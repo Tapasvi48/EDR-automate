@@ -92,7 +92,7 @@ class VerifyPassVulnTests(_tsp.DBTestCase):
             self.assertIn("vulners", scripts, mode)
             self.assertTrue(set(scanner.NSE_VULN_SCRIPTS) <= set(scripts), mode)
             secs = int(cmd[cmd.index("--script-timeout") + 1].rstrip("s"))
-            self.assertGreaterEqual(secs, 60 if mode != "fast" else 30, mode)
+            self.assertGreaterEqual(secs, 45 if mode != "fast" else 30, mode)
 
 
 IDENT_XML = f"""<?xml version="1.0"?><nmaprun><host><status state="up"/><address addr="{IP}" addrtype="ipv4"/><ports>
@@ -116,7 +116,7 @@ class IdentifyPassTests(unittest.TestCase):
         r = self.rec()
         self.assertEqual(scanner.unidentified_ports(r), [5060, 7000])
         cmd = scanner._nmap_ident_cmd(IP, [5060, 7000], {})
-        self.assertIn("--version-all", cmd)
+        self.assertEqual(cmd[cmd.index("--version-intensity") + 1], "5")
         self.assertIn("banner", cmd[cmd.index("--script") + 1].split(","))
         self.assertEqual(cmd[cmd.index("-p") + 1], "5060,7000")
         with mock.patch.object(scanner, "_run_cancellable", return_value=_proc(IDENT_XML)) as run:
@@ -161,3 +161,21 @@ class VulnersOutageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdentifiedMergeTests(unittest.TestCase):
+    def test_second_pass_result_replaces_unknown_and_drops_the_hint(self):
+        dst = {"ports": [{"port": 5061, "proto": "tcp", "service": "unknown", "service_hint": "sip-tls", "source": "nmap"},
+                         {"port": 7000, "proto": "tcp", "service": "unknown", "service_hint": "afs3-fileserver", "source": "nmap"},
+                         {"port": 8443, "proto": "tcp", "service": "ssl/unknown", "source": "nmap"}],
+               "vulns": [], "web": []}
+        scanner._merge_rec(dst, {"ports": [
+            {"port": 5061, "proto": "tcp", "service": "sip-proxy", "product": "Asterisk PBX", "version": "16.2.1", "source": "nmap"},
+            {"port": 7000, "proto": "tcp", "service": "unknown", "extrainfo": "banner: HELLO", "source": "nmap"},
+            {"port": 8443, "proto": "tcp", "service": "unknown", "source": "nmap"}], "vulns": []})
+        p = {x["port"]: x for x in dst["ports"]}
+        self.assertEqual((p[5061]["service"], p[5061]["product"]), ("sip-proxy", "Asterisk PBX"))
+        self.assertNotIn("service_hint", p[5061])
+        self.assertEqual(p[7000]["extrainfo"], "banner: HELLO")
+        self.assertEqual(p[7000]["service_hint"], "afs3-fileserver")
+        self.assertEqual(p[8443]["service"], "ssl/unknown")   # "unknown" does not wipe the TLS layer nmap saw

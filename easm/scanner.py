@@ -103,7 +103,7 @@ TELCO_PLANE_SEV = {"SS7 / SIGTRAN": "critical", "Mobile core (signalling)": "cri
 # nmap's service names (nmap-service-probes / the NSE that identified the port) -> the TELCO entry they mean. A telecom
 # exposure is raised only when nmap (or a banner we read) NAMED the protocol: port 5060 open with nothing identified
 # is an open port, not "SIP exposed" (user rule, Dec 24: never label a service from its port number).
-_TELCO_BY_SVC = {"sip": 5060, "sip-tls": 5061, "sips": 5061, "diameter": 3868, "diameters": 5868,
+_TELCO_BY_SVC = {"sip": 5060, "sip-proxy": 5060, "sip-tls": 5061, "sips": 5061, "diameter": 3868, "diameters": 5868,
                  "gtp": 2123, "gtp-control": 2123, "gtp-c": 2123, "gtp-user": 2152, "gtp-u": 2152, "pfcp": 8805,
                  "radius": 1812, "radius-acct": 1813, "radacct": 1813, "smpp": 2775,
                  "sigtran": 2905, "m3ua": 2905, "sua": 14001, "m2pa": 3565,
@@ -1876,7 +1876,7 @@ def _why(err):
     return (str(err) or "failed")[:60]
 
 
-SCRIPT_TIMEOUT = {"fast": 30, "standard": 60, "medium": 60, "thorough": 120}   # nmap --script-timeout by nmap mode (s)
+SCRIPT_TIMEOUT = {"fast": 30, "standard": 45, "medium": 45, "thorough": 90}   # nmap --script-timeout by nmap mode (s)
 
 
 def detail_port_set(ports, s):
@@ -1946,7 +1946,7 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     # through a proxy that call hangs until --host-timeout and drops the whole host's results
     # 20-30 s killed the slower vulnerability checks on internet hosts (ssl-dh-params, ssl-poodle, the http-vuln-* set
     # on a slow server) before they printed anything, so a verify pass could list ports but no NSE finding
-    cmd += ["--script-timeout", f"{int(s.get('nmap_script_timeout') or SCRIPT_TIMEOUT.get(mode, 60))}s"]
+    cmd += ["--script-timeout", f"{int(s.get('nmap_script_timeout') or SCRIPT_TIMEOUT.get(mode, 45))}s"]
     if "vulners" in scripts:
         cmd += ["--script-args", f"vulners.mincvss={float(s.get('vulners_min_cvss') or 4.0):g}"]
     cmd += value.split()
@@ -1992,13 +1992,15 @@ def unidentified_ports(rec):
 
 
 def _nmap_ident_cmd(ip, ports, s):
-    """Second look at the ports the verify pass could not identify: every version probe (--version-all, rarity 1-9:
-    SIP OPTIONS, RTSP, Diameter-like and other rare probes the light pass skips), the banner script to keep whatever
-    the port sends, and vulners for a version this pass finds. Only these few ports, so the full probe set is cheap."""
+    """Second look at the ports the verify pass could not identify: version probes up to rarity 5 (SIP OPTIONS on a
+    non-standard port, RTSP, X11, Java RMI and the other probes the light pass skips; intensity 9 measured 154 s on
+    three silent lab ports against 74 s at 5, which already named the SIP server), the banner script to keep whatever
+    the port sends, and vulners for a version this pass finds. Only these few ports."""
     host_to = int(s.get("ident_host_timeout") or 120)
-    cmd = ["nmap", *(["-sS"] if os.geteuid() == 0 else []), "-sV", "--version-all", "-Pn", "-T4", "--open", "-oX", "-",
-           "--host-timeout", f"{host_to}s", "--max-retries", "1", "-p", ",".join(str(p) for p in sorted(set(ports))),
-           "--script", "banner,ssl-cert,vulners", "--script-timeout", "30s",
+    vi = str(s.get("ident_version_intensity") or "5")
+    cmd = ["nmap", *(["-sS"] if os.geteuid() == 0 else []), "-sV", "--version-intensity", vi, "-Pn", "-T4", "--open",
+           "-oX", "-", "--host-timeout", f"{host_to}s", "--max-retries", "1", "-p", ",".join(str(p) for p in sorted(set(ports))),
+           "--script", "banner,ssl-cert,vulners", "--script-timeout", "20s",
            "--script-args", f"vulners.mincvss={float(s.get('vulners_min_cvss') or 4.0):g}", ip]
     return cmd
 
@@ -2006,7 +2008,7 @@ def _nmap_ident_cmd(ip, ports, s):
 def _nmap_identify(ip, rec, s, cancel_event=None):
     """Re-probe the unidentified ports of one verified host with every version probe; merge what it names into
     `rec` in place. -> the ports it identified."""
-    todo = unidentified_ports(rec)[:int(s.get("ident_max_ports") or 32)]
+    todo = unidentified_ports(rec)[:int(s.get("ident_max_ports") or 8)]
     if not todo:
         return []
     try:
@@ -2122,8 +2124,9 @@ def _nmap_udp_cmd(value, s):
     host_to = int(s.get("udp_host_timeout") or s.get("host_timeout") or 180)
     rate = str(int(s.get("rate_limit") or 1000))
     # UDP is inherently slow (ICMP-rate-limited silence on closed ports). --max-retries 1, a floor min-rate and
-    # version-intensity 0 keep it bounded; it still version-probes the handful of ports that actually answer.
-    cmd = ["nmap", "-sU", "-sV", "--version-intensity", "0", "-Pn", "-T4", "--open", "-oX", "-",
+    # --version-light keep it bounded; nmap sends each port's own protocol payload (DNS, SNMP, NTP, IKE, SIP OPTIONS,
+    # GTP echo ...) and version-probes the handful of ports that answer, so a UDP service is named by what answered.
+    cmd = ["nmap", "-sU", "-sV", "--version-light", "-Pn", "-T4", "--open", "-oX", "-",
            "--host-timeout", f"{host_to}s", "--max-retries", "1", "--min-rate", rate, "--defeat-icmp-ratelimit",
            "-p", plist] + value.split()
     return cmd, ports
@@ -2196,12 +2199,18 @@ def _merge_rec(dst, rec):
         # engine read off the port replaces a third-party database's label (LeakIX "protocol", a passive banner):
         # the service shown is the one nmap / a banner we read identified, never someone else's or a port-number guess
         new_id = bool(p.get("service") or p.get("product") or p.get("version"))
-        cur_id = bool(cur.get("service") or cur.get("product") or cur.get("version"))
+        cur_id = bool(service_name(cur.get("service")) or cur.get("product") or cur.get("version"))
+        if not cur_id and new_id and not service_name(p.get("service")) and not p.get("product") and cur.get("service"):
+            new_id = False   # "unknown" does not replace "unknown" / "ssl/unknown" (keeps the TLS layer nmap saw)
         if new_id and (not cur_id or (_measured_src(p.get("source")) and not _measured_src(cur.get("source")))):
             for f in ("service", "product", "version", "extrainfo", "cpe", "tls", "http"):
                 if p.get(f):
                     cur[f] = p[f]
-        if p.get("service_hint") and not cur.get("service_hint"):
+            if service_name(cur.get("service")) or cur.get("product"):
+                cur.pop("service_hint", None)   # identified: the port-number guess is no longer needed
+        elif p.get("extrainfo") and not cur.get("extrainfo"):
+            cur["extrainfo"] = p["extrainfo"]   # a banner the port sent, the service still unidentified
+        if p.get("service_hint") and not cur.get("service_hint") and not service_name(cur.get("service")):
             cur["service_hint"] = p["service_hint"]
         if p.get("tls"):  # later probes (tlsx / sslscan: grade, expiry, protocols) enrich nmap's bare certificate record
             cur["tls"] = {**(cur.get("tls") or {}), **p["tls"]} if isinstance(cur.get("tls"), dict) and isinstance(p["tls"], dict) else (cur.get("tls") or p["tls"])
@@ -2540,7 +2549,9 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                      tls=CASE WHEN excluded.tls IS NOT NULL THEN excluded.tls ELSE ports.tls END,
                      http=CASE WHEN excluded.http IS NOT NULL THEN excluded.http ELSE ports.http END,
                      risk=MAX(excluded.risk, ports.risk),
-                     service_hint=CASE WHEN COALESCE(excluded.service_hint,'')<>'' THEN excluded.service_hint ELSE ports.service_hint END,
+                     service_hint=CASE WHEN COALESCE(excluded.service_hint,'')<>'' THEN excluded.service_hint
+                                       WHEN COALESCE(excluded.service,'') NOT IN ('','unknown','tcpwrapped','ssl/unknown','ssl/tcpwrapped') THEN ''
+                                       ELSE ports.service_hint END,
                      check_note=excluded.check_note,
                      state=excluded.state, last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id, miss_count=0,
                      source=CASE WHEN COALESCE(excluded.source,'')='' THEN ports.source ELSE excluded.source END""",
@@ -4297,52 +4308,79 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             fp_stamped.add(ip)
             db.get_conn().execute("UPDATE hosts SET deep_fp=?, deep_at=? WHERE ip=?", (fp, db.iso(), ip))
 
+        def _cve_match(recs):
+            """Every port's product + version matched to known CVEs in Python (vulners, then NVD), so versions get
+            CVEs even when nmap's own vulners script cannot reach vulners.com. Adds to each record in place."""
+            if s.get("cve_match_enabled", "1") != "1" or not recs:
+                return
+            from . import cvematch
+            for rip, rec in recs.items():
+                m_errs = {}   # this host's own lookup errors (verify workers run side by side)
+                m_stat = {}
+                try:
+                    got = cvematch.match_ports(rec.get("ports") or [], s, errors=m_errs, status=m_stat)
+                except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
+                    got = []
+                    with _apply_lock:
+                        cve_errs.append(sources.net_reason(e))
+                have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
+                rec.setdefault("vulns", []).extend(
+                    v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
+                errs_now = dict(cvematch.last_errors)   # this thread's call only
+                if errs_now:
+                    with _apply_lock:
+                        cve_errs.extend(sorted(set(errs_now.values()))[:2])
+                if m_stat.get("vulners_failed"):
+                    # vulners.com did not answer for this host's versions: nmap's vulners script got nothing either,
+                    # and its silence must not close the CVEs an earlier scan found (they read as "fixed" before)
+                    with _apply_lock:
+                        failed_by_ip.setdefault(rip, set()).add("nmap-vulners")
+                        vulners_down.add(rip)
+
+        idpass = {"pool": None, "futs": []}   # the second identification pass, beside the deep pass
+
+        def _ident_bg(ip, rec):
+            """Background: the ports the verify pass left unidentified get version probes up to rarity 5 and the
+            banner script (_nmap_identify). What it names lands in the host's record like any nmap result."""
+            work = {"ports": [dict(p) for p in rec.get("ports") or []], "vulns": []}
+            try:
+                named = _nmap_identify(ip, work, s, STATUS.get("cancel_event"))
+            except ScanCancelled:
+                return
+            except Exception:  # noqa: BLE001 - the first pass's result stands
+                return
+            got = {"ports": [p for p in work["ports"] if p["port"] in named or
+                             (p.get("extrainfo") and not service_name(p.get("service")))],
+                   "vulns": work["vulns"]}
+            if not (got["ports"] or got["vulns"]):
+                return
+            for p in got["ports"]:
+                p["source"] = "nmap"
+            _enrich_version_cves({ip: got}, s)
+            _cve_match({ip: {"ports": [p for p in got["ports"] if p["port"] in named], "vulns": got["vulns"]}})
+            merge_into(ip, got)
+            apply_ip(ip, partial=True)
+
         def _verify_host(ip, pset, known_p):
             """nmap one host on its own ports — one run: the ports masscan found, the ports passive sources claim,
             the ports open before and the major ports. No second "re-check" run for known ports it missed: a port
             is closed only after it is missed in port_close_misses (2) consecutive scans, which already absorbs a
-            lost packet."""
+            lost packet. Ports it could not identify get a second look in the background (_ident_bg)."""
             errs = []
             r1 = _nmap_detail(ip, pset, profile, s, lambda m: None, STATUS.get("cancel_event"), errors=errs)
             nmode = (s.get("nmap_mode") or ("thorough" if profile == "thorough" else "standard")).lower()
             if r1 and nmode != "fast" and s.get("nmap_identify_unknown", "1") == "1" and have("nmap"):
-                # ports the light pass could not name get every version probe (and the banner script): the service
-                # shown must be one nmap identified, so an unknown 5060 is probed with SIP OPTIONS before it is left
-                # "unknown" — never labelled from its number
+                # the service shown must be one nmap identified: an unknown 5060 is sent SIP OPTIONS (and the rest of
+                # the rarer probes) before it is left "unknown" — never labelled from its number. In the background,
+                # so the slow probes of silent ports overlap the web / TLS pass instead of delaying it.
                 for rip, rec in r1.items():
-                    try:
-                        _nmap_identify(rip, rec, s, STATUS.get("cancel_event"))
-                    except ScanCancelled:
-                        raise
-                    except Exception:  # noqa: BLE001 - the first pass's result stands
-                        pass
-                _enrich_version_cves(r1, s)
-            if s.get("cve_match_enabled", "1") == "1" and r1:
-                # every open port's product + version matched to known CVEs in Python (vulners, then NVD), so
-                # versions get CVEs even when nmap's own vulners script cannot reach vulners.com
-                from . import cvematch
-                for rip, rec in r1.items():
-                    m_errs = {}   # this host's own lookup errors (verify workers run side by side)
-                    m_stat = {}
-                    try:
-                        got = cvematch.match_ports(rec.get("ports") or [], s, errors=m_errs, status=m_stat)
-                    except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
-                        got = []
+                    if unidentified_ports(rec):
                         with _apply_lock:
-                            cve_errs.append(sources.net_reason(e))
-                    have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
-                    rec.setdefault("vulns", []).extend(
-                        v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
-                    errs_now = dict(cvematch.last_errors)   # this thread's call only
-                    if errs_now:
-                        with _apply_lock:
-                            cve_errs.extend(sorted(set(errs_now.values()))[:2])
-                    if m_stat.get("vulners_failed"):
-                        # vulners.com did not answer for this host's versions: nmap's vulners script got nothing either,
-                        # and its silence must not close the CVEs an earlier scan found (they read as "fixed" before)
-                        with _apply_lock:
-                            failed_by_ip.setdefault(rip, set()).add("nmap-vulners")
-                            vulners_down.add(rip)
+                            if idpass["pool"] is None:
+                                idpass["pool"] = ThreadPoolExecutor(max_workers=max(1, _int("ident_workers", 4)),
+                                                                    thread_name_prefix=f"easm-idpass-{sid}")
+                            idpass["futs"].append(idpass["pool"].submit(_ident_bg, rip, rec))
+            _cve_match(r1)
             if errs:
                 with _apply_lock:
                     unreliable_ips.add(ip)
@@ -5045,6 +5083,12 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         STATUS["done"] = 1
                         notes.append(f"{engine_label} imported findings for {n} hosts")
 
+        if idpass["futs"]:
+            pend = [f for f in idpass["futs"] if not f.done()]
+            if pend:
+                STATUS.update(phase=f"identifying unknown services · {len(pend)} host(s)")
+                wait(pend, timeout=int(s.get("ident_host_timeout") or 120) + 90)
+            idpass["pool"].shutdown(wait=False, cancel_futures=True)
         # ---------------- final apply: baseline diff (close ports, fix vulns, raise changes + alerts) ----------------
         # Only what this scan actually measured may close anything:
         #   * ports close only on hosts an active engine re-measured successfully (not excluded, nmap
@@ -5127,7 +5171,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         if shot_errs:
             notes.append(screenshot_note(shot_errs))
         if cve_errs:
-            notes.append("CVE match by version incomplete: " + "; ".join(sorted(set(cve_errs))[:2]))
+            # one short reason: the back-off detail in brackets ("failed 108 s ago; next try in 192 s") is dropped
+            short = sorted({re.sub(r"\s*\([^)]*\)?", "", e).strip()[:120] for e in cve_errs})
+            notes.append("CVE match by version incomplete: " + short[0])
         elif vulners_down:
             notes.append(f"vulners.com did not answer for {len(vulners_down)} host(s): version CVEs came from NVD only, "
                          "and earlier vulners findings there stay open")

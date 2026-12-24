@@ -22,12 +22,12 @@ class NmapModes(unittest.TestCase):
         c = self.cmd("standard")
         self.assertIn("--version-light", c)
         self.assertEqual(c[c.index("--max-os-tries") + 1], "1")
-        self.assertEqual(c[c.index("--script-timeout") + 1], "60s")
+        self.assertEqual(c[c.index("--script-timeout") + 1], "45s")
 
     def test_thorough_uses_full_version_probes(self):
         c = self.cmd("thorough")
         self.assertNotIn("--version-light", c)
-        self.assertEqual(c[c.index("--script-timeout") + 1], "120s")
+        self.assertEqual(c[c.index("--script-timeout") + 1], "90s")
 
     def test_settings_override_the_mode(self):
         c = self.cmd("fast", nmap_script_timeout="45", nmap_version_intensity="7")
