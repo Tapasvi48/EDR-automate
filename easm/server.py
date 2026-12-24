@@ -42,6 +42,7 @@ app.add_middleware(gzipbody.GzipRequestBody)
 # outside integrations (ticketing, SIEM export, scheduled export/report) and the attribution review queue
 app.include_router(integrations.router)
 app.include_router(attribution.router)
+from . import ui_policies; app.include_router(ui_policies.router)   # noqa: E702 Scan Policies preview + Settings catalog (read-only)
 
 
 # ------------------------------------------------------------------ security headers + optional API token
