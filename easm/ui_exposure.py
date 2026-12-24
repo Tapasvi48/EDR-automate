@@ -78,15 +78,31 @@ def build(target_id=None):
                              COUNT(DISTINCT ip) hosts
                       FROM vulns WHERE status='open' AND {_NOT_TELCO}{hs}""", hp).fetchone()
 
-    # certificate expiry, worked out against today from the stored expiry date (days_left is a scan-time snapshot)
-    cert = c.execute(f"""WITH t AS (
-            SELECT CASE WHEN json_extract(tls,'$.expires') IS NOT NULL
-                             AND julianday(json_extract(tls,'$.expires')) IS NOT NULL
-                        THEN CAST(julianday(json_extract(tls,'$.expires')) - julianday('now') AS INTEGER)
+    # certificate expiry, worked out against today from the stored expiry date (days_left is a scan-time snapshot).
+    # Same population and rounding as the Certificates page (ui_certweb): open TLS ports plus web rows that carry TLS
+    # for a port without it, and days compared as a real number — CAST(... AS INTEGER) truncated -0.4 days to 0 and
+    # kept a certificate that expired this morning in "< 7 days".
+    hs_w = " AND w.ip IN (SELECT ip FROM hosts WHERE target_id=?)" if tid is not None else ""
+    tls_ok = "tls IS NOT NULL AND tls NOT IN ('', '{}', 'null') AND json_valid(tls)"
+    cert = c.execute(f"""WITH src AS (
+            SELECT tls FROM ports WHERE state='open' AND {tls_ok}{hs}
+            UNION ALL
+            SELECT w.tls FROM web w WHERE {tls_ok.replace('tls', 'w.tls')}{hs_w}
+              AND NOT EXISTS (SELECT 1 FROM ports p WHERE p.ip=w.ip AND p.port=w.port AND p.state='open'
+                              AND p.tls IS NOT NULL AND p.tls NOT IN ('', '{{}}', 'null'))),
+        t AS (
+            SELECT CASE WHEN julianday(COALESCE(json_extract(tls,'$.expires'), json_extract(tls,'$.not_valid_after'),
+                                                json_extract(tls,'$.not_after'))) IS NOT NULL
+                        THEN julianday(COALESCE(json_extract(tls,'$.expires'), json_extract(tls,'$.not_valid_after'),
+                                                json_extract(tls,'$.not_after'))) - julianday('now')
                         ELSE json_extract(tls,'$.days_left') END d
-            FROM ports WHERE state='open' AND tls IS NOT NULL AND tls NOT IN ('', '{{}}', 'null') AND json_valid(tls){hs})
+            FROM src
+            WHERE json_extract(tls,'$.intercepted') IS NULL
+              AND COALESCE(json_extract(tls,'$.subject'), json_extract(tls,'$.issuer'), json_extract(tls,'$.expires'),
+                           json_extract(tls,'$.not_valid_after'), json_extract(tls,'$.not_after'),
+                           json_extract(tls,'$.serial'), json_extract(tls,'$.days_left')) IS NOT NULL)
         SELECT COUNT(*) total, SUM(d < 0) expired, SUM(d >= 0 AND d < 7) d7, SUM(d >= 7 AND d < 30) d30,
-               SUM(d >= 30 AND d < 90) d90, SUM(d >= 90) later, SUM(d IS NULL) unknown FROM t""", hp).fetchone()
+               SUM(d >= 30 AND d < 90) d90, SUM(d >= 90) later, SUM(d IS NULL) unknown FROM t""", hp + hp).fetchone()
 
     # since last scan
     scan_ids = _latest_scans(c, tid)

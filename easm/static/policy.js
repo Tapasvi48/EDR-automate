@@ -295,7 +295,7 @@
         if (!mins) return `<span class="text-muted">not scheduled</span>`;
         const last = [s.last_scan_at, s.last_attempt].filter(Boolean).sort().pop();
         if (!last) return `<span class="font-medium text-fg">next scheduler tick</span>`;
-        const due = new Date(last).getTime() + mins * 60000;
+        const due = tsDate(last).getTime() + mins * 60000;
         return due <= now ? `<span class="font-medium text-fg">due now</span>` : `<span class="text-fg2">${esc(dshort(new Date(due).toISOString()))}</span>`;
       };
       const seeds = (d.seeds || []).map((s) => `<tr class="border-b border-border/40 last:border-0"><td class="pl-4 pr-2 py-2 font-mono text-[12px]">${esc(s.value)}</td><td class="px-2 py-2 text-fg2">${s.schedule_minutes ? "own: every " + hours(s.schedule_minutes) : d.weekly_enabled ? "weekly" : "—"}</td><td class="px-2 pr-4 py-2 text-right">${nextRun(s)}</td></tr>`).join("");

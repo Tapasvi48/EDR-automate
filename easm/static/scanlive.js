@@ -140,7 +140,7 @@
         <span class="size-10 rounded-xl grid place-items-center bg-accent/10 text-accent shrink-0">${ph(running ? "crosshair" : "timer", "text-[20px]")}</span>
         <div class="min-w-0 flex-1"><div class="flex flex-wrap items-center gap-2"><h2 class="text-[16px] font-semibold">Run #${d.scan_id}</h2>${statusPill(o.status, run.message)}
             <span class="font-mono text-[12px] text-fg2">${esc(run.scope || "")}</span>${run.kind ? `<span class="text-[11.5px] text-muted capitalize">· ${esc(run.kind)}${run.trigger ? " · " + esc(run.trigger) : ""}</span>` : ""}</div>
-          <div class="text-[12px] text-muted mt-0.5">Started ${esc(o.started_at ? new Date(o.started_at).toLocaleString() : "—")}${o.finished_at ? ` · finished ${esc(new Date(o.finished_at).toLocaleString())}` : running ? " · still running" : ""}${run.message && o.status !== "ok" ? ` · <span class="text-fg2">${esc(run.message)}</span>` : ""}</div></div>
+          <div class="text-[12px] text-muted mt-0.5">Started ${esc(o.started_at ? tsDate(o.started_at).toLocaleString() : "—")}${o.finished_at ? ` · finished ${esc(tsDate(o.finished_at).toLocaleString())}` : running ? " · still running" : ""}${run.message && o.status !== "ok" ? ` · <span class="text-fg2">${esc(run.message)}</span>` : ""}</div></div>
         <div class="flex items-center gap-2 shrink-0">
           <a href="#artifacts?scan=${d.scan_id}" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("scroll", "text-[13px]")}Commands</a>
           <a href="#dashboard" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("arrow-left", "text-[13px]")}Scan Console</a></div></div>

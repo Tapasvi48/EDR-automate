@@ -83,6 +83,7 @@ app.include_router(auth.router)
 app.include_router(sso.router)
 app.include_router(ui_certweb.router)   # certificates + web exposure views (read-only)
 from . import ui_scanlive as _ui_scanlive; app.include_router(_ui_scanlive.router)   # scan timing per stage / tool / host
+from . import ui_logic as _ui_logic; app.include_router(_ui_logic.router)   # consistent counts: domain names list, consistency check
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -257,11 +258,23 @@ def _tool_flags():
     return {k: bool(v.get("found")) for k, v in _scan_tool_status().items()}
 
 
+def _domain_counts():
+    """(domain seeds, other DNS names) — the rows the Domains page lists: host-name seeds, discovered sub-domains and the
+    host names of live hosts, each name once (case-insensitive). The Overview, Dashboards and Connectors read this one
+    count; they used to disagree (0 on the Overview, 642 on Connectors) while the page listed a third number."""
+    r = db.one("""WITH seeds AS (SELECT DISTINCT LOWER(TRIM(value)) n FROM targets
+                                 WHERE kind IN ('domain','host') AND COALESCE(TRIM(value),'')<>''),
+                       names AS (SELECT LOWER(TRIM(host)) n FROM subdomains WHERE COALESCE(TRIM(host),'')<>''
+                                 UNION SELECT LOWER(TRIM(hostname)) FROM hosts WHERE up=1 AND COALESCE(TRIM(hostname),'')<>'')
+                  SELECT (SELECT COUNT(*) FROM seeds) d,
+                         (SELECT COUNT(*) FROM names WHERE n NOT IN (SELECT n FROM seeds)) s""")
+    return int(r["d"] or 0), int(r["s"] or 0)
+
+
 def _asset_totals():
     """EASM asset discovery totals, incl. shadow IT (live hosts not in the main console inventory, when connected)."""
     hosts_up = db.one("SELECT COUNT(*) n FROM hosts WHERE up=1")["n"]
-    domains = db.one("""SELECT (SELECT COUNT(*) FROM targets WHERE kind='host')
-                        + (SELECT COUNT(DISTINCT hostname) FROM hosts WHERE COALESCE(hostname,'')<>'') n""")["n"]
+    domains = sum(_domain_counts())
     apis = db.one("""SELECT COUNT(*) n FROM web WHERE LOWER(COALESCE(title,'')) LIKE '%api%'
                      OR LOWER(COALESCE(tech,'')) LIKE '%swagger%' OR LOWER(COALESCE(tech,'')) LIKE '%graphql%'
                      OR LOWER(COALESCE(url,'')) LIKE '%/api%'""")["n"]
@@ -277,24 +290,23 @@ def _asset_totals():
                 shadow = sum(1 for r in db.rows("SELECT ip FROM hosts WHERE up=1") if r["ip"] not in known)
         except sqlite3.Error:
             shadow = None
+    ident_n, ident_priv = _identity_totals()
     return {"assets": hosts_up, "domains": domains, "exposed_ips": hosts_up, "apis": apis,
             "web": db.one("SELECT COUNT(*) n FROM web")["n"], "shadow_it": shadow,
-            "identities": db.one("SELECT COUNT(DISTINCT value) n FROM (SELECT value FROM identities UNION SELECT account FROM leaked_creds)")["n"]}
+            "identities": ident_n, "identities_privileged": ident_priv}
 
 
 def _tls_stats():
-    """TLS certificate buckets from the stored per-port TLS detail (days_left)."""
-    import json as _j
-    out = {"expired": 0, "month": 0, "quarter": 0, "healthy": 0, "total": 0}
-    for r in db.rows("SELECT tls FROM ports WHERE state='open' AND tls IS NOT NULL"):
-        try:
-            dl = (_j.loads(r["tls"]) or {}).get("days_left")
-        except ValueError:
-            continue
-        if dl is None:
-            continue
-        out["total"] += 1
-        out["expired" if dl < 0 else "month" if dl <= 30 else "quarter" if dl <= 90 else "healthy"] += 1
+    """TLS certificate buckets, counted exactly like the Certificates page (ui_certweb): every open TLS port plus web
+    rows that carry TLS for a port without it, with days left worked out from the stored expiry date against today.
+    The scan-time `days_left` is only the fallback — reading it first froze the count at scan time, so the Overview
+    said 224 expired-or-expiring while the Certificates page said 231 for the same certificates."""
+    from . import ui_certweb
+    certs, _groups, _intercepted = ui_certweb._load_certs()
+    out = {"expired": 0, "month": 0, "quarter": 0, "healthy": 0, "unknown": 0, "total": len(certs)}
+    for c in certs:
+        d = c["days"]
+        out["unknown" if d is None else "expired" if d < 0 else "month" if d < 30 else "quarter" if d < 90 else "healthy"] += 1
     return out
 
 
@@ -355,7 +367,8 @@ def _delta_stats():
         "new_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND baselined=0")["n"],
         "new_vulns": db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND baselined=0")["n"],
         "new_hosts": db.one("SELECT COUNT(*) n FROM hosts WHERE up=1 AND first_seen>=?", (cut7,))["n"],
-        "closed_ports": db.one("SELECT COUNT(*) n FROM changes WHERE kind='closed_port'")["n"],
+        # scanner.py writes closed_port; remote scanners, older consoles and the demo seeder write port_closed
+        "closed_ports": db.one("SELECT COUNT(*) n FROM changes WHERE kind IN ('closed_port','port_closed')")["n"],
         "changes_7d": db.one("SELECT COUNT(*) n FROM changes WHERE at>=?", (cut7,))["n"],
         "by_source": db.rows("SELECT COALESCE(NULLIF(source,''),'unknown') source, COUNT(*) n FROM ports WHERE state='open' GROUP BY source ORDER BY n DESC"),
         "vulns_by_source": db.rows("SELECT COALESCE(NULLIF(source,''),'unknown') source, COUNT(*) n FROM vulns WHERE status='open' GROUP BY source ORDER BY n DESC"),
@@ -422,6 +435,10 @@ def _edr_summary(cap=500):
     return out
 
 
+# a scans row that has ended, whatever the outcome (running / queued rows are still being written)
+_ENDED_SCAN = "COALESCE(s.status,'') NOT IN ('running','queued','pending','ingesting','retrying')"
+
+
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
     running = {j.get("target_id"): j for j in scanner.jobs_snapshot() if j.get("running") and j.get("target_id")}
@@ -431,10 +448,20 @@ def _scan_queue():
         except (TypeError, ValueError):
             phase = "remote scan"
         running.setdefault(r["target_id"], {"phase": phase, "remote": True})
-    rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at, t.scanner_id,
-                      (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
-                      (SELECT s.id FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_id
-                      FROM targets t ORDER BY t.id DESC""")
+    # "Last scan" is ONE run: its outcome and its time come from the same scans row — the latest run of this seed that
+    # has ended (its own scans, or the broader scan that targets.last_scan_id points at). Reading the status of the
+    # newest row (possibly still 'running', which the console has no pill for → "Never run") next to targets.last_scan_at
+    # (stamped by a different, older run) showed "Never run · 3h ago" and "Failed · 3h ago" for a run that failed 14m ago.
+    rows = db.rows(f"""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at, t.scanner_id,
+                      lr.id last_scan_id, lr.status last_scan_status, lr.started_at last_run_started_at,
+                      COALESCE(lr.finished_at, lr.started_at) last_run_at,
+                      (SELECT MAX(COALESCE(o.finished_at, o.started_at)) FROM scans o
+                        WHERE (o.target_id=t.id OR o.id=t.last_scan_id) AND o.status='ok') last_ok_at
+                      FROM targets t
+                      LEFT JOIN scans lr ON lr.id=(SELECT s.id FROM scans s
+                           WHERE (s.target_id=t.id OR s.id=t.last_scan_id) AND {_ENDED_SCAN}
+                           ORDER BY COALESCE(s.finished_at, s.started_at) DESC, s.id DESC LIMIT 1)
+                      ORDER BY t.id DESC""")
     out = []
     for t in rows:
         job = running.get(t["id"])
@@ -447,7 +474,8 @@ def _scan_queue():
         else:
             st, phase = "idle", "manual"
         row = {**{k: t[k] for k in ("id", "label", "value", "profile", "enabled", "schedule_minutes",
-                                    "last_scan_at", "last_scan_status", "last_scan_id", "scanner_id")},
+                                    "last_scan_at", "last_scan_status", "last_scan_id", "scanner_id",
+                                    "last_run_at", "last_run_started_at", "last_ok_at")},
                "status": st, "phase": phase,
                "recurring": bool(t["schedule_minutes"] and t["enabled"])}
         if job:
@@ -550,7 +578,8 @@ def _overview_build():
         "vulns": db.one(f"""SELECT COUNT(*) total, SUM(CASE WHEN {CONF} THEN 1 ELSE 0 END) confirmed,
                            SUM(severity='critical') critical, SUM(severity='high') high,
                            SUM(severity='medium') medium, SUM(severity='low') low,
-                           SUM(severity IN ('info','unknown')) info, SUM(kev=1) kev
+                           SUM(severity NOT IN ('critical','high','medium','low') OR severity IS NULL) info, SUM(kev=1) kev,
+                           SUM(CASE WHEN kev=1 AND {CONF} THEN 1 ELSE 0 END) kev_confirmed
                            FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"""),
         "web": db.one("SELECT COUNT(*) n FROM web")["n"],
         "evidence": _evidence_rollup(),
@@ -675,9 +704,13 @@ def targets():
     rows = db.rows(f"""SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
                       (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.asn IS NOT NULL AND h.asn!='' AND {match}) asns,
                       (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {match}) open_ports,
-                      (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
-                      (SELECT s.finished_at FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_finished
-                      FROM targets t ORDER BY t.id DESC""")
+                      lr.status last_scan_status, lr.finished_at last_scan_finished,
+                      COALESCE(lr.finished_at, lr.started_at) last_run_at
+                      FROM targets t
+                      LEFT JOIN scans lr ON lr.id=(SELECT s.id FROM scans s
+                           WHERE (s.target_id=t.id OR s.id=t.last_scan_id) AND {_ENDED_SCAN}
+                           ORDER BY COALESCE(s.finished_at, s.started_at) DESC, s.id DESC LIMIT 1)
+                      ORDER BY t.id DESC""")
     for r in rows:
         _, _, n = db.parse_scope(r["value"])
         r["scope_size"] = n
@@ -2826,11 +2859,36 @@ def subdomains(target_id: int = 0):
     return {"rows": rows, "total": db.one("SELECT COUNT(*) n FROM subdomains")["n"]}
 
 
+# Role mailboxes treated as privileged identities: read from the local part of the address itself, nothing else.
+# One list for the API so the Overview tile, the Identities page and its total agree (the Overview kept its own copy).
+_PRIV_LOCAL = ("root", "admin", "administrator", "postmaster", "webmaster", "hostmaster", "abuse", "sysadmin", "devops", "security")
+_LOCAL_PART_SQL = "LOWER(CASE WHEN instr({c},'@')>0 THEN substr({c},1,instr({c},'@')-1) ELSE {c} END)"
+
+
+def _is_privileged(name):
+    return str(name or "").split("@")[0].strip().lower() in _PRIV_LOCAL
+
+
+def _identity_totals(target_id=0):
+    """(distinct identities, privileged ones) across OSINT identities and imported breach accounts — not capped at the
+    page size, counted case-insensitively exactly as the list de-duplicates them."""
+    w, prm = "", []
+    if target_id:
+        w, prm = " WHERE target_id=?", [target_id]
+    lp = _LOCAL_PART_SQL.format(c="n")
+    r = db.one(f"""WITH ids AS (SELECT LOWER(TRIM(value)) n FROM identities{w}
+                                UNION SELECT LOWER(TRIM(account)) FROM leaked_creds)
+                   SELECT COUNT(*) total, SUM({lp} IN ({','.join('?' * len(_PRIV_LOCAL))})) priv
+                   FROM ids WHERE COALESCE(n,'')<>''""", prm + list(_PRIV_LOCAL))
+    return int(r["total"] or 0), int(r["priv"] or 0)
+
+
 @app.get("/api/easm/identities")
 def identities(target_id: int = 0):
     """Identities this deployment actually holds evidence for: e-mail addresses harvested by OSINT during recon
     (theHarvester) and accounts from imported breach data. Nothing is inferred from port numbers or host names —
-    this app has no directory, agent or AD integration, so an identity we did not collect is not shown."""
+    this app has no directory, agent or AD integration, so an identity we did not collect is not shown.
+    `rows` is capped (500 of each kind); `total` and `privileged` count every identity."""
     w, prm = ["1=1"], []
     if target_id:
         w.append("i.target_id=?")
@@ -2845,12 +2903,14 @@ def identities(target_id: int = 0):
                       FROM leaked_creds ORDER BY breach_date DESC, id DESC LIMIT 500""")
     out, seen = [], set()
     for r in list(rows) + list(leak):
-        k = (r["name"] or "").lower()
+        k = (r["name"] or "").strip().lower()
         if not k or k in seen:
             continue
         seen.add(k)
+        r["privileged"] = 1 if _is_privileged(k) else 0
         out.append(r)
-    return {"rows": out, "total": len(out)}
+    total, priv = _identity_totals(target_id)
+    return {"rows": out, "total": max(total, len(out)), "privileged": priv, "truncated": total > len(out)}
 
 
 @app.get("/api/easm/intel/{ip}")
@@ -3801,19 +3861,30 @@ def put_policies(request: Request, data: dict = Body(...)):
 
 
 # ------------------------------------------------------------------ EASM insights dashboards (Rapid7 Surface Command style)
-def _daily_series(col, days=30):
+def _daily_series(col, days=30, where="1=1"):
     """Cumulative count of rows per day over the last `days` days, keyed on an ISO-utc text column.
-    Returns {labels: ["MMM D", ...], values: [n, ...]} — the trend lines the dashboard tiles chart."""
+    Returns {labels: ["M/D", ...], values: [n, ...]} — the trend lines the dashboard tiles chart.
+
+    The running total starts from every matching row first seen BEFORE the window, and `where` limits it to the rows
+    the tile counts (open ports, open CVEs), so the last point equals the tile's total. It used to start at zero and
+    count every row ever stored: the Network Services trend ended at 955 next to a 3,897 total."""
     conn = db.get_conn()
     table = col.split(".")[0]
-    counts = {r[0]: r[1] for r in conn.execute(f"SELECT substr({col}, 1, 10) d, COUNT(*) FROM {table} WHERE {col} IS NOT NULL AND {col} != '' GROUP BY d")}
     base = db.now() - timedelta(days=days - 1)
-    labels, values, run = [], [], 0
+    start = base.strftime("%Y-%m-%d")
+    run = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE ({where}) AND ({col} IS NULL OR {col} = '' OR substr({col}, 1, 10) < ?)",
+                       (start,)).fetchone()[0] or 0
+    counts = {r[0]: r[1] for r in conn.execute(
+        f"SELECT substr({col}, 1, 10) d, COUNT(*) FROM {table} WHERE ({where}) AND {col} IS NOT NULL AND {col} != '' "
+        f"AND substr({col}, 1, 10) >= ? GROUP BY d", (start,))}
+    labels, values = [], []
     for i in range(days):
         day = (base + timedelta(days=i)).strftime("%Y-%m-%d")
         run += counts.get(day, 0)
         labels.append(f"{int(day[5:7])}/{int(day[8:10])}")
         values.append(run)
+    # rows stamped in the future (clock skew on a remote scanner) still count: the last point is the current total
+    values[-1] += sum(n for d, n in counts.items() if d > (base + timedelta(days=days - 1)).strftime("%Y-%m-%d"))
     return {"labels": labels, "values": values}
 
 
@@ -3828,36 +3899,41 @@ def dashboards():
         SELECT ip||':'||port AS k FROM ports  WHERE state='open' AND tls IS NOT NULL AND tls NOT IN ('','{}','null')
         UNION
         SELECT ip||':'||port AS k FROM web    WHERE tls IS NOT NULL AND tls NOT IN ('','{}','null'))""")
+    dom_n, sub_n = _domain_counts()
     summary = {
         "external_ips": n("SELECT COUNT(*) FROM hosts WHERE up=1"),
         "network_services": n("SELECT COUNT(*) FROM ports WHERE state='open'"),
         "certs": certs,
         # Seeds added as a hostname are stored with kind='host' (e.g. scanme.nmap.org), so counting kind='domain'
         # alone reported 0 domains while the Domains page listed the seed. Count both hostname seed kinds.
-        "domains": n("SELECT COUNT(DISTINCT value) FROM targets WHERE kind IN ('domain','host')"),
-        "subdomains": n("SELECT COUNT(*) FROM subdomains"),
-        "trend_network_services": _daily_series("ports.first_seen"),
+        # domain seeds + every other DNS name (sub-domains, live hosts' names): what the Domains page lists
+        "domains": dom_n,
+        "subdomains": sub_n,
+        "trend_network_services": _daily_series("ports.first_seen", where="state='open'"),
     }
     # Count every open CVE, not only the ones whose port row still exists — a finding without a live port is
     # still a finding, and the Vulnerabilities page counts it.
     total_cves = n("SELECT COUNT(*) FROM vulns v WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%'")
-    non_std = n("SELECT COUNT(*) FROM vulns v JOIN ports p ON p.ip=v.ip AND p.port=v.port WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%' AND p.port NOT IN (80,443)")
+    # same population as total_cves (a CVE whose port row is gone is still an open CVE), minus the ones on 80 / 443
+    non_std = n("SELECT COUNT(*) FROM vulns v WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%' AND COALESCE(v.port, 0) NOT IN (80,443)")
     vuln = {
         "total_cves": total_cves,
         "kev": n("SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1"),
         "non_std": non_std,
         "critical_services": [{"name": r["ip"] + ("-" + str(r["port"]) if r["port"] is not None else ""), "id": r["vuln_id"], "cvss": r["cvss"] or 0}
                               for r in db.rows(f"SELECT ip, port, vuln_id, MAX(cvss) cvss FROM vulns WHERE status='open' AND severity='critical' AND {CONF} GROUP BY ip, port, vuln_id ORDER BY cvss DESC LIMIT 10")],
-        "trend_cves": _daily_series("vulns.first_seen"),
+        "trend_cves": _daily_series("vulns.first_seen", where="status='open' AND vuln_id LIKE 'CVE-%'"),
     }
-    risky_by_port = [{"port": r["port"], "n": r["n"]} for r in db.rows("SELECT port, COUNT(*) n FROM ports WHERE state='open' AND risk>=75 GROUP BY port ORDER BY n DESC LIMIT 12")]
+    # "risky" is risk >= 80 everywhere: the Overview's high-risk services, Exposure, and the Network Services filter the
+    # tile links to (#ports?risky=1). This tile used 75 and said 928 where the page it opens listed 708.
+    risky_by_port = [{"port": r["port"], "n": r["n"]} for r in db.rows("SELECT port, COUNT(*) n FROM ports WHERE state='open' AND risk>=80 GROUP BY port ORDER BY n DESC LIMIT 12")]
     risky = {
-        "total": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=75"),
-        "non_ssh": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=75 AND port!=22"),
+        "total": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=80"),
+        "non_ssh": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=80 AND port!=22"),
         "by_port": risky_by_port,
         "database": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service IN ('mysql','mssql','postgresql','oracle','redis','mongodb','memcached') OR port IN (3306,1433,5432,1521,6379,27017,11211))"),
         "rdp": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service='rdp' OR port IN (3389,6000,5900))"),
-        "trend": _daily_series("ports.first_seen"),
+        "trend": _daily_series("ports.first_seen", where="state='open' AND risk>=80"),
     }
     app_counts = {"nginx": 0, "apache": 0, "iis": 0}
     for r in conn.execute("SELECT tech FROM web WHERE tech IS NOT NULL AND tech != ''"):
@@ -3903,7 +3979,7 @@ def dashboards():
         version_series.setdefault(k, [])
     applications = {
         "versions": [{"name": k, "n": v} for k, v in app_counts.items()],
-        "providers": [{"name": (r["asn_holder"] or "Unknown"), "n": r["n"]} for r in db.rows("SELECT asn_holder, COUNT(*) n FROM hosts WHERE asn_holder IS NOT NULL AND asn_holder != '' GROUP BY asn_holder ORDER BY n DESC LIMIT 6")],
+        "providers": [{"name": (r["asn_holder"] or "Unknown"), "n": r["n"]} for r in db.rows("SELECT asn_holder, COUNT(*) n FROM hosts WHERE up=1 AND asn_holder IS NOT NULL AND asn_holder != '' GROUP BY asn_holder ORDER BY n DESC LIMIT 6")],
         "server_types": [{"name": products[k]["name"], "n": products[k]["n"]} for k in ranked[:10]],
         "version_series": version_series,
     }

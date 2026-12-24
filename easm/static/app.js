@@ -12,9 +12,20 @@ const api = async (path, opts) => {
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
   return r.json();
 };
-const rel = (iso) => { if (!iso) return "—"; const s = (Date.now() - new Date(iso)) / 1000; if (s < 60) return "just now"; if (s < 3600) return Math.floor(s / 60) + "m ago"; if (s < 86400) return Math.floor(s / 3600) + "h ago"; return Math.floor(s / 86400) + "d ago"; };
-const dshort = (iso) => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? "—" : d.toLocaleDateString(undefined, { day: "numeric", month: "short" }); };
-const dform = (iso) => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? "—" : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); };
+/* Server timestamps are UTC. Most carry a "Z", but rows synced from a remote scanner, imports and older consoles may
+   not ("2026-12-24 09:03:26", "2026-12-24T09:03:26"), and the browser reads a zoneless date-time as LOCAL time — 5h30
+   off for a reader in India. tsDate() reads those as UTC; numbers are epoch seconds (or ms when that large). */
+const tsDate = (v) => {
+  if (v instanceof Date) return v;
+  if (typeof v === "number") return new Date(v < 1e12 ? v * 1000 : v);
+  const s = String(v == null ? "" : v).trim();
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) return new Date(s.replace(" ", "T") + "Z");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return new Date(s + "T00:00:00Z");
+  return new Date(s);
+};
+const rel = (iso) => { if (!iso) return "—"; const s = (Date.now() - tsDate(iso)) / 1000; if (s < 60) return "just now"; if (s < 3600) return Math.floor(s / 60) + "m ago"; if (s < 86400) return Math.floor(s / 3600) + "h ago"; return Math.floor(s / 86400) + "d ago"; };
+const dshort = (iso) => { if (!iso) return "—"; const d = tsDate(iso); return isNaN(d) ? "—" : d.toLocaleDateString(undefined, { day: "numeric", month: "short" }); };
+const dform = (iso) => { if (!iso) return "—"; const d = tsDate(iso); return isNaN(d) ? "—" : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); };
 const jparse = (s, d) => { try { return JSON.parse(s); } catch { return d; } };
 const store = { get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
 
@@ -570,7 +581,10 @@ async function pollStatus() {
       const sub = $("#ws-sub"); if (sub) sub.textContent = `${fmt(ov.targets.n || 0)} seed${(ov.targets.n || 0) === 1 ? "" : "s"} · ${fmt(ov.hosts_up)} live`;
       setBadge("alerts", ov.alerts_open, "crit"); setBadge("vulns", (ov.vulns.critical || 0) + (ov.vulns.high || 0), "serious");
       $("#bell-dot")?.classList.toggle("hidden", !ov.alerts_open);
-      const meta = $("#page-meta"); if (meta && ov.last_scan) meta.innerHTML = `<span class="inline-flex items-center gap-1.5">${ph("clock-counter-clockwise", "text-[14px]")}Last scan ${rel(ov.last_scan.started_at)}</span>`;
+      const meta = $("#page-meta"); if (meta && ov.last_scan) { const ls = ov.last_scan, lst = String(ls.status || "").toLowerCase();
+        // the newest run, said with its outcome: "Last scan 14m ago" for a run that died on a restart read as a healthy scan
+        const tail = lst === "error" || lst === "failed" ? ` · <span class="text-crit">failed</span>` : lst === "cancelled" ? " · cancelled" : ["running", "queued", "pending", "ingesting"].includes(lst) ? ` · <span class="text-accent">running</span>` : "";
+        meta.innerHTML = `<span class="inline-flex items-center gap-1.5" title="${esc(tsDate(ls.finished_at || ls.started_at).toLocaleString())}">${ph("clock-counter-clockwise", "text-[14px]")}Last scan ${rel(ls.started_at)}${tail}</span>`; }
     }
     // live propagation: while a scan runs, inventory results land in the DB continuously. Auto-re-rendering the
     // whole table every few seconds flickered and reset scroll/selection, so instead we show an unobtrusive pill
@@ -1316,7 +1330,7 @@ async function openEvent(eid, tab) {
         ${recordHtml()}
         <div class="mt-4"><div class="text-[14px] font-semibold text-[#17181c] mb-1.5">Detected by</div><div class="r7card p-4">
           ${pr ? `${evProp("Scan run", `<span class="font-mono">#${pr.id}</span> ${esc(pr.kind || "")}`)}${evProp("Engine", engTile(pr.tool || "scanner", true))}${evProp("Profile", evTxt(pr.profile))}
-            ${evProp("Window", `${dshort(pr.started_at)} → ${pr.finished_at ? dshort(pr.finished_at) : "running"}${pr.started_at ? ` <span class="text-[12px] text-[#6b7280]">(${fmtDur(Math.round(((pr.finished_at ? new Date(pr.finished_at) : new Date()) - new Date(pr.started_at)) / 1000))})</span>` : ""}`)}
+            ${evProp("Window", `${dshort(pr.started_at)} → ${pr.finished_at ? dshort(pr.finished_at) : "running"}${pr.started_at ? ` <span class="text-[12px] text-[#6b7280]">(${fmtDur(Math.round(((pr.finished_at ? tsDate(pr.finished_at) : new Date()) - tsDate(pr.started_at)) / 1000))})</span>` : ""}`)}
             ${evProp("Coverage", `${fmt(pr.ips_up || 0)} of ${plural(pr.ips_total || 0, "host")} answered`)}
             ${evProp("Message", evTxt(pr.message))}`
             : evProp("Provenance", "Raised outside a scan run (scheduled check or manual import).")}
@@ -1896,7 +1910,7 @@ function devStyle(kind) {
     vuln_fixed: ["Fixed", "bg-good/12 text-good"], fixed: ["Fixed", "bg-good/12 text-good"],
     vuln_reopened: ["Back", "bg-crit/12 text-crit"], reopened: ["Back", "bg-crit/12 text-crit"],
     service_change: ["Service", "bg-info/12 text-info"],
-    cert_expiring: ["Certificate", "bg-serious/12 text-serious"],
+    cert_expiring: ["Certificate", "bg-serious/12 text-serious"], cert_change: ["Certificate", "bg-serious/12 text-serious"],
     new_host: ["New host", "bg-accent/12 text-accent"],
     host_down: ["Offline", "bg-surface2 text-fg2"], host_back_up: ["Online", "bg-info/12 text-info"],
     new_subdomain: ["Sub-domain", "bg-info/12 text-info"],
@@ -2789,7 +2803,7 @@ const VIEWS = {
     if (!TABS.some(([k]) => k === state.scTab)) state.scTab = "all";
     let SQ = { targets: [] }, s = { jobs: [], runs: [] };
     const build = () => { const live = {}; (s.jobs || []).filter((j) => j.running).forEach((j) => { if (j.target_id) live[j.target_id] = j; });
-      return (SQ.targets || []).map((t) => ({ ...t, job: live[t.id] || null, live: live[t.id] ? "running" : t.status, lastSt: t.last_scan_status || (t.last_scan_at ? "ok" : "never"), recurring: !!t.schedule_minutes })); };
+      return (SQ.targets || []).map((t) => ({ ...t, job: live[t.id] || null, live: live[t.id] ? "running" : t.status, lastSt: t.last_scan_status ? (LST[t.last_scan_status] ? t.last_scan_status : "other") : (t.last_scan_at ? "ok" : "never"), lastAt: t.last_run_at || t.last_scan_at, recurring: !!t.schedule_minutes })); };
     const inTab = (rows, tab) => tab === "all" ? rows
       : tab === "active" ? rows.filter((r) => r.live === "running")
       : tab === "processing" ? rows.filter((r) => r.live === "pending")
@@ -2798,7 +2812,7 @@ const VIEWS = {
       : tab === "failed" ? rows.filter((r) => r.lastSt === "error" || r.lastSt === "cancelled")
       : rows.filter((r) => r.lastSt === "ok" && r.live !== "running");
     const STP = { running: ["Running", "#2f6bed", "#e7ecfe"], pending: ["Pending", "#c77700", "#fdf1e7"], scheduled: ["Scheduled", "#2b4bf2", "#eef3fb"], idle: ["Idle", "#6b7280", "#eef0f3"] };
-    const LST = { ok: ["Completed", "#1e7f4f", "#dcefe4", "check-circle"], error: ["Failed", "#b3261e", "#fbe9e1", "warning-octagon"], cancelled: ["Cancelled", "#6b7280", "#eef0f3", "prohibit"], never: ["Never run", "#6b7280", "#eef0f3", "question"] };
+    const LST = { ok: ["Completed", "#1e7f4f", "#dcefe4", "check-circle"], error: ["Failed", "#b3261e", "#fbe9e1", "warning-octagon"], cancelled: ["Cancelled", "#6b7280", "#eef0f3", "prohibit"], never: ["Never run", "#6b7280", "#eef0f3", "question"], other: ["Ended", "#6b7280", "#eef0f3", "clock"] };
     const pill = (m) => `<span class="inline-flex items-center gap-1.5 rounded-[5px] px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap" style="color:${m[1]};background:${m[2]}">${m[3] ? ph(m[3], "text-[11px]") : ""}${m[0]}</span>`;
     const ring = (pct) => { const R = 15, C = 2 * Math.PI * R, off = C * (1 - Math.min(100, Math.max(0, pct || 0)) / 100);
       return `<span class="relative size-9 shrink-0 inline-grid place-items-center"><svg width="36" height="36" viewBox="0 0 36 36" class="-rotate-90"><circle cx="18" cy="18" r="${R}" fill="none" stroke="#e4e6eb" stroke-width="3.4"/><circle cx="18" cy="18" r="${R}" fill="none" stroke="#2f6bed" stroke-width="3.4" stroke-linecap="round" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"/></svg><span class="absolute text-[9px] font-semibold tnum text-accent">${Math.round(pct || 0)}%</span></span>`; };
@@ -2813,7 +2827,7 @@ const VIEWS = {
         <td class="pl-5 pr-2 py-3"><a href="#assets?target=${r.id}" class="block text-[12.5px] font-medium text-fg hover:text-accent truncate max-w-[240px]" title="${esc(r.label || r.value)}">${esc(r.label || r.value)}</a><span class="block font-mono text-[11px] text-muted truncate max-w-[240px]">${esc(r.value)}</span></td>
         <td class="px-2 py-3"><div class="flex items-center gap-2.5">${r.live === "running" ? ring(pct) : `<span class="size-9 shrink-0 grid place-items-center text-muted">${ph(r.live === "scheduled" ? "calendar-dots" : r.live === "pending" ? "hourglass-medium" : "pause-circle", "text-[17px]")}</span>`}<span class="min-w-0">${pill(st)}<span class="block text-[11px] text-muted mt-1 truncate max-w-[170px]">${phase}</span></span></div></td>
         <td class="px-2 py-3 text-fg2 whitespace-nowrap text-[12px] capitalize">${esc((r.job && r.job.mode) || r.kind || "full")}</td>
-        <td class="px-2 py-3 whitespace-nowrap">${pill(LST[r.lastSt] || LST.never)}<span class="block text-[11px] text-muted mt-1">${r.last_scan_at ? rel(r.last_scan_at) : "—"}</span></td>
+        <td class="px-2 py-3 whitespace-nowrap">${pill(LST[r.lastSt] || LST.never)}<span class="block text-[11px] text-muted mt-1" title="${r.lastAt ? esc(tsDate(r.lastAt).toLocaleString()) : ""}">${r.lastAt ? rel(r.lastAt) : "—"}${r.lastSt !== "ok" && r.last_ok_at ? ` · last OK ${rel(r.last_ok_at)}` : ""}</span></td>
         <td class="px-2 py-3">${cadSel}</td>
         <td class="px-2 py-3">${nodeSel(r)}</td>
         <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">
@@ -2869,9 +2883,11 @@ const VIEWS = {
       paintNodes();
       const runs = (s.runs || []).slice(0, 12);
       $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
-        const dur = r.started_at ? fmtDur(Math.round(((r.finished_at ? new Date(r.finished_at) : new Date()) - new Date(r.started_at)) / 1000)) : "—";
         const st = (r.status || "").toLowerCase();
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#scanrun?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline" title="Where this run spent its time: per stage, tool and host">${ph("chart-bar-horizontal", "text-[11px]")}Timing</a><a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
+        // a run that ended without a finish time (interrupted by a restart) has no duration — counting to "now" grew forever
+        const live = ["running", "queued", "pending", "ingesting", "retrying"].includes(st);
+        const dur = r.started_at && (r.finished_at || live) ? fmtDur(Math.max(0, Math.round(((r.finished_at ? tsDate(r.finished_at) : new Date()) - tsDate(r.started_at)) / 1000))) : "—";
+        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" || st === "failed" ? LST.error : st === "cancelled" ? LST.cancelled : st === "queued" || st === "pending" ? ["Queued", "#c77700", "#fdf1e7"] : live ? ["Running", "#2f6bed", "#e7ecfe"] : [esc(st || "Unknown"), "#6b7280", "#eef0f3"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#scanrun?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline" title="Where this run spent its time: per stage, tool and host">${ph("chart-bar-horizontal", "text-[11px]")}Timing</a><a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
       }).join("") : emptyRow(7, "No scans have run yet.");
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
       if (typeof window.scanliveDash === "function") window.scanliveDash(v, s);   // live stage timing (scanlive.js)
@@ -3060,7 +3076,7 @@ const VIEWS = {
       return `<tr class="bg-surface2/40"><td colspan="5" class="px-4 pt-1 pb-3">
         <div class="relative"><pre class="rounded-lg bg-[#0f141a] text-[#d7e2ee] pl-3 pr-16 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-all m-0 font-mono"><span class="text-[#7dd3fc]">$</span> ${esc(r.command || "")}</pre>
           <button type="button" data-copy-cmd="${k}" class="absolute top-1.5 right-1.5 h-6 px-2 rounded bg-white/10 text-[#d7e2ee] text-[11px] hover:bg-white/20">Copy</button></div>
-        <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted"><span>exit ${r.exit_code == null ? "—" : esc(r.exit_code)}</span><span>${secs(r.duration_ms)}</span>${r.bytes_out ? `<span>${fmt(r.bytes_out)} bytes out${r.truncated ? " · tail kept" : ""}</span>` : ""}${r.created_at ? `<span>ended ${esc(new Date(r.created_at).toLocaleTimeString())}</span>` : ""}${r.phase ? `<span class="truncate max-w-[360px]">phase: ${esc(r.phase)}</span>` : ""}
+        <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted"><span>exit ${r.exit_code == null ? "—" : esc(r.exit_code)}</span><span>${secs(r.duration_ms)}</span>${r.bytes_out ? `<span>${fmt(r.bytes_out)} bytes out${r.truncated ? " · tail kept" : ""}</span>` : ""}${r.created_at ? `<span>ended ${esc(tsDate(r.created_at).toLocaleTimeString())}</span>` : ""}${r.phase ? `<span class="truncate max-w-[360px]">phase: ${esc(r.phase)}</span>` : ""}
           <button type="button" data-row="${k}" class="ml-auto text-accent hover:underline">Open full output and arguments</button></div>
         ${secs_.length ? secs_.map(([l, body]) => { const lines = String(body || "").replace(/\s+$/, "").split("\n"), tail = lines.slice(-tailN).join("\n");
           return `<details class="mt-1.5" ${l === "stderr" && bad(r) ? "open" : ""}><summary class="cursor-pointer text-[11.5px] font-medium text-fg2 select-none">${esc(l.replace(/ \(.*/, ""))} <span class="font-normal text-muted">· ${plural(lines.length, "line")}${lines.length > tailN ? `, last ${tailN} shown` : ""}</span></summary>
@@ -4021,7 +4037,7 @@ const VIEWS = {
         x: { grid: { display: false }, border: { display: false }, ticks: { autoSkip: false, maxRotation: 0, color: "#6b7280", font: { size: 11, family: "Inter" }, callback: function (v, i) { return i % (step || 2) === 0 ? tickDay(this.getLabelForValue(v)) : ""; } } },
         y: { beginAtZero: true, border: { display: false }, grid: { color: "#edeef2" }, ticks: { color: "#6b7280", font: { size: 11, family: "Inter" }, callback: (x) => kfmt(x) } } } });
     const dotLine = (id, t, step) => (t = t || { labels: [], values: [] }, chart(id, "line", { labels: t.labels, datasets: [{ data: t.values, borderColor: PERI, backgroundColor: PERI, pointRadius: 3, pointBackgroundColor: PERI, borderWidth: 1.6, tension: 0 }] }, lineCfg(step)));
-    const upd = new Date(d.generated_at);
+    const upd = tsDate(d.generated_at);
     v.innerHTML = `<div class="anim">
       <div class="flex items-center gap-1.5">
         <h2 class="text-[26px] font-semibold leading-[1.2] tracking-[-0.02em] text-[#17181c]">External Attack Surface Insights</h2>

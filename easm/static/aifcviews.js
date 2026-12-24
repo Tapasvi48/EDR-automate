@@ -260,7 +260,7 @@
       const prefixes = new Set(ips.map((ip) => ip.split(".").slice(0, 3).join(".")).filter(Boolean));
       const netb = (nb.rows || []).filter((r) => prefixes.has(r.netblock.split(".").slice(0, 3).join(".")));
       const domAll = targets.filter((x) => !isNet(x));
-      const domRows = state.sufNew ? domAll.filter((x) => x.created_at && Date.now() - new Date(x.created_at) < 30 * 864e5) : domAll;
+      const domRows = state.sufNew ? domAll.filter((x) => x.created_at && Date.now() - tsDate(x.created_at) < 30 * 864e5) : domAll;
       const counts = { dom: domAll.length, sub: (sd.rows || []).length, ips: ips.length, net: netb.length, ports: ports.length, apps: webs.length, dns: (dns.rows || []).length, leak: (lk.rows || []).length, api: apis.length };
       drawTabs(counts);
       const body = $("#suf-body", v);

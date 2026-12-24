@@ -277,13 +277,17 @@ def main(argv=None):
                        "self_signed": rnd.random() < .1, "days_left": dl, "expires": iso(now + timedelta(days=dl)), "protocols": ["TLSv1.3", "TLSv1.2"],
                        "key": "RSA 2048", "sig_algo": "sha256-with-rsa", "serial": f"{rnd.getrandbits(64):x}", "grade": rnd.choice(["A", "A", "B", "C", "F"])}
                 vary_tls(tls, tls_rnd, now)
-            c.execute("INSERT OR REPLACE INTO ports(ip,port,proto,service,product,version,state,tls,risk,first_seen,last_seen,last_scan_id) VALUES(?,?,?,?,?,?,'open',?,?,?,?,2)",
-                      (ip, port, "udp" if port in (161, 500) else "tcp", svc, prod, ver, json.dumps(tls) if tls else None, RISKY.get(port, 10), iso(first), iso(s2)))
+            udp = port in (161, 500)
+            # the engines a real scan records on the row (evidence.py classifies it as active): without a source every
+            # demo port read as "unverified" and the Overview / Events evidence split showed 0 measured services
+            c.execute("INSERT OR REPLACE INTO ports(ip,port,proto,service,product,version,state,tls,risk,first_seen,last_seen,last_scan_id,source) VALUES(?,?,?,?,?,?,'open',?,?,?,?,2,?)",
+                      (ip, port, "udp" if udp else "tcp", svc, prod, ver, json.dumps(tls) if tls else None, RISKY.get(port, 10), iso(first), iso(s2),
+                       "nmap-udp" if udp else "masscan+nmap"))
             nports += 1
             if svc.startswith("http"):
                 scheme = "https" if "https" in svc else "http"
-                c.execute("INSERT OR REPLACE INTO web(ip,port,scheme,url,status,title,server,tech,missing_headers,tls_grade,first_seen,last_seen,last_scan_id) "
-                          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,2)", (ip, port, scheme, f"{scheme}://{ip}:{port}/", rnd.choice([200, 200, 301, 403, 404]),
+                c.execute("INSERT OR REPLACE INTO web(ip,port,scheme,url,status,title,server,tech,missing_headers,tls_grade,first_seen,last_seen,last_scan_id,source) "
+                          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,2,'curl+whatweb')", (ip, port, scheme, f"{scheme}://{ip}:{port}/", rnd.choice([200, 200, 301, 403, 404]),
                                                                 rnd.choice(["Login", "Welcome to nginx!", "Router admin", "Customer portal", "403 Forbidden"]), prod,
                                                                 json.dumps(rnd.sample(TECH, 3)), json.dumps(["strict-transport-security", "content-security-policy"][: rnd.randint(0, 2)]),
                                                                 (tls or {}).get("grade", ""), iso(first), iso(s2)))
@@ -301,6 +305,10 @@ def main(argv=None):
     # the command ledger: every stage of a real run, on many hosts, with worker-pool timings (Scan Artifacts, Run details)
     t_end2 = seed_artifacts(c, random.Random(a.seed + 2), 2, s2, ips, "198.18.0.0/20")
     c.execute("UPDATE scans SET finished_at=? WHERE id=2", (iso(t_end2 + timedelta(seconds=35)),))
+    # the run's own totals, as the scanner writes them (it used to say 4,500 ports next to 3,897 in the inventory)
+    c.execute("""UPDATE scans SET ports_found=(SELECT COUNT(*) FROM ports WHERE state='open' AND last_scan_id=2),
+                                  vulns_found=(SELECT COUNT(*) FROM vulns WHERE status='open' AND last_scan_id=2),
+                                  changes=(SELECT COUNT(*) FROM changes WHERE scan_id=2) WHERE id=2""")
     t_end1 = seed_artifacts(c, random.Random(a.seed + 1), 1, s1, ips, "198.18.0.0/20", scale=.45)
     c.execute("UPDATE scans SET finished_at=? WHERE id=1", (iso(t_end1 + timedelta(seconds=40)),))
     if not a.no_running:
