@@ -224,27 +224,52 @@ def profile_of(pol):
 
 
 def check_profile(name):
-    """A profile chosen for one run (Scan now / Run now / re-run): the profile key, or None for "the policy's own
-    steps" (missing, empty, "policy" or "default"). An unknown name raises ValueError with a message for the API."""
+    """A profile chosen for one run (Scan now / Run now / re-run) or for a seed: the profile key, or None for "the
+    policy's own steps" (missing, empty, "policy" or "default"). A built-in key or the key of a saved profile
+    (scan_profiles) is accepted; an unknown name raises ValueError with a message for the API."""
     if name is None:
         return None
     key = str(name).strip().lower()
     if key in ("", "policy", "default", "none"):
         return None
-    if key not in PROFILES:
-        raise ValueError("profile must be one of: " + ", ".join(PROFILE_ORDER) + " (or leave it out for the policy)")
+    if not is_profile(key):
+        raise ValueError("profile must be one of: " + ", ".join(PROFILE_ORDER)
+                         + " or the key of a saved profile (or leave it out for the policy)")
     return key
 
 
 def for_run(cadence, profile=None):
-    """The steps one run takes: the chosen profile's when the run names one, else the stored policy of its cadence."""
+    """The steps one run takes: the chosen profile's (built-in or saved) when the run names one, else the stored
+    policy of its cadence (which may itself follow a profile, see `save`)."""
     if profile in PROFILES:
         return _copy(PROFILES[profile])
+    if profile:
+        prof = get_profile(profile)
+        if prof:
+            return prof["steps"]
     return get(cadence or "ondemand")
 
 
+def run_profile(cadence, profile=None):
+    """The profile whose tuning a run applies: the one chosen for the run, else the profile the cadence follows
+    (None when the cadence keeps its own steps — effective_settings then matches the steps to a built-in)."""
+    if profile and is_profile(profile):
+        return profile
+    return cadence_profiles().get(cadence or "ondemand") or None
+
+
+def run_settings(s, cadence, profile=None):
+    """Settings for one run of `cadence` with an optional chosen profile: the steps (for_run) and the tuning of the
+    profile in effect (run_profile). The one call the worker, a remote job and a laptop push all make."""
+    return effective_settings(s, for_run(cadence, profile), run_profile(cadence, profile))
+
+
 SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
-  cadence TEXT PRIMARY KEY, steps TEXT NOT NULL, updated_at TEXT, updated_by TEXT);"""
+  cadence TEXT PRIMARY KEY, steps TEXT NOT NULL, updated_at TEXT, updated_by TEXT, profile TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS scan_profiles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT DEFAULT '',
+  steps TEXT NOT NULL, tuning TEXT DEFAULT '{}', based_on TEXT DEFAULT '', created_at TEXT, created_by TEXT,
+  updated_at TEXT, updated_by TEXT);"""
 
 
 def init_schema(c):
@@ -259,6 +284,14 @@ def init_schema(c):
     rcols = {r[1] for r in c.execute("PRAGMA table_info(remote_jobs)")}
     if rcols and "profile" not in rcols:
         c.execute("ALTER TABLE remote_jobs ADD COLUMN profile TEXT")
+    # a cadence policy may follow a profile (built-in or saved): its key, empty = the policy keeps its own steps
+    if "profile" not in {r[1] for r in c.execute("PRAGMA table_info(scan_policies)")}:
+        c.execute("ALTER TABLE scan_policies ADD COLUMN profile TEXT DEFAULT ''")
+    # a seed's own scan profile (scheduled and Scan-now runs of it use it); empty = the cadence policy. Not the
+    # older targets.profile column, which named the long-gone nmap presets and is no longer read.
+    tcols = {r[1] for r in c.execute("PRAGMA table_info(targets)")}
+    if tcols and "scan_profile" not in tcols:
+        c.execute("ALTER TABLE targets ADD COLUMN scan_profile TEXT DEFAULT ''")
 
 
 def _copy(p):
@@ -363,6 +396,10 @@ def get_all():
                     break
         if not errs:
             out[r["cadence"]] = merged
+    for cad, key in cadence_profiles().items():   # a cadence that follows a profile runs that profile's steps today
+        prof = get_profile(key)
+        if prof:
+            out[cad] = prof["steps"]
     return out
 
 
@@ -372,17 +409,31 @@ def get(cadence):
 
 def save(updates, who=""):
     """Validate and store {policy: partial-or-whole steps}. Returns (all policies, {policy: [errors]}).
+    A policy's value may instead be a profile key (built-in or saved): the policy then FOLLOWS that profile — it runs
+    the profile's steps as they are when it runs, so an edit to the profile reaches it — and a copy of the steps is
+    stored, kept if the profile is later deleted. Sending steps (an object) stops following a profile.
     Nothing is written unless every policy in the request is valid."""
     if not isinstance(updates, dict) or not updates:
         return None, {"_": ["send {policy: {step: value}} for at least one policy"]}
     current = get_all()
-    clean, errors = {}, {}
+    clean, errors, links = {}, {}, {}
     for cad, pol in updates.items():
         if cad not in CADENCES:
             errors[str(cad)[:40]] = [f"unknown policy (use {', '.join(CADENCES)})"]
             continue
+        if isinstance(pol, str):
+            try:
+                key = check_profile(pol)
+            except ValueError as exc:
+                errors[cad] = [str(exc)]
+                continue
+            if key:
+                clean[cad], links[cad] = get_profile(key)["steps"], key
+            else:   # "" / "policy": stop following a profile, keep today's steps as the policy's own
+                clean[cad], links[cad] = current[cad], ""
+            continue
         if not isinstance(pol, dict):
-            errors[cad] = ["policy must be an object"]
+            errors[cad] = ["policy must be an object or a profile key"]
             continue
         bad = sorted(set(pol) - set(STEP_KEYS))
         if bad:
@@ -392,16 +443,27 @@ def save(updates, who=""):
         if errs:
             errors[cad] = errs
         else:
-            clean[cad] = ok
+            clean[cad], links[cad] = ok, ""
     if errors:
         return None, errors
     c = db.get_conn()
     for cad, pol in clean.items():
-        c.execute("""INSERT INTO scan_policies(cadence, steps, updated_at, updated_by) VALUES (?,?,?,?)
+        c.execute("""INSERT INTO scan_policies(cadence, steps, updated_at, updated_by, profile) VALUES (?,?,?,?,?)
                      ON CONFLICT(cadence) DO UPDATE SET steps=excluded.steps, updated_at=excluded.updated_at,
-                     updated_by=excluded.updated_by""", (cad, json.dumps(pol), db.iso(), str(who or "")[:80]))
+                     updated_by=excluded.updated_by, profile=excluded.profile""",
+                  (cad, json.dumps(pol), db.iso(), str(who or "")[:80], links.get(cad, "")))
     c.commit()
     return get_all(), {}
+
+
+def cadence_profiles():
+    """{cadence: profile key} for the cadence policies that follow a profile which still exists."""
+    out = {}
+    for r in _safe_rows("SELECT cadence, profile FROM scan_policies WHERE COALESCE(profile,'')<>''"):
+        key = str(r.get("profile") or "").strip().lower()
+        if r.get("cadence") in CADENCES and key and is_profile(key):
+            out[r["cadence"]] = key
+    return out
 
 
 def meta():
@@ -441,7 +503,14 @@ def effective_settings(s, pol, profile=None):
     `profile` (or, when None, the profile the policy matches exactly) also applies that profile's PROFILE_TUNING:
     Fast and Medium tighten the per-tool limits and raise host parallelism."""
     e = dict(s)
-    _tune(e, profile if profile in PROFILES else profile_of(pol))
+    if profile in PROFILES or not profile:
+        _tune(e, profile if profile in PROFILES else profile_of(pol))
+    else:   # a saved profile: its own tuning values replace the settings they name (see TUNING_KEYS)
+        prof = get_profile(profile)
+        if prof is None:   # deleted since the run was queued: tune as the steps' own built-in, if any
+            _tune(e, profile_of(pol))
+        for key, val in ((prof or {}).get("tuning") or {}).items():
+            e[key] = str(val)
 
     def gate(flag, key):
         e[key] = "1" if flag else "0"
@@ -530,7 +599,7 @@ def _commands(pols, s):
     out = {}
     for k in CADENCES:
         try:
-            out[k] = scanner.command_preview(pols[k], s)
+            out[k] = scanner.command_preview(pols[k], s, profile=cadence_profiles().get(k))
         except Exception as e:  # noqa: BLE001 - a preview must never take the policies page down
             out[k] = {"_error": [{"tool": "", "cmd": f"preview unavailable: {e}", "kind": "http", "note": ""}]}
     return out
@@ -540,14 +609,17 @@ def _profile_commands(name, s):
     """{step: [commands]} a run of this profile would start (same builders as the policies' Command view)."""
     from . import scanner   # lazy: scanner imports this module
     try:
-        return scanner.command_preview(PROFILES[name], s)
+        prof = get_profile(name)
+        return scanner.command_preview(prof["steps"], s, profile=name)
     except Exception as e:  # noqa: BLE001 - a preview must never take the policies page down
         return {"_error": [{"tool": "", "cmd": f"preview unavailable: {e}", "kind": "http", "note": ""}]}
 
 
 def profiles_brief():
-    """[{key, label, note}] in PROFILE_ORDER: what a profile picker (Scan now / re-run) lists."""
-    return [{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k]} for k in PROFILE_ORDER]
+    """[{key, label, note, builtin}]: what a profile picker (Scan now / re-run / a seed) lists — the built-ins in
+    PROFILE_ORDER, then the saved profiles by name."""
+    return [{"key": p["key"], "label": p["name"], "note": p["description"], "builtin": p["builtin"]}
+            for p in list_profiles()]
 
 
 def overview(s=None):
@@ -563,10 +635,11 @@ def overview(s=None):
     return {
         "cadences": [{"key": k, "label": CADENCE_LABEL[k], "note": DEFAULT_NOTES[k]} for k in CADENCES],
         "steps": STEPS, "policies": pols, "defaults": {k: _copy(v) for k, v in DEFAULTS.items()},
-        "profiles": [{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k], "steps": _copy(v),
-                      "tuning": dict(PROFILE_TUNING.get(k) or {}), "commands": _profile_commands(k, s)}
-                     for k, v in PROFILES.items()],
-        "profile_of": {k: profile_of(pols[k]) for k in CADENCES},
+        "profiles": [{"key": p["key"], "label": p["name"], "note": p["description"], "steps": p["steps"],
+                      "tuning": p["tuning"], "builtin": p["builtin"], "commands": _profile_commands(p["key"], s)}
+                     for p in list_profiles()],
+        "profile_of": {k: cadence_profile_key(k) for k in CADENCES},
+        "cadence_profiles": {k: cadence_profiles().get(k, "") for k in CADENCES},
         "summaries": {k: summary(k, pols[k], s) for k in CADENCES},
         "meta": meta(), "seeds": seeds, "week_days": WEEK_DAYS,
         "weekly_enabled": s.get("weekly_scan_enabled") == "1",
@@ -575,3 +648,447 @@ def overview(s=None):
                                            "masscan_wait", "full_sweep_one_stage_max", "full_sweep_one_stage_secs", "full_sweep_max_minutes",
                                            "auto_scan_minutes", "first_scan_deep", "deep_scan_biweekly", "deep_scan_engine")},
     }
+
+
+# ------------------------------------------------------------------ named profiles (built-in + saved)
+# The five built-ins (PROFILES) are read-only templates: they are not stored, they can be run, chosen for a seed or a
+# cadence, previewed and copied ("save as"). Saved profiles live in scan_profiles: an operator creates, renames,
+# edits, duplicates and deletes them. A saved profile's `key` is fixed when it is made (seeds, cadences and past scans
+# keep naming it); its name can change. Its steps have the shape of a PROFILES entry and pass `validate`.
+#
+# A saved profile may carry tuning: {setting: value} for the per-tool time limits, worker counts, packet rates and
+# port lists (TUNING_KEYS). Unlike the built-ins' PROFILE_TUNING (which only tightens limits and raises pools), a
+# saved profile's value REPLACES the setting for its runs, so an operator can lower masscan's rate (fast_rate /
+# rate_limit) for one profile, or raise it.
+import re as _re
+import sqlite3 as _sqlite3
+
+KEY_RX = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+RESERVED_KEYS = frozenset(PROFILES) | {"policy", "default", "none", "custom", "all", "new", "steps", "preview",
+                                       *CADENCES}
+NAME_MAX, DESC_MAX = 80, 600
+_TUNE_RX = _re.compile(r"(_timeout|_workers|_parallel|_rate)$")
+_TUNE_EXTRA = ("rate_limit", "warm_top_ports", "full_sweep_days", "mirror_pages_per_host", "nmap_version_intensity",
+               "ident_max_ports")
+_TUNE_PORTS = ("tcp_major_ports", "udp_major_ports", "verify_major_ports", "udp_ports")
+
+
+def tuning_keys():
+    """{setting: "int" | "ports"} a saved profile may tune: every time limit, worker / parallel count and packet
+    rate in db.DEFAULT_SETTINGS, plus a few sweep sizes and the port lists. Read from the settings themselves, so a
+    limit added later is tunable without a change here. Credentials never are."""
+    out = {}
+    for k in db.DEFAULT_SETTINGS:
+        if k in db.SECRET_SETTINGS:
+            continue
+        if k in _TUNE_PORTS:
+            out[k] = "ports"
+        elif _TUNE_RX.search(k) or k in _TUNE_EXTRA:
+            out[k] = "int"
+    return out
+
+
+def validate_tuning(tuning):
+    """(clean {setting: str}, [errors]). An int setting takes a whole number 0-10,000,000 (a rate at least 1); a
+    port list takes comma-separated ports 1-65535 (or empty = the built-in list). null / "" drops the key."""
+    if tuning in (None, ""):
+        return {}, []
+    if not isinstance(tuning, dict):
+        return None, ["tuning must be an object {setting: value}"]
+    keys, out, errs = tuning_keys(), {}, []
+    for k, v in tuning.items():
+        if k not in keys:
+            errs.append(f"tuning: {str(k)[:60]} is not a setting a profile can tune")
+            continue
+        if v is None or (isinstance(v, str) and not v.strip()):
+            if keys[k] == "ports" and v == "":
+                out[k] = ""
+            continue
+        if keys[k] == "ports":
+            parts = [x.strip() for x in str(v).split(",") if x.strip()]
+            if not all(x.isdigit() and 1 <= int(x) <= 65535 for x in parts) or len(parts) > 4096:
+                errs.append(f"tuning: {k} must be comma-separated ports 1-65535")
+                continue
+            out[k] = ",".join(str(int(x)) for x in dict.fromkeys(parts))
+            continue
+        if isinstance(v, bool):
+            errs.append(f"tuning: {k} must be a whole number")
+            continue
+        try:
+            n = int(str(v).strip()) if not isinstance(v, (int, float)) else int(v)
+            if isinstance(v, float) and v != int(v):
+                raise ValueError
+        except (TypeError, ValueError):
+            errs.append(f"tuning: {k} must be a whole number")
+            continue
+        low = 1 if k.endswith("_rate") or k == "rate_limit" or k.endswith("_workers") else 0
+        if not low <= n <= 10_000_000:
+            errs.append(f"tuning: {k} must be between {low} and 10000000")
+            continue
+        out[k] = str(n)
+    return (None, errs) if errs else (out, [])
+
+
+def _safe_rows(sql, args=()):
+    """db.rows that reads as empty before the schema exists (a settings-only call in a test or a tool)."""
+    try:
+        return db.rows(sql, args)
+    except _sqlite3.OperationalError:
+        return []
+
+
+def _builtin(key):
+    return {"key": key, "id": None, "name": PROFILE_LABEL[key], "description": PROFILE_NOTE[key], "builtin": True,
+            "based_on": "", "steps": _copy(PROFILES[key]), "tuning": dict(PROFILE_TUNING.get(key) or {}),
+            "tuning_mode": "limits", "created_at": None, "created_by": "", "updated_at": None, "updated_by": ""}
+
+
+def _row_profile(r):
+    try:
+        raw = json.loads(r.get("steps") or "{}")
+    except ValueError:
+        raw = {}
+    steps, errs = validate({**PROFILES["standard"], **_migrate(raw if isinstance(raw, dict) else {})})
+    if errs:   # a stored profile that no longer validates (a step changed meaning) runs Standard rather than nothing
+        steps = _copy(PROFILES["standard"])
+    try:
+        raw_t = json.loads(r.get("tuning") or "{}")
+    except ValueError:
+        raw_t = {}
+    # keep the values that are still valid (a setting renamed or removed since the profile was saved is dropped)
+    tuning = {}
+    for k, v in (raw_t.items() if isinstance(raw_t, dict) else ()):
+        ok, terr = validate_tuning({k: v})
+        if not terr:
+            tuning.update(ok)
+    return {"key": r["key"], "id": r["id"], "name": r["name"], "description": r.get("description") or "",
+            "builtin": False, "based_on": r.get("based_on") or "", "steps": steps, "tuning": tuning,
+            "tuning_mode": "override", "created_at": r.get("created_at"), "created_by": r.get("created_by") or "",
+            "updated_at": r.get("updated_at"), "updated_by": r.get("updated_by") or ""}
+
+
+def get_profile(key):
+    """One profile by key (built-in or saved) as a dict (see _builtin / _row_profile), or None."""
+    key = str(key or "").strip().lower()
+    if key in PROFILES:
+        return _builtin(key)
+    if not KEY_RX.match(key):
+        return None
+    rows = _safe_rows("SELECT * FROM scan_profiles WHERE key=?", (key,))
+    return _row_profile(rows[0]) if rows else None
+
+
+def is_profile(key):
+    key = str(key or "").strip().lower()
+    return key in PROFILES or (bool(KEY_RX.match(key)) and bool(_safe_rows("SELECT 1 FROM scan_profiles WHERE key=?", (key,))))
+
+
+def list_profiles():
+    """Every profile: the built-ins in PROFILE_ORDER, then the saved ones by name."""
+    return [_builtin(k) for k in PROFILE_ORDER] + [
+        _row_profile(r) for r in _safe_rows("SELECT * FROM scan_profiles ORDER BY LOWER(name), id")]
+
+
+def profile_name(key):
+    p = get_profile(key) if key else None
+    return p["name"] if p else ""
+
+
+def _slug(name):
+    base = _re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:32] or "profile"
+    if not base[0].isalnum():
+        base = "p" + base
+    key, n = base, 2
+    while key in RESERVED_KEYS or is_profile(key):
+        key, n = f"{base}-{n}"[:40], n + 1
+    return key
+
+
+def _clean_text(data, field, limit, required=False):
+    v = data.get(field)
+    if v is None:
+        return None, ([f"{field} is required"] if required else [])
+    v = " ".join(str(v).split())
+    if required and not v:
+        return None, [f"{field} must not be empty"]
+    if len(v) > limit:
+        return None, [f"{field} must be at most {limit} characters"]
+    return v, []
+
+
+def _name_taken(name, except_key=""):
+    low = name.strip().lower()
+    if any(PROFILE_LABEL[k].lower() == low for k in PROFILES):
+        return True
+    return bool(_safe_rows("SELECT 1 FROM scan_profiles WHERE LOWER(name)=? AND key<>?", (low, except_key)))
+
+
+def create_profile(data, who=""):
+    """data: {name, description?, key?, from?, steps?, tuning?}. `from` (a profile key, default "standard") is the
+    starting point; `steps` (whole or partial) and `tuning` are laid over it. Returns (profile, [errors])."""
+    if not isinstance(data, dict):
+        return None, ["send {name, from?, steps?, tuning?, description?}"]
+    name, errs = _clean_text(data, "name", NAME_MAX, required=True)
+    if errs:
+        return None, errs
+    if _name_taken(name):
+        return None, [f"a profile named {name!r} already exists"]
+    desc, errs = _clean_text(data, "description", DESC_MAX)
+    if errs:
+        return None, errs
+    src_key = str(data.get("from") or "standard").strip().lower()
+    src = get_profile(src_key)
+    if not src:
+        return None, [f"from: no profile {src_key!r}"]
+    key = str(data.get("key") or "").strip().lower()
+    if key:
+        if not KEY_RX.match(key):
+            return None, ["key must be 1-40 characters: lower-case letters, digits, - and _ (starting with a letter or digit)"]
+        if key in RESERVED_KEYS or is_profile(key):
+            return None, [f"key {key!r} is already used or reserved"]
+    else:
+        key = _slug(name)
+    steps_in = data.get("steps")
+    if steps_in is not None and not isinstance(steps_in, dict):
+        return None, ["steps must be an object {step: value}"]
+    bad = sorted(set(steps_in or {}) - set(STEP_KEYS))
+    if bad:
+        return None, [f"unknown step: {bad[0]}"]
+    steps, errs = validate({**src["steps"], **(steps_in or {})})
+    if errs:
+        return None, errs
+    if "tuning" in data:
+        tuning, errs = validate_tuning(data.get("tuning"))
+        if errs:
+            return None, errs
+    else:   # a copy of a built-in starts with its tuning as plain values; a copy of a saved one with its values
+        tuning = {k: str(v) for k, v in (src.get("tuning") or {}).items() if k in tuning_keys()}
+    now = db.iso()
+    c = db.get_conn()
+    try:
+        c.execute("""INSERT INTO scan_profiles(key, name, description, steps, tuning, based_on, created_at, created_by,
+                                               updated_at, updated_by) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                  (key, name, desc if desc is not None else (f"Copy of {src['name']}." if data.get("from") else ""),
+                   json.dumps(steps), json.dumps(tuning), src["key"], now, str(who or "")[:80], now, str(who or "")[:80]))
+        c.commit()
+    except _sqlite3.IntegrityError:
+        return None, [f"key {key!r} is already used"]
+    return get_profile(key), []
+
+
+def update_profile(key, data, who=""):
+    """Rename / re-describe / edit a saved profile. data: {name?, description?, steps? (whole or partial, merged
+    onto the stored steps), tuning? (the whole tuning map: it replaces the stored one; {} clears it)}.
+    Returns (profile, [errors]); a built-in is refused (copy it first)."""
+    key = str(key or "").strip().lower()
+    if key in PROFILES:
+        return None, [f"{PROFILE_LABEL[key]} is a built-in profile and cannot be changed — duplicate it and edit the copy"]
+    cur = get_profile(key)
+    if not cur:
+        return None, ["no such profile"]
+    if not isinstance(data, dict) or not data:
+        return None, ["send at least one of name, description, steps, tuning"]
+    unknown = sorted(set(data) - {"name", "description", "steps", "tuning"})
+    if unknown:
+        return None, [f"unknown field: {unknown[0]}"]
+    sets = {}
+    if "name" in data:
+        name, errs = _clean_text(data, "name", NAME_MAX, required=True)
+        if errs:
+            return None, errs
+        if _name_taken(name, except_key=key):
+            return None, [f"a profile named {name!r} already exists"]
+        sets["name"] = name
+    if "description" in data:
+        desc, errs = _clean_text({"description": data["description"] or ""}, "description", DESC_MAX)
+        if errs:
+            return None, errs
+        sets["description"] = desc
+    if "steps" in data:
+        if not isinstance(data["steps"], dict):
+            return None, ["steps must be an object {step: value}"]
+        bad = sorted(set(data["steps"]) - set(STEP_KEYS))
+        if bad:
+            return None, [f"unknown step: {bad[0]}"]
+        steps, errs = validate({**cur["steps"], **data["steps"]})
+        if errs:
+            return None, errs
+        sets["steps"] = json.dumps(steps)
+    if "tuning" in data:
+        tuning, errs = validate_tuning(data["tuning"])
+        if errs:
+            return None, errs
+        sets["tuning"] = json.dumps(tuning)
+    sets.update(updated_at=db.iso(), updated_by=str(who or "")[:80])
+    c = db.get_conn()
+    c.execute(f"UPDATE scan_profiles SET {', '.join(f'{k}=?' for k in sets)} WHERE key=?", [*sets.values(), key])
+    c.commit()
+    return get_profile(key), []
+
+
+def duplicate_profile(key, name=None, who=""):
+    """A saved copy of any profile (built-in or saved): its steps and tuning, named `name` or "<name> copy"."""
+    src = get_profile(key)
+    if not src:
+        return None, ["no such profile"]
+    if not name:
+        base, n = f"{src['name']} copy", 2
+        name = base
+        while _name_taken(name):
+            name, n = f"{base} {n}", n + 1
+    return create_profile({"name": name, "from": src["key"], "description": src["description"]}, who=who)
+
+
+def profile_usage(key):
+    """{seeds: [{id, label, value, enabled}], seed_count, cadences: [cadence]} — who names this profile."""
+    key = str(key or "").strip().lower()
+    seeds = _safe_rows("SELECT id, label, value, enabled FROM targets WHERE LOWER(COALESCE(scan_profile,''))=? ORDER BY id",
+                       (key,))
+    cads = [r["cadence"] for r in _safe_rows("SELECT cadence FROM scan_policies WHERE LOWER(COALESCE(profile,''))=?", (key,))
+            if r["cadence"] in CADENCES]
+    return {"seeds": seeds[:500], "seed_count": len(seeds), "cadences": cads}
+
+
+def usage_counts():
+    """{profile key: {seeds: n, cadences: [..]}} for every profile some seed or cadence names (one query each)."""
+    out = {}
+    for r in _safe_rows("""SELECT LOWER(scan_profile) k, COUNT(*) n FROM targets WHERE COALESCE(scan_profile,'')<>''
+                           GROUP BY LOWER(scan_profile)"""):
+        out.setdefault(r["k"], {"seeds": 0, "cadences": []})["seeds"] = r["n"]
+    for r in _safe_rows("SELECT cadence, LOWER(profile) k FROM scan_policies WHERE COALESCE(profile,'')<>''"):
+        if r["cadence"] in CADENCES:
+            out.setdefault(r["k"], {"seeds": 0, "cadences": []})["cadences"].append(r["cadence"])
+    return out
+
+
+def delete_profile(key, reassign=None, who=""):
+    """Delete a saved profile. Refused while a seed or a cadence names it, unless `reassign` is given: "" moves
+    them to the default (seeds: their cadence policy; a cadence keeps the profile's steps as its own), or another
+    profile's key moves them to it. Returns ({deleted, reassigned_seeds, cadences}, [errors], usage-or-None)."""
+    key = str(key or "").strip().lower()
+    if key in PROFILES:
+        return None, [f"{PROFILE_LABEL[key]} is a built-in profile and cannot be deleted"], None
+    if not get_profile(key):
+        return None, ["no such profile"], None
+    use = profile_usage(key)
+    in_use = bool(use["seed_count"] or use["cadences"])
+    if in_use and reassign is None:
+        where = []
+        if use["seed_count"]:
+            where.append(f"{use['seed_count']} seed(s)")
+        if use["cadences"]:
+            where.append("the " + " and ".join(CADENCE_LABEL[c] for c in use["cadences"]) + " policy")
+        return None, [f"the profile is in use by {', '.join(where)} — choose a profile to move them to "
+                      "(reassign), or the default"], use
+    to = None
+    if reassign is not None:
+        try:
+            to = check_profile(reassign)
+        except ValueError as exc:
+            return None, [f"reassign: {exc}"], use
+        if to == key:
+            return None, ["reassign must name another profile"], use
+    c = db.get_conn()
+    c.execute("UPDATE targets SET scan_profile=? WHERE LOWER(COALESCE(scan_profile,''))=?", (to or "", key))
+    c.execute("UPDATE scan_policies SET profile=?, updated_at=?, updated_by=? WHERE LOWER(COALESCE(profile,''))=?",
+              (to or "", db.iso(), str(who or "")[:80], key))
+    if to:   # a cadence moved to another profile also stores that profile's steps as its fallback copy
+        steps = json.dumps(get_profile(to)["steps"])
+        c.execute("UPDATE scan_policies SET steps=? WHERE profile=?", (steps, to))
+    c.execute("DELETE FROM scan_profiles WHERE key=?", (key,))
+    c.commit()
+    return {"deleted": key, "reassigned_to": to or "", "reassigned_seeds": use["seed_count"],
+            "cadences": use["cadences"]}, [], None
+
+
+# ------------------------------------------------------------------ which profile a seed's runs use
+def seed_profile(target, known=None):
+    """The profile a seed names (targets.scan_profile) when it still exists, else None (= the cadence policy).
+    `target` is a row dict or a seed id; `known` (a set of profile keys) saves a lookup per seed in a loop."""
+    if not isinstance(target, dict):
+        rows = _safe_rows("SELECT scan_profile FROM targets WHERE id=?", (int(target),))
+        target = rows[0] if rows else {}
+    key = str(target.get("scan_profile") or "").strip().lower()
+    if not key:
+        return None
+    return key if (key in known if known is not None else is_profile(key)) else None
+
+
+def profile_keys():
+    """Every profile key (built-in and saved)."""
+    return set(PROFILES) | {r["key"] for r in _safe_rows("SELECT key FROM scan_profiles")}
+
+
+def profiles_of_seeds(ids):
+    """{profile key or "": [seed ids]} for these seeds, in first-seen order ("" = the cadence policy)."""
+    ids = [int(x) for x in ids]
+    named = {}
+    for i in range(0, len(ids), 500):
+        ch = ids[i:i + 500]
+        for r in _safe_rows(f"SELECT id, scan_profile FROM targets WHERE id IN ({','.join('?' * len(ch))})", ch):
+            if str(r.get("scan_profile") or "").strip():
+                named[r["id"]] = str(r["scan_profile"]).strip().lower()
+    valid = {k: is_profile(k) for k in set(named.values())}
+    out = {}
+    for tid in ids:
+        k = named.get(tid, "")
+        out.setdefault(k if valid.get(k) else "", []).append(tid)
+    return out
+
+
+def cadence_profile_key(cadence):
+    """The profile a cadence policy runs: the one it follows, else the built-in its steps match, else "custom"."""
+    return cadence_profiles().get(cadence) or profile_of(get(cadence))
+
+
+def scheduler_on(s):
+    try:
+        return int(s.get("auto_scan_minutes") or 0) > 0 or s.get("weekly_scan_enabled") == "1"
+    except (TypeError, ValueError):
+        return s.get("weekly_scan_enabled") == "1"
+
+
+def next_run(t, s, last_attempt=None):
+    """When the scheduler next scans this seed (ISO time; the past = due on the next tick), or None when it will not
+    (disabled, no repeat interval and the weekly schedule off, or the scheduler off). Mirrors scanner.due_targets
+    (an interrupted run's earlier resume is not predicted)."""
+    if not t.get("enabled") or not scheduler_on(s):
+        return None
+    weekly = s.get("weekly_scan_enabled") == "1"
+    minutes = int(t.get("schedule_minutes") or 0)
+    if not minutes and not weekly:
+        return None
+    minutes = minutes or WEEK_DAYS * 1440
+    last = max([x for x in (t.get("last_scan_at"), last_attempt, t.get("last_attempt_at")) if x] or [""])
+    if not last:
+        return db.iso()
+    try:
+        from datetime import datetime, timedelta
+        when = datetime.fromisoformat(str(last).replace("Z", "+00:00")) + timedelta(minutes=minutes)
+    except ValueError:
+        return None
+    return db.iso(when)
+
+
+def seed_schedule(rows, s=None):
+    """Add to each seed row: scan_profile, scan_profile_name, ondemand_profile(+_name) (what Scan now runs),
+    scheduled_profile(+_name) (what the next scheduled run runs), scheduled_source ("seed" | "weekly_policy"),
+    next_scan_at. One pass of lookups for the whole list."""
+    s = s or db.get_settings()
+    names = {p["key"]: p["name"] for p in list_profiles()}
+    cad = {c: cadence_profile_key(c) for c in CADENCES}
+    cad_name = {c: names.get(k) or f"{CADENCE_LABEL[c]} policy (custom steps)" for c, k in cad.items()}
+    last = {r["target_id"]: r["t"] for r in _safe_rows(
+        "SELECT target_id, MAX(started_at) t FROM scans WHERE target_id IS NOT NULL GROUP BY target_id")}
+    for r in rows:
+        key = str(r.get("scan_profile") or "").strip().lower()
+        own = key if key in names else ""
+        r["scan_profile"] = key
+        r["scan_profile_name"] = names.get(key, "") if own else ("" if not key else f"{key} (deleted)")
+        r["scan_profile_missing"] = bool(key and not own)
+        for c, field in (("ondemand", "ondemand_profile"), ("weekly", "scheduled_profile")):
+            r[field] = own or cad[c]
+            r[field + "_name"] = names[own] if own else cad_name[c]
+        r["scheduled_source"] = "seed" if own else "weekly_policy"
+        r["next_scan_at"] = next_run(r, s, last.get(r.get("id")))
+    return rows
