@@ -13,13 +13,13 @@
 
   /* dform is a top-level helper in app.js — use it when present, otherwise a local equivalent. */
   const r7date = (s) => (typeof dform === "function" ? dform(s)
-    : (!s ? "—" : (isNaN(new Date(s)) ? "—" : new Date(s).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))));
-  const r7dates = (s) => (!s ? "—" : (isNaN(new Date(s)) ? "—" : new Date(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
+    : (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))));
+  const r7dates = (s) => (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
   /* "Started 19 May 2025, 8:38" — the Import Feeds sub-line shape (spec §5). */
-  const r7stamp = (s) => { const d = new Date(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
+  const r7stamp = (s) => { const d = tsDate(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
   /* /overview.last_scan is a scan RECORD object, not a timestamp — normalise to a valid ISO string.
      null when no scan has completed, so callers show a dash instead of presenting "today" as a scan date. */
-  const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? new Date(s) : null; return d && !isNaN(d.getTime()) ? d.toISOString() : null; };
+  const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? tsDate(s) : null; return d && !isNaN(d.getTime()) ? d.toISOString() : null; };
 
   const r7link = (txt, attrs) => `<a href="#" ${attrs || ""} class="r7link hover:underline block max-w-[340px] truncate" title="${esc(txt)}">${esc(txt)}</a>`;
   const r7unspec = `<span class="inline-flex items-center gap-1.5 text-[#3c4048]">${ph("prohibit", "text-[13px] text-muted")}Unspecified</span>`;
@@ -262,6 +262,7 @@
       paint();
       return;
     }
+    if (typeof window.exAssets === "function") return window.exAssets(v);   // explorer.js: server-side search, facets and paging
     const COLS = 15;
     st.selected = st.selected || [];
     st.colFilters = st.colFilters || {};
@@ -511,8 +512,10 @@
     const subj = String(t.subject || "");
     const cn = subj.includes("=") ? subj.split("=").slice(1).join("=") : subj;
     const exp = t.expires || (t.not_valid_after || null);
-    const dl = t.days_left != null ? t.days_left
-      : (exp ? Math.round((new Date(exp).getTime() - Date.now()) / 864e5) : null);
+    // days left from the expiry date against today (floor, like the Certificates page); the scan-time days_left only
+    // when no date is stored — reading it first froze the countdown at the day of the scan
+    const expMs = exp ? tsDate(exp).getTime() : NaN;
+    const dl = !isNaN(expMs) ? Math.floor((expMs - Date.now()) / 864e5) : (t.days_left != null ? t.days_left : null);
     const key = ip + ":" + port;
     return {
       key, ip, port,
@@ -573,11 +576,14 @@
   }
 
   async function r7domains(v) {
-    const [dm, sd, hs] = await Promise.all([
+    const [dm, sd, hs, nm] = await Promise.all([
       api("/domains").catch(() => ({ rows: [], total: 0 })),
       api("/subdomains").catch(() => ({ rows: [] })),
       api("/hosts?size=500").catch(() => ({ rows: [] })),
+      // every named live host — /hosts above is a 500-row sample, which listed a third of the names the tiles count
+      api("/domains/names").catch(() => null),
     ]);
+    if (nm && nm.rows) { const have = new Set((hs.rows || []).map((x) => x.ip)); hs.rows = [...(hs.rows || []), ...nm.rows.filter((h) => !have.has(h.ip))]; }
     const ipsByTarget = {}, asnByIp = {};
     (hs.rows || []).forEach((h) => { const k = h.target_id; (ipsByTarget[k] = ipsByTarget[k] || []).push(h.ip); asnByIp[h.ip] = h.asn || ""; });
     const asnsFor = (ips) => [...new Set((ips || []).map((ip) => asnByIp[ip]).filter(Boolean))].join(", ") || "—";
@@ -715,7 +721,7 @@
     const findings = camps.reduce((a, c) => a + (c.findings || 0), 0);
     const crit = (ov.vulns && ov.vulns.critical) || 0;
     const dayAgo = Date.now() - 864e5;
-    const sameDay = camps.filter((c) => c.last_run_at && new Date(c.last_run_at).getTime() >= dayAgo).length;
+    const sameDay = camps.filter((c) => c.last_run_at && tsDate(c.last_run_at).getTime() >= dayAgo).length;
     const coverage = assets ? Math.max(6, Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100))) : 0;
     const stat = (n, l, go) => `<button ${go ? `data-vgo="${go}"` : "disabled"} class="text-left ${go ? "group cursor-pointer" : "cursor-default"}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 inline-flex items-center gap-1 ${go ? "group-hover:text-accent" : ""} transition-colors">${l}${go ? ph("caret-right", "text-[11px]") : ""}</div></button>`;
     const kpis = `<div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5 gap-x-4">
@@ -831,7 +837,7 @@
     (d.rows || []).forEach((v) => { if (!v.ip) return; add(byIp, v.ip, v); if (v.port != null) add(bySvc, v.ip + ":" + v.port, v); });
     return { byIp, bySvc };
   }
-  const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 864e5)));
+  const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - tsDate(iso).getTime()) / 864e5)));
 
   async function r7wsRows(key) {
     if (key === "identity") {
