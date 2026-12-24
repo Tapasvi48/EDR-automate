@@ -137,7 +137,9 @@ class RemoteRefutedTests(DBTestCase):
                               "check_note": "masscan saw a SYN-ACK; nmap found it closed or filtered"},
                              {"ip": ip, "port": 5060, "proto": "tcp", "service": "unknown", "service_hint": "sip",
                               "source": "nmap"}]}
-        remote.ingest({"scan_id": sid, "target_id": tid, "node_id": 0, "mode": "full"}, payload)
+        from easm import attribution
+        with mock.patch.object(attribution, "refresh_hosts", return_value=None):   # no outside lookups in a unit test
+            remote.ingest({"scan_id": sid, "target_id": tid, "node_id": 0, "mode": "full"}, payload)
         self.assertEqual(self.state(ip, 22), "open")
         self.assertEqual(self.state(ip, 9000), "unverified")
         self.assertEqual(db.one("SELECT service_hint FROM ports WHERE port=5060")["service_hint"], "sip")
@@ -189,3 +191,51 @@ class WorkerVerifiesDiscoveryTests(DBTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScanNoteTests(unittest.TestCase):
+    """Short, plain scan notes: no proxy wording, no certificate-setting note; masscan's state said in one line."""
+
+    NMAP_XML = ('<?xml version="1.0"?><nmaprun><host><status state="up"/><address addr="45.33.32.156" addrtype="ipv4"/>'
+                '<ports><port protocol="tcp" portid="22"><state state="open"/><service name="ssh" method="table" conf="3"/>'
+                '</port></ports></host><runstats><finished/></runstats></nmaprun>')
+
+    def test_masscan_that_cannot_run_falls_back_to_nmap_and_says_why(self):
+        import subprocess as sp
+
+        def run(cmd, timeout, cancel_event=None, **kw):
+            if cmd[0] == "masscan":
+                return sp.CompletedProcess(cmd, 1, stdout="", stderr="FAIL: permission denied\n")
+            return sp.CompletedProcess(cmd, 0, stdout=self.NMAP_XML, stderr="")
+        errs, notes = [], []
+        with mock.patch.object(scanner, "have", side_effect=lambda t: t in ("masscan", "nmap")), \
+                mock.patch.object(scanner, "_run_cancellable", side_effect=run), \
+                mock.patch.object(scanner.time, "sleep"):
+            found, _ = scanner._fast_discover("45.33.32.156", "standard",
+                                              {"tcp_discovery_engine": "masscan", "nmap_enabled": "1"},
+                                              lambda m: None, ports=[22], errors=errs, notes=notes)
+        self.assertEqual(found, {"45.33.32.156": {22: {"masscan"}}})
+        self.assertEqual(errs, [])            # nmap measured the shard: the sweep is complete
+        self.assertEqual(len(notes), 1)
+        self.assertIn("raw sockets", notes[0])
+        self.assertIn("discovery used nmap", notes[0])
+
+    def test_masscan_problem_lines(self):
+        with mock.patch.object(scanner, "have", return_value=False):
+            self.assertIn("masscan is not installed", scanner.masscan_problem({}))
+            self.assertIsNone(scanner.masscan_problem({"tcp_discovery_engine": "nmap"}))
+        with mock.patch.object(scanner, "have", return_value=True), \
+                mock.patch.object(scanner, "_has_net_raw", return_value=False):
+            self.assertIn("NET_RAW", scanner.masscan_problem({}))
+        with mock.patch.object(scanner, "have", return_value=True), \
+                mock.patch.object(scanner, "_has_net_raw", return_value=True):
+            self.assertIsNone(scanner.masscan_problem({}))
+        self.assertIn("router", scanner.masscan_rc_reason("FAIL: failed to detect router MAC address"))
+
+    def test_no_proxy_or_certificate_setting_notes(self):
+        import inspect
+        body = inspect.getsource(scanner._worker_body)
+        for gone in ("Zscaler", "TLS-inspecting", "outside_tls_insecure", "Scan from a machine without the proxy"):
+            self.assertNotIn(gone, body)
+        self.assertIn("accepted the connection but sent no data", body)
+        self.assertNotIn("Zscaler", scanner.enrich._CURL_EXIT[35])

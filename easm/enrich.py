@@ -247,8 +247,7 @@ _CDN_SERVERS = (("cloudflare", "Cloudflare", True), ("akamaighost", "Akamai", Tr
 
 
 _CURL_EXIT = {6: "could not resolve the name", 7: "connection refused", 28: "timed out",
-              35: "TLS handshake failed (the port answered but spoke no TLS: a plain-HTTP port, or a proxy such as "
-                  "Zscaler answering for the host)",
+              35: "TLS handshake failed (the port answered but spoke no TLS)",
               52: "empty reply", 56: "connection reset while reading"}
 
 
@@ -569,22 +568,27 @@ def _shot_record(cmd, started, code, out="", err="", **kw):
     _artifact(cmd, started, code, out, err, **kw)
 
 
-def screenshot_probe(ip, targets, hostname=None, timeout=None):
+def screenshot_probe(ip, targets, hostname=None, timeout=None, why=None):
     """Capture a page screenshot of each web service with the local Chromium, run headless with its background services
     off (browsershot.py; replaced httpx -ss). Best-effort: any failure just yields no image. Returns {port: filename}.
 
     When a hostname is known it is used in the URL instead of the bare IP, so TLS SNI and name-based virtual hosts
     resolve to the real site — screenshotting https://<ip> otherwise yields a cert error or a default/blank page."""
     from . import browsershot, db
-    if not targets or not browsershot.chrome_exe():
+    if not targets:
+        return {}
+    if not browsershot.chrome_exe():
+        if why is not None:
+            why.update({f"{sch}://{ip}:{port}/": "chromium is not installed" for port, sch in targets})
         return {}
     host = hostname if (hostname and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", hostname) and hostname != ip) else ip
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     by_url = {f"{sch}://{host}:{port}/": port for port, sch in targets}
     ext = db.get_settings().get("screenshot_external_assets", "0") == "1"
+    # the host name only sets SNI / the virtual host: Chromium connects to the address the scan measured (pin_ip)
     got = browsershot.shoot_many(list(by_url), _shots_dir(), lambda u: f"{ip.replace(':', '_')}_{by_url[u]}.png",
-                                 allow_external=ext, record=_shot_record)
+                                 allow_external=ext, record=_shot_record, pin_ip=ip, why=why)
     return {by_url[u]: name for u, name in got.items()}
 
 
@@ -608,7 +612,7 @@ def page_screenshots(ip, urls, timeout=None):
             return 0
     got = browsershot.shoot_many(urls, _shots_dir(),
                                  lambda u: f"{ip.replace(':', '_')}_{_port(u)}_{_hl.sha1(u.encode()).hexdigest()[:12]}.png",
-                                 workers=2, allow_external=ext, record=_shot_record)
+                                 workers=2, allow_external=ext, record=_shot_record, pin_ip=ip)
     out = []
     for u in urls:
         if u not in got:
@@ -1397,7 +1401,12 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         out["vulns"] += hv
     if web_t and out["web"] and allow_shot and s.get("screenshot_enabled", "1") == "1":
         phase(f"screenshot {ip}")
-        shots = screenshot_probe(ip, web_t, hostname=name)
+        # only the services that answered HTTP: a port curl got nothing from has no page to render
+        live = {w["port"] for w in out["web"]}
+        shot_why = {}
+        shots = screenshot_probe(ip, [(p_, sch) for p_, sch in web_t if p_ in live], hostname=name, why=shot_why)
+        if shot_why:
+            out["shot_errors"] = shot_why
         for w in out["web"]:
             if w["port"] in shots:
                 w["screenshot"] = shots[w["port"]]

@@ -1657,7 +1657,8 @@ def _discovery_slots(s):
         return _DISC_SEM["sem"], n
 
 
-def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
+def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None,
+                   notes=None):
     """One discovery sweep, run when a process-wide discovery slot is free (`_discovery_slots`)."""
     sem, slots = _discovery_slots(s)
     while not sem.acquire(timeout=0.5):
@@ -1666,12 +1667,16 @@ def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, erro
     try:
         if slots > 1:
             s = dict(s, fast_rate=str(max(100, int(s.get("fast_rate") or 5000) // slots)))
-        return _fast_discover_run(value, profile, s, phase, cancel_event, ports, errors, exclude, status)
+        if notes is None:   # the scan's own list (the job's), so the worker's notes say why a lane fell back
+            job = _job_for_event(cancel_event)
+            notes = job.setdefault("disc_notes", []) if job is not None else None
+        return _fast_discover_run(value, profile, s, phase, cancel_event, ports, errors, exclude, status, notes)
     finally:
         sem.release()
 
 
-def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
+def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None,
+                       notes=None):
     """Run every installed fast discovery engine concurrently and merge per-port provenance.
 
     A large single range is sliced into shards (`discovery_shard_ips`, via mapcidr when installed) and the shards
@@ -1738,9 +1743,11 @@ def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, 
         phase(f"fast ports · {engine}" + (f" · {shard}" if len(shards) > 1 else ""))
         listfile = None
 
-        def lane(cmd, timeout=3600):
+        def lane(cmd, timeout=3600, failed=None):
             """Run one discovery command. On timeout / non-zero exit the output it did print is kept: those are real
-            sightings (the scan already records the lane as failed, so its silence still cannot close anything)."""
+            sightings (the scan already records the lane as failed, so its silence still cannot close anything).
+            `failed` (a list): a non-zero exit is reported there instead of in the scan's errors (the caller falls
+            back to another engine)."""
             try:
                 proc = _run_cancellable(cmd, timeout, cancel_event)
             except subprocess.TimeoutExpired as e:
@@ -1753,7 +1760,9 @@ def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, 
             try:
                 _check_rc(engine, proc)
             except RuntimeError as e:
-                if errors is not None:
+                if failed is not None:
+                    failed.append(proc.stderr or str(e))
+                elif errors is not None:
                     errors.append(f"{engine}: {str(e)[-140:]}")
                 return proc.stdout or "", False
             return proc.stdout or "", True
@@ -1778,11 +1787,25 @@ def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, 
                 mcmd = _disc_cmd("masscan", shard, full, plist, per_engine_rate, exclude)
                 if mcmd is None:
                     return {}
-                out, _complete = lane(mcmd)
+                nmap_ok = have("nmap") and s.get("nmap_enabled") == "1"
+                mfail = []
+                out, _complete = lane(mcmd, failed=mfail if nmap_ok else None)
                 for line in out.splitlines():
                     parts = line.split()
                     if len(parts) >= 4 and parts[0] == "open":
                         found.setdefault(parts[3], set()).add(int(parts[2]))
+                if mfail:
+                    # masscan could not run (no raw socket, no usable interface / router MAC): sweep this shard with
+                    # nmap instead, and say once in the scan notes why
+                    if notes is not None:
+                        notes.append(masscan_rc_reason(mfail[0]))
+                    ncmd = _disc_cmd("nmap", shard, full, plist, per_engine_rate, exclude)
+                    nout, ncomplete = lane(ncmd)
+                    if _nmap_xml_complete(nout):
+                        for ip, rec in _parse_nmap(nout).items():
+                            found.setdefault(ip, set()).update(p["port"] for p in rec["ports"])
+                    elif ncomplete and errors is not None:
+                        errors.append("nmap: returned incomplete XML")
             else:  # nmap's quick top-port pass is one of the parallel fast engines
                 cmd = _disc_cmd("nmap", shard, full, plist, per_engine_rate, exclude)
                 out, complete = lane(cmd)
@@ -2009,6 +2032,55 @@ def _nmap_identify(ip, rec, s, cancel_event=None):
         if (v.get("port"), v.get("vuln_id")) not in have_ids:
             rec.setdefault("vulns", []).append(v)
     return named
+
+
+def _has_net_raw():
+    """True when this process may open raw sockets (root, or CAP_NET_RAW in its effective capabilities)."""
+    if os.geteuid() == 0:
+        return True
+    try:
+        with open("/proc/self/status") as fh:
+            eff = next((ln.split()[1] for ln in fh if ln.startswith("CapEff:")), "0")
+        return bool(int(eff, 16) & (1 << 13))   # CAP_NET_RAW
+    except (OSError, ValueError):
+        return False
+
+
+def masscan_problem(s=None):
+    """None when masscan can run port discovery here; else one plain line saying why not (for the scan notes)."""
+    s = s or {}
+    if (s.get("tcp_discovery_engine") or "masscan").lower() == "nmap":
+        return None   # the policy chose nmap for discovery: nothing to report
+    if not have("masscan"):
+        return "masscan is not installed in this image: port discovery used nmap (slower on large ranges)"
+    if not _has_net_raw():
+        return ("masscan cannot send packets without root or the NET_RAW capability "
+                "(cap_add: [NET_RAW, NET_ADMIN] in the compose file): port discovery used nmap")
+    return None
+
+
+def masscan_rc_reason(err):
+    """One plain line for a masscan run that failed, from its stderr."""
+    e = str(err or "").lower()
+    if "permission" in e or "operation not permitted" in e or "pcap" in e and "open" in e:
+        return "masscan cannot open raw sockets (run the container as root with NET_RAW / NET_ADMIN): discovery used nmap"
+    if "router" in e and "mac" in e:
+        return "masscan could not find the router's MAC address on this network (set --router-mac): discovery used nmap"
+    if "interface" in e or "adapter" in e:
+        return "masscan could not use the network interface: discovery used nmap"
+    line = next((ln.strip() for ln in str(err or "").splitlines() if ln.strip()), "")
+    return f"masscan failed ({line[:80]}): discovery used nmap" if line else "masscan failed: discovery used nmap"
+
+
+def screenshot_note(errs):
+    """One short scan note for the web pages Chromium gave no picture of: {url: reason}."""
+    reasons = {}
+    for why in errs.values():
+        reasons[why] = reasons.get(why, 0) + 1
+    if set(reasons) == {"chromium is not installed"}:
+        return f"no screenshots: Chromium is not installed in this image ({len(errs)} web page(s))"
+    top = sorted(reasons.items(), key=lambda kv: -kv[1])[0][0]
+    return f"no screenshot of {len(errs)} web page(s) ({top})"
 
 
 def _enrich_version_cves(recs, s):
@@ -3476,19 +3548,19 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     silent_web = {}    # ip -> {port: reason}: ports that accepted a connection but sent nothing (a proxy holding it)
     cve_errs = []      # why a version -> CVE lookup failed (vulners / NVD unreachable), for the scan notes
     vulners_down = set()   # hosts whose versions vulners.com did not answer for (nmap's vulners script found nothing)
-    from . import tlsrelax as _tlsrelax
-    if "passive" in phases and _tlsrelax.enabled():
-        notes.append("outside lookups ran without certificate checks (setting outside_tls_insecure = 1)")
+    shot_errs = {}     # url -> why Chromium left no screenshot of it
     if not use_nmap and any(p in phases for p in ("fast", "active")):
         notes.append("Nmap is unavailable or disabled; active service checks were skipped (no simulated findings created)")
-    if "fast" in phases and not have("masscan") and use_nmap:
-        # masscan can be missing when a build could not download its package (a company proxy refused it):
-        # discovery then runs on nmap's own quick pass, which works but is slower on large ranges
-        notes.append("masscan is not installed: port discovery used nmap alone (slower on large ranges)")
+    masscan_why = masscan_problem(s) if "fast" in phases and use_nmap else None
+    if masscan_why:
+        # masscan missing from the image (its package could not be downloaded at build time), or present but unable
+        # to send packets: discovery then runs on nmap's own quick pass, which works but is slower on large ranges
+        notes.append(masscan_why)
     nessus_failed = False
     degraded = []     # honest-status notes: engines that failed, so this scan is not a complete measurement
     excl = Exclusions(s)
     disc_errors = []  # fast-discovery lanes that failed even after a retry
+    disc_notes = job.setdefault("disc_notes", [])   # why a discovery lane fell back to nmap (masscan without raw sockets ...)
     unreliable_ips = set()   # hosts whose nmap verification failed / timed out: their silence closes nothing
     failed_by_ip = {}        # ip -> engines that ran but failed for that host (passive source error, nuclei timeout, …)
     cdn_ips = {}             # ip -> CDN / shared-edge provider (cdncheck)
@@ -4035,8 +4107,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     why = ("nmap is the chosen discovery engine" if s.get("tcp_discovery_engine") == "nmap"
                            else "masscan is not installed")
                     with _apply_lock:
-                        note = (f"full 65,535-port sweep skipped: {why}, so nmap swept the top {len(top)} ports "
-                                "(choose 'All 65,535 ports' in Scan Policies to sweep everything with nmap)")
+                        note = f"full port sweep skipped ({why}): nmap swept the top {len(top)} ports"
                         if note not in notes:
                             notes.append(note)
                 full_by_tid = {tid: False for tid in full_by_tid}
@@ -4437,6 +4508,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     with _apply_lock:
                         for port_, proxy_ in er["intercepted"].items():
                             intercepted.setdefault(proxy_, set()).add((ip, port_))
+                if er.get("shot_errors"):
+                    with _apply_lock:
+                        shot_errs.update(er["shot_errors"])
                 if er.get("silent"):
                     with _apply_lock:
                         for port_, why_ in er["silent"].items():
@@ -5044,13 +5118,14 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             if i % 10 == 0:
                 c.commit()
         c.commit()
+        for why_ in dict.fromkeys(disc_notes):
+            if why_ not in notes:
+                notes.append(why_)
         if silent_web:
             n_p = sum(len(v) for v in silent_web.values())
-            ex = next(iter(next(iter(silent_web.values())).values()))
-            notes[:0] = [f"{n_p} web / TLS port(s) on {len(silent_web)} host(s) accepted the connection but sent nothing "
-                         f"({ex}). A TLS-inspecting proxy on this machine (Zscaler) usually does this: it answers web ports "
-                         "for any address and then holds the session, so these results describe the proxy, not the host. "
-                         "Scan from a machine without the proxy (the VM) for true web and TLS results."]
+            notes.append(f"{n_p} web port(s) accepted the connection but sent no data")
+        if shot_errs:
+            notes.append(screenshot_note(shot_errs))
         if cve_errs:
             notes.append("CVE match by version incomplete: " + "; ".join(sorted(set(cve_errs))[:2]))
         elif vulners_down:
