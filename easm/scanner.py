@@ -1176,6 +1176,26 @@ def merge_duplicate_findings():
     return n
 
 
+def recompute_host_risks():
+    """Re-score every host from its stored open ports and open findings (findings.host_risk): on start-up, so a
+    console upgraded from the old max-port-weight score, or whose findings were just given KEV / EPSS, shows the
+    current numbers before its next scan. -> hosts whose score changed."""
+    c = db.get_conn()
+    port_r, vulns = {}, {}
+    for r in db.rows("SELECT ip, risk FROM ports WHERE state='open'"):
+        port_r.setdefault(r["ip"], []).append(r["risk"] or 0)
+    for r in db.rows("SELECT ip, severity, cvss, kev, epss, source FROM vulns WHERE status IN ('open','in-progress')"):
+        vulns.setdefault(r["ip"], []).append(r)
+    n = 0
+    for h in db.rows("SELECT ip, risk FROM hosts"):
+        new = findings.host_risk(port_r.get(h["ip"], []), vulns.get(h["ip"], []))
+        if new != (h["risk"] or 0):
+            c.execute("UPDATE hosts SET risk=? WHERE ip=?", (new, h["ip"]))
+            n += 1
+    c.commit()
+    return n
+
+
 def _port_of(url):
     m = url.rsplit(":", 1)[-1].split("/")[0] if ":" in url else ""
     return int(m) if m.isdigit() else 0
@@ -1647,6 +1667,8 @@ def _enrich_version_cves(recs, s):
                 continue
             v["kev"] = e.get("kev") or 0
             v["epss"] = e.get("epss") or 0
+            if v["kev"] and v.get("severity") in ("low", "medium", "unknown"):
+                v["severity"] = "high"   # exploited in the wild (CISA KEV), whatever the base score says
             if e.get("description"):
                 v["info"]["summary"] = e["description"][:600]
             if e.get("remediation"):

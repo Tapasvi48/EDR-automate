@@ -338,6 +338,75 @@ class ApplyHostTests(unittest.TestCase):
         self.assertGreater(self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"], base)
         self.assertGreaterEqual(self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"], 95)
 
+    def test_backfill_and_recompute(self):
+        from easm import sources
+        ip = "192.0.2.11"
+        rec = {"ports": [{"port": 80, "proto": "tcp", "service": "http", "source": "nmap"}],
+               "vulns": [{"port": 80, "vuln_id": "CVE-2021-41773", "name": "x", "severity": "high", "cvss": 7.5,
+                          "source": "cve-match", "kev": 0, "epss": 0}], "web": []}
+        scanner._apply_host(1, ip, rec, self.s, True, target_id=1)
+        before = self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"]
+        with mock.patch.object(sources, "kev_epss", return_value={"CVE-2021-41773": {"kev": 1, "epss": 0.97}}):
+            self.assertEqual(sources.backfill_kev_epss(self.s), 1)
+        row = self.db.one("SELECT kev, epss FROM vulns WHERE ip=?", (ip,))
+        self.assertEqual((row["kev"], row["epss"]), (1, 0.97))
+        self.assertEqual(scanner.recompute_host_risks(), 1)
+        self.assertGreater(self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"], before)
+        self.assertEqual(scanner.recompute_host_risks(), 0)
+
+
+class KevEpssTests(unittest.TestCase):
+    def test_version_matched_cves_get_kev_and_epss(self):
+        from easm import cvematch
+        port = {"port": 80, "proto": "tcp", "product": "Apache httpd", "version": "2.4.49",
+                "cpe": ["cpe:/a:apache:http_server:2.4.49"]}
+        data = {"by": "vulners", "cves": [["CVE-2021-41773", 7.5], ["CVE-2021-0001", 5.0]]}
+        enr = {"CVE-2021-41773": {"kev": 1, "epss": 0.97}, "CVE-2021-0001": {"kev": 0, "epss": 0.02}}
+        with mock.patch.object(cvematch, "_lookup", return_value=(data, None)), \
+             mock.patch.object(cvematch.sources, "kev_epss", return_value=enr) as ke, \
+             mock.patch.dict(os.environ, {"EASM_OFFLINE": "0"}):
+            out = {f["vuln_id"]: f for f in cvematch.match_ports([port], {})}
+        ke.assert_called_once()
+        self.assertEqual((out["CVE-2021-41773"]["kev"], out["CVE-2021-41773"]["epss"]), (1, 0.97))
+        self.assertEqual(out["CVE-2021-0001"]["epss"], 0.02)
+        self.assertEqual(out["CVE-2021-0001"]["severity"], "medium")
+        with mock.patch.object(cvematch, "_lookup", return_value=(data, None)), \
+             mock.patch.object(cvematch.sources, "kev_epss") as ke, mock.patch.dict(os.environ, {"EASM_OFFLINE": "1"}):
+            cvematch.match_ports([port], {})
+        ke.assert_not_called()   # an offline console never reaches out
+
+    def test_kev_raises_a_low_score_to_high(self):
+        from easm import cvematch
+        f = [{"vuln_id": "CVE-2020-1", "severity": "medium", "kev": 0, "epss": 0, "info": {}}]
+        with mock.patch.object(cvematch.sources, "kev_epss", return_value={"CVE-2020-1": {"kev": 1, "epss": 0.5}}), \
+             mock.patch.dict(os.environ, {"EASM_OFFLINE": "0"}):
+            cvematch._kev_epss(f, {})
+        self.assertEqual(f[0]["severity"], "high")
+
+    def test_kev_epss_batches_and_caches(self):
+        from easm import sources
+        with mock.patch.object(sources, "_kev_feed", return_value={"CVE-2021-44228"}), \
+             mock.patch.object(sources, "peek", side_effect=lambda ns, k: None), \
+             mock.patch.object(sources, "cached_call") as cc, \
+             mock.patch.object(sources, "_epss_batch", return_value={"CVE-2021-44228": 0.97}) as eb:
+            got = sources.kev_epss(["cve-2021-44228", "CVE-2021-44228", "not-a-cve"], {})
+        eb.assert_called_once_with(["CVE-2021-44228"])
+        self.assertEqual(list(got), ["CVE-2021-44228"])
+        self.assertEqual(got["CVE-2021-44228"]["kev"], 1)
+        cc.assert_called_once()
+
+    def test_kev_feed_failure_is_not_retried_per_host(self):
+        from easm import sources
+        saved = dict(sources._KEV_CACHE)
+        try:
+            sources._KEV_CACHE.update(at=0.0, data=None)
+            with mock.patch("requests.get", side_effect=OSError("blocked")) as g:
+                self.assertEqual(sources._kev_feed({}), set())
+                self.assertEqual(sources._kev_feed({}), set())
+            self.assertEqual(g.call_count, 1)
+        finally:
+            sources._KEV_CACHE.update(at=saved["at"], data=saved["data"])
+
 
 if __name__ == "__main__":
     unittest.main()

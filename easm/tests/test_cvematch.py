@@ -37,6 +37,7 @@ class Base(unittest.TestCase):
         self.get = mock.patch.object(cvematch.sources, "_get").start()
         self.cache = mock.patch.object(cvematch.sources, "cached_call", side_effect=passthrough).start()
         self.sleep = mock.patch.object(cvematch.time, "sleep").start()
+        self.kev = mock.patch.object(cvematch.sources, "kev_epss", return_value={}).start()   # no KEV / EPSS download
         self.addCleanup(mock.patch.stopall)
 
 
