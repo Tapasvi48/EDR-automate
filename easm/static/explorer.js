@@ -77,7 +77,7 @@
         return `<button type="button" data-exft="${key}" aria-pressed="${on}" class="h-8 px-3 rounded-full border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${on ? "border-crit/40 bg-crit/10 text-crit" : "border-border bg-surface text-fg2 hover:border-borderStrong"}">${ph(d.icon, "text-[13px]")}${d.label}${n != null ? `<span class="tnum ${on ? "" : "text-muted"}">${fmt(n)}</span>` : ""}</button>`;
       }
       if (d.chips) {
-        return `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-surface pl-2.5 pr-1 h-8"><span class="text-[12px] text-muted mr-0.5">${d.label}</span>${list.map((e) => { const on = sel.includes(e.value);
+        return `<span class="inline-flex flex-wrap max-w-full items-center gap-1 rounded-[16px] border border-border bg-surface pl-2.5 pr-1 min-h-8 py-0.5"><span class="text-[12px] text-muted mr-0.5">${d.label}</span>${list.map((e) => { const on = sel.includes(e.value);
           return `<button type="button" data-exfc="${key}" data-v="${esc(e.value)}" aria-pressed="${on}" class="h-6 px-2 rounded-full text-[12px] inline-flex items-center gap-1 transition-colors ${on ? "bg-accent/12 text-accent ring-1 ring-accent/40" : "hover:bg-surface2"}"><span class="${on ? "" : SEVTONE[e.value] || "text-fg2"} font-medium">${esc(fmtVal(key, e))}</span><span class="tnum text-muted">${fmt(e.n)}</span></button>`; }).join("") || `<span class="text-[12px] text-muted px-1.5">none</span>`}</span>`;
       }
       const n = sel.length;
@@ -91,8 +91,12 @@
     }));
     (o.extraChips || []).forEach((c) => chips.push(c));
     const shown = o.total != null ? `<span class="text-[12.5px] text-muted whitespace-nowrap" data-ex-count>Showing <b class="text-fg tnum font-semibold">${fmt(o.total)}</b>${o.totalAll != null && o.totalAll !== o.total ? ` of <span class="tnum">${fmt(o.totalAll)}</span>` : ""} ${esc(o.noun || "rows")}${o.took != null ? `<span class="ml-1.5 text-[11px] text-muted/80 tnum" title="Server time">${o.took < 1 ? "<1" : Math.round(o.took)} ms</span>` : ""}</span>` : "";
-    host.innerHTML = `<div class="flex flex-wrap items-center gap-1.5">${o.keys.map(pill).join("")}${o.after || ""}<span class="ml-auto pl-2">${shown}</span></div>
+    // on a phone the pills fold behind one Filters button; the count line and the active chips stay visible
+    const open = host.dataset.exopen === "1", nOn = chips.length;
+    host.innerHTML = `<div class="flex items-center gap-2 sm:hidden"><button type="button" data-exfopen class="h-8 px-3 rounded-full border text-[12.5px] inline-flex items-center gap-1.5 ${nOn ? "border-accent/40 bg-accent/[.07] text-accent" : "border-border bg-surface text-fg2"}">${ph("funnel-simple", "text-[13px]")}Filters${nOn ? ` · ${nOn}` : ""}${ph(open ? "caret-up" : "caret-down", "text-[11px]")}</button><span class="ml-auto">${shown}</span></div>
+      <div class="${open ? "flex" : "hidden"} sm:flex flex-wrap items-center gap-1.5 max-sm:mt-2">${o.keys.map(pill).join("")}${o.after || ""}<span class="ml-auto pl-2 hidden sm:inline">${shown}</span></div>
       ${chips.length ? `<div class="flex flex-wrap items-center gap-1.5 mt-2">${chips.map((c, i) => `<button type="button" data-exfx="${i}" class="inline-flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-full border border-accent/30 bg-accent/[.07] text-[12px] text-accent hover:bg-accent/15 transition-colors" title="Remove this filter">${esc(c.label)}${c.n != null ? `<span class="tnum opacity-70">${fmt(c.n)}</span>` : ""}${ph("x", "text-[11px]")}</button>`).join("")}<button type="button" data-exfclear class="h-7 px-2 text-[12px] text-muted hover:text-fg">Clear all</button></div>` : ""}`;
+    const fo = host.querySelector("[data-exfopen]"); if (fo) fo.onclick = () => { host.dataset.exopen = open ? "0" : "1"; EX.facetBar(host, o); };
     host.querySelectorAll("[data-exft]").forEach((b) => b.onclick = () => { const k = b.dataset.exft, t = EX.FACETS[k].toggle; o.set(k, o.get(k).includes(t) ? [] : [t]); });
     host.querySelectorAll("[data-exfc]").forEach((b) => b.onclick = () => { const k = b.dataset.exfc, val = b.dataset.v, cur = o.get(k); o.set(k, cur.includes(val) ? cur.filter((x) => x !== val) : [...cur, val]); });
     host.querySelectorAll("[data-exfm]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openMenu(b, b.dataset.exfm, o); });
@@ -191,7 +195,7 @@
     fetch_.csv = () => EX.download(`${o.path}?${EX.qs({ ...filterParams(), format: "csv" })}`, `${fmt((last && last.total) || 0)} ${o.noun}`);
     fetch_.afterRender = () => {
       const qq = table.querySelector("#q-q");
-      if (qq) { qq.setAttribute("data-ex-search", ""); qq.placeholder = "Search IP, CIDR, hostname, port, service, CVE…"; qq.title = SEARCH_HELP; qq.classList.add("w-[360px]"); qq.classList.remove("w-[300px]"); }
+      if (qq) { qq.setAttribute("data-ex-search", ""); qq.placeholder = "Search IP, CIDR, hostname, port, service, CVE…"; qq.title = SEARCH_HELP; qq.style.width = "min(360px, 72vw)"; }
       // a page-size choice next to the pager, kept in the URL
       const foot = table.querySelector("#q-foot");
       if (foot && !foot.querySelector("[data-exsize]")) {
@@ -274,7 +278,7 @@
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[140px]">${esc(cloudOf(org) || "—")}</span></td>
         <td class="px-2 py-3.5"><div class="text-fg2 truncate max-w-[220px]" title="${esc(org)}">${esc(org)}</div>${meta ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]" title="${esc(meta)}">${esc(meta)}</div>` : ""}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: a.os })}</span></td>
-        <td class="px-2 py-3.5"><span class="tnum text-fg">${fmt(portAll.length || r.open_ports || 0)}</span>${portShow ? `<span class="text-[11.5px] text-muted font-mono"> · ${esc(portShow)}</span>` : ""}</td>
+        <td class="px-2 py-3.5"><span class="tnum text-fg">${fmt(portAll.length || r.open_ports || 0)}</span>${portShow ? `<div class="text-[11.5px] text-muted font-mono" style="white-space:nowrap" title="${esc(portAll.join(", "))}">${esc(portShow)}</div>` : ""}</td>
         <td class="px-2 py-3.5">${nessusPill(r.nessus_status)}</td>
         <td class="px-2 py-3.5"><span class="tnum ${r.vulns ? "text-crit font-medium" : "text-muted"}">${fmt(r.vulns || 0)}</span>${r.vulns_critical ? `<span class="text-[11px] text-crit font-medium"> · ${fmt(r.vulns_critical)} critical</span>` : ""}${r.vulns_high ? `<span class="text-[11px] text-serious"> · ${fmt(r.vulns_high)} high</span>` : ""}${r.kev ? `<div class="mt-0.5">${kev()}</div>` : ""}</td>
         <td class="px-2 py-3.5">${riskPill(r.risk || 0)}${r.critical_ports ? `<div class="text-[10.5px] text-crit mt-0.5">${plural(r.critical_ports, "critical port")}</div>` : ""}</td>
@@ -331,7 +335,7 @@
       paintTokens(d.query); paintFacets(); draw();
     };
 
-    v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; VIEWS.assets(v); });
+    v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { if (b.dataset.assetTab !== "seeds") return; state.r7asTab = "seeds"; location.hash = "#assets?tab=seeds"; });
     v.querySelectorAll("[data-exsort]").forEach((b) => b.onclick = () => { const s = ASSET_SORTS[b.dataset.exsort]; if (S.sort === s) S.dir = S.dir === "asc" ? "desc" : "asc"; else { S.sort = s; S.dir = ["ip", "netname", "asn", "org", "os"].includes(s) ? "asc" : "desc"; } S.page = 1; pushNext = true;
       v.querySelectorAll("[data-exsort]").forEach((x) => { const on = ASSET_SORTS[x.dataset.exsort] === S.sort; const g = x.querySelector("span"); g.className = on ? "text-accent" : "text-muted opacity-0 group-hover:opacity-70"; g.innerHTML = ph(on ? (S.dir === "asc" ? "caret-up" : "caret-down") : "arrows-down-up", "text-[12px]"); }); load(); });
     let tm; $("#as-q", v).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { S.q = e.target.value.trim(); S.page = 1; load(); }, 250); };
@@ -367,7 +371,13 @@
   /* the Assets route: the Seeds tab stays in r7views.js, the asset list is drawn here */
   if (typeof VIEWS !== "undefined" && VIEWS.assets) {
     const seedsView = VIEWS.assets;
-    VIEWS.assets = (v) => (state.r7asTab === "seeds" ? seedsView(v) : exAssets(v));
+    VIEWS.assets = (v) => {
+      // a filtered link (a seed's "View", a facet, a search) always lands on the asset list, even from the Seeds tab
+      const rq = state.routeQuery || {};
+      if (state.r7asTab === "seeds" && Object.keys(rq).some((k) => k !== "tab")) state.r7asTab = "assets";
+      if (rq.tab === "seeds") state.r7asTab = "seeds";
+      return state.r7asTab === "seeds" ? seedsView(v) : exAssets(v);
+    };
   }
   try {   // a deep link that rendered before this file loaded painted the old view: draw it again
     const vw = document.getElementById("view");
