@@ -18,7 +18,7 @@ VULNERS_URL = "https://vulners.com/api/v3/burp/software/?software={sw}&version={
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString={cpe}&resultsPerPage=200"
 NVD_GAP_NOKEY = 6.0          # NVD allows ~5 requests / 30 s without a key
 
-last_errors = {}             # cpe -> short reason, read by the caller for scan notes
+last_errors = {}             # cpe -> short reason of the latest match_ports call (pass errors= for this call's own)
 _nvd_lock = threading.Lock()
 _nvd_last = [0.0]
 
@@ -118,17 +118,25 @@ def _nvd(cpe, s, deadline):
     key = str(s.get("nvd_api_key") or "").strip()
     headers = {"apiKey": key} if key else None
     url = NVD_URL.format(cpe=quote(to_cpe23(cpe), safe=":*"))
+    from easm import outside
+    why = outside.blocked(outside.host_of(url))
+    if why:   # NVD is backing off after a failed connection: no request, and no 6 s spacing spent on it
+        return None, why
     if key:
         data, err = sources._get(url, timeout=15, headers=headers, retries=2)
     else:
         with _nvd_lock:   # serialized and spaced without a key
+            why = outside.blocked(outside.host_of(url))
+            if why:       # it failed for the caller this one queued behind
+                return None, why
             wait = _nvd_last[0] + NVD_GAP_NOKEY - time.monotonic()
             if time.monotonic() + max(wait, 0) > deadline:
                 return None, "time budget"
             if wait > 0:
                 time.sleep(wait)
             data, err = sources._get(url, timeout=15, headers=headers, retries=2)
-            _nvd_last[0] = time.monotonic()
+            if not outside.blocked(outside.host_of(url)):
+                _nvd_last[0] = time.monotonic()   # only a request NVD actually received counts against its rate
     if err or not isinstance(data, dict):
         return None, err or "nvd: bad response"
     cves = []
@@ -146,10 +154,11 @@ def _nvd(cpe, s, deadline):
     return {"by": "nvd", "cves": cves}, None
 
 
-def _lookup(cpe, s, deadline):
+def _lookup(cpe, s, deadline, errors=None):
     """(data, err) for one CPE: vulners first, NVD as fallback. Errors are not cached by cached_call."""
+    errors = last_errors if errors is None else errors
     if time.monotonic() > deadline:   # stop starting new lookups once the budget is spent
-        last_errors[cpe] = "time budget"
+        errors[cpe] = "time budget"
         return None, "time budget"
     def load():
         data, err = _vulners(cpe)
@@ -160,7 +169,7 @@ def _lookup(cpe, s, deadline):
     res = sources.cached_call(CACHE_NS, to_cpe23(cpe), CACHE_TTL, load)
     data, err = (list(res) + [None, None])[:2] if isinstance(res, (list, tuple)) else (None, "cache: bad value")
     if err:
-        last_errors[cpe] = str(err)[:200]
+        errors[cpe] = str(err)[:200]
     return data, err
 
 
@@ -170,10 +179,14 @@ def _severity(c):
     return "critical" if c >= 9 else "high" if c >= 7 else "medium" if c >= 4 else "low" if c > 0 else "unknown"
 
 
-def match_ports(ports, s, max_cpes=40):
-    """CVE findings, one per (port, CVE), for every port whose service version maps to a CPE."""
+def match_ports(ports, s, max_cpes=40, errors=None):
+    """CVE findings, one per (port, CVE), for every port whose service version maps to a CPE. `errors` (a dict)
+    receives {cpe: reason} for this call's failed lookups: the module's `last_errors` is shared by every thread, and
+    the scan verifies up to verify_workers hosts at once, so one host's call used to clear or report another's."""
+    global last_errors
     s = s or {}
-    last_errors.clear()
+    errs = {}
+    last_errors = errs
     min_cvss = float(s.get("vulners_min_cvss") or 4)
     cap = int(s.get("cve_match_max_per_port") or 25)
     deadline = time.monotonic() + float(s.get("cve_match_budget") or 120)
@@ -182,12 +195,12 @@ def match_ports(ports, s, max_cpes=40):
     results = {}
     if distinct:
         with ThreadPoolExecutor(max_workers=min(4, len(distinct))) as ex:
-            futs = {c: ex.submit(_lookup, c, s, deadline) for c in distinct}
+            futs = {c: ex.submit(_lookup, c, s, deadline, errs) for c in distinct}
             for c, f in futs.items():
                 try:
                     results[c] = f.result()[0]
                 except Exception as e:  # noqa: BLE001
-                    last_errors[c] = f"error: {e}"[:200]
+                    errs[c] = f"error: {e}"[:200]
     found = {}   # port -> {cve: finding}
     for p, cs in per_port:
         for c in cs:
@@ -213,11 +226,13 @@ def match_ports(ports, s, max_cpes=40):
     out = []
     for bucket in found.values():
         out += sorted(bucket.values(), key=lambda f: (-(f["cvss"] if f["cvss"] is not None else -1), f["vuln_id"]))[:cap]
-    _kev_epss(out, s)
+    _kev_epss(out, s, errs)
+    if errors is not None:
+        errors.update(errs)
     return out
 
 
-def _kev_epss(found, s):
+def _kev_epss(found, s, errors=None):
     """CISA KEV flag and FIRST EPSS on every matched CVE (they used to be stored as kev 0 / epss 0, so a known
     exploited CVE ranked like any other). A KEV CVE is at least high. Skipped offline and when switched off."""
     if not found or str(s.get("cve_match_kev_epss", "1")) != "1" \
@@ -226,7 +241,7 @@ def _kev_epss(found, s):
     try:
         enr = sources.kev_epss([f["vuln_id"] for f in found], s)
     except Exception as e:  # noqa: BLE001 - enrichment is a bonus; the finding stands without it
-        last_errors["kev/epss"] = f"kev/epss: {e}"[:200]
+        (last_errors if errors is None else errors)["kev/epss"] = f"kev/epss: {e}"[:200]
         return
     for f in found:
         e = enr.get(f["vuln_id"]) or {}

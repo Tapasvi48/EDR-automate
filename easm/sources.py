@@ -227,9 +227,10 @@ def host_url(url):
 
 
 def _session():
+    """This thread's session for outside lookups: short connect limit and a per-service back-off (easm/outside.py)."""
     if getattr(_tls, "s", None) is None:
-        import requests
-        _tls.s = requests.Session()
+        from . import outside
+        _tls.s = outside.Session()
         _tls.s.headers["User-Agent"] = "EASM-attack-surface"
     return _tls.s
 
@@ -272,9 +273,10 @@ def _get(url, timeout=12, headers=None, auth=None, retries=3):
             r = _session().get(url, timeout=timeout, headers=headers or {}, auth=auth)
         except Exception as e:  # noqa: BLE001
             last = net_reason(e)
-            # a connection that timed out or that a proxy refused does the same again: one retry, not three full
-            # timeouts per source per address
-            if attempt >= 1:
+            # a connection that failed or timed out (or a service backing off after one, outside.py) does the same
+            # again: no retry, the service is closed for a while for every caller
+            from . import outside
+            if outside.is_network_failure(e) or attempt >= 1:
                 break
             time.sleep(0.8)
             continue
@@ -306,7 +308,10 @@ def _post(url, data=None, timeout=12, headers=None, retries=3):
         try:
             r = _session().post(url, data=data or {}, timeout=timeout, headers=headers or {})
         except Exception as e:  # noqa: BLE001
-            last = str(e)[:200]
+            last = net_reason(e)
+            from . import outside
+            if outside.is_network_failure(e):
+                break   # see _get: a failed connection is not retried
             time.sleep(0.8 * (attempt + 1))
             continue
         if r.status_code == 404:
@@ -607,8 +612,7 @@ def _kev_feed(s):
         if _KEV_CACHE["data"] is not None and now - _KEV_CACHE["at"] < 86400:
             return _KEV_CACHE["data"]
         try:
-            import requests
-            r = requests.get(_KV_URL, timeout=30)
+            r = _session().get(_KV_URL, timeout=30)
             if r.status_code == 200:
                 vulns = (r.json() or {}).get("vulnerabilities", [])
                 cves = {str(v.get("cveID", "")).upper() for v in vulns if v.get("cveID")}
@@ -625,8 +629,7 @@ def _kev_feed(s):
 def _epss_lookup(cve):
     """First.org EPSS probability for one CVE. Returns (score, source) or (None, None)."""
     try:
-        import requests
-        r = requests.get("https://api.first.org/data/v1/epss", params={"cve": cve}, timeout=15)
+        r = _session().get("https://api.first.org/data/v1/epss", params={"cve": cve}, timeout=15)
         if r.status_code == 200:
             recs = (r.json() or {}).get("data", [])
             if recs:
@@ -641,8 +644,7 @@ def _nvd_lookup(cve, s):
     key = s.get("nvd_api_key") or ""
     hdrs = {"apiKey": key} if key else {}
     try:
-        import requests
-        r = requests.get("https://services.nvd.nist.gov/rest/json/cves/2.0",
+        r = _session().get("https://services.nvd.nist.gov/rest/json/cves/2.0",
                          params={"cveId": cve}, headers=hdrs, timeout=20)
         if r.status_code == 200:
             recs = (r.json() or {}).get("vulnerabilities", [])
@@ -679,8 +681,7 @@ def _cvedb_lookup(cve):
     """Shodan CVEDB (free, no key, the database behind InternetDB): (cvss, severity, summary, action, kev, epss) or None.
     Unlike NVD (5 requests / 30 s without a key) it answers every CVE of a scan in seconds."""
     try:
-        import requests
-        r = requests.get(f"https://cvedb.shodan.io/cve/{cve}", timeout=12)
+        r = _session().get(f"https://cvedb.shodan.io/cve/{cve}", timeout=12)
         if r.status_code != 200:
             return None
         d = r.json() or {}
@@ -693,12 +694,11 @@ def _cvedb_lookup(cve):
 
 def _epss_batch(cves):
     """EPSS for many CVEs in one request per 100 (FIRST's API takes a comma list). Returns {cve: score}."""
-    import requests
     got = {}
     for i in range(0, len(cves), 100):
         chunk = cves[i:i + 100]
         try:
-            r = requests.get("https://api.first.org/data/v1/epss", params={"cve": ",".join(chunk)}, timeout=20)
+            r = _session().get("https://api.first.org/data/v1/epss", params={"cve": ",".join(chunk)}, timeout=20)
             if r.status_code == 200:
                 for rec in (r.json() or {}).get("data", []):
                     got[str(rec.get("cve", "")).upper()] = float(rec.get("epss") or 0)

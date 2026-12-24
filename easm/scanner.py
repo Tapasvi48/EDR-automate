@@ -3695,8 +3695,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 # versions get CVEs even when nmap's own vulners script cannot reach vulners.com
                 from . import cvematch
                 for rip, rec in r1.items():
+                    m_errs = {}   # this host's own lookup errors (verify workers run side by side)
                     try:
-                        got = cvematch.match_ports(rec.get("ports") or [], s)
+                        got = cvematch.match_ports(rec.get("ports") or [], s, errors=m_errs)
                     except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
                         got = []
                         with _apply_lock:
@@ -3704,9 +3705,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
                     rec.setdefault("vulns", []).extend(
                         v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
-                    if cvematch.last_errors:
+                    if m_errs:
                         with _apply_lock:
-                            cve_errs.extend(sorted(set(cvematch.last_errors.values()))[:2])
+                            cve_errs.extend(sorted(set(m_errs.values()))[:2])
             if errs:
                 with _apply_lock:
                     unreliable_ips.add(ip)

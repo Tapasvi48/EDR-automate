@@ -21,8 +21,8 @@ _IDENT_LOCK = threading.Lock()
 
 def _session():
     if getattr(_tls, "s", None) is None:
-        import requests
-        _tls.s = requests.Session()
+        from . import outside
+        _tls.s = outside.Session()   # short connect limit, per-service back-off
         _tls.s.headers["User-Agent"] = "EASM-attack-surface"
     return _tls.s
 
@@ -33,8 +33,11 @@ def _get(url, timeout=20, params=None, retries=2):
         try:
             r = _session().get(url, timeout=timeout, params=params, allow_redirects=True)
         except Exception as e:  # noqa: BLE001
+            from . import outside
             from . import sources as _src
             last = _src.net_reason(e)
+            if outside.is_network_failure(e):
+                break   # a failed connection repeats: no retry (the service now backs off, easm/outside.py)
             time.sleep(0.6 * (attempt + 1))
             continue
         if r.status_code == 404:

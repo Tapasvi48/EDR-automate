@@ -155,5 +155,48 @@ class MatchTests(Base):
         self.get.assert_not_called()
 
 
+class ConcurrencyAndBackoffTests(Base):
+    def tearDown(self):
+        from easm import outside
+        outside.reset()
+        super().tearDown()
+
+    def test_each_call_reports_its_own_errors_when_hosts_run_side_by_side(self):
+        import threading
+        gate = threading.Barrier(2)
+
+        def get(url, **kw):
+            gate.wait(timeout=5)   # both hosts' lookups are in flight at once
+            return (None, "refused for " + ("2.4.7" if "2.4.7" in url else "1.14.0"))
+        self.get.side_effect = get
+        nginx = {"port": 80, "proto": "tcp", "product": "nginx", "version": "1.14.0", "cpe": ["cpe:/a:nginx:nginx:1.14.0"]}
+        res = {}
+
+        def run(name, port):
+            errs = {}
+            cvematch.match_ports([port], {"nvd_api_key": "k"}, errors=errs)
+            res[name] = errs
+        ts = [threading.Thread(target=run, args=("apache", APACHE)), threading.Thread(target=run, args=("nginx", nginx))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(list(res["apache"]), ["cpe:/a:apache:http_server:2.4.7"])
+        self.assertEqual(list(res["nginx"]), ["cpe:/a:nginx:nginx:1.14.0"])
+        self.assertIn("2.4.7", res["apache"]["cpe:/a:apache:http_server:2.4.7"])
+
+    def test_nvd_backing_off_costs_no_request_and_no_spacing(self):
+        from easm import outside
+        outside.trip("services.nvd.nist.gov", "the network proxy refused the connection")
+        cvematch._nvd_last[0] = cvematch.time.monotonic()   # a request "just" went out: spacing would wait 6 s
+        self.get.side_effect = None
+        self.get.return_value = (None, "the network proxy refused the connection")   # vulners
+        errs = {}
+        self.assertEqual(cvematch.match_ports([APACHE], {}, errors=errs), [])
+        self.assertEqual(self.get.call_count, 1)      # vulners only; NVD skipped while it backs off
+        self.sleep.assert_not_called()                # and nobody waited out NVD's 6 s spacing for it
+        self.assertIn("services.nvd.nist.gov", errs["cpe:/a:apache:http_server:2.4.7"])
+
+
 if __name__ == "__main__":
     unittest.main()
