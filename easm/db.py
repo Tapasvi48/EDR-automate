@@ -227,6 +227,15 @@ CREATE TABLE IF NOT EXISTS remediation (
   sig TEXT PRIMARY KEY, title TEXT, severity TEXT, category TEXT, owner TEXT DEFAULT '',
   status TEXT DEFAULT 'open', due_at TEXT, note TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
 
+-- remediation plans (Vulnerabilities → Remediation plans): a named group of unified findings (one per address +
+-- finding id) with an owner and a due date. Items keep their (ip, vuln_id) so a plan survives port changes.
+CREATE TABLE IF NOT EXISTS remed_plans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, owner TEXT DEFAULT '', due_at TEXT DEFAULT '',
+  status TEXT DEFAULT 'open', note TEXT DEFAULT '', solution TEXT DEFAULT '', created_at TEXT, created_by TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS remed_plan_items (
+  plan_id INTEGER NOT NULL, ip TEXT NOT NULL, vuln_id TEXT NOT NULL, added_at TEXT, PRIMARY KEY (plan_id, ip, vuln_id));
+CREATE INDEX IF NOT EXISTS ix_remed_plan_items_vuln ON remed_plan_items(ip, vuln_id);
+
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 -- remote scanner workers: a machine you control polls the console for a queued seed, runs the same scan

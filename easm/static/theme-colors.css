@@ -239,6 +239,7 @@ html.dark .hover\:bg-serious\/20:hover { background-color: rgb(var(--c-serious) 
 html.dark .hover\:bg-surface2\/30:hover { background-color: rgb(var(--c-surface2) / 0.3); }
 html.dark .hover\:bg-surface2\/40:hover { background-color: rgb(var(--c-surface2) / 0.4); }
 html.dark .hover\:bg-surface2\/50:hover { background-color: rgb(var(--c-surface2) / 0.5); }
+html.dark .focus\:bg-surface2\/60:focus,
 html.dark .hover\:bg-surface2\/60:hover { background-color: rgb(var(--c-surface2) / 0.6); }
 html.dark .hover\:bg-surface2:hover { background-color: rgb(var(--c-surface2) / 1); }
 html.dark .hover\:border-accent\/40:hover { border-color: rgb(var(--c-accent) / 0.4); }
