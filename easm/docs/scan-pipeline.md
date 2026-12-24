@@ -142,10 +142,11 @@ $ wafw00f -a -o - http://45.33.32.156:80
    http://45.33.32.156:80   None (None)   None          ← no WAF in front
 ```
 
-nikto — safe web checks (40 s cap, first two web ports per host):
+nikto — safe web checks (40 s cap, first two web ports per host that answered HTTP, with the scheme that answered;
+a run that has to be ended keeps the items it printed):
 
 ```
-$ nikto -h http://45.33.32.156:80 -maxtime 40s -Tuning 123bde -nointeractive -ask no -Format json -o report.json
+$ nikto -h http://45.33.32.156:80 -nossl -maxtime 40s -timeout 5 -Tuning 123bde -nointeractive -ask no -nocheck -nolookup -Format json -o report.json
 1 item
 - 999990 / OPTIONS: Allowed HTTP Methods: POST, OPTIONS, GET, HEAD .
 ```
@@ -165,11 +166,14 @@ tlsx / sslscan / testssl run on TLS ports only. scanme.nmap.org has **no TLS ser
 ```
 $ tlsx -u 45.33.32.156:443 -json -silent -tv -cipher -ex -ss -mm -timeout 8 -retry 1      → (no answer on 443)
 $ sslscan --no-colour --no-failed --xml=- host:443
-$ testssl --quiet --warnings off --nodns min -p -s -f -S -U --overwrite --jsonfile report.json host:443
+$ testssl --quiet --warnings off --nodns none --sneaky --connect-timeout 5 --openssl-timeout 5 -p -s -S
+          -H -I -T -R -C -B -O -Z -W -F -D -J -A -L -4 --overwrite --jsonfile report.json host:443
 ```
 
 On a TLS host they give: TLS version and cipher, expired / self-signed / host-mismatch flags (tlsx); every accepted
-protocol and cipher (sslscan); and Heartbleed / ROBOT / weak-protocol findings (testssl).
+protocol and cipher (sslscan); and Heartbleed / CCS / SWEET32 / weak-protocol findings (testssl: no ROBOT, no
+forward-secrecy enumeration, no client simulation — the slow parts no finding reads; a run cut off at
+`testssl_timeout` keeps every check it finished and leaves a scan note naming where it stopped).
 
 ## 7 · nuclei — vulnerability templates (≈ 4–5 min)
 

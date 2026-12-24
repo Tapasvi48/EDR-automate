@@ -217,10 +217,73 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(enrich.zap_probe("10.0.0.5", 80, "http"), [])
         run.assert_not_called()
 
+    def test_a_spider_that_could_not_reach_the_site_is_a_note_not_a_measurement(self):
+        """The owner's laptop log: http://h:80 redirected to https://h:443, which timed out; the run 'succeeded'."""
+        notes = []
+        tok = enrich._note_sink.set(notes)
+        try:
+            fake = self._writes_report(REPORT, stdout=(
+                "Job spider found 6 URLs\nAutomation plan failures:\n\tJob spider failed to access URL "
+                "http://10.0.0.5:80 : Connect to https://10.0.0.5:443 [/10.0.0.5] failed: Connect timed out\n"))
+            with mock.patch.object(enrich, "_run", side_effect=fake):
+                got = enrich.zap_probe("10.0.0.5", 80, "http", timeout=150, include_info=False)
+        finally:
+            enrich._note_sink.reset(tok)
+        self.assertTrue(got)              # what the passive rules saw on the redirect itself is kept
+        self.assertEqual(self.sink, {"zap"})   # but it proves nothing about the site
+        self.assertEqual(len(notes), 1)
+        self.assertIn("ZAP spider could not reach http://10.0.0.5:80: Connect to https://10.0.0.5:443", notes[0]["text"])
+
     def test_host_runs_at_most_two_services(self):
         with mock.patch.object(enrich, "zap_probe", return_value=[]) as zp:
             enrich._zap_host("10.0.0.5", [(80, "http"), (443, "https"), (8080, "http")])
         self.assertEqual([c.args[1] for c in zp.call_args_list], [80, 443])
+
+
+class TargetTests(unittest.TestCase):
+    """nikto and ZAP go to the web services that answered, with the scheme that answered."""
+    IP = "10.0.0.5"
+
+    def test_only_answering_services_with_their_scheme_redirects_last(self):
+        web = [{"port": 80, "scheme": "http", "status": 301, "_final": "https://10.0.0.5:443/"},
+               {"port": 443, "scheme": "https", "status": 200, "_final": "https://10.0.0.5:443/"},
+               {"port": 8443, "scheme": "https", "status": 200, "_final": "https://10.0.0.5:8443/login"}]
+        guessed = [(80, "http"), (443, "https"), (8080, "http"), (8443, "http")]
+        got = enrich.deep_web_targets(self.IP, web, guessed, probed=True)
+        self.assertEqual(got, [(443, "https", None), (8443, "https", None), (80, "http", "https://10.0.0.5:443/")])
+        self.assertEqual(enrich.deep_web_targets(self.IP, [], guessed, probed=False),
+                         [(80, "http", None), (443, "https", None), (8080, "http", None), (8443, "http", None)])
+        self.assertEqual(enrich.deep_web_targets(self.IP, [], guessed, probed=True), [])
+
+    def _host(self, web, ports):
+        rec = {"ports": [{"port": p, "proto": "tcp", "service": svc} for p, svc in ports]}
+        s = {"screenshot_enabled": "0", "tlsx_enabled": "0", "sslscan_enabled": "0", "testssl_enabled": "0",
+             "nikto_enabled": "1", "zap_enabled": "1", "wafw00f_enabled": "0", "whatweb_enabled": "0"}
+        with mock.patch.object(enrich, "httpx_probe", return_value=(web, [])), \
+                mock.patch.object(sources, "tool_exe", return_value="/opt/zap/zap.sh"), \
+                mock.patch.object(enrich, "nikto_probe", return_value=[]) as nk, \
+                mock.patch.object(enrich, "_zap_host", return_value=[]) as zh:
+            out = enrich.enrich_host(self.IP, rec, s, "complete", allow_shot=False)
+        return out, [c.args[1:3] for c in nk.call_args_list], (zh.call_args.args[1] if zh.called else None)
+
+    def test_a_redirect_to_a_port_that_did_not_answer_is_skipped_by_zap_with_a_note(self):
+        web = [{"port": 80, "scheme": "http", "status": 301, "_final": "https://10.0.0.5:443/"}]
+        out, nikto, zap = self._host(web, [(80, "http"), (443, "https")])
+        self.assertEqual(nikto, [(80, "http")])
+        self.assertIsNone(zap)
+        self.assertEqual([n["engine"] for n in out["tool_notes"]], ["zap"])
+        self.assertIn("only redirects to https://10.0.0.5:443/", out["tool_notes"][0]["text"])
+        self.assertEqual(out["failed"], {"nikto", "zap"})   # 443 never answered: neither engine measured it
+        self.assertNotIn("_final", out["web"][0])
+
+    def test_a_redirect_to_an_answering_service_is_left_to_that_service(self):
+        web = [{"port": 80, "scheme": "http", "status": 301, "_final": "https://10.0.0.5/"},
+               {"port": 443, "scheme": "https", "status": 200, "_final": "https://10.0.0.5:443/"}]
+        out, nikto, zap = self._host(web, [(80, "http"), (443, "http")])   # 443 guessed http: the probe knows better
+        self.assertEqual(nikto, [(443, "https"), (80, "http")])
+        self.assertEqual(zap, [(443, "https")])
+        self.assertNotIn("tool_notes", out)
+        self.assertEqual(out["failed"], set())
 
 
 class WiringTests(unittest.TestCase):

@@ -2164,6 +2164,17 @@ def masscan_rc_reason(err):
     return f"masscan failed ({line[:80]}): discovery used nmap" if line else "masscan failed: discovery used nmap"
 
 
+def tool_notes_summary(by_engine):
+    """One short scan note per web / TLS engine from what its runs left (enrich._note): the first host's words and how
+    many more hosts said the same kind of thing. The scan summary keeps only the first few notes."""
+    out = []
+    for eng in sorted(by_engine):
+        texts = [t for t in dict.fromkeys(by_engine[eng]) if t]
+        if texts:
+            out.append(texts[0] + (f" (+{len(texts) - 1} more)" if len(texts) > 1 else ""))
+    return out
+
+
 def screenshot_note(errs):
     """One short scan note for the web pages Chromium gave no picture of: {url: reason}."""
     reasons = {}
@@ -3655,6 +3666,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     cve_errs = []      # why a version -> CVE lookup failed (vulners / NVD unreachable), for the scan notes
     vulners_down = set()   # hosts whose versions vulners.com did not answer for (nmap's vulners script found nothing)
     shot_errs = {}     # url -> why Chromium left no screenshot of it
+    tool_notes = {}    # engine -> [what a web / TLS engine left as a scan note: "testssl stopped ... after 90 s", ...]
     if not use_nmap and any(p in phases for p in ("fast", "active")):
         notes.append("Nmap is unavailable or disabled; active service checks were skipped (no simulated findings created)")
     masscan_why = masscan_problem(s) if "fast" in phases and use_nmap else None
@@ -4672,6 +4684,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 if er.get("shot_errors"):
                     with _apply_lock:
                         shot_errs.update(er["shot_errors"])
+                if er.get("tool_notes"):
+                    with _apply_lock:
+                        for n_ in er["tool_notes"]:
+                            tool_notes.setdefault(n_.get("engine") or "web", []).append(str(n_.get("text") or ""))
                 if er.get("silent"):
                     with _apply_lock:
                         for port_, why_ in er["silent"].items():
@@ -5293,6 +5309,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             notes.append(f"{n_p} web port(s) accepted the connection but sent no data")
         if shot_errs:
             notes.append(screenshot_note(shot_errs))
+        notes += tool_notes_summary(tool_notes)
         if cve_errs:
             # one short reason: the back-off detail in brackets ("failed 108 s ago; next try in 192 s") is dropped
             short = sorted({re.sub(r"\s*\([^)]*\)?", "", e).strip()[:120] for e in cve_errs})
@@ -5829,9 +5846,10 @@ def command_preview(pol, s=None):
         "tlsx": enrich.tlsx_cmd("tlsx", host, 443),
         "sslscan": ["sslscan", "--no-colour", "--no-failed", "--xml=-", f"{host}:443"],
         "testssl": ["testssl", *enrich.TESTSSL_ARGS, "--jsonfile", "<report.json>", f"{host}:443"],
-        "nikto": ["nikto", "-h", url, "-maxtime", "40s", "-Tuning", "123bde", "-nointeractive", "-ask", "no", "-Format", "json", "-o", "<report.json>"],
+        "nikto": enrich.nikto_command("nikto", host, 443, "https", int(s.get("nikto_timeout") or 40), "<report.json>"),
         "zap": ["java", "-Xmx512m", "-jar", "/opt/zap/zap-<version>.jar", "-cmd", "-silent", "-dir", "<fresh home>",
                 "-host", "127.0.0.1", "-port", "<free port>", "-config", "start.checkForUpdates=false", "...",
+                "-config", "network.connection.timeoutInSecs=10",
                 "-autorun", "<plan.yaml: spider 1 min, passiveScan-wait, report traditional-json>"],
         "whatweb": ["whatweb", "--log-json=-", "--no-errors", "-a", "1", url],
         "wafw00f": ["wafw00f", "-a", "-o", "-", url],
@@ -5840,8 +5858,10 @@ def command_preview(pol, s=None):
         if t in web:
             add("web", t, web[t],
                 {"httpx": "each host's web URLs on stdin, one run (curl + whatweb when httpx is missing)",
-                 "tlsx": "each TLS port (openssl s_client when tlsx is missing)", "nikto": "first two web ports of each host",
-                 "zap": f"passive baseline (no active scan) on the first two web ports of each host, {s.get('zap_timeout') or 180} s each"}.get(t, ""))
+                 "tlsx": "each TLS port (openssl s_client when tlsx is missing)", "nikto": "first two web ports of each host that answered HTTP, with the scheme that answered",
+                 "testssl": f"first TLS port per host, {s.get('testssl_timeout') or 90} s; a run cut short keeps the checks it finished",
+                 "zap": f"passive baseline (no active scan) on the first two web ports of each host that answered HTTP and do not "
+                        f"only redirect elsewhere, {s.get('zap_timeout') or 180} s each"}.get(t, ""))
     if pol.get("screenshots", pol.get("mirror")):
         add("screenshots", "chromium", ["chromium", "--headless=new", "--disable-background-networking", "--disable-component-update",
                                         "--host-resolver-rules=MAP * ~NOTFOUND", "--window-size=1280,800", "--screenshot=<file>", url + "/"],
