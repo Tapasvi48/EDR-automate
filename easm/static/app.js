@@ -81,7 +81,7 @@ const engClass = (s) => { const t = engTokens(s);
   return t.some((x) => engMeta(x)[3] === "active") ? "active" : t.some((x) => engMeta(x)[3] === "passive") ? "passive" : "unverified"; };
 
 /* one engine drawn as its monogram tile — hover/tooltip carries the real name */
-const evClassLabel = (c) => ({
+const evClassLabel = (c, r) => (c === "unverified" && r && isVersionMatch(r) ? "Version match — the service version our scan read is listed as affected by this CVE. Likely, but no probe proved the flaw." : {
   active: "Active — one of our engines sent packets to this asset and measured the answer. Counted as confirmed.",
   passive: "Passive — a third-party database claims this. No packet we sent has confirmed it, so it is not counted.",
   unverified: "No engine recorded — shown for transparency only. Not counted, and re-run a scan to attribute it.",
@@ -114,7 +114,9 @@ const EV_TONE = { active: ["text-good", "border-good/30", "bg-good/8", "check-ci
   unverified: ["text-muted", "border-border", "bg-surface2", "question", "No engine"] };
 /* the evidence pill: what class of proof backs this record */
 const evPill = (r, long) => { const c = r.evidence || engClass(r.source); const m = EV_TONE[c] || EV_TONE.unverified;
-  return `<span class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${m[0]} ${m[1]} ${m[2]}" title="${esc(evClassLabel(c))}">${ph(m[3], "text-[11px]")} ${long ? esc(m[4]) : esc(c === "active" ? "Active" : c === "passive" ? "Passive" : "No engine")}</span>`; };
+  return `<span class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${m[0]} ${m[1]} ${m[2]}" title="${esc(evClassLabel(c, r))}">${ph(m[3], "text-[11px]")} ${long ? esc(m[4]) : esc(c === "active" ? "Active" : c === "passive" ? "Passive" : isVersionMatch(r) ? "Version match" : "No engine")}</span>`; };
+/* a CVE matched from the service version our scan read (cvematch / vulners lookup) — likely, not proved by a probe */
+const isVersionMatch = (r) => /(^|[+,])\s*(cve-match|vulners)\b/i.test(String((r && r.source) || ""));
 /* the engines that saw this record, de-duplicated. A token can carry the transport it was found with ("nmap-udp");
    that is folded back to its engine so one scanner is never drawn twice. */
 const engKey = (t) => (ENGINE[t.split("-")[0]] ? t.split("-")[0] : t);
@@ -3499,7 +3501,7 @@ const VIEWS = {
     // claims that we never confirmed stay one explicit filter away, instead of being mixed into the same count.
     // Every column filters on the server (all findings, not just the page on screen) and each filter keeps its own
     // values: status is open / in progress / fixed, source is the evidence class plus the engines that saw it.
-    const DEF = { q: "", status: ["open"], severity: [], evidence: "active", engines: [], category: [], exploit: [], cve: "", cvss: "", asset: "", first: "", last: "", cveid: "", page: 1 };
+    const DEF = { q: "", status: ["open"], severity: [], evidence: "active", engines: [], category: [], exploit: [], cve: "", cvss: "", asset: "", first: "", last: "", cveid: "", port: "", sort: "", dir: "desc", group: false, size: 25, page: 1 };
     const prev = state.f_vulns || {};
     const F = state.f_vulns = Object.assign({}, DEF, prev);
     ["status", "severity", "engines", "category", "exploit"].forEach((k) => { if (!Array.isArray(F[k])) F[k] = F[k] && F[k] !== "all" ? String(F[k]).split("|") : (k === "status" && F[k] !== "all" ? ["open"] : []); });
@@ -3529,7 +3531,14 @@ const VIEWS = {
       <div class="card px-3 py-2.5 flex flex-wrap items-center gap-2">
         <div class="relative flex-1 min-w-[220px] max-w-[420px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" value="${esc(F.q)}" placeholder="Search findings, IPs, or paste CVE ids" class="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong"/></div>
         <div id="v-ev" class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Evidence"></div>
-        <span class="ml-auto text-[12px] text-muted"><span id="v-total" class="font-semibold text-fg tnum">—</span> findings</span></div>
+        <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="View">
+          <button type="button" data-vgrp="0" title="One row per finding on each host" class="px-3 rounded-md text-[12.5px] font-medium transition-colors">List</button>
+          <button type="button" data-vgrp="1" title="One row per finding, with how many hosts carry it" class="px-3 rounded-md text-[12.5px] font-medium transition-colors">Group by finding</button></div>
+        <label class="inline-flex items-center gap-1.5 text-[12px] text-muted">Sort
+          <select id="v-sort" class="h-9 rounded-lg border border-border bg-surface px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong cursor-pointer"></select></label>
+        <button id="v-dir" type="button" class="btn btn-ghost h-9 w-9 grid place-items-center" aria-label="Reverse the sort order"></button>
+        <span class="ml-auto text-[12px] text-muted"><span id="v-total" class="font-semibold text-fg tnum">—</span> <span id="v-total-l">findings</span></span>
+        <button id="v-export" type="button" class="btn btn-ghost inline-flex items-center gap-1.5 h-9 px-3" title="Download every finding that matches these filters (not only this page) as CSV">${ph("download-simple", "text-[14px]")}Export CSV</button></div>
       <div id="v-chips" class="flex flex-wrap items-center gap-1.5 empty:hidden"></div>
       <div id="v-bulk" class="hidden items-center gap-2 rounded-xl border border-accent/30 bg-accent/5 px-4 py-2.5">
         <span id="v-bulk-n" class="text-[13px] font-medium text-fg"></span>
@@ -3538,18 +3547,30 @@ const VIEWS = {
         <button data-bulk="fixed" class="h-8 px-3 rounded-lg border border-good/30 bg-good/10 text-[12.5px] text-good hover:bg-good/20">Fixed</button>
         <button data-bulk="open" class="h-8 px-3 rounded-lg border border-border bg-surface text-[12.5px] text-fg2 hover:border-borderStrong">Reopen</button>
         <button id="v-bulk-clear" class="ml-auto h-8 px-2.5 text-[12.5px] text-muted hover:text-fg">Clear selection</button></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-colkey="vulns-v3" data-native-filters="1" class="vuln-table w-full table-fixed text-[13px]"><thead><tr class="border-b border-border bg-[#fafbfc] text-left">
+      <div id="v-group" class="card overflow-hidden hidden"></div>
+      <div id="v-list" class="card overflow-hidden"><div class="overflow-x-auto"><table data-colkey="vulns-v3" data-native-filters="1" class="vuln-table w-full table-fixed text-[13px]"><thead><tr class="border-b border-border bg-[#fafbfc] text-left">
         <th style="width:4%" class="pl-4 pr-1 py-3"><input id="v-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th>
         ${th("Severity", "severity", "pl-2 pr-2", "width:7.5%")}${th("CVE", "cve", "px-2", "width:10%")}${th("Finding", "finding", "px-2")}${th("Asset", "asset", "px-2", "width:12%")}
         ${th("Exploit", "exploit", "px-2", "width:6.5%")}${th("Tags", "category", "px-2", "width:8%")}${th("First seen", "first", "px-2", "width:6.5%")}${th("Last seen", "last", "px-2", "width:6.5%")}
         ${th("Source", "source", "px-2", "width:7%")}${th("Status", "status", "pl-2 pr-5", "width:9%")}</tr></thead><tbody id="v-body"></tbody></table></div>
         <div id="v-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
     let timer;
-    const isOn = (key) => ({ severity: F.severity.length, cve: F.cve || F.cvss || F.cveid, finding: false, asset: F.asset, exploit: F.exploit.length, category: F.category.length,
+    const isOn = (key) => ({ severity: F.severity.length, cve: F.cve || F.cvss || F.cveid, finding: false, asset: F.asset || F.port, exploit: F.exploit.length, category: F.category.length,
       first: F.first, last: F.last, source: F.engines.length, status: !(F.status.length === 1 && F.status[0] === "open") })[key];
     const paintHeads = () => v.querySelectorAll("[data-vfh]").forEach((sp) => { sp.innerHTML = fbtn(sp.dataset.vfh, !!isOn(sp.dataset.vfh)); });
     const refresh = async () => {
-      const qs = new URLSearchParams({ page: F.page, size: 25, q: F.q, status: F.status.length ? F.status.join("|") : "all" });
+      const qs = filterQs();
+      qs.set("page", F.page); qs.set("size", F.group ? 1 : F.size);
+      let d, g = null;
+      try {
+        [d, g] = await Promise.all([api("/vulns?" + qs), F.group ? api("/vulns/grouped?" + groupQs()) : null]);
+      } catch (e) { if (!viewStale(v) && $("#v-body")) { $("#v-body").innerHTML = emptyRow(11, `Could not load findings: ${e.message}`); $("#v-group").innerHTML = `<div class="px-5 py-10 text-center text-[13px] text-crit">Could not load findings: ${esc(e.message)}</div>`; } return; }
+      if (viewStale(v) || !$("#v-body")) return;   // the reader left the page while the request was in flight
+      draw(d, g);
+    };
+    /* the filters on screen as query parameters — shared by the list, the grouped view and the CSV export */
+    const filterQs = () => {
+      const qs = new URLSearchParams({ q: F.q, status: F.status.length ? F.status.join("|") : "all" });
       if (F.severity.length) qs.set("severity", F.severity.map((x) => (x === "info" ? "info|unknown" : x)).join("|"));
       if (F.engines.length) qs.set("source", F.engines.join("|"));
       if (F.category.length) qs.set("category", F.category.join("|"));
@@ -3557,10 +3578,39 @@ const VIEWS = {
       if (F.evidence) qs.set("evidence", F.evidence);
       if (F.cve) qs.set("cve", F.cve); if (F.cvss) qs.set("cvss_min", F.cvss); if (F.cveid) qs.set("cve_id", F.cveid);
       if (F.asset) qs.set("asset", F.asset); if (F.first) qs.set("first_days", F.first); if (F.last) qs.set("last_days", F.last);
-      let d; try { d = await api("/vulns?" + qs); } catch (e) { if (!viewStale(v) && $("#v-body")) $("#v-body").innerHTML = emptyRow(11, `Could not load findings: ${e.message}`); return; }
-      if (viewStale(v) || !$("#v-body")) return;   // the reader left the page while the request was in flight
-      draw(d);
+      if (F.port) qs.set("port", F.port);
+      if (F.sort && !F.group) { qs.set("sort", F.sort); qs.set("dir", F.dir); }
+      return qs;
     };
+    const groupQs = () => { const qs = filterQs(); qs.set("page", F.page); qs.set("size", F.size); qs.set("sort", F.gsort || "severity"); qs.set("dir", F.dir); return qs; };
+    const SORTS = [["", "Severity"], ["kev", "Known exploited, then EPSS"], ["epss", "EPSS"], ["cvss", "CVSS"], ["first_seen", "First seen"], ["last_seen", "Last seen"], ["ip", "Host"], ["port", "Port"], ["name", "Finding"], ["cve", "CVE id"], ["source", "Source"]];
+    const GSORTS = [["severity", "Severity"], ["hosts", "Hosts affected"], ["kev", "Known exploited, then EPSS"], ["epss", "EPSS"], ["cvss", "CVSS"], ["first_seen", "First seen"], ["last_seen", "Last seen"], ["name", "Finding"], ["cve", "CVE id"]];
+    const paintTools = () => {
+      v.querySelectorAll("[data-vgrp]").forEach((b) => b.className = `px-3 rounded-md text-[12.5px] font-medium transition-colors ${(b.dataset.vgrp === "1") === !!F.group ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}`);
+      const list = F.group ? GSORTS : SORTS, cur = F.group ? (F.gsort || "severity") : F.sort;
+      $("#v-sort").innerHTML = list.map(([k, l]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${l}</option>`).join("");
+      $("#v-dir").innerHTML = ph(F.dir === "asc" ? "sort-ascending" : "sort-descending", "text-[15px]");
+      $("#v-dir").title = F.dir === "asc" ? "Lowest / oldest first — click to reverse" : "Highest / newest first — click to reverse";
+      $("#v-group").classList.toggle("hidden", !F.group); $("#v-list").classList.toggle("hidden", !!F.group);
+      $("#v-total-l").textContent = F.group ? "distinct findings" : "findings";
+    };
+    v.querySelectorAll("[data-vgrp]").forEach((b) => b.onclick = () => { F.group = b.dataset.vgrp === "1"; F.page = 1; paintTools(); refresh(); });
+    $("#v-sort").onchange = (e) => { if (F.group) F.gsort = e.target.value; else F.sort = e.target.value; F.page = 1; refresh(); };
+    $("#v-dir").onclick = () => { F.dir = F.dir === "asc" ? "desc" : "asc"; F.page = 1; paintTools(); refresh(); };
+    $("#v-export").onclick = async () => {
+      const b = $("#v-export"), qs = F.group ? groupQs() : filterQs(); qs.delete("page"); qs.delete("size"); if (F.group) qs.set("group", "1");
+      const prev = b.innerHTML; b.disabled = true; b.innerHTML = `${ph("circle-notch", "spin text-[14px]")}Preparing…`;
+      try {
+        const r = await fetch("/api/easm/vulns/export?" + qs, { credentials: "same-origin", headers: { ...(typeof authHeaders === "function" ? authHeaders() : {}) } });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+        const blob = await r.blob(), url = URL.createObjectURL(blob), a = document.createElement("a");
+        a.href = url; a.download = (r.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "easm-findings.csv";
+        document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000);
+        toast(`Exported ${F.group ? "grouped findings" : "findings"} as CSV`);
+      } catch (e) { toast(`Could not export: ${e.message}`, true); }
+      finally { b.disabled = false; b.innerHTML = prev; }
+    };
+    paintTools();
     /* a column's filter: a small popover with that column's own values (checkboxes, one choice, or text) */
     const openFilter = (anchor, key) => {
       const checks = (name, items, sel) => `<div class="px-1 pb-1 max-h-60 overflow-y-auto">${items.length ? items.map(([k, l]) => `<label class="flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-surface2 cursor-pointer"><input type="checkbox" data-c="${name}" value="${esc(k)}" ${sel.includes(k) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/><span class="truncate">${esc(l)}</span></label>`).join("") : `<div class="px-2 py-2 text-[12px] text-muted">No values yet.</div>`}</div>`;
@@ -3572,7 +3622,7 @@ const VIEWS = {
         cve: () => sub("Identifier") + radios("cve", [["", "Any"], ["only", "Has a CVE"], ["none", "No CVE (configuration, crypto, end-of-life)"]], F.cve)
           + sub("CVSS") + radios("cvss", [["", "Any score"], ["9", "9.0 or higher"], ["7", "7.0 or higher"], ["4", "4.0 or higher"]], F.cvss),
         finding: () => sub("Finding contains") + text("q", F.q, "name, CVE or plugin"),
-        asset: () => sub("IP, host name or ASN contains") + text("asset", F.asset, "e.g. 45.33. or scanme"),
+        asset: () => sub("IP, host name or ASN contains") + text("asset", F.asset, "e.g. 45.33. or scanme") + sub("Port") + text("port", F.port, "e.g. 443"),
         exploit: () => checks("exploit", EXPLOIT, F.exploit),
         category: () => checks("category", (facets.categories || []).map((x) => [x, x]), F.category),
         first: () => radios("first", DAYS, F.first),
@@ -3591,11 +3641,11 @@ const VIEWS = {
       };
       const apply = (vals) => { Object.assign(F, vals); if (key === "finding") $("#v-q").value = F.q; F.page = 1; pop.remove(); refresh(); };
       pop.querySelector("[data-fok]").onclick = () => apply(read());
-      pop.querySelector("[data-fx]").onclick = () => apply({ severity: { severity: [] }, cve: { cve: "", cvss: "", cveid: "" }, finding: { q: "" }, asset: { asset: "" }, exploit: { exploit: [] }, category: { category: [] }, first: { first: "" }, last: { last: "" }, source: { engines: [] }, status: { status: ["open"] } }[key]);
+      pop.querySelector("[data-fx]").onclick = () => apply({ severity: { severity: [] }, cve: { cve: "", cvss: "", cveid: "" }, finding: { q: "" }, asset: { asset: "", port: "" }, exploit: { exploit: [] }, category: { category: [] }, first: { first: "" }, last: { last: "" }, source: { engines: [] }, status: { status: ["open"] } }[key]);
       pop.querySelectorAll("[data-t]").forEach((x) => { x.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); apply(read()); } }; setTimeout(() => x.focus(), 0); });
     };
     v.querySelector("thead").addEventListener("click", (e) => { const b = e.target.closest("[data-vf]"); if (b) { e.stopPropagation(); openFilter(b, b.dataset.vf); } });
-    const draw = (d) => {
+    const draw = (d, g) => {
       const c = d.counts || {};
       facets = { sources: d.sources || [], categories: d.categories || [] };
       paintHeads();
@@ -3608,9 +3658,21 @@ const VIEWS = {
         F.page = 1; refresh(); });
       const es = d.evidence || {};
       const passiveElsewhere = F.evidence === "active" && !d.rows.length && (es.passive || 0) > 0;
+      // the Active view leaves version-matched CVEs out: say how many and offer them, above the table
+      const vmN = F.evidence === "active" ? (es.unverified || 0) : 0;
+      let vmBar = $("#v-vmbar");
+      if (!vmBar) { vmBar = el(`<div id="v-vmbar" class="hidden"></div>`); $("#v-chips").before(vmBar); }
+      vmBar.className = vmN ? "flex flex-wrap items-center gap-2 rounded-xl border border-info/25 bg-info/[.05] px-4 py-2.5 text-[12.5px]" : "hidden";
+      vmBar.innerHTML = vmN ? `${ph("info", "text-[15px] text-info")}<span class="text-fg2"><b class="text-fg tnum">${fmt(vmN)}</b> more finding${vmN === 1 ? "" : "s"} come from matching the service versions our scan read against known CVEs. No probe proved them, so they are not in Active.</span>
+        <button type="button" data-ev-go="unverified" class="ml-auto h-7 px-3 rounded-lg border border-info/30 bg-white text-[12px] font-medium text-info hover:bg-info/10">Show version matches</button><button type="button" data-ev-go="" class="h-7 px-3 rounded-lg border border-border bg-white text-[12px] font-medium text-fg2 hover:border-borderStrong">Show all</button>` : "";
+      vmBar.querySelectorAll("[data-ev-go]").forEach((b) => b.onclick = () => { F.evidence = b.dataset.evGo; F.page = 1; refresh(); });
       $("#v-total").textContent = fmt(d.total);
-      $("#v-ev").innerHTML = [["", "All", es.active != null && es.passive != null ? (es.active || 0) + (es.passive || 0) : null], ["active", "Active", es.active], ["passive", "Passive", es.passive]].map(([k, l, n]) =>
-        `<button type="button" data-ev="${k}" title="${k === "active" ? "Confirmed by our own scanners" : k === "passive" ? "Reported by third-party intelligence, not confirmed by a scan" : "Every source"}" class="px-3 rounded-md text-[12.5px] font-medium transition-colors ${F.evidence === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}${n != null ? `<span class="ml-1.5 tnum text-[11px] ${F.evidence === k ? "text-muted" : "text-muted/70"}">${fmt(n)}</span>` : ""}</button>`).join("");
+      // Version-matched CVEs (a service version looked up in the CVE databases, no probe proved it) are neither active
+      // nor passive: they get their own choice, and "All" counts them, so they can never vanish from every view.
+      const evOpts = [["", "All", es.active != null && es.passive != null ? (es.active || 0) + (es.passive || 0) + (es.unverified || 0) : null], ["active", "Active", es.active],
+        ...((es.unverified || 0) || F.evidence === "unverified" ? [["unverified", "Version match", es.unverified]] : []), ["passive", "Passive", es.passive]];
+      $("#v-ev").innerHTML = evOpts.map(([k, l, n]) =>
+        `<button type="button" data-ev="${k}" title="${k === "active" ? "Confirmed by our own scanners" : k === "passive" ? "Reported by third-party intelligence, not confirmed by a scan" : k === "unverified" ? "A service version our scan read, matched to known CVEs — likely, but no probe proved the flaw" : "Every source"}" class="px-3 rounded-md text-[12.5px] font-medium transition-colors ${F.evidence === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}${n != null ? `<span class="ml-1.5 tnum text-[11px] ${F.evidence === k ? "text-muted" : "text-muted/70"}">${fmt(n)}</span>` : ""}</button>`).join("");
       $("#v-ev").querySelectorAll("[data-ev]").forEach((b) => b.onclick = () => { F.evidence = b.dataset.ev; F.page = 1; refresh(); });
       // every filter that is set, as one removable chip each; the defaults (open, active) are not repeated here
       const chipB = (label, clear) => ({ label, clear });
@@ -3624,6 +3686,7 @@ const VIEWS = {
         ...(F.cvss ? [chipB(`CVSS ≥ ${F.cvss}`, () => { F.cvss = ""; })] : []),
         ...(F.cveid ? [chipB(F.cveid, () => { F.cveid = ""; })] : []),
         ...(F.asset ? [chipB(`Asset: ${F.asset}`, () => { F.asset = ""; })] : []),
+        ...(F.port ? [chipB(`Port: ${F.port}`, () => { F.port = ""; })] : []),
         ...(F.first ? [chipB(`First seen: ${DAYL[F.first]}`, () => { F.first = ""; })] : []),
         ...(F.last ? [chipB(`Last seen: ${DAYL[F.last]}`, () => { F.last = ""; })] : []),
       ];
@@ -3676,9 +3739,50 @@ const VIEWS = {
         refresh(); });
       const byId = Object.fromEntries(d.rows.map((r) => [String(r.id), r]));
       $("#v-body").querySelectorAll("[data-open]").forEach((td) => td.onclick = () => { const row = byId[td.dataset.open]; if (row) openVuln(row); });
-      const from = d.total ? (F.page - 1) * 25 + 1 : 0, to = Math.min(d.total, F.page * 25);
-      $("#v-pager").innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span><div class="flex items-center gap-2"><button id="pg-prev" ${F.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${F.page}</span><button id="pg-next" ${to >= d.total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
-      $("#pg-prev").onclick = () => { F.page--; refresh(); }; $("#pg-next").onclick = () => { F.page++; refresh(); };
+      if (g) { drawGroups(g, any); return; }
+      const from = d.total ? (F.page - 1) * F.size + 1 : 0, to = Math.min(d.total, F.page * F.size);
+      pager($("#v-pager"), from, to, d.total);
+    };
+    /* pager shared by the list and the grouped view: range, page size, previous / next */
+    const pager = (box, from, to, total) => {
+      box.innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(total)}</span><div class="flex items-center gap-2">
+        <label class="inline-flex items-center gap-1.5">Rows <select data-psize class="h-8 rounded-lg border border-border bg-surface px-1.5 text-[12.5px] text-fg2 outline-none cursor-pointer">${[25, 50, 100, 200].map((n) => `<option ${n === F.size ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+        <button data-pg="-1" ${F.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${F.page}</span><button data-pg="1" ${to >= total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
+      box.querySelectorAll("[data-pg]").forEach((b) => b.onclick = () => { F.page += +b.dataset.pg; refresh(); });
+      box.querySelector("[data-psize]").onchange = (e) => { F.size = +e.target.value || 25; F.page = 1; refresh(); };
+    };
+    /* group by finding: one row per CVE / check across hosts; a click opens the list filtered to that finding */
+    const drawGroups = (g, any) => {
+      $("#v-total").textContent = fmt(g.total);
+      const box = $("#v-group");
+      const row = (r) => {
+        const cve = /^CVE-/i.test(r.vuln_id || "");
+        const ex = r.kev ? `<span class="inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium" style="color:#b3261e;background:#fbe9e1">${ph("warning-octagon", "text-[12px]")}KEV</span>`
+          : r.epss >= 0.5 ? `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium" style="color:#b3261e;background:#fbe9e1">Likely</span>` : `<span class="text-[12px] text-muted">No</span>`;
+        const ports = r.ports || [];
+        return `<tr class="border-b border-border/50 last:border-0 align-top hover:bg-surface2/40">
+          <td class="pl-4 pr-2 py-3">${badge(r.severity)}</td>
+          <td class="px-2 py-3 whitespace-nowrap">${cve ? `<span class="font-mono text-[12px] font-medium">${esc(r.vuln_id.toUpperCase())}</span>` : `<span class="font-mono text-[11.5px] text-muted">${esc(r.vuln_id)}</span>`}<div class="text-[11px] text-muted tnum mt-0.5">${r.cvss ? "CVSS " + r.cvss : "no score"}${r.epss ? ` · EPSS ${Math.round(r.epss * 100)}%` : ""}</div></td>
+          <td class="cell-wrap px-2 py-3"><button data-gopen="${esc(r.vuln_id)}" class="text-left text-[13.5px] font-medium leading-snug hover:text-accent">${esc(r.name || r.vuln_id)}</button>
+            <div class="text-[12px] text-muted mt-1 line-clamp-1" title="${esc(r.remediation || "")}">${esc(r.remediation || "")}</div></td>
+          <td class="px-2 py-3 text-right"><button data-gopen="${esc(r.vuln_id)}" class="text-[15px] font-semibold tnum hover:text-accent" title="Show the ${fmt(r.instances)} instance(s)">${fmt(r.hosts)}</button><div class="text-[11px] text-muted tnum">${r.instances !== r.hosts ? plural(r.instances, "instance") : ""}</div></td>
+          <td class="px-2 py-3"><div class="flex flex-wrap gap-x-2 gap-y-0.5">${(r.sample_ips || []).map((ip) => ipLink(ip)).join("")}${r.hosts > (r.sample_ips || []).length ? `<span class="text-[11.5px] text-muted">+${fmt(r.hosts - (r.sample_ips || []).length)} more</span>` : ""}</div></td>
+          <td class="px-2 py-3"><div class="flex flex-wrap">${ports.slice(0, 5).map((p_) => chip(":" + p_)).join("")}${ports.length > 5 ? `<span class="text-[11px] text-muted">+${ports.length - 5}</span>` : ""}</div></td>
+          <td class="px-2 py-3 whitespace-nowrap">${ex}</td>
+          <td class="px-2 py-3 text-fg2 tnum whitespace-nowrap">${dshort(r.first_seen)}<div class="text-[11px] text-muted">last ${dshort(r.last_seen)}</div></td>
+          <td class="pl-2 pr-4 py-3"><div class="flex flex-wrap">${(r.engines || []).map((e) => chip(e)).join("")}</div></td></tr>`; };
+      box.innerHTML = `<div class="overflow-x-auto"><table class="vuln-table w-full table-fixed text-[13px] min-w-[1000px]"><thead><tr class="border-b border-border bg-[#fafbfc] text-left">
+          <th style="width:8%" class="pl-4 pr-2 py-3 text-[12px] font-medium text-fg2">Severity</th><th style="width:12%" class="px-2 py-3 text-[12px] font-medium text-fg2">CVE / check</th><th class="px-2 py-3 text-[12px] font-medium text-fg2">Finding</th>
+          <th style="width:7%" class="px-2 py-3 text-[12px] font-medium text-fg2 text-right">Hosts</th><th style="width:15%" class="px-2 py-3 text-[12px] font-medium text-fg2">Sample hosts</th><th style="width:9%" class="px-2 py-3 text-[12px] font-medium text-fg2">Ports</th>
+          <th style="width:7%" class="px-2 py-3 text-[12px] font-medium text-fg2">Exploit</th><th style="width:8%" class="px-2 py-3 text-[12px] font-medium text-fg2">First seen</th><th style="width:9%" class="pl-2 pr-4 py-3 text-[12px] font-medium text-fg2">Source</th></tr></thead>
+        <tbody>${g.rows.map(row).join("") || emptyRow(9, any ? "No findings match these filters." : "No findings yet.", any ? null : ["Run a scan", "#dashboard"])}</tbody></table></div>
+        <div id="v-gpager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div>`;
+      box.querySelectorAll("[data-gopen]").forEach((b) => b.onclick = () => {
+        const id = b.dataset.gopen;
+        if (/^CVE-/i.test(id)) { F.cveid = id.toUpperCase(); } else { F.q = id; $("#v-q").value = id; }
+        F.group = false; F.page = 1; paintTools(); refresh(); });
+      const from = g.total ? (F.page - 1) * F.size + 1 : 0, to = Math.min(g.total, F.page * F.size);
+      pager($("#v-gpager", box), from, to, g.total);
     };
     $("#v-q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { F.q = e.target.value; F.page = 1; refresh(); }, 280); };
     await refresh();

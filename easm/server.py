@@ -1953,7 +1953,9 @@ def _grouped_row(r, ips=None):
     r["cvss"] = r.pop("max_cvss") or None
     r["epss"] = r.pop("max_epss") or 0
     r["ports"] = sorted({int(x) for x in str(r.get("ports") or "").split(",") if x.strip().isdigit()})
-    r["engines"] = sorted({t.split("-", 1)[0] for t in evidence.tokens(r.get("sources") or "")})
+    # one name per engine ("nmap-udp" is nmap), except the version-match sources whose name is the whole point
+    r["engines"] = sorted({t if t in ("cve-match", "nmap-vulners", "nmap-nse") else t.split("-", 1)[0]
+                           for t in evidence.tokens(r.get("sources") or "")})
     if ips is not None:
         r["sample_ips"] = ips
     return r
