@@ -114,13 +114,13 @@ PROFILE_LABEL = {"standard": "Standard", "complete": "Complete"}
 PROFILE_NOTE = {
     "standard": "Fast and enough for a normal external scan: every passive source except the slow URL archives, the top "
                 "1,000 ports plus the major ports and every port seen open before (a full 65,535 sweep for new hosts and "
-                "every full_sweep_days), nmap verification, UDP, a short crawl, curl + whatweb / openssl / sslscan and "
-                "landing-page screenshots. No testssl, nikto, whatweb, wafw00f, site mirror or deep scan.",
+                "every full_sweep_days), nmap verification, UDP, a short crawl, curl + whatweb / openssl / sslscan, testssl on each host's first TLS port, "
+                "version-to-CVE matching and landing-page screenshots. No nikto, deeper whatweb, wafw00f, site mirror or deep scan.",
     "complete": "Everything: all 65,535 ports on every scan, every web / TLS tool (testssl, nikto, wafw00f), the site "
                 "mirror with page screenshots, and a deep scan when one is due. Several times slower than Standard.",
 }
 FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the URL archives take minutes per domain
-STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan"]
+STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan", "testssl"]   # testssl: first TLS port per host, within testssl_timeout
 PROFILES = {
     "standard": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "nmap_mode": "standard", "udp": True,
                  "katana": True, "nuclei": False, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,

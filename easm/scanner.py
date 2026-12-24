@@ -598,6 +598,87 @@ def _nmap_cmd(ip_or_net, profile):
 VULNERS_MAX_PER_PORT = 60
 
 
+# More vulnerability NSE scripts for the verify pass (user ask, Dec 23). Each one is in nmap's "safe" + "vuln"
+# categories and in none of intrusive / dos / brute / exploit / external, its code talks only to the scanned port (read
+# in nmap 7.94's scripts), and nmap runs it only where its port rule matches, so a host without SMB or TLS pays nothing.
+# Left out on purpose: http-slowloris-check (holds connections open for minutes), the auth-bypass checks
+# (http-vuln-cve2010-0738, realvnc-auth-bypass, netbus-auth-bypass, http-frontpage-login: they try to log in),
+# irc-botnet-channels (joins IRC channels), ipmi-cipher-zero and wdb-version (UDP only, not in this TCP pass).
+NSE_VULN_SCRIPTS = (
+    # TLS
+    "ssl-poodle", "ssl-ccs-injection", "ssl-dh-params", "tls-ticketbleed", "rsa-vuln-roca", "ssl-known-key",
+    "ssl-cert-intaddr",
+    # SMB
+    "smb-vuln-ms17-010", "smb-double-pulsar-backdoor", "smb2-vuln-uptime",
+    # HTTP
+    "http-vuln-cve2015-1635", "http-vuln-cve2011-3192", "http-vuln-cve2017-1001000", "http-vuln-cve2014-2126",
+    "http-vuln-cve2014-2127", "http-vuln-cve2014-2128", "http-vuln-cve2014-2129", "http-vmware-path-vuln",
+    "http-git", "http-trace", "http-cookie-flags", "http-internal-ip-disclosure",
+)
+# fallback (severity, cvss, kev, remediation) for a VULNERABLE result whose script gives no score
+_NSE_META = {
+    "ssl-poodle": ("medium", 4.3, 0, "Disable SSLv3 (and CBC suites in SSLv3) on this service."),
+    "ssl-ccs-injection": ("high", 7.4, 0, "Upgrade OpenSSL to 0.9.8za / 1.0.0m / 1.0.1h or later."),
+    "ssl-dh-params": ("medium", 5.3, 0, "Use ECDHE, or DHE with a unique group of 2048 bits or more; drop export suites."),
+    "tls-ticketbleed": ("high", 7.5, 0, "Update the F5 BIG-IP software, or turn off session tickets on the SSL profile."),
+    "rsa-vuln-roca": ("high", 7.5, 0, "Replace the key: it was made by an Infineon library vulnerable to ROCA."),
+    "smb-vuln-ms17-010": ("critical", 9.8, 1, "Install MS17-010, disable SMBv1, and do not expose SMB to the internet."),
+    "smb-double-pulsar-backdoor": ("critical", 10.0, 1, "The host answers like a DOUBLEPULSAR implant: isolate it and investigate."),
+    "smb2-vuln-uptime": ("high", 7.5, 0, "The uptime suggests missing critical patches: patch the host."),
+    "http-vuln-cve2015-1635": ("critical", 9.8, 1, "Install MS15-034 (HTTP.sys)."),
+    "http-vuln-cve2011-3192": ("high", 7.8, 0, "Upgrade Apache httpd (byte-range handling, CVE-2011-3192)."),
+    "http-vuln-cve2017-1001000": ("high", 7.5, 0, "Upgrade WordPress to 4.7.2 or later."),
+    "http-vmware-path-vuln": ("high", 7.5, 0, "Apply the VMware path-traversal fix (VMSA-2009-0015)."),
+}
+_NSE_SIMPLE = {   # scripts that print a plain line, not a vulns table: (regex on output, id, name, severity, cvss, remediation)
+    "http-git": (r"Git repository found", "http-git-exposed", "Git repository exposed over HTTP", "high", 7.5,
+                 "Remove the .git directory from the web root or deny access to it."),
+    "http-trace": (r"TRACE is enabled", "http-trace-enabled", "HTTP TRACE method enabled", "low", 3.7,
+                   "Disable the TRACE method on the web server."),
+    "http-cookie-flags": (r"httponly flag not set|secure flag not set", "http-cookie-flags", "Cookies without HttpOnly / Secure",
+                          "low", 3.1, "Set the HttpOnly and Secure flags on session cookies."),
+    "http-internal-ip-disclosure": (r"Internal IP Leaked", "http-internal-ip-disclosure", "Internal IP address disclosed",
+                                    "low", 2.6, "Stop the server from revealing internal addresses in headers."),
+    "ssl-known-key": (r"Found in ", "ssl-known-key", "TLS key is publicly known (compromised)", "high", 7.5,
+                      "Generate a new private key and re-issue the certificate."),
+    "ssl-cert-intaddr": (r"\b(10|172|192)\.\d", "ssl-cert-intaddr", "Certificate reveals an internal IP address", "low", 2.6,
+                         "Issue the certificate without internal addresses."),
+}
+
+
+def _nse_vulns_lib(scr, port, sid):
+    """Findings from a script that reports through nmap's vulns library: one table per weakness with a state, a title,
+    ids (CVE:...) and sometimes a CVSS score. Only VULNERABLE / LIKELY VULNERABLE count."""
+    out = []
+    for t in scr.findall("table"):
+        el = {x.get("key"): (x.text or "") for x in t.findall("elem")}
+        state = (el.get("state") or "").upper()
+        if "VULNERABLE" not in state or "NOT VULNERABLE" in state:
+            continue
+        ids = [x.text or "" for sub in t.findall("table") if sub.get("key") == "ids" for x in sub.findall("elem")]
+        cves = [i.split(":", 1)[1] for i in ids if i.upper().startswith("CVE:")]
+        cvss = 0.0
+        for sub in t.findall("table"):
+            if sub.get("key") == "scores":
+                for x in sub.findall("elem"):
+                    try:
+                        cvss = max(cvss, float(x.text or 0))
+                    except ValueError:
+                        pass
+        sev, base, kev, fix = _NSE_META.get(sid, ("medium", 5.0, 0, "Apply the vendor fix for this weakness."))
+        if cvss:
+            sev = "critical" if cvss >= 9 else "high" if cvss >= 7 else "medium" if cvss >= 4 else "low"
+        if "LIKELY" in state and sev == "critical":
+            sev = "high"
+        vid = cves[0].upper() if cves and re.fullmatch(r"CVE-\d{4}-\d{4,7}", cves[0].upper()) else f"nse-{sid}"
+        title = (el.get("title") or t.get("key") or sid).strip()
+        out.append({"port": port, "vuln_id": vid, "name": f"{title} ({vid})" if vid.startswith("CVE-") else title,
+                    "severity": sev, "cvss": cvss or base, "source": "nmap-nse",
+                    "category": "Vulnerability (nmap safe check)", "kev": kev, "epss": 0, "remediation": fix,
+                    "info": {"script": sid, "state": state, "ids": ids[:8], "output": (scr.get("output") or "")[:600]}})
+    return out
+
+
 def _nse_findings(scr, port, svc):
     """Findings from the vulnerability NSE scripts of one port (see _nmap_detail_cmd). vulners lists the CVEs known for
     the exact product + version nmap identified — a version match, not an exploit attempt, so each finding says so."""
@@ -632,6 +713,14 @@ def _nse_findings(scr, port, svc):
                     "cvss": 7.5, "source": "nmap-nse", "category": "TLS vulnerability (confirmed by probe)", "kev": 1, "epss": 0,
                     "remediation": "Upgrade OpenSSL to 1.0.1g or later and re-issue the certificate and keys.",
                     "info": {"script": sid, "output": text[:600]}})
+    if sid in _NSE_META:
+        out += _nse_vulns_lib(scr, port, sid)
+    if sid in _NSE_SIMPLE:
+        rx, vid, name, sev, cvss, fix = _NSE_SIMPLE[sid]
+        if re.search(rx, text, re.I):
+            out.append({"port": port, "vuln_id": vid, "name": name, "severity": sev, "cvss": cvss, "source": "nmap-nse",
+                        "category": "Vulnerability (nmap safe check)", "kev": 0, "epss": 0, "remediation": fix,
+                        "info": {"script": sid, "output": text[:600]}})
     if sid == "smb-protocols" and re.search(r"SMBv1|NT LM 0\.12", text):
         out.append({"port": port, "vuln_id": "smbv1-enabled", "name": "SMBv1 offered to the internet", "severity": "high",
                     "cvss": 8.1, "source": "nmap-nse", "category": "Legacy protocol", "kev": 0, "epss": 0,
@@ -683,6 +772,7 @@ def _parse_nmap(xml_text):
             rec["ports"].append({"port": portno, "proto": p.get("protocol"), "service": svc.get("name") if svc is not None else "",
                                  "product": svc.get("product", "") if svc is not None else "", "version": svc.get("version", "") if svc is not None else "",
                                  "extrainfo": svc.get("extrainfo", "") if svc is not None else "",
+                                 "cpe": [c_.text for c_ in svc.findall("cpe") if c_.text] if svc is not None else [],
                                  "tls": tls, "http": None})
     return out
 
@@ -1482,7 +1572,7 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     scripts = ["(default and not external)"] if "-sC" in prof["scripts"] and mode != "fast" else []
     scripts += ["ssl-cert", "http-title", "http-headers"] if mode != "fast" else ["ssl-cert", "http-title", "banner"]
     if s.get("nmap_vuln_scripts", "1") == "1":
-        scripts += ["vulners", "ssl-heartbleed", "smb-protocols"]
+        scripts += ["vulners", "ssl-heartbleed", "smb-protocols", *NSE_VULN_SCRIPTS]
     cmd += ["--script", ",".join(dict.fromkeys(scripts))]
     # cap each script's time per port: vulners asks vulners.com directly, and where the network only lets traffic out
     # through a proxy that call hangs until --host-timeout and drops the whole host's results
@@ -2546,6 +2636,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         phases = [p for p in ("passive", "fast", "active")
                   if s.get(f"{p}_enabled", "1") == "1"] or ["active"]
     notes = []
+    silent_web = {}    # ip -> {port: reason}: ports that accepted a connection but sent nothing (a proxy holding it)
+    cve_errs = []      # why a version -> CVE lookup failed (vulners / NVD unreachable), for the scan notes
     from . import tlsrelax as _tlsrelax
     if "passive" in phases and _tlsrelax.enabled():
         notes.append("outside lookups ran without certificate checks (setting outside_tls_insecure = 1)")
@@ -3045,6 +3137,23 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 errs = []
                 STATUS.update(phase=f"active scan · nmap {ip} · {len(pset)} port(s)")
                 r1 = _nmap_detail(ip, pset, profile, s, lambda m: None, STATUS.get("cancel_event"), errors=errs)
+                if s.get("cve_match_enabled", "1") == "1" and r1:
+                    # every open port's product + version matched to known CVEs in Python (vulners, then NVD), so
+                    # versions get CVEs even when nmap's own vulners script cannot reach vulners.com
+                    from . import cvematch
+                    for rip, rec in r1.items():
+                        try:
+                            got = cvematch.match_ports(rec.get("ports") or [], s)
+                        except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
+                            got = []
+                            with _apply_lock:
+                                cve_errs.append(sources.net_reason(e))
+                        have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
+                        rec.setdefault("vulns", []).extend(
+                            v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
+                        if cvematch.last_errors:
+                            with _apply_lock:
+                                cve_errs.extend(sorted(set(cvematch.last_errors.values()))[:2])
                 if errs:
                     with _apply_lock:
                         unreliable_ips.add(ip)
@@ -3269,6 +3378,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                                     with _apply_lock:
                                         for port_, proxy_ in er["intercepted"].items():
                                             intercepted.setdefault(proxy_, set()).add((ip, port_))
+                                if er.get("silent"):
+                                    with _apply_lock:
+                                        for port_, why_ in er["silent"].items():
+                                            silent_web.setdefault(ip, {})[port_] = why_
                                 if er["ports"] or er["vulns"] or er["web"]:
                                     merge_into(ip, er)
                                 # The host's other engines can all return data while one of them died, and
@@ -3637,6 +3750,15 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             if i % 10 == 0:
                 c.commit()
         c.commit()
+        if silent_web:
+            n_p = sum(len(v) for v in silent_web.values())
+            ex = next(iter(next(iter(silent_web.values())).values()))
+            notes[:0] = [f"{n_p} web / TLS port(s) on {len(silent_web)} host(s) accepted the connection but sent nothing "
+                         f"({ex}). A TLS-inspecting proxy on this machine (Zscaler) usually does this: it answers web ports "
+                         "for any address and then holds the session, so these results describe the proxy, not the host. "
+                         "Scan from a machine without the proxy (the VM) for true web and TLS results."]
+        if cve_errs:
+            notes.append("CVE match by version incomplete: " + "; ".join(sorted(set(cve_errs))[:2]))
         if unreliable_ips:
             degraded.append(f"nmap verification incomplete on {len(unreliable_ips)} host(s) — their ports were not closed")
         if nuclei_failed:
@@ -3665,7 +3787,14 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             # one RDAP / whois lookup per address, several at once: one after another, a /24 with 200 live hosts
             # waited 200 lookups in a row at the very end of the scan
             def _ident(ip):
-                return cached_call("identity", ip, 86400, lambda ip=ip: {ip: intel.identities([ip], workers=1).get(ip)})
+                def _load(ip=ip):
+                    got = intel.identities([ip], workers=1).get(ip) or {}
+                    if got.get("errors"):
+                        with _apply_lock:
+                            cve_errs.append("owner lookup: " + "; ".join(sorted(set(got["errors"].values())))[:200])
+                        return None   # not cached: the next scan asks again
+                    return {ip: got}
+                return cached_call("identity-2", ip, 86400, _load)
             with ThreadPoolExecutor(max_workers=max(1, min(int(s.get("identity_workers") or 8), len(need)))) as ix:
                 for n_q, got in enumerate(ix.map(_ident, need), 1):
                     _checkpoint(job)

@@ -79,8 +79,8 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(std["ports"], "auto")          # top ports + known + major; full 65,535 for new hosts / when due
         self.assertEqual(std["engines"], ["masscan"])
         self.assertEqual(std["passive"], list(policy.PASSIVE_TOOLS))
-        self.assertEqual(std["web"], ["httpx", "tlsx", "sslscan"])
-        for slow in ("testssl", "nikto", "whatweb", "wafw00f"):
+        self.assertEqual(std["web"], ["httpx", "tlsx", "sslscan", "testssl"])
+        for slow in ("nikto", "whatweb", "wafw00f"):
             self.assertNotIn(slow, std["web"])
         self.assertNotIn("wayback", std["osint_sources"])
         self.assertNotIn("gau", std["osint_sources"])
@@ -237,11 +237,11 @@ class EffectiveSettingsTests(unittest.TestCase):
 
     def test_the_standard_profile_leaves_the_slow_tools_off(self):
         e = policy.effective_settings(dict(self.S, page_shots_per_host="8"), policy.DEFAULTS["ondemand"])
-        for k in ("httpx_enabled", "tlsx_enabled", "sslscan_enabled", "screenshot_enabled", "snapshot_enabled",
-                  "katana_enabled", "udp_enabled"):
+        for k in ("httpx_enabled", "tlsx_enabled", "sslscan_enabled", "testssl_enabled", "screenshot_enabled",
+                  "snapshot_enabled", "katana_enabled", "udp_enabled"):
             self.assertEqual(e[k], "1", k)
         self.assertEqual(e["nuclei_enabled"], "0")   # removed (egress.py)
-        for k in ("testssl_enabled", "nikto_enabled", "whatweb_enabled", "wafw00f_enabled", "mirror_enabled",
+        for k in ("nikto_enabled", "whatweb_enabled", "wafw00f_enabled", "mirror_enabled",
                   "osint_wayback", "gau_enabled"):
             self.assertEqual(e.get(k, "0"), "0", k)
         self.assertEqual(e["page_shots_per_host"], "0")   # crawled-page screenshots belong to the mirror

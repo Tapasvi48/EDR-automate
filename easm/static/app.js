@@ -490,7 +490,7 @@ function shell() {
       <div class="nav-region" data-nregion="${b.slug}"${col ? " hidden" : ""}>${renderKids(b.kids)}</div>`; };
   let navHtml = `<div class="nav-head px-2.5 pt-3.5 pb-3 mb-1 flex items-center gap-2.5">
       ${AETHER_LOGO(30)}
-      <div class="min-w-0 nav-label"><div class="text-[14px] font-bold text-[#17181c] leading-tight tracking-[-0.01em] truncate">Attack Surface</div><div class="text-[11px] text-muted mt-0.5 truncate">Aether ASM · Continuous</div></div>
+      <div class="min-w-0 nav-label"><div class="text-[14px] font-bold text-[#17181c] leading-tight tracking-[-0.01em] truncate">Attack Surface</div><div class="text-[11px] text-muted mt-0.5 truncate">Aether ASM · Continuous · <span id="easm-ver"></span></div></div>
     </div>`
     + bands.map(renderBand).join("");  // left-panel Search removed — the top-bar search (⌘K) covers it
   const side = el(`<aside id="side" class="sticky top-[56px] shrink-0 bg-white border-r border-[#e4e6eb] flex flex-col z-40 transition-[width,transform] duration-200" style="width:230px;height:calc(100dvh - 96px)">
@@ -4709,3 +4709,12 @@ function parseHash() {
 window.addEventListener("hashchange", () => { document.querySelectorAll(".easm-drawer,.evdrawer,#qs-bulk,.qs-menu-pop").forEach((e) => e.remove()); closeCmd(); if (state.mobileOpen) { state.mobileOpen = false; applySidebar(); } parseHash(); render(); window.scrollTo({ top: 0 }); });
 // auth.js: sign-in first (or the forced password change), then the console for the signed-in role
 if (typeof authBoot === "function") authBoot(() => { shell(); parseHash(); render(); }); else { shell(); parseHash(); render(); }
+
+/* the running build, beside the product name: makes a stale image obvious */
+(function easmVersion() {
+  fetch("/api/easm/version", { credentials: "same-origin" }).then((r) => r.ok ? r.json() : null).then((d) => {
+    const el = document.getElementById("easm-ver");
+    if (d && el) el.textContent = d.version;
+    else if (d) setTimeout(() => { const e2 = document.getElementById("easm-ver"); if (e2) e2.textContent = d.version; }, 1500);
+  }).catch(() => {});
+})();

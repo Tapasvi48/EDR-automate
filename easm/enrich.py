@@ -232,6 +232,25 @@ def _curl_one(url, timeout=None):
 
 
 _CURL_FAIL = {}   # url -> why curl got no answer (read by the web probe for the scan notes)
+# (ip, port) -> what a port that accepted the connection but sent nothing did. A TLS-inspecting proxy (Zscaler) on the
+# scanning machine completes the TCP handshake for any address on web ports and then holds or drops the session, so
+# curl times out with 0 bytes and openssl gets no certificate: those are the proxy's answers, not the host's.
+_SILENT = {}
+_SILENT_LOCK = __import__("threading").Lock()
+
+
+def _silent(ip, port, why):
+    with _SILENT_LOCK:
+        _SILENT.setdefault((str(ip), int(port)), why)
+
+
+def silent_ports(ip):
+    """{port: reason} of this host's ports that accepted a connection but sent nothing (and forget them)."""
+    with _SILENT_LOCK:
+        got = {p: w for (i, p), w in _SILENT.items() if i == str(ip)}
+        for p in got:
+            _SILENT.pop((str(ip), p), None)
+    return got
 
 
 def _whatweb_tech(urls, timeout=None):
@@ -286,6 +305,9 @@ def httpx_probe(ip, targets, hostname=None, s=None):
             r = _curl_one(url + "/")
             scheme = "https" if r is not None else scheme
         if r is None:
+            why = _CURL_FAIL.get(url + "/", "")
+            if why.startswith("timed out") or why.startswith("TLS handshake failed") or why.startswith("empty reply"):
+                _silent(ip, port, f"curl: {why.split(' (')[0]}")
             continue
         status, h, body, _final = r
         m = re.search(rb"(?is)<title[^>]*>(.*?)</title>", body or b"")
@@ -585,6 +607,7 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, 
     (None, [])."""
     t = tlsx_probe(ip, port, hostname=hostname) if use_tlsx else None
     if use_tlsx and t is None and _which_openssl():
+        _silent(ip, port, "openssl: no TLS certificate")
         # openssl got no certificate: the port answered but spoke no TLS (a plain-HTTP port, or a proxy such as Zscaler
         # answering for the host and closing the handshake). sslscan and testssl would only spend their full time
         # limits on the same silence, so they are skipped for this port.
@@ -721,6 +744,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
     ports = rec.get("ports") or []
     web_t = web_targets(ports)
     out = {"ports": [], "vulns": [], "web": []}
+    silent_ports(ip)   # start clean for this host
     bad = set()
     _engine_sink.set(bad)
     name = rec.get("hostname") or ""
@@ -795,6 +819,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
             elif kind == "nikto":
                 out["vulns"] += res or []
     out["failed"] = bad
+    out["silent"] = silent_ports(ip)
     return out
 
 

@@ -305,6 +305,21 @@ def _posture_trend():
     return {"score": now_score, "trend": trend}
 
 
+def _image_version():
+    """The aether-scan build this container runs (easm/IMAGE_VERSION), so a stale image is easy to spot."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "IMAGE_VERSION")) as fh:
+            return fh.read().strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+@app.get("/api/easm/version")
+def version_info():
+    from . import tlsrelax
+    return {"version": _image_version(), "outside_tls_insecure": tlsrelax.enabled()}
+
+
 @app.get("/api/easm/graph")
 def graph():
     """Outside-in discovery map: org → your targets → live hosts (top by risk) → their riskiest service."""
@@ -2855,7 +2870,8 @@ def _age_hours(ts):
 
 
 def _refresh_profile(ip):
-    prof = cached_call("ip-intel", ip.lower(), 1800, lambda: intel.passive_profile(ip, db.get_settings()))
+    # "ip-intel-2": profiles cached by older versions could hold a lookup error for 30 minutes
+    prof = cached_call("ip-intel-2", ip.lower(), 1800, lambda: intel.passive_profile(ip, db.get_settings()))
     if isinstance(prof, dict) and prof:
         c = db.get_conn()
         db.save_intel(c, ip.lower(), {"profile": prof})
