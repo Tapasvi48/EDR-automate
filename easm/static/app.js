@@ -395,7 +395,7 @@ const ic = Object.fromEntries(NAV.map((n) => [n[0], n[3]]));
 // routes still reachable from the overview / drawers but kept out of the rail
 Object.assign(ic, { findings: "clipboard-text", changes: "git-diff", map: "graph", ports: "plugs-connected", web: "globe-hemisphere-west", telecom: "cell-signal-high", qips: "wifi-high", qservices: "plugs-connected" });
 /* one full scan every time — the only choice is whether to add the deep scan (Connectors / Scan Console) */
-const state = { route: "dashboard", scan: null, charts: {}, deepScan: store.get("aether.deepScan", false), scanNode: store.get("aether.scanNode", ""), scanProfile: store.get("aether.scanProfile", ""), nodes: [], collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false) };
+const state = { route: "dashboard", scan: null, charts: {}, deepScan: store.get("aether.deepScan", false), scanNode: store.get("aether.scanNode", ""), scanProfile: store.get("aether.scanProfile", ""), nodes: [], collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false), area: store.get("aether.area", ""), badges: {} };
 // Brand mark: a radar sweeping concentric rings (the external surface) with one orange "detected asset" blip —
 // brand-blue with a single accent, scales crisply at 24–32px. `s` sizes the square in px.
 const AETHER_LOGO = (s = 28) => `<svg width="${s}" height="${s}" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0" aria-hidden="true">
@@ -416,116 +416,258 @@ const AETHER_LOGO = (s = 28) => `<svg width="${s}" height="${s}" viewBox="0 0 32
   <circle cx="22.7" cy="9.3" r="1.9" stroke="#fff" stroke-opacity=".5" stroke-width=".7"/>
 </svg>`;
 
+/* ---------- console shell: slim top bar, icon rail of areas, section list of the selected area ----------
+   AREAS is the one place the navigation is laid out. A link is a route id (its label comes from NAV) or
+   [id, label, opts] for a label of its own or a route other branches are still building (shown even before its view
+   exists — it opens "Page not found" until merged). A plain id that is not in NAV (an admin-only page for another role,
+   a module this deployment hides) is left out. NAV entries not listed here land in their area by NAV group
+   (AREA_OF_GROUP), so a page another file pushes into NAV shows up without touching this list. */
+const AREAS = [
+  { id: "home", label: "Command Home", lines: ["Command", "Home"], icon: "house", title: "Command Home", sub: "Aether platform", groups: [
+    { links: ["overview", "exposure", "dashboards", "reports"] }] },
+  { id: "surface", label: "Attack Surface", lines: ["Attack", "Surface"], icon: "graph", title: "Attack Surface", sub: "Surface command", groups: [
+    { links: ["overview", "exposure", "dashboards"] },
+    { cap: "Internal Attack Surface", links: ["assets", "identities"] },
+    { cap: "External Attack Surface", links: ["qservices", "certificates", "domains", "qips", "webexposure", ["seeds", "Discovery Seeds"], "screenshots", "technologies", "attribution", "recon"] },
+    { cap: "Labs", links: ["ai", "vector", "anomaly"] }] },
+  { id: "risk", label: "Risk & Remediation", lines: ["Risk &", "Remediation"], icon: "first-aid-kit", title: "Risk & Remediation", sub: "Exposure management", groups: [
+    { links: [["remediation", "Remediation Hub"], "risks", "vulns", "takeover", ["events", "Events / Alerts", { badge: "alerts" }]] }] },
+  { id: "queries", label: "Queries", lines: ["Queries"], icon: "list-magnifying-glass", title: "Queries", sub: "Search & automation", groups: [
+    { links: [["workspace", "Workspace"], "savedqueries", "referencelists", "workflows", ["widgets", "Widgets"]] }] },
+  { id: "scanning", label: "Scanning", lines: ["Scanning"], icon: "broadcast", title: "Scanning", sub: "Discovery & verification", groups: [
+    { links: ["dashboard", ["scans", "Scan Records"], "artifacts", "policies", "scanners", ["logbook", "Logbook"]] }] },
+  { id: "config", label: "Configurations", lines: ["Configu-", "rations"], icon: "gear-six", title: "Configurations", sub: "Administration", groups: [
+    { links: ["connectors", "importfeeds", "settings", "sync", "users", "sso", "audit", ["rules", "Rules & alerts"]] }] },
+];
+/* NAV group → [area, caption of the group inside it]; "" = the area's first group */
+const AREA_OF_GROUP = { "": ["home", ""], "Attack Surface": ["surface", ""], "Internal Attack Surface": ["surface", "Internal Attack Surface"],
+  "External Attack Surface": ["surface", "External Attack Surface"], Inventory: ["surface", "External Attack Surface"], FireCompass: ["surface", "Labs"],
+  Risk: ["risk", ""], Queries: ["queries", ""], "Queries & Automation": ["queries", ""], Scanning: ["scanning", ""],
+  Configurations: ["config", ""], Administration: ["config", ""] };
+/* the areas with their links resolved against NAV right now: [{...area, groups: [{cap, links: [{id, label, badge}]}]}] */
+function shellAreas() {
+  const byId = Object.fromEntries(NAV.map((n) => [n[0], n]));
+  const placed = new Set();
+  const out = AREAS.map((a) => ({ ...a, groups: a.groups.map((g) => ({ cap: g.cap || "", links: g.links.map((l) => {
+    const [id, label, opts] = Array.isArray(l) ? l : [l];
+    const n = byId[id];
+    if (typeof HIDDEN !== "undefined" && HIDDEN.has(id)) return null;
+    if (!n && !Array.isArray(l)) return null;            // admin-only page for another role, or a module turned off
+    placed.add(id);
+    return { id, label: label || n[1], badge: (opts && opts.badge) || id };
+  }).filter(Boolean) })) }));
+  NAV.forEach((n) => {
+    if (n[5] || placed.has(n[0])) return;                // the Search action lives in the top bar
+    const [aid, cap] = AREA_OF_GROUP[n[2]] || ["surface", n[2]];
+    const a = out.find((x) => x.id === aid) || out[1];
+    let g = a.groups.find((x) => x.cap === cap) || (cap ? null : a.groups[0]);
+    if (!g) { g = { cap, links: [] }; a.groups.push(g); }
+    g.links.push({ id: n[0], label: n[1], badge: n[0] });
+  });
+  out.forEach((a) => { a.groups = a.groups.filter((g) => g.links.length); });
+  return out;
+}
+/* which route lights up: the page itself, or the listed page it belongs to (NAV_PARENT, followed a few steps) */
+function navRouteOf(route, areas) {
+  const has = (r) => areas.some((a) => a.groups.some((g) => g.links.some((l) => l.id === r)));
+  let r = route;
+  for (let i = 0; i < 4 && r && !has(r); i++) r = NAV_PARENT[r];
+  return r && has(r) ? r : route;
+}
+const areaHas = (a, r) => a.groups.some((g) => g.links.some((l) => l.id === r));
+const SHELL_W = { rail: 84, panel: 236 };
+
+function railHtml(areas) {
+  return areas.map((a) => `<button type="button" class="rail-item" data-area="${a.id}" aria-pressed="false" title="${esc(a.label)}">
+      <span class="rail-ic">${ph(a.icon, "text-[21px]")}<span class="rail-dot" data-rdot="${a.id}" hidden></span></span>
+      <span class="rail-cap">${a.lines.map(esc).join("<br>")}</span></button>`).join("");
+}
+function panelHtml(a) {
+  const link = (l, top) => `<a href="#${l.id}" data-route="${l.id}" class="np-link${top ? " np-top" : ""}"><span class="truncate">${esc(l.label)}</span><span data-badge="${esc(l.badge)}" class="ml-auto pl-2 shrink-0"></span></a>`;
+  const groups = a.groups.map((g) => {
+    if (!g.cap) return `<div class="np-group">${g.links.map((l) => link(l, true)).join("")}</div>`;
+    const slug = `g:${a.id}:${g.cap}`, col = state.navCollapsed.has(slug);
+    return `<div class="np-group"><div class="np-cap${col ? " ncol" : ""}" data-ntoggle="${esc(slug)}" role="button" tabindex="0" aria-expanded="${!col}"><span class="flex-1 truncate">${esc(g.cap)}</span>${ph("caret-down", "nt-ic")}</div>
+      <div class="nav-region" data-nregion="${esc(slug)}"${col ? " hidden" : ""}>${g.links.map((l) => link(l, false)).join("")}</div></div>`;
+  }).join("");
+  return `<div class="np-head"><div class="min-w-0"><div class="np-title truncate">${esc(a.title)}</div><div class="np-sub truncate">${esc(a.sub)}</div></div>
+      <button type="button" id="np-close" class="np-pin" title="Close the section list" aria-label="Close the section list">${ph("caret-double-left", "text-[14px]")}</button></div>
+    <nav class="np-scroll" aria-label="${esc(a.label)}">${groups}</nav>
+    <div class="np-foot">Aether ASM · <span id="easm-ver">${esc(state.version || "")}</span></div>`;
+}
+/* paint the rail selection and the section list of state.area */
+function paintNav() {
+  const side = $("#side"); if (!side) return;
+  const areas = shellAreas();
+  if (!areas.some((a) => a.id === state.area)) state.area = areas[0].id;
+  const a = areas.find((x) => x.id === state.area);
+  side.querySelectorAll(".rail-item").forEach((b) => { const on = b.dataset.area === a.id; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+  const p = $("#np"); if (p) p.innerHTML = panelHtml(a);
+  const navRoute = navRouteOf(state.route, areas);
+  side.querySelectorAll("[data-route]").forEach((l) => { const on = l.dataset.route === navRoute; l.classList.toggle("on", on); if (on) l.setAttribute("aria-current", "page"); else l.removeAttribute("aria-current"); });
+  Object.entries(state.badges || {}).forEach(([id, b]) => paintBadge(id, b));
+  expandToRoute();
+}
 function applySidebar() {
   const a = $("#side"); if (!a) return;
-  const w = window.innerWidth, menu = $("#menu"), bd = $("#side-backdrop");
-  if (w < 768) {  // phone: the rail slides over the page, toggled by the hamburger
-    a.style.transition = "transform .24s var(--ease)";
-    a.style.position = "fixed"; a.style.top = "56px"; a.style.bottom = "0"; a.style.left = "0"; a.style.zIndex = "60"; a.style.width = "280px"; a.style.height = "";
+  const w = window.innerWidth, menu = $("#menu"), bd = $("#side-backdrop"), np = $("#np");
+  if (w < 768) {  // phone: rail + section list slide in together as one drawer, toggled by the hamburger
+    a.className = "shell-side is-drawer";
     a.style.transform = state.mobileOpen ? "translateX(0)" : "translateX(-100%)";
-    a.style.boxShadow = state.mobileOpen ? "24px 0 60px -24px rgba(16,24,40,.35)" : "none";
-    a.querySelectorAll(".nav-label").forEach((n) => n.classList.remove("hidden"));
-    a.querySelectorAll(".nav-item").forEach((n) => { n.classList.remove("justify-center"); n.title = ""; });
+    a.style.boxShadow = state.mobileOpen ? "24px 0 60px -24px rgba(16,24,40,.45)" : "none";
+    np.hidden = false; np.classList.remove("is-peek");
     if (bd) bd.style.display = state.mobileOpen ? "block" : "none";
     menu?.classList.remove("hidden");
-    syncNavRegions(a, false);
     return;
   }
-  // tablet / desktop: sticky white rail — full labels, icon rail when collapsed or below 1000px
-  a.style.position = "sticky"; a.style.top = "56px"; a.style.bottom = ""; a.style.left = ""; a.style.transform = ""; a.style.zIndex = ""; a.style.boxShadow = ""; a.style.height = "calc(100dvh - 96px)";
-  state.mobileOpen = false; if (bd) bd.style.display = "none"; menu?.classList.add("hidden");
-  const c = state.collapsed || w < 1000;
-  a.style.width = c ? "72px" : "230px";
-  a.querySelectorAll(".nav-label").forEach((n) => n.classList.toggle("hidden", c));
-  a.querySelectorAll(".nav-item").forEach((n) => { n.classList.toggle("justify-center", c); n.title = c ? n.dataset.label : ""; });
-  syncNavRegions(a, c);
+  a.className = "shell-side"; a.style.transform = ""; a.style.boxShadow = "";
+  state.mobileOpen = false; menu?.classList.add("hidden");
+  // tablet: the list opens over the page from the rail; desktop: it sits beside the rail unless closed
+  const narrow = w < 1100, open = narrow ? !!state.peek : !state.collapsed;
+  np.hidden = !open; np.classList.toggle("is-peek", narrow && open);
+  if (bd) bd.style.display = narrow && open ? "block" : "none";
+  $("#rail-toggle")?.setAttribute("aria-expanded", String(open));
 }
-/* collapsible sidebar sections: hide/show the items under a band or sub-heading via its caret */
-function syncNavRegions(a, rail) {
+function openPanel(show) {
+  if (window.innerWidth < 768) return;
+  if (window.innerWidth < 1100) state.peek = show;
+  else { state.collapsed = !show; store.set("aether.collapsed", state.collapsed); }
+  applySidebar();
+}
+/* collapsible captioned groups in the section list */
+function syncNavRegions(a) {
   if (!a) return;
-  a.querySelectorAll("[data-nregion]").forEach((r) => { r.hidden = rail ? false : state.navCollapsed.has(r.dataset.nregion); });
-  a.querySelectorAll("[data-ntoggle]").forEach((h) => { const col = !rail && state.navCollapsed.has(h.dataset.ntoggle); h.classList.toggle("ncol", col); h.setAttribute("aria-expanded", String(!col)); });
+  a.querySelectorAll("[data-nregion]").forEach((r) => { r.hidden = state.navCollapsed.has(r.dataset.nregion); });
+  a.querySelectorAll("[data-ntoggle]").forEach((h) => { const col = state.navCollapsed.has(h.dataset.ntoggle); h.classList.toggle("ncol", col); h.setAttribute("aria-expanded", String(!col)); });
 }
 function toggleNavSection(slug) {
   const s = state.navCollapsed;
   if (s.has(slug)) s.delete(slug); else s.add(slug);
   store.set("aether.navCollapsed", [...s]);
-  syncNavRegions($("#side"), (window.innerWidth >= 768) && (state.collapsed || window.innerWidth < 1000));
+  syncNavRegions($("#side"));
 }
-/* expand every section that contains the active route so it is never hidden behind a collapsed heading */
+/* expand the group that holds the active page so it is never hidden behind a collapsed caption */
 function expandToRoute() {
   const side = $("#side"); if (!side) return;
-  const rt = (typeof NAV_PARENT !== "undefined" && NAV_PARENT[state.route]) || state.route;
-  const sel = (window.CSS && CSS.escape) ? CSS.escape(rt) : rt;
-  const lf = side.querySelector(`[data-route="${sel}"]`); if (!lf) return;
-  let r = lf.closest("[data-nregion]"), changed = false;
-  while (r) { if (state.navCollapsed.delete(r.dataset.nregion)) changed = true; r = r.parentElement ? r.parentElement.closest("[data-nregion]") : null; }
-  if (changed) { store.set("aether.navCollapsed", [...state.navCollapsed]); syncNavRegions(side, (window.innerWidth >= 768) && (state.collapsed || window.innerWidth < 1000)); }
+  const lf = side.querySelector("[data-route].on"); if (!lf) return;
+  const r = lf.closest("[data-nregion]");
+  if (r && state.navCollapsed.delete(r.dataset.nregion)) { store.set("aether.navCollapsed", [...state.navCollapsed]); syncNavRegions(side); }
 }
 window.addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(applySidebar, 120); });
 
+/* small pop-over menus of the top bar (apps, organization, help): one open at a time, Escape / outside click closes */
+function topMenu(btn, html, byKey) {
+  const prev = topMenu._open; if (prev) prev.close();
+  if (prev && prev.btn === btn) return null;          // a second press on the same button closes its menu
+  const r = btn.getBoundingClientRect();
+  const pop = el(`<div class="tb-pop card shadow-lg" role="menu">${html}</div>`);
+  document.body.append(pop);
+  const x = btn.dataset.tbmenu === "right" ? r.right - pop.offsetWidth : r.left;
+  pop.style.top = `${r.bottom + 6}px`; pop.style.left = `${Math.max(8, Math.min(x, window.innerWidth - pop.offsetWidth - 8))}px`;
+  btn.setAttribute("aria-expanded", "true");
+  const outside = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) close(); };
+  const close = () => { pop.remove(); btn.setAttribute("aria-expanded", "false"); document.removeEventListener("click", outside, true); if (topMenu._open && topMenu._open.btn === btn) topMenu._open = null; };
+  topMenu._open = { btn, close };
+  setTimeout(() => document.addEventListener("click", outside, true), 0);
+  pop.addEventListener("click", (e) => { if (e.target.closest("a,[data-close]")) close(); });
+  if (typeof escClose === "function") escClose(pop, close);
+  if (byKey) pop.querySelector("a,button")?.focus();   // keyboard users land in the menu; a mouse click shows no focus ring
+  return pop;
+}
+function appsMenuHtml() {
+  return `<div class="p-2 w-[300px]"><div class="eyebrow px-2 pt-1 pb-2">Aether platform</div><div class="grid grid-cols-3 gap-1">${shellAreas().map((a) => {
+    const first = a.groups[0]?.links[0];
+    return `<a href="#${first ? first.id : "overview"}" data-pick-area="${a.id}" class="tb-app">${ph(a.icon, "text-[20px]")}<span>${esc(a.label)}</span></a>`; }).join("")}</div></div>`;
+}
+async function orgMenuHtml() {
+  const s = await api("/settings").catch(() => null);
+  const names = String((s && s.org_names) || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const domains = String((s && s.org_domains) || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const isAdmin = typeof AUTH === "undefined" || AUTH.user?.role === "admin";
+  return `<div class="w-[290px] p-1.5">
+    <div class="px-3 pt-2 pb-2.5 border-b border-border mb-1"><div class="eyebrow mb-1.5">Organization</div>
+      <div class="text-[13.5px] font-semibold text-fg truncate">${esc(names[0] || "My organization")}</div>
+      <div class="text-[12px] text-muted mt-0.5">${names.length > 1 ? esc(names.slice(1).join(", ")) : "Names used to attribute discovered assets"}</div>
+      ${domains.length ? `<div class="text-[12px] text-muted mt-1 truncate" title="${esc(domains.join(", "))}">${esc(domains.slice(0, 3).join(", "))}${domains.length > 3 ? ` +${domains.length - 3}` : ""}</div>` : ""}</div>
+    <div class="px-3 py-2 text-[12px] text-muted">This console · <span class="text-fg2">${esc(state.version || "—")}</span></div>
+    ${isAdmin ? `<a href="#settings" class="tb-mi">${ph("buildings", "text-[15px]")}Organization names &amp; domains</a>` : ""}
+    <a href="#sync" class="tb-mi">${ph("arrows-left-right", "text-[15px]")}Central console sync</a>
+    <a href="#scanners" class="tb-mi">${ph("hard-drives", "text-[15px]")}Scanners</a></div>`;
+}
+function helpMenuHtml() {
+  const cur = NAV.find((n) => n[0] === state.route), fb = FOLDED[state.route];
+  const about = cur ? cur[4] : fb ? fb[1] : "";
+  return `<div class="w-[300px] p-1.5">
+    ${about ? `<div class="px-3 pt-2 pb-2.5 border-b border-border mb-1"><div class="eyebrow mb-1">This page</div><div class="text-[12.5px] text-fg2 leading-snug">${esc(about)}</div></div>` : ""}
+    <button type="button" data-close data-help="cmd" class="tb-mi w-full">${ph("magnifying-glass", "text-[15px]")}<span class="flex-1 text-left">Search everything</span><span class="kbd">⌘K</span></button>
+    <button type="button" data-close data-help="nav" class="tb-mi w-full">${ph("sidebar-simple", "text-[15px]")}<span class="flex-1 text-left">Show or hide the section list</span></button>
+    <a href="#artifacts" class="tb-mi">${ph("scroll", "text-[15px]")}What each scan ran</a>
+    <a href="#settings" class="tb-mi">${ph("sliders-horizontal", "text-[15px]")}Scan depth &amp; limits</a></div>`;
+}
+
 function shell() {
   $("#app").innerHTML = "";
-  /* ---- top navbar: white, matches the light console theme; wordmark left, actions + account right ---- */
-  const top = el(`<header id="topbar" class="fc-topbar sticky top-0 z-50 h-[56px] flex items-center gap-3 px-4 sm:px-5">
-      <button id="menu" class="hidden btn size-9 grid place-items-center shrink-0 text-fg2 bg-surface2 hover:bg-elevated" aria-label="Menu">${ph("list", "text-[18px]")}</button>
-      <a href="#overview" class="flex items-center gap-2.5 shrink-0" aria-label="Aether home">${AETHER_LOGO(28)}<span class="brandword">AETHER<span class="bw-dot">·</span>ASM</span></a>
+  const tbBtn = "tb-btn";
+  /* ---- top bar: app switcher, wordmark, organization; right: search, help, connectors, settings, theme, alerts, account ---- */
+  const top = el(`<header id="topbar" class="fc-topbar sticky top-0 z-50 h-[52px] flex items-center gap-2 px-3 sm:px-4">
+      <button id="menu" class="hidden ${tbBtn}" aria-label="Menu">${ph("list", "text-[19px]")}</button>
+      <button id="apps-btn" data-tbmenu="left" class="${tbBtn} tb-wide" title="Areas" aria-label="Areas" aria-haspopup="menu" aria-expanded="false">${ph("dots-nine", "text-[20px]")}</button>
+      <a href="#overview" class="flex items-center gap-2 shrink-0 mr-1" aria-label="Aether home">${AETHER_LOGO(26)}<span class="brandword">AETHER<span class="bw-dot">·</span>ASM</span></a>
+      <span class="tb-sep tb-md"></span>
+      <span class="tb-product tb-md">Aether Platform</span>
+      <button id="org-btn" data-tbmenu="left" class="tb-org tb-md" aria-haspopup="menu" aria-expanded="false" title="Organization and console"><span id="org-name" class="truncate">My organization</span>${ph("caret-down", "text-[12px]")}</button>
       <div class="flex-1 min-w-0"></div>
-      <div class="flex items-center gap-2 shrink-0">
-        <button id="open-cmd" class="hidden lg:flex items-center gap-2 h-9 w-[240px] xl:w-[300px] rounded-lg bg-surface2 hover:bg-elevated border border-border px-3 text-left text-[13px] text-muted transition-colors">${ph("magnifying-glass", "text-[15px] text-muted")}<span class="flex-1 truncate">Search hosts, IPs, CVEs…</span><span class="kbd">⌘K</span></button>
-        <button id="rescan-btn" class="btn size-9 grid place-items-center text-fg2 bg-surface2 hover:bg-elevated" title="Accept the current state as the new baseline" aria-label="Accept baseline">${ph("seal-check", "text-[16px]")}</button>
-        <a href="#alerts" id="bell" class="btn size-9 grid place-items-center relative text-fg2 bg-surface2 hover:bg-elevated" title="Alerts" aria-label="Alerts">${ph("bell", "text-[16px]")}<span id="bell-dot" class="hidden absolute top-1.5 right-1.5 size-2 rounded-full bg-[#ff5f7e]"></span></a>
-        <a href="#dashboard" id="scan-ind" class="hidden items-center gap-2 h-9 pl-3 pr-1 rounded-lg bg-[#eef3fb] border border-[#d5e2f8] text-[12.5px] text-fg2 hover:border-borderStrong transition-colors" title="A scan is running — open the scan console">${ph("circle-notch", "spin text-accent text-[14px]")}<span id="scan-ind-txt" class="max-w-[170px] truncate">Scanning…</span><span class="w-14 h-1 rounded-full bg-[#d7e3f7] overflow-hidden shrink-0"><span id="scan-ind-bar" class="block h-full bg-accent rounded-full transition-[width] duration-700" style="width:3%"></span></span><button id="scan-ind-hide" class="size-7 grid place-items-center rounded-md text-muted hover:text-fg hover:bg-white/70" title="Hide the scan indicator" aria-label="Hide scan indicator">${ph("x", "text-[12px]")}</button></a>
-        <button id="scan-ind-mini" class="hidden size-9 grid place-items-center relative text-fg2 bg-surface2 hover:bg-elevated" title="Scan running — click to show the indicator" aria-label="Show scan indicator">${ph("circle-notch", "spin text-accent text-[16px]")}<span class="absolute top-1.5 right-1.5 size-2 rounded-full bg-accent"></span></button>
-        <div id="user-menu" class="flex items-center gap-2.5 pl-3 ml-1 border-l border-border"></div>
+      <div class="flex items-center gap-1 shrink-0">
+        <button id="open-cmd" class="hidden lg:flex items-center gap-2 h-8 w-[220px] xl:w-[280px] rounded-lg bg-surface2 hover:bg-elevated border border-border px-3 mr-1.5 text-left text-[12.5px] text-muted transition-colors">${ph("magnifying-glass", "text-[14px] text-muted")}<span class="flex-1 truncate">Search hosts, IPs, CVEs…</span><span class="kbd">⌘K</span></button>
+        <a href="#dashboard" id="scan-ind" class="hidden items-center gap-2 h-8 pl-3 pr-1 mr-1 rounded-lg bg-accent/10 border border-accent/25 text-[12.5px] text-fg2 hover:border-accent/50 transition-colors" title="A scan is running — open the scan console">${ph("circle-notch", "spin text-accent text-[14px]")}<span id="scan-ind-txt" class="max-w-[170px] truncate">Scanning…</span><span class="w-14 h-1 rounded-full bg-accent/20 overflow-hidden shrink-0"><span id="scan-ind-bar" class="block h-full bg-accent rounded-full transition-[width] duration-700" style="width:3%"></span></span><button id="scan-ind-hide" class="size-7 grid place-items-center rounded-md text-muted hover:text-fg hover:bg-surface" title="Hide the scan indicator" aria-label="Hide scan indicator">${ph("x", "text-[12px]")}</button></a>
+        <button id="scan-ind-mini" class="hidden ${tbBtn} relative" title="Scan running — click to show the indicator" aria-label="Show scan indicator">${ph("circle-notch", "spin text-accent text-[17px]")}<span class="absolute top-1.5 right-1.5 size-2 rounded-full bg-accent"></span></button>
+        <button id="help-btn" data-tbmenu="right" class="${tbBtn} tb-wide" title="Help" aria-label="Help" aria-haspopup="menu" aria-expanded="false">${ph("question", "text-[19px]")}</button>
+        <a href="#connectors" class="${tbBtn} tb-wide" title="Connectors" aria-label="Connectors">${ph("plugs", "text-[19px]")}</a>
+        <a href="#settings" class="${tbBtn} tb-wide" title="Settings" aria-label="Settings">${ph("gear-six", "text-[19px]")}</a>
+        <button id="rescan-btn" class="${tbBtn} tb-md" title="Accept the current state as the new baseline" aria-label="Accept baseline">${ph("seal-check", "text-[18px]")}</button>
+        <button type="button" data-theme-toggle class="${tbBtn}" aria-label="Switch theme">${ph(document.documentElement.classList.contains("dark") ? "sun" : "moon", "text-[18px]")}</button>
+        <a href="#alerts" id="bell" class="${tbBtn} relative" title="Alerts" aria-label="Alerts">${ph("bell", "text-[19px]")}<span id="bell-dot" class="hidden absolute top-1.5 right-1.5 size-2 rounded-full bg-crit ring-2 ring-surface"></span></a>
+        <div id="user-menu" class="flex items-center pl-1.5 ml-1"></div>
       </div></header>`);
-  /* ---- sidebar: Shell B — back link, product header, bold sections, indented text items, peach active with orange left bar ---- */
-  /* build a two-level tree: band (Rapid7 / FireCompass) → optional sub-heading → items; each heading is collapsible */
-  const leaf = (n) => { const [id, label, , icon, , act] = n; const ico = ph(icon || ic[id] || "circle", "nav-ico text-[17px]"); return act
-    ? `<button type="button" data-act="${act}" data-label="${esc(label)}" class="nav-item r7 w-full text-left">${ico}<span class="nav-label truncate">${esc(label)}</span></button>`
-    : `<a href="#${id}" data-route="${id}" data-label="${esc(label)}" class="nav-item r7">${ico}<span class="nav-label truncate">${esc(label)}</span><span data-badge="${id}" class="nav-label ml-auto"></span></a>`; };
-  const bands = [
-    { slug: "b:r7", label: "Modules", dot: "#2f6bed", kids: [] },
-    { slug: "b:fc", label: "Labs · Experimental", dot: "#2f6bed", kids: [] },
-  ];
-  const actions = [];
-  let band = bands[0], sec = null;
-  NAV.forEach((n) => {
-    const group = n[2];
-    if (n[5]) { actions.push(n); return; }                       // action items (Search) stay always-visible, outside bands
-    if (group === "FireCompass") { band = bands[1]; sec = null; band.kids.push({ t: "leaf", n }); return; }
-    if (group) { if (!sec || sec.label !== group) { sec = { t: "sec", slug: "s:" + group, label: group, kids: [] }; band.kids.push(sec); } sec.kids.push({ t: "leaf", n }); return; }
-    band.kids.push({ t: "leaf", n });                             // loose item, directly under the current band
-  });
-  const renderSec = (s) => { const col = state.navCollapsed.has(s.slug); return `<div class="nav-sec nav-label${col ? " ncol" : ""}" data-ntoggle="${s.slug}" data-sec="${esc(s.label)}" role="button" tabindex="0" aria-expanded="${!col}">${ph("caret-down", "nt-ic")}<span class="flex-1 truncate">${esc(s.label)}</span></div>
-      <div class="nav-region" data-nregion="${s.slug}"${col ? " hidden" : ""}>${s.kids.map((k) => leaf(k.n)).join("")}</div>`; };
-  const renderKids = (kids) => kids.map((k) => k.t === "sec" ? renderSec(k) : leaf(k.n)).join("");
-  const renderBand = (b) => { const col = state.navCollapsed.has(b.slug); return `<div class="nav-band nav-label${col ? " ncol" : ""}" data-ntoggle="${b.slug}" role="button" tabindex="0" aria-expanded="${!col}">${ph("caret-down", "nt-ic")}<span class="nb-dot" style="background:${b.dot}"></span><span class="flex-1 truncate">${b.label}</span></div>
-      <div class="nav-region" data-nregion="${b.slug}"${col ? " hidden" : ""}>${renderKids(b.kids)}</div>`; };
-  let navHtml = `<div class="nav-head px-2.5 pt-3.5 pb-3 mb-1 flex items-center gap-2.5">
-      ${AETHER_LOGO(30)}
-      <div class="min-w-0 nav-label"><div class="text-[14px] font-bold text-[#17181c] leading-tight tracking-[-0.01em] truncate">Attack Surface</div><div class="text-[11px] text-muted mt-0.5 truncate">Aether ASM · Continuous · <span id="easm-ver"></span></div></div>
-    </div>`
-    + bands.map(renderBand).join("");  // left-panel Search removed — the top-bar search (⌘K) covers it
-  const side = el(`<aside id="side" class="sticky top-[56px] shrink-0 bg-white border-r border-[#e4e6eb] flex flex-col z-40 transition-[width,transform] duration-200" style="width:230px;height:calc(100dvh - 96px)">
-      <nav class="flex-1 px-3 py-2 overflow-y-auto">${navHtml}</nav>
-      <div class="relative h-12 shrink-0">
-        <button id="collapse" class="absolute -right-[13px] bottom-4 size-[26px] rounded-full grid place-items-center shadow-[0_2px_6px_rgba(16,24,40,.3)] hover:brightness-110 transition" style="background:#2f6bed;color:#fff" title="Collapse sidebar" aria-label="Collapse sidebar">${ph("caret-left", "text-[14px]")}</button>
-      </div></aside>`);
+  /* ---- left: icon rail of areas + the section list of the selected area ---- */
+  const areas = shellAreas();
+  const side = el(`<aside id="side" class="shell-side" aria-label="Main navigation">
+      <div class="rail" role="toolbar" aria-orientation="vertical" aria-label="Areas">${railHtml(areas)}
+        <div class="flex-1"></div>
+        <button type="button" id="rail-toggle" class="rail-item rail-mini" title="Show or hide the section list" aria-label="Show or hide the section list" aria-expanded="true">${ph("sidebar-simple", "text-[18px]")}</button></div>
+      <div id="np" class="np"></div></aside>`);
   const main = el(`<div id="main" class="flex-1 min-w-0">
-      <div class="max-w-[1560px] mx-auto px-5 sm:px-7 pt-6 pb-16">
-        <div class="flex items-end justify-between gap-4 mb-5"><div><h1 id="page-title" class="text-[22px] font-semibold leading-[1.2] tracking-[-0.02em]"></h1><p id="page-sub" class="text-[13.5px] text-muted mt-1 max-w-[70ch]"></p></div><div id="page-meta" class="text-[12px] text-muted text-right shrink-0"></div></div>
+      <div class="max-w-[1560px] mx-auto px-5 sm:px-7 pt-5 pb-14">
+        <div id="page-head" class="page-head"><div class="min-w-0"><h1 id="page-title" class="text-[22px] font-semibold leading-[1.2] tracking-[-0.02em]"></h1><p id="page-sub" class="text-[13px] text-muted mt-1 max-w-[80ch]"></p></div>
+          <div class="flex items-center gap-3 shrink-0"><div id="page-meta" class="text-[12px] text-muted text-right"></div><div id="page-actions" class="flex items-center gap-2"></div></div></div>
         <div id="view"></div></div></div>`);
   const rowEl = el(`<div class="flex items-stretch"></div>`);
-  const backdrop = el(`<div id="side-backdrop" class="fixed inset-0 z-[55] bg-black/40 backdrop-blur-[2px]" style="display:none"></div>`);
-  const footer = el(`<footer class="fixed bottom-0 left-0 right-0 h-10 z-40 flex items-center px-5 text-[12.5px] text-[#77828f] border-t border-[#e2e7ef]" style="background:#eef1f5">© 2026. Aether — Continuous Attack Surface Assessment</footer>`);
+  const backdrop = el(`<div id="side-backdrop" class="fixed inset-0 z-[45] bg-black/30" style="display:none"></div>`);
   rowEl.append(side, main);
-  $("#app").append(top, rowEl, backdrop, footer);
-  backdrop.onclick = () => { state.mobileOpen = false; applySidebar(); };
+  $("#app").append(top, rowEl, backdrop);
+  if (!state.area) state.area = areas.find((a) => areaHas(a, navRouteOf(state.route, areas)))?.id || "home";
+  paintNav();
+  backdrop.onclick = () => { state.mobileOpen = false; state.peek = false; applySidebar(); };
   $("#menu").onclick = () => { state.mobileOpen = !state.mobileOpen; applySidebar(); };
-  $("#collapse").onclick = () => { state.collapsed = !state.collapsed; store.set("aether.collapsed", state.collapsed); applySidebar(); };
-  side.addEventListener("click", (e) => { const h = e.target.closest("[data-ntoggle]"); if (h) { e.preventDefault(); toggleNavSection(h.dataset.ntoggle); } });
-  side.addEventListener("keydown", (e) => { if (e.key !== "Enter" && e.key !== " ") return; const h = e.target.closest("[data-ntoggle]"); if (h) { e.preventDefault(); toggleNavSection(h.dataset.ntoggle); } });
+  $("#rail-toggle").onclick = () => openPanel($("#np").hidden);
+  side.addEventListener("click", (e) => {
+    const r = e.target.closest(".rail-item[data-area]");
+    if (r) { e.preventDefault(); const same = r.dataset.area === state.area; state.area = r.dataset.area; store.set("aether.area", state.area); paintNav();
+      if ($("#np").hidden) openPanel(true); else if (same && window.innerWidth >= 768 && window.innerWidth < 1100) openPanel(false); return; }
+    if (e.target.closest("#np-close")) { e.preventDefault(); if (window.innerWidth < 768) { state.mobileOpen = false; applySidebar(); } else openPanel(false); return; }
+    const h = e.target.closest("[data-ntoggle]"); if (h) { e.preventDefault(); toggleNavSection(h.dataset.ntoggle); return; }
+    if (e.target.closest("[data-route]") && state.peek) { state.peek = false; applySidebar(); }
+  });
+  side.addEventListener("keydown", (e) => {
+    const h = e.target.closest("[data-ntoggle]");
+    if (h && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleNavSection(h.dataset.ntoggle); return; }
+    const r = e.target.closest(".rail-item");   // arrow keys walk the rail
+    if (r && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); const all = [...side.querySelectorAll(".rail-item")]; const i = all.indexOf(r); all[(i + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length].focus(); }
+  });
+  $("#apps-btn").onclick = (e) => { e.stopPropagation(); const pop = topMenu(e.currentTarget, appsMenuHtml(), e.detail === 0); pop?.addEventListener("click", (ev) => { const t = ev.target.closest("[data-pick-area]"); if (t) { state.area = t.dataset.pickArea; store.set("aether.area", state.area); paintNav(); } }); };
+  $("#org-btn").onclick = async (e) => { e.stopPropagation(); const b = e.currentTarget; if (topMenu._open && topMenu._open.btn === b) { topMenu(b, ""); return; } const k = e.detail === 0; topMenu(b, await orgMenuHtml(), k); };
+  $("#help-btn").onclick = (e) => { e.stopPropagation(); const pop = topMenu(e.currentTarget, helpMenuHtml(), e.detail === 0); pop?.addEventListener("click", (ev) => { const t = ev.target.closest("[data-help]"); if (!t) return; if (t.dataset.help === "cmd") openCmd(); else if (window.innerWidth < 768) { state.mobileOpen = true; applySidebar(); } else openPanel($("#np").hidden); }); };
+  top.querySelector("[data-theme-toggle]").onclick = () => { if (window.AetherTheme) window.AetherTheme.toggle(); };
   $("#open-cmd").onclick = openCmd;
   document.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); } });
   $("#rescan-btn").onclick = async () => {
@@ -551,6 +693,8 @@ function shell() {
     if (act) { e.preventDefault(); if (act.dataset.act === "cmd") openCmd(); else toast("The previous portal is not available in this build."); return; }
     const a = e.target.closest("[data-host]"); if (a) { e.preventDefault(); closeCmd(); openHost(a.dataset.host); }
   });
+  // the organization's name beside the product (Settings → organization names); quietly stays generic without access
+  api("/settings").then((s) => { const n = String((s && s.org_names) || "").split(",").map((x) => x.trim()).find(Boolean); if (n && $("#org-name")) $("#org-name").textContent = n; }).catch(() => {});
   applySidebar();
   pollStatus();
 }
@@ -558,17 +702,32 @@ const FOLDED = { findings: ["Findings & report", "A prioritised assessment you c
 /* pages kept out of the rail light up the rail item they belong to, so the reader always knows where they are */
 const NAV_PARENT = { alerts: "events", changes: "events", hosts: "assets", ports: "qservices", web: "screenshots", findings: "vulns", map: "assetgraph", telecom: "qservices", pentest: "vector", assetgraph: "workspace", nlquery: "ai", surface: "domains" };
 function setActive() {
-  const navRoute = NAV_PARENT[state.route] || state.route;
-  document.querySelectorAll("[data-route]").forEach((a) => a.classList.toggle("r7active", a.dataset.route === navRoute));
+  const areas = shellAreas(), navRoute = navRouteOf(state.route, areas);
+  // the rail follows the page: keep the chosen area while it lists this page, else the first area that does
+  const cur0 = areas.find((a) => a.id === state.area);
+  const owner = cur0 && areaHas(cur0, navRoute) ? cur0 : areas.find((a) => areaHas(a, navRoute));
+  const sig = areas.map((a) => a.groups.map((g) => g.links.map((l) => l.id).join(",")).join("|")).join("/");
+  if ((owner && owner.id !== state.area) || sig !== state._navSig) { if (owner) state.area = owner.id; state._navSig = sig; paintNav(); }
+  else document.querySelectorAll("#side [data-route]").forEach((l) => { const on = l.dataset.route === navRoute; l.classList.toggle("on", on); if (on) l.setAttribute("aria-current", "page"); else l.removeAttribute("aria-current"); });
   const cur = NAV.find((n) => n[0] === state.route);
-  document.querySelectorAll(".nav-sec").forEach((s) => s.classList.toggle("on", !!cur && s.dataset.sec === cur[2]));
   const f = cur, fb = FOLDED[state.route];
   // the sign-in page replaces the shell, so the title slots can be absent while a render is still in flight
   const pt = $("#page-title"), ps = $("#page-sub");
   if (pt) pt.textContent = f ? f[1] : fb ? fb[0] : "";
   if (ps) ps.textContent = f ? f[4] : fb ? fb[1] : "";
+  setPageActions(PAGE_ACTIONS[state.route] ? PAGE_ACTIONS[state.route]() : "");
   expandToRoute();
 }
+/* the right-hand slot of the page title row (the primary action of the page, like "+ Seeds"). A view may fill it with
+   setPageActions(html) after it renders; every route change clears it first. */
+function setPageActions(html) { const s = $("#page-actions"); if (s) s.innerHTML = html || ""; }
+const pageBtn = (label, href, icon) => `<a href="${href}" class="btn btn-accent inline-flex items-center gap-1.5 h-9 px-3.5 text-[13px] font-medium">${ph(icon, "text-[15px]")}${esc(label)}</a>`;
+const seedsHref = () => (VIEWS.seeds ? "#seeds" : "#assets?tab=seeds");
+const PAGE_ACTIONS = {
+  qips: () => pageBtn("Seeds", seedsHref(), "plus"), qservices: () => pageBtn("Seeds", seedsHref(), "plus"),
+  domains: () => pageBtn("Seeds", seedsHref(), "plus"), certificates: () => pageBtn("Seeds", seedsHref(), "plus"),
+  vulns: () => (VIEWS.remediation ? pageBtn("Remediation Hub", "#remediation", "wrench") : ""),
+};
 let _pollTimer = null;
 async function pollStatus() {
   // single-flight: clear any pending run so manual callers (start/cancel scan) don't stack a second loop on top of
@@ -622,7 +781,14 @@ function liveRefreshPill(show, ov) {
 // NOTE: "attacksurface" is intentionally excluded — its Seeds tab holds inputs/selection and a full re-render
 // every few seconds flickers. Seed-row spinners are patched in place by pollStatus instead (no re-render).
 const LIVE_ROUTES = new Set(["assets", "qips", "qservices", "domains", "certificates", "screenshots", "identities", "hosts", "ports", "web", "vulns", "takeover", "events", "changes", "map"]);
-function setBadge(id, n, tone) { const b = document.querySelector(`[data-badge="${id}"]`); const col = tone === "crit" ? "background:rgba(220,38,38,.12);color:#dc2626" : "background:rgba(234,88,12,.12);color:#ea580c"; if (b) b.innerHTML = n > 0 ? `<span class="rounded-full px-1.5 py-0.5 text-[10.5px] font-medium tnum" style="${col}">${n > 99 ? "99+" : n}</span>` : ""; }
+/* nav badges: counts beside a section-list link; the rail shows a dot on the area that holds a non-zero badge */
+function setBadge(id, n, tone) { (state.badges || (state.badges = {}))[id] = { n: +n || 0, tone }; paintBadge(id, state.badges[id]); }
+function paintBadge(id, b) {
+  const cls = b.tone === "crit" ? "bg-crit/12 text-crit" : "bg-serious/12 text-serious";
+  document.querySelectorAll(`#side [data-badge="${id}"]`).forEach((x) => { x.innerHTML = b.n > 0 ? `<span class="rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold tnum ${cls}">${b.n > 99 ? "99+" : b.n}</span>` : ""; });
+  shellAreas().forEach((a) => { const d = document.querySelector(`#side [data-rdot="${a.id}"]`); if (!d) return;
+    const hot = a.groups.some((g) => g.links.some((l) => (state.badges[l.badge] || {}).n > 0)); d.hidden = !hot; });
+}
 function renderProgress(s) {
   const jobs = (s.jobs || []).filter((j) => j.running);
   const ind = $("#scan-ind"), mini = $("#scan-ind-mini");
@@ -4714,7 +4880,7 @@ function parseHash() {
   let [route, qs] = raw.split("?");
   if (HIDDEN.has(route) || HIDDEN.has(NAV_PARENT[route])) { route = "overview"; qs = ""; history.replaceState(null, "", "#overview"); }
   const pseudo = NAV.find((n) => n[0] === route && n[5]);   // Search is an action, not a page
-  const moved = ROUTE_ALIASES[route];
+  const moved = !VIEWS[route] && ROUTE_ALIASES[route];   // a page of its own (merged later) wins over the old alias
   state.route = pseudo ? "overview" : (moved || route || "overview");   // empty hash lands on the Overview (Rapid7-style landing)
   state.routeQuery = Object.fromEntries(new URLSearchParams(qs || ""));
   if (moved) { const next = `#${moved}${qs ? "?" + qs : ""}`; history.length > 1 ? history.replaceState(null, "", next) : (location.hash = moved); }
@@ -4727,6 +4893,7 @@ if (typeof authBoot === "function") authBoot(() => { shell(); parseHash(); rende
 /* the running build, beside the product name: makes a stale image obvious */
 (function easmVersion() {
   fetch("/api/easm/version", { credentials: "same-origin" }).then((r) => r.ok ? r.json() : null).then((d) => {
+    if (d) state.version = d.version;
     const el = document.getElementById("easm-ver");
     if (d && el) el.textContent = d.version;
     else if (d) setTimeout(() => { const e2 = document.getElementById("easm-ver"); if (e2) e2.textContent = d.version; }, 1500);
