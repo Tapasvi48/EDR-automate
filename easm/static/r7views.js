@@ -262,6 +262,7 @@
       paint();
       return;
     }
+    if (typeof window.exAssets === "function") return window.exAssets(v);   // explorer.js: server-side search, facets and paging
     const COLS = 15;
     st.selected = st.selected || [];
     st.colFilters = st.colFilters || {};

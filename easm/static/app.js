@@ -2459,6 +2459,7 @@ if (!window.__colResize) {
     #view table th{position:relative}
     #view table th::after{content:"";position:absolute;top:0;right:-4px;width:8px;height:100%;cursor:col-resize;z-index:3}
     #view table td,#view table th{overflow-wrap:anywhere;word-break:break-word}
+    #view table th.whitespace-nowrap,#view table th .whitespace-nowrap{overflow-wrap:normal;word-break:normal}
     #view table td>*{min-width:0}
     #view table td .flex,#view table td .inline-flex{max-width:100%}
     body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:none!important}
@@ -2607,7 +2608,8 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   };
   const cellText = (b, i) => (b.cells[i] == null ? "" : String(b.cells[i])).replace(/\s+/g, " ").trim();
   const openColFilter = (anchor, i) => {
-    const values = [...new Set([...allBuilt.flatMap((b) => qsVals(b.fv && b.fv[i] != null ? b.fv[i] : cellText(b, i))), ...(st.colFilters[i] || [])].filter(Boolean))].sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" }));
+    const srvVals = fetch_.colValues ? fetch_.colValues(plainHeads[i]) : null;   // server facets: every value, not just this page's
+    const values = [...new Set([...(srvVals && srvVals.length ? srvVals : allBuilt.flatMap((b) => qsVals(b.fv && b.fv[i] != null ? b.fv[i] : cellText(b, i)))), ...(st.colFilters[i] || [])].filter(Boolean))].sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" }));
     const sel = st.colFilters[i] || [];
     const opts = values.map((val) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-cv value="${esc(val)}" ${sel.includes(val) ? "checked" : ""}/><span class="truncate">${esc(val)}</span></label>`).join("");
     const pop = qsMenu(anchor, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(plainHeads[i])}</div><div class="flex gap-3 px-2 py-1 text-[11px]"><button type="button" data-ca class="text-accent">Select all</button><button type="button" data-cn class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${opts || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-cd class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
@@ -2653,13 +2655,15 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
     $("#q-foot", v).querySelectorAll("[data-pg]").forEach((b) => b.onclick = () => { st.page = Math.min(pages, Math.max(1, st.page + +b.dataset.pg)); load(); });
     $("#q-count", v).textContent = dispTotal ? `${fmt(dispTotal)} matching` : "";
     wireRows(); applyHide(); syncBulk();
+    if (fetch_.afterRender) fetch_.afterRender();
   };
   paintHead(); updateChip();
   $("#q-ref", v).onclick = () => { st.page = 1; load(); };
   $("#q-clear", v).onclick = clearQ;
-  $("#q-export", v).onclick = () => exportCsv(allBuilt);
+  const exportAll = () => (fetch_.csv ? fetch_.csv(st) : exportCsv(allBuilt));   // a server-paged table exports every matching row, not the page
+  $("#q-export", v).onclick = exportAll;
   $("#q-save", v).onclick = (e) => { e.stopPropagation(); openSv(e.currentTarget); };
-  $("#q-builder", v).onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const pop = qsMenu(anchor, `<button data-bcols class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[14px]")}Manage columns</button><button data-bexp class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("download-simple", "text-[14px]")}Export CSV</button><button data-breset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("arrows-clockwise", "text-[14px]")}Reset view</button>`); pop.querySelector("[data-bcols]").onclick = () => { pop.remove(); openCols($("#q-cols", v)); }; pop.querySelector("[data-bexp]").onclick = () => { pop.remove(); exportCsv(allBuilt); }; pop.querySelector("[data-breset]").onclick = () => { pop.remove(); st.q = ""; st.sort = null; st.hidden = {}; st.colFilters = {}; st.page = 1; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); paintHead(); applyHide(); updateChip(); load(); }; };
+  $("#q-builder", v).onclick = (e) => { e.stopPropagation(); const anchor = e.currentTarget; const pop = qsMenu(anchor, `<button data-bcols class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[14px]")}Manage columns</button><button data-bexp class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("download-simple", "text-[14px]")}Export CSV</button><button data-breset class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 flex items-center gap-2">${ph("arrows-clockwise", "text-[14px]")}Reset view</button>`); pop.querySelector("[data-bcols]").onclick = () => { pop.remove(); openCols($("#q-cols", v)); }; pop.querySelector("[data-bexp]").onclick = () => { pop.remove(); exportAll(); }; pop.querySelector("[data-breset]").onclick = () => { pop.remove(); st.q = ""; st.sort = null; st.hidden = {}; st.colFilters = {}; st.page = 1; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); paintHead(); applyHide(); updateChip(); load(); }; };
   bulk.querySelector("[data-bexp]").onclick = () => exportCsv(selBuilt());
   bulk.querySelector("[data-bclear]").onclick = () => { v.querySelectorAll("#q-body input[type=checkbox]").forEach((c) => { c.checked = false; }); const all = $("#q-all", v); if (all) all.checked = false; syncBulk(); };
   const scanSelectedNow = () => scanIpsNow(selBuilt().map((b) => b.key));
@@ -3475,17 +3479,27 @@ const VIEWS = {
     // Every column filters on the server (all findings, not just the page on screen) and each filter keeps its own
     // values: status is open / in progress / fixed, source is the evidence class plus the engines that saw it.
     const DEF = { q: "", status: ["open"], severity: [], evidence: "active", engines: [], category: [], exploit: [], cve: "", cvss: "", asset: "", first: "", last: "", cveid: "", page: 1 };
-    const prev = state.f_vulns || {};
-    const F = state.f_vulns = Object.assign({}, DEF, prev);
-    ["status", "severity", "engines", "category", "exploit"].forEach((k) => { if (!Array.isArray(F[k])) F[k] = F[k] && F[k] !== "all" ? String(F[k]).split("|") : (k === "status" && F[k] !== "all" ? ["open"] : []); });
+    // the URL is the source of truth (explorer.js writes every filter back to #vulns?…), so a shared link, a reload or
+    // the back button lands on exactly the same slice
+    const VFACETS = ["port", "service", "asn", "country", "target", "web", "cert"];
+    const F = state.f_vulns = Object.assign({}, DEF, { ex: {}, sort: "", dir: "" });
     // honour deep-link filters, e.g. #vulns?kev=1 or #vulns?severity=critical|high, so redirects land pre-filtered
     const _rqv = state.routeQuery || {};
+    if (_rqv.q) F.q = _rqv.q;
+    if (_rqv.exploit) F.exploit = String(_rqv.exploit).split("|").filter(Boolean);
+    if (_rqv.cvss_min) F.cvss = _rqv.cvss_min;
+    if (_rqv.asset) F.asset = _rqv.asset;
+    if (/^\d+$/.test(_rqv.first_days || "")) F.first = _rqv.first_days;
+    if (/^\d+$/.test(_rqv.last_days || "")) F.last = _rqv.last_days;
+    if (+_rqv.page > 1) F.page = +_rqv.page;
+    if (_rqv.sort) { F.sort = _rqv.sort; F.dir = _rqv.dir === "asc" ? "asc" : "desc"; }
+    VFACETS.forEach((k) => { if (_rqv[k]) F.ex[k] = EX.list(_rqv[k]); });
     const list_ = (x) => String(x).split("|").filter(Boolean);
     if (_rqv.kev != null) { F.exploit = (_rqv.kev === "1" || _rqv.kev === "true") ? ["kev"] : []; F.page = 1; }
     if (_rqv.severity) { F.severity = list_(_rqv.severity); F.page = 1; }
     if (_rqv.status) { F.status = _rqv.status === "all" ? [] : list_(_rqv.status); F.page = 1; }
     if (_rqv.source) { F.engines = list_(_rqv.source); F.page = 1; }
-    if (_rqv.evidence != null) { F.evidence = _rqv.evidence; F.page = 1; }
+    if (_rqv.evidence != null) { F.evidence = _rqv.evidence === "all" ? "" : _rqv.evidence; F.page = 1; }
     if (_rqv.category) { F.category = list_(_rqv.category); F.page = 1; }
     if (_rqv.cve) { F.cve = _rqv.cve; F.page = 1; }
     if (_rqv.cve_id) { F.cveid = String(_rqv.cve_id).toUpperCase(); F.page = 1; }
@@ -3499,10 +3513,12 @@ const VIEWS = {
     const th = (label, key, cls, style) => `<th ${style ? `style="${style}"` : ""} class="${cls} py-3 font-medium text-[12px] text-fg2 whitespace-nowrap">${label}${key ? `<span data-vfh="${key}"></span>` : ""}</th>`;
     v.innerHTML = `<div class="space-y-4 anim">
       <div id="v-counts" class="grid grid-cols-3 md:grid-cols-6 gap-2.5"></div>
-      <div class="card px-3 py-2.5 flex flex-wrap items-center gap-2">
-        <div class="relative flex-1 min-w-[220px] max-w-[420px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" value="${esc(F.q)}" placeholder="Search findings, IPs, or paste CVE ids" class="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong"/></div>
+      <div class="card px-3 py-2.5"><div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex-1 min-w-[220px] max-w-[420px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" data-ex-search value="${esc(F.q)}" placeholder="Search findings, IPs, CIDR, port, or paste CVE ids" title="${esc(EX.SEARCH_HELP)}" class="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-9 text-[13px] outline-none focus:border-borderStrong"/>${EX.searchHint}</div>
         <div id="v-ev" class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Evidence"></div>
-        <span class="ml-auto text-[12px] text-muted"><span id="v-total" class="font-semibold text-fg tnum">—</span> findings</span></div>
+        <span class="ml-auto inline-flex items-center gap-2"><span class="sr-only"><span id="v-total">—</span> findings</span>
+          <button id="v-csv" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]" title="Download every finding that matches the current filters">${ph("download-simple", "text-[14px]")}Export CSV</button></span></div>
+        <div id="v-facets" class="mt-2.5 pt-2.5 border-t border-border"></div></div>
       <div id="v-chips" class="flex flex-wrap items-center gap-1.5 empty:hidden"></div>
       <div id="v-bulk" class="hidden items-center gap-2 rounded-xl border border-accent/30 bg-accent/5 px-4 py-2.5">
         <span id="v-bulk-n" class="text-[13px] font-medium text-fg"></span>
@@ -3517,21 +3533,33 @@ const VIEWS = {
         ${th("Exploit", "exploit", "px-2", "width:6.5%")}${th("Tags", "category", "px-2", "width:8%")}${th("First seen", "first", "px-2", "width:6.5%")}${th("Last seen", "last", "px-2", "width:6.5%")}
         ${th("Source", "source", "px-2", "width:7%")}${th("Status", "status", "pl-2 pr-5", "width:9%")}</tr></thead><tbody id="v-body"></tbody></table></div>
         <div id="v-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
-    let timer;
+    let timer, vFacets = {}, vSig = null, vLast = null, vReplace = false;
+    // every filter as URL / API parameters (the column filters, the evidence toggle and the explorer facets)
+    const vParams = () => {
+      const o = { q: F.q, status: F.status.length === 1 && F.status[0] === "open" ? "" : (F.status.length ? F.status : "all"), severity: F.severity, source: F.engines,
+        category: F.category, exploit: F.exploit, evidence: F.evidence === "active" ? "" : (F.evidence || "all"), cve: F.cve, cvss_min: F.cvss, cve_id: F.cveid,
+        asset: F.asset, first_days: F.first, last_days: F.last, sort: F.sort, dir: F.sort ? F.dir : "" };
+      VFACETS.forEach((k) => { o[k] = F.ex[k] || []; });
+      return o;
+    };
+    const vApi = (o) => { const a = { ...o, status: o.status || "open", evidence: o.evidence || "active" }; if (a.severity && a.severity.length) a.severity = a.severity.map((x) => (x === "info" ? "info|unknown" : x)); return a; };
+    const paintVFacets = (d) => EX.facetBar($("#v-facets"), { keys: VFACETS, facets: vFacets, get: (k) => F.ex[k] || [], set: (k, vals) => { F.ex[k] = vals; F.page = 1; refresh(); },
+      total: d.total, totalAll: d.total_all, noun: `${F.status.length === 1 ? (F.status[0] === "open" ? "open " : F.status[0] === "fixed" ? "fixed " : "") : ""}findings`, took: d.took_ms,
+      clearAll: () => { F.ex = {}; F.page = 1; refresh(); } });
+    $("#v-csv").onclick = () => EX.download(`/explore/findings?${EX.qs({ ...vApi(vParams()), format: "csv" })}`, `${fmt((vLast && vLast.total) || 0)} findings`);
     const isOn = (key) => ({ severity: F.severity.length, cve: F.cve || F.cvss || F.cveid, finding: false, asset: F.asset, exploit: F.exploit.length, category: F.category.length,
       first: F.first, last: F.last, source: F.engines.length, status: !(F.status.length === 1 && F.status[0] === "open") })[key];
     const paintHeads = () => v.querySelectorAll("[data-vfh]").forEach((sp) => { sp.innerHTML = fbtn(sp.dataset.vfh, !!isOn(sp.dataset.vfh)); });
+    let vSeq = 0;
     const refresh = async () => {
-      const qs = new URLSearchParams({ page: F.page, size: 25, q: F.q, status: F.status.length ? F.status.join("|") : "all" });
-      if (F.severity.length) qs.set("severity", F.severity.map((x) => (x === "info" ? "info|unknown" : x)).join("|"));
-      if (F.engines.length) qs.set("source", F.engines.join("|"));
-      if (F.category.length) qs.set("category", F.category.join("|"));
-      if (F.exploit.length) qs.set("exploit", F.exploit.join("|"));
-      if (F.evidence) qs.set("evidence", F.evidence);
-      if (F.cve) qs.set("cve", F.cve); if (F.cvss) qs.set("cvss_min", F.cvss); if (F.cveid) qs.set("cve_id", F.cveid);
-      if (F.asset) qs.set("asset", F.asset); if (F.first) qs.set("first_days", F.first); if (F.last) qs.set("last_days", F.last);
-      let d; try { d = await api("/vulns?" + qs); } catch (e) { if (!viewStale(v) && $("#v-body")) $("#v-body").innerHTML = emptyRow(11, `Could not load findings: ${e.message}`); return; }
-      if (viewStale(v) || !$("#v-body")) return;   // the reader left the page while the request was in flight
+      const my = ++vSeq, o = vParams(), sig = EX.qs({ ...o, sort: "", dir: "" }), want = sig !== vSig;
+      const qs = EX.qs({ ...vApi(o), page: F.page, size: 25, facets: want ? VFACETS.join(",") : "0" });
+      let d; try { d = await api("/explore/findings?" + qs); } catch (e) { if (!viewStale(v) && $("#v-body")) $("#v-body").innerHTML = emptyRow(11, `Could not load findings: ${e.message}`); return; }
+      if (my !== vSeq || viewStale(v) || !$("#v-body")) return;   // a newer filter, or the reader left the page mid-request
+      if (want) { vFacets = d.facets || {}; vSig = sig; }
+      vLast = d;
+      EX.setUrl("vulns", { ...o, page: F.page > 1 ? F.page : "" }, !vReplace); vReplace = false;
+      paintVFacets(d);
       draw(d);
     };
     /* a column's filter: a small popover with that column's own values (checkboxes, one choice, or text) */
@@ -3603,7 +3631,7 @@ const VIEWS = {
       $("#v-chips").innerHTML = chips.length ? chips.map((ch, i) => `<button data-chip="${i}" class="inline-flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-full border border-accent/30 bg-accent/[.07] text-[12px] text-accent hover:bg-accent/15 transition-colors">${esc(ch.label)}${ph("x", "text-[11px]")}</button>`).join("")
         + `<button id="v-clear" class="h-7 px-2 text-[12px] text-muted hover:text-fg">Clear all</button>` : "";
       $("#v-chips").querySelectorAll("[data-chip]").forEach((b) => b.onclick = () => { chips[+b.dataset.chip].clear(); F.page = 1; refresh(); });
-      const clr = $("#v-clear"); if (clr) clr.onclick = () => { Object.assign(F, { ...DEF, evidence: F.evidence, status: ["open"], severity: [], engines: [], category: [], exploit: [] }); $("#v-q").value = ""; refresh(); };
+      const clr = $("#v-clear"); if (clr) clr.onclick = () => { Object.assign(F, { ...DEF, evidence: F.evidence, status: ["open"], severity: [], engines: [], category: [], exploit: [], ex: {} }); $("#v-q").value = ""; refresh(); };
       const any = chips.length || F.q || F.evidence;
       const rowTr = (r) => {
         const cve = /^CVE-/i.test(r.vuln_id);
@@ -3653,13 +3681,15 @@ const VIEWS = {
       $("#v-pager").innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span><div class="flex items-center gap-2"><button id="pg-prev" ${F.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${F.page}</span><button id="pg-next" ${to >= d.total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
       $("#pg-prev").onclick = () => { F.page--; refresh(); }; $("#pg-next").onclick = () => { F.page++; refresh(); };
     };
-    $("#v-q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { F.q = e.target.value; F.page = 1; refresh(); }, 280); };
+    $("#v-q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { F.q = e.target.value; F.page = 1; vReplace = true; refresh(); }, 250); };
+    vReplace = true;   // the first paint rewrites the URL in place — it is not a step the back button should revisit
     await refresh();
     // Shareable evidence deep-link: #vulns?open=<id|vuln_id> auto-opens the drawer.
-    const rq = state.routeQuery || {};
+    const rq = _rqv;
     if (rq.open) {
-      const all = await api("/vulns?size=500&status=" + encodeURIComponent(F.status.length ? F.status.join("|") : "all")).catch(() => ({ rows: [] }));
-      const row = (all.rows || []).find((r) => String(r.id) === String(rq.open) || r.vuln_id === rq.open);
+      // by id straight from the server (the old lookup scanned the first 500 findings and missed the rest)
+      const row = /^\d+$/.test(String(rq.open)) ? await api("/explore/findings/" + rq.open).catch(() => null)
+        : ((await api("/explore/findings?" + EX.qs({ q: rq.open, status: "all", size: 1, facets: "0" })).catch(() => ({ rows: [] }))).rows || [])[0];
       if (row) { openVuln(row); delete state.routeQuery.open; }
     }
   },
@@ -3733,7 +3763,9 @@ const VIEWS = {
   /* ---------- Query pages — Surface Command "All IP Addresses" / "All Network Services" ---------- */
   /* ---------- Inventory → Technologies: what the surface is built with, and which assets expose it ---------- */
   async technologies(v) {
-    const d = await api("/technologies");
+    // names and counts come from SQL (/explore/technologies); the services behind the picked names are paged on the
+    // server (/explore/web), so a technology on 2,000 services is listed in full (the old list stopped at 250 per name)
+    const d = await api("/explore/technologies");
     if (viewStale(v)) return;
     const TERM = [/nginx|apache|iis|httpd|litespeed|caddy|openresty|tomcat|envoy|traefik|jetty|gunicorn|unicorn/i, /wordpress|drupal|joomla|magento|shopify|wix|squarespace|typo3|ghost|contentful/i,
       /react|next\.?js|angular|vue|svelte|node\.?js|express|spring|laravel|django|flask|rails|asp\.?net|dotnet|jquery|bootstrap|tailwind|nuxt|gatsby/i,
@@ -3745,26 +3777,28 @@ const VIEWS = {
     const rows = (d.rows || []).map((r) => ({ ...r, cat: catOf(r.name) }));
     const cats = CATS.filter((c) => rows.some((r) => r.cat === c));
     const rq = state.routeQuery || {};
-    // several categories and several technologies can be picked; the asset list shows services with any (or all) of them
-    let q = rq.q || "", match = "any";
+    // several categories and several technologies can be picked; the service list shows any (or all) of them.
+    // Everything picked lives in the URL: #technologies?tech=nginx|php&match=all
+    let q = rq.q || "", match = rq.match === "all" ? "all" : "any", page = Math.max(1, +rq.page || 1), aq = rq.aq || "";
     const cats_ = new Set(String(rq.cat || "").split("|").filter(Boolean));
     const sel = new Set(String(rq.tech || "").split("|").filter(Boolean).map((x) => x.toLowerCase()));
+    const syncUrl = (push) => EX.setUrl("technologies", { q, cat: [...cats_], tech: [...sel], match: sel.size > 1 && match === "all" ? "all" : "", aq, page: sel.size && page > 1 ? page : "" }, push);
     const icon = (n) => brandIcon(n, 26) || ph("stack", "text-[26px] text-[#9aa1ab]");
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="card p-5 flex flex-wrap items-center gap-5">
         <span class="size-11 rounded-2xl bg-[#eef3fb] text-[#2f6bed] grid place-items-center shrink-0">${ph("stack", "text-[22px]")}</span>
         <div class="min-w-0 flex-1 basis-[280px]"><div class="text-[17px] font-semibold text-[#17181c]">Technologies on your surface</div>
-          <div class="text-[12.5px] text-muted mt-1">Pick one or more technologies to see the assets exposing them. Categories can be combined too.</div></div>
+          <div class="text-[12.5px] text-muted mt-1">Pick one or more technologies to see the services exposing them. Categories can be combined too.</div></div>
         <div class="flex gap-6 text-right shrink-0"><div><div class="text-[28px] leading-none font-semibold tnum">${fmt(d.total)}</div><div class="text-[11.5px] text-muted mt-1">technologies</div></div>
           <div><div class="text-[28px] leading-none font-semibold tnum">${fmt(d.hosts)}</div><div class="text-[11.5px] text-muted mt-1">web hosts</div></div></div></div>
       <div class="flex flex-wrap items-center gap-2">
-        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="tech-q" value="${esc(q)}" placeholder="Search technologies" class="h-9 w-[240px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none focus:border-borderStrong"/></div>
+        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="tech-q" data-ex-search value="${esc(q)}" placeholder="Search technologies" class="h-9 w-[240px] rounded-xl border border-border bg-surface pl-9 pr-9 text-[13px] outline-none focus:border-borderStrong"/>${EX.searchHint}</div>
         <div class="flex flex-wrap items-center gap-1">${cats.map((c) => `<button data-cat="${esc(c)}" class="tech-cat h-8 px-3 rounded-full border text-[12.5px] font-medium whitespace-nowrap"></button>`).join("")}</div>
         <span class="ml-auto flex items-center gap-2"><span id="tech-n" class="text-[12px] text-muted tnum"></span>
           <button id="tech-all" class="h-8 px-2.5 rounded-md text-[12px] text-accent hover:bg-accent/10">Select shown</button>
           <button id="tech-none" class="h-8 px-2.5 rounded-md text-[12px] text-muted hover:bg-surface2">Clear</button></span></div>
-      <div id="tech-grid" class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3"></div>
-      <section id="tech-assets" class="card overflow-hidden hidden"></section></div>`;
+      <section id="tech-assets" class="card overflow-hidden hidden"></section>
+      <div id="tech-grid" class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3"></div></div>`;
     const grid = $("#tech-grid", v), panel = $("#tech-assets", v), count = $("#tech-n", v);
     const shown = () => { const ql = q.trim().toLowerCase(); return rows.filter((r) => (!cats_.size || cats_.has(r.cat)) && (!ql || r.name.toLowerCase().includes(ql))); };
     const paintCats = () => v.querySelectorAll("[data-cat]").forEach((b) => { const c = b.dataset.cat, on = cats_.has(c), n = rows.filter((r) => r.cat === c).length;
@@ -3772,71 +3806,73 @@ const VIEWS = {
       b.innerHTML = `${on ? ph("check", "text-[11px] mr-1") : ""}${esc(c)} <span class="tnum opacity-60">${n}</span>`; });
     const paintGrid = () => {
       const list = shown();
-      count.textContent = `${fmt(list.length)} of ${fmt(rows.length)}${sel.size ? ` · ${sel.size} selected` : ""}`;
+      count.textContent = `Showing ${fmt(list.length)} of ${fmt(rows.length)}${sel.size ? ` · ${sel.size} selected` : ""}`;
       grid.innerHTML = list.map((r) => { const on = sel.has(r.name.toLowerCase());
         return `<button data-tech="${esc(r.name)}" aria-pressed="${on}" class="card card-hover p-4 text-left flex items-start gap-3 ${on ? "ring-2 ring-accent/50 bg-[#f7faff]" : ""}">
         <span class="size-10 rounded-xl bg-white border border-border grid place-items-center shrink-0">${icon(r.name)}</span>
         <span class="min-w-0 flex-1"><span class="block text-[14px] font-semibold text-[#17181c] truncate" title="${esc(r.name)}">${esc(r.name)}</span>
           <span class="block text-[11.5px] text-muted mt-0.5">${esc(r.cat)}</span>
-          <span class="block text-[12px] text-fg2 mt-2 tnum">${fmt(r.count)} service${r.count === 1 ? "" : "s"}</span></span>
+          <span class="block text-[12px] text-fg2 mt-2 tnum">${plural(r.count, "service")} · ${plural(r.hosts, "host")}</span></span>
         <span class="size-5 rounded-md border grid place-items-center shrink-0 ${on ? "bg-accent border-accent text-white" : "border-border"}">${on ? ph("check", "text-[12px]") : ""}</span></button>`; }).join("")
         || `<div class="card p-10 text-center text-[13px] text-muted col-span-full">No technology matches this filter.</div>`;
-      grid.querySelectorAll("[data-tech]").forEach((b) => b.onclick = () => { const k = b.dataset.tech.toLowerCase(); sel.has(k) ? sel.delete(k) : sel.add(k); paintGrid(); paintAssets(); });
+      grid.querySelectorAll("[data-tech]").forEach((b) => b.onclick = () => { const k = b.dataset.tech.toLowerCase(); sel.has(k) ? sel.delete(k) : sel.add(k); page = 1; syncUrl(true); paintGrid(); paintAssets(); });
     };
-    const paintAssets = () => {
-      const picked = rows.filter((r) => sel.has(r.name.toLowerCase()));
+    let aSeq = 0;
+    const paintAssets = async () => {
+      const picked = [...sel].map((k) => rows.find((r) => r.name.toLowerCase() === k) || { name: k, count: 0 });
       if (!picked.length) { panel.classList.add("hidden"); return; }
-      const by = new Map();   // ip:port -> {asset, techs}
-      picked.forEach((t) => t.assets.forEach((a) => { const k = `${a.ip}:${a.port}`; const e = by.get(k) || { a, techs: [] }; e.techs.push(t.name); by.set(k, e); }));
-      const list = [...by.values()].filter((e) => match === "any" || e.techs.length === picked.length);
+      const my = ++aSeq, size = 25;
+      const params = { tech: [...sel], match: picked.length > 1 ? match : "", q: aq };
       panel.classList.remove("hidden");
-      panel.innerHTML = `<div class="px-5 py-3 border-b border-border flex flex-wrap items-center gap-2">
+      const head = `<div class="px-5 py-3 border-b border-border flex flex-wrap items-center gap-2">
           <div class="flex flex-wrap items-center gap-1 min-w-0">${picked.map((t) => `<span class="inline-flex items-center gap-1 h-7 pl-1.5 pr-1 rounded-full border border-border bg-white text-[12px]">${brandIcon(t.name, 14) || ""}${esc(t.name)}<button data-unsel="${esc(t.name)}" class="size-5 grid place-items-center rounded-full text-muted hover:text-fg" aria-label="Remove ${esc(t.name)}">${ph("x", "text-[11px]")}</button></span>`).join("")}</div>
           ${picked.length > 1 ? `<div class="inline-flex p-0.5 rounded-lg bg-[#f1f3f6] ml-1">${[["any", "Any of them"], ["all", "All of them"]].map(([k, l]) => `<button data-match="${k}" class="h-7 px-2.5 rounded-md text-[12px] font-medium ${match === k ? "bg-white shadow-sm ring-1 ring-[#e4e6eb] text-[#17181c]" : "text-[#6b7280]"}">${l}</button>`).join("")}</div>` : ""}
-          <span class="ml-auto text-[12px] text-muted tnum">${fmt(list.length)} service${list.length === 1 ? "" : "s"}</span>
+          <div class="relative ml-1">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="tech-aq" value="${esc(aq)}" placeholder="Filter by IP, CIDR, port, title…" class="h-8 w-[220px] rounded-lg border border-border bg-surface pl-8 pr-2 text-[12.5px] outline-none focus:border-borderStrong"/></div>
+          <span id="tech-an" class="ml-auto text-[12px] text-muted tnum"></span>
+          <button id="tech-csv" class="btn btn-ghost h-8 px-2.5 inline-flex items-center gap-1.5 text-[12.5px]">${ph("download-simple", "text-[14px]")}Export CSV</button>
           <button id="tech-close" class="text-[12px] text-muted hover:text-fg">Close</button></div>
-        <div class="overflow-x-auto"><table class="w-full text-[13px]"><thead><tr class="border-b border-border"><th class="pl-5 pr-2 py-2.5">Asset</th><th class="px-2 py-2.5">Port</th><th class="px-2 py-2.5">Technologies</th><th class="px-2 py-2.5">Page</th><th class="px-2 py-2.5">Server</th></tr></thead>
-        <tbody>${list.map(({ a, techs }) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
-          <td class="pl-5 pr-2 py-2.5">${ipLink(a.ip)}</td><td class="px-2 py-2.5 font-mono tnum text-fg2">${a.port}<span class="text-muted text-[11px]"> · ${esc(a.scheme)}</span></td>
-          <td class="px-2 py-2.5">${techLine(techs, 4)}</td>
+        <div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[13px]"><thead><tr class="border-b border-border text-left text-fg2"><th class="pl-5 pr-2 py-2.5 font-medium">Asset</th><th class="px-2 py-2.5 font-medium">Port</th><th class="px-2 py-2.5 font-medium">Technologies</th><th class="px-2 py-2.5 font-medium">Page</th><th class="px-2 py-2.5 font-medium">Server</th></tr></thead>
+        <tbody id="tech-abody"><tr><td colspan="5" class="px-5 py-8 text-center text-muted"><span class="animate-pulse">Loading…</span></td></tr></tbody></table></div>
+        <div id="tech-apager" class="flex items-center justify-between gap-3 px-5 py-2.5 border-t border-border text-[12.5px] text-muted"></div>`;
+      if (!panel.querySelector("#tech-abody")) panel.innerHTML = head; else { const keepFocus = document.activeElement && document.activeElement.id === "tech-aq"; panel.innerHTML = head; if (keepFocus) { const i = $("#tech-aq", panel); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }
+      $("#tech-close", panel).onclick = () => { sel.clear(); page = 1; syncUrl(true); panel.classList.add("hidden"); paintGrid(); };
+      panel.querySelectorAll("[data-unsel]").forEach((b) => b.onclick = () => { sel.delete(b.dataset.unsel.toLowerCase()); page = 1; syncUrl(true); paintGrid(); paintAssets(); });
+      panel.querySelectorAll("[data-match]").forEach((b) => b.onclick = () => { match = b.dataset.match; page = 1; syncUrl(true); paintAssets(); });
+      $("#tech-csv", panel).onclick = () => EX.download(`/explore/web?${EX.qs({ ...params, format: "csv" })}`, "the web services");
+      let tq; $("#tech-aq", panel).oninput = (e) => { clearTimeout(tq); tq = setTimeout(() => { aq = e.target.value.trim(); page = 1; syncUrl(false); paintAssets(); }, 250); };
+      let r;
+      try { r = await api(`/explore/web?${EX.qs({ ...params, page, size })}`); } catch (e) { if (my === aSeq) $("#tech-abody", panel).innerHTML = `<tr><td colspan="5" class="px-5 py-8 text-center text-crit">${esc(e.message)}</td></tr>`; return; }
+      if (my !== aSeq || viewStale(v)) return;
+      const pages = Math.max(1, Math.ceil(r.total / size)), from = r.total ? (page - 1) * size + 1 : 0, to = Math.min(r.total, page * size);
+      $("#tech-an", panel).textContent = `${fmt(r.total)} service${r.total === 1 ? "" : "s"}`;
+      $("#tech-abody", panel).innerHTML = (r.rows || []).map((a) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+          <td class="pl-5 pr-2 py-2.5">${ipLink(a.ip)}${a.hostname ? `<div class="text-[11.5px] text-muted truncate max-w-[220px]">${esc(a.hostname)}</div>` : ""}</td><td class="px-2 py-2.5 font-mono tnum text-fg2">${a.port}<span class="text-muted text-[11px]"> · ${esc(a.scheme || "https")}</span></td>
+          <td class="px-2 py-2.5">${techLine(a.techs, 4)}</td>
           <td class="px-2 py-2.5 text-fg2"><span class="block truncate max-w-[300px]" title="${esc(a.title || a.ip)}">${esc(a.title || "—")}</span></td>
           <td class="px-2 py-2.5 text-fg2"><span class="block truncate max-w-[200px]">${esc(a.server || "—")}</span></td></tr>`).join("")
-          || `<tr><td colspan="5" class="px-5 py-8 text-center text-muted">No service runs all of the selected technologies.</td></tr>`}</tbody></table></div>`;
-      $("#tech-close", panel).onclick = () => { sel.clear(); panel.classList.add("hidden"); paintGrid(); };
-      panel.querySelectorAll("[data-unsel]").forEach((b) => b.onclick = () => { sel.delete(b.dataset.unsel.toLowerCase()); paintGrid(); paintAssets(); });
-      panel.querySelectorAll("[data-match]").forEach((b) => b.onclick = () => { match = b.dataset.match; paintAssets(); });
+        || `<tr><td colspan="5" class="px-5 py-8 text-center text-muted">${picked.length > 1 && match === "all" ? "No service runs all of the selected technologies." : "No service matches."}</td></tr>`;
+      $("#tech-apager", panel).innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(r.total)}</span><div class="flex items-center gap-2"><button data-tp="-1" ${page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${fmt(page)} of ${fmt(pages)}</span><button data-tp="1" ${to >= r.total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
+      panel.querySelectorAll("[data-tp]").forEach((b) => b.onclick = () => { page = Math.min(pages, Math.max(1, page + +b.dataset.tp)); syncUrl(true); paintAssets(); });
     };
-    v.querySelectorAll("[data-cat]").forEach((b) => b.onclick = () => { const c = b.dataset.cat; cats_.has(c) ? cats_.delete(c) : cats_.add(c); paintCats(); paintGrid(); });
-    $("#tech-all", v).onclick = () => { shown().forEach((r) => sel.add(r.name.toLowerCase())); paintGrid(); paintAssets(); };
-    $("#tech-none", v).onclick = () => { sel.clear(); cats_.clear(); paintCats(); paintGrid(); paintAssets(); };
-    let tm; $("#tech-q", v).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { q = e.target.value; paintGrid(); }, 200); };
+    v.querySelectorAll("[data-cat]").forEach((b) => b.onclick = () => { const c = b.dataset.cat; cats_.has(c) ? cats_.delete(c) : cats_.add(c); syncUrl(true); paintCats(); paintGrid(); });
+    $("#tech-all", v).onclick = () => { shown().forEach((r) => sel.add(r.name.toLowerCase())); page = 1; syncUrl(true); paintGrid(); paintAssets(); };
+    $("#tech-none", v).onclick = () => { sel.clear(); cats_.clear(); page = 1; syncUrl(true); paintCats(); paintGrid(); paintAssets(); };
+    let tm; $("#tech-q", v).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { q = e.target.value; syncUrl(false); paintGrid(); }, 200); };
     paintCats(); paintGrid(); paintAssets();
   },
 
   async qips(v) {
     const rq = state.routeQuery || {};
-    const qs = [];
-    if (rq.ips) qs.push(`ips=${encodeURIComponent(rq.ips)}`);
-    if (rq.domain) qs.push(`domain=${encodeURIComponent(rq.domain)}`);
-    if (rq.target) qs.push(`target=${encodeURIComponent(rq.target)}`);
-    if (rq.cidr) qs.push(`cidr=${encodeURIComponent(rq.cidr)}`);
-    state.qipsFilter = qs.length ? Object.fromEntries(qs.map((x) => x.split("=")).map(([k, v]) => [k, decodeURIComponent(v)])) : null;
-    // client mode: fetch the full set once so search, sort, column filters and pagination all run over every row
-    // Server mode: sort, search and page in SQLite over the whole inventory. The old client mode fetched 5,000 rows
-    // and silently dropped the rest, which is exactly the wrong failure on a million-address surface.
-    const ipsFetch = (st) => {
-      const q = new URLSearchParams({ page: st.page, size: st.size });
-      if (st.q) q.set("q", st.q);
-      if (state.qipsFilter) Object.entries(state.qipsFilter).forEach(([k, val]) => q.set(k, val));
-      if (rq.new30) q.set("new30", "1");
-      Object.entries(st.serverFilters || {}).forEach(([k, val]) => q.set(k, val));
-      if (st.sort) { const map = { 0: "ip", 2: "netname", 3: "asn", 4: "org", 5: "os_guess", 9: "attribution" };
-        q.set("sort", map[st.sort.i] || "ip"); q.set("dir", st.sort.dir < 0 ? "desc" : "asc"); }
-      return api(`/hosts?${q.toString()}`);
-    };
-    ipsFetch.colParams = { "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" };
-    await qpage(v, "qips", "All IP Addresses", "IPADDRESS",
-      ["IP Address", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "VirusTotal", "Public?", "Cloud Provider", "Attribution", "Tags"], "IP Address",
+    const QIP_HEADS = ["IP Address", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "VirusTotal", "Public?", "Cloud Provider", "Attribution", "Tags"];
+    // Server mode over /explore/hosts: search, column filters, facets, sort, paging and CSV run in SQLite over every
+    // host (explorer.js keeps them in the URL). The seed-scope deep links (ips / domain / target / cidr / new30) pass through.
+    const ipsFetch = EX.qfetch({ v, route: "qips", key: "qips", path: "/explore/hosts", heads: QIP_HEADS, noun: "IP addresses",
+      colParams: { "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" },
+      sortMap: { 0: "ip", 2: "netname", 3: "asn", 4: "org", 5: "os_guess", 9: "attribution" },
+      facets: ["severity", "kev", "port", "service", "asn", "country", "target", "web", "cert"], extraFacets: ["os", "netname", "attribution", "tag"],
+      scope: ["ips", "domain", "cidr", "new30", "watched", "vt", "critical"] });
+    v = ipsFetch.host;
+    await qpage(v, "qips", "All IP Addresses", "IPADDRESS", QIP_HEADS, "IP Address",
       ipsFetch,
       (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = isPublicIp(r.ip); const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
@@ -3852,38 +3888,22 @@ const VIEWS = {
         <td class="px-2 py-3.5">${tagsCell(r.ip, r.tags)}</td>
         <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("IPADDRESS", r.ip)}</td></tr>`; },
       "No live IP addresses yet — run a scan to populate the surface.");
-    // banner chip for seed-scoped views: #assets?target=<id> opened from a seed click
-    if (state.qipsFilter && (rq.target || rq.cidr || rq.domain)) {
-      const seedLbl = rq.target ? "seed scope" : rq.cidr ? esc(rq.cidr) : esc(rq.domain);
-      v.querySelector(".qpage-head, .card")?.insertAdjacentHTML("beforebegin", `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px] anim mb-3"><span class="text-muted">Showing assets discovered under</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${seedLbl}</span><a href="#qips" class="ml-auto text-accent font-medium hover:underline">Clear filter</a></div>`);
-    }
+    // seed / range / domain scope deep links show as removable chips in the explorer bar above the table
     // Shareable deep-link: #qips?ip=<addr> auto-opens the IP slide-over (Rapid7 parity).
     if (rq.ip) { asIpPanel(rq.ip); delete state.routeQuery.ip; }
   },
   async qservices(v) {
-    const rq = state.routeQuery || {};
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    const pstate = "open";
-    // Server mode, like All IP Addresses: 10k rows was a client-side cap that hid >99% of a million-host surface.
-    const svcFetch = (st) => {
-      const q = new URLSearchParams({ state: pstate, page: st.page, size: st.size });
-      if (st.q) q.set("q", st.q);
-      if (rq.port) q.set("port", rq.port);
-      Object.entries(st.serverFilters || {}).forEach(([k, val]) => q.set(k, val));
-      if (st.sort) { const map = { 0: "ip", 2: "port", 8: "risk", 10: "last_seen" }; q.set("sort", map[st.sort.i] || "port"); q.set("dir", st.sort.dir < 0 ? "desc" : "asc"); }
-      else { q.set("sort", "port"); q.set("dir", "asc"); }
-      return api(`/ports?${q.toString()}`);
-    };
-    svcFetch.colParams = { "Port Number": "port", "Protocol": "proto" };
-    let host_ = el(`<div></div>`);
-    v.innerHTML = "";   // no state filter here: this page lists what our scans measured open (claimed ports stay labelled on each asset)
-    if (rq.port) {
-      const banner = el(`<div class="card px-4 py-2.5 mb-3 flex items-center gap-2 text-[12.5px] anim"><span class="text-muted">Filtered by</span><span class="font-mono rounded-md bg-accent/12 text-accent px-2 py-0.5">port ${esc(String(rq.port))}</span><a href="#qservices${pstate !== "open" ? "?state=" + pstate : ""}" class="ml-auto text-accent font-medium hover:underline">Clear filter</a></div>`);
-      v.append(banner);
-    }
-    v.append(host_);
-    await qpage(host_, "qsvc", "All Network Services", "NETWORKSERVICE",
-      ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Response", "Risk", "First Seen", "Last Seen"], "Port Number",
+    // Server mode over /explore/services: every open service on the surface, filtered, faceted, sorted, paged and
+    // exported in SQLite (explorer.js keeps the filters in the URL, so #qservices?port=3389 links straight to RDP).
+    const SVC_HEADS = ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Response", "Risk", "First Seen", "Last Seen"];
+    const svcFetch = EX.qfetch({ v, route: "qservices", key: "qsvc", path: "/explore/services", heads: SVC_HEADS, noun: "services",
+      colParams: { "Port Number": "port", "Protocol": "proto", "ASN": "asn", "Service Name": "service", "Product / Version": "product" },
+      sortMap: { 0: "ip", 1: "asn", 2: "port", 3: "proto", 4: "hostname", 5: "service", 6: "product", 8: "risk", 9: "first_seen", 10: "last_seen" },
+      facets: ["severity", "kev", "port", "service", "product", "asn", "country", "target", "web", "cert"], extraFacets: ["proto"],
+      scope: ["state", "ip", "risky", "new", "evidence"] });
+    const host_ = svcFetch.host;
+    await qpage(host_, "qsvc", "All Network Services", "NETWORKSERVICE", SVC_HEADS, "Port Number",
       svcFetch,
       (r) => { const sk = qreg("service", `${r.ip}:${r.port}/${r.proto || "tcp"}`, r); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>

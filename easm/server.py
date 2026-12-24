@@ -42,6 +42,8 @@ app.add_middleware(gzipbody.GzipRequestBody)
 # outside integrations (ticketing, SIEM export, scheduled export/report) and the attribution review queue
 app.include_router(integrations.router)
 app.include_router(attribution.router)
+from .ui_explorer import router as _explorer_router  # noqa: E402  explorer: server-side search, facets, CSV export
+app.include_router(_explorer_router)
 
 
 # ------------------------------------------------------------------ security headers + optional API token
