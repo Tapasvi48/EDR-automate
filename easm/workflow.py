@@ -243,7 +243,10 @@ def query(p, seed_sql=None, seed_prm=(), limit=None):
     Returns (rows, total) where rows are decorated and, when overdue=1, filtered in Python (due dates may come from
     the SLA, which SQL does not know)."""
     ensure()
-    w, prm = ["v.vuln_id NOT LIKE 'telco-exposure-%'"], []
+    from . import ui_active   # the request's findings mode (?mode=active|passive|all; default active)
+    # an explicit older ?evidence= filter (below) keeps its own meaning over every finding
+    fm = ui_active.norm(p.get("mode")) if p.get("mode") is not None else ("all" if p.get("evidence") else ui_active.current())
+    w, prm = ["v.vuln_id NOT LIKE 'telco-exposure-%'", ui_active.pred("v", fm)], []
     raw = str(p.get("status") or "open|in-progress").strip().lower()
     if raw != "all":
         sts = [x.replace(" ", "_") for x in raw.split("|") if x]

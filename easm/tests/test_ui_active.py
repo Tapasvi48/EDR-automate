@@ -277,6 +277,8 @@ class ActiveModeApiTests(unittest.TestCase):
         csv_text = self.client.get("/api/easm/export/vulns", params={"mode": "active"}).text
         self.assertIn("mode", csv_text.splitlines()[0])
         self.check("findings report", lambda m: self.get("/api/easm/findings", m)["totals"]["vulns"])
+        unres = "status IN ('open','in-progress')"
+        self.check("reports export", lambda m: len(self.get("/api/easm/reports/export/findings", m, fmt="json")["rows"]), unres)
 
     def test_query_results_and_counts(self):
         self.check("query run", lambda m: self.get("/api/easm/query/run", m, text="type:findings", size=1)["total"], "1=1")

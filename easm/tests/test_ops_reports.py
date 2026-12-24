@@ -14,6 +14,7 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
+from easm import ui_active  # noqa: E402
 from easm import db, notify, reports, scanner, seedimport, server, workflow
 
 _TMP = None
@@ -292,6 +293,19 @@ class ExecutiveTests(Base):
 
 # ------------------------------------------------------------------ exports
 class ExportTests(Base):
+    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and export every finding, so they run
+    # with the "all" default; test_ui_active.py covers the active default and the three modes.
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._mode = mock.patch.object(ui_active, "DEFAULT", "all")
+        cls._mode.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._mode.stop()
+        super().tearDownClass()
+
     def test_each_kind_as_csv_and_json(self):
         self.surface()
         for kind, n in (("hosts", 3), ("ports", 4), ("findings", 4), ("certificates", 2)):

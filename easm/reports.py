@@ -575,7 +575,8 @@ def executive(seed=None, days=30, s=None):
     days = _int(days, 30, 1, 365)
     since = db.iso(db.now() - timedelta(days=days))
     sc = (lambda col: (" AND " + _apply(sql, col)) if sql else "")
-    conf = evidence.counted_sql("v.source", with_likely=True)
+    from . import ui_active   # findings follow the request's mode (default active: a version match is not proof)
+    conf = ui_active.pred("v")
     one = lambda q, p=(): (db.get_conn().execute(q, p).fetchone() or [0])[0] or 0  # noqa: E731
     sev = {r["sev"]: r["n"] for r in db.rows(f"""SELECT lower(v.severity) sev, COUNT(*) n FROM vulns v WHERE v.status IN ('open','in-progress')
                                                 AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {conf}{sc('v.ip')} GROUP BY 1""", prm)}
