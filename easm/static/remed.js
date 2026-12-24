@@ -687,8 +687,104 @@
     paint();
   }
 
+  /* ================================================================== Risk configuration (p-082 / p-076) */
+  async function riskConfigView(v) {
+    let R;
+    try { R = await api("/remed/config"); } catch (e) { v.innerHTML = `<div class="card p-6 text-crit text-[13px]">${esc(e.message)}</div>`; return; }
+    if (viewStale(v)) return;
+    const admin = isAdmin();
+    const saved = { ...R.config };
+    let C = { ...R.config }, P = R, timer;
+    const dis = admin ? "" : "disabled";
+    const slider = (key, min, max, step, aria) => `<input type="range" data-k="${key}" min="${min}" max="${max}" step="${step}" value="${C[key]}" ${dis} aria-label="${esc(aria)}" class="w-full h-2 cursor-pointer disabled:cursor-not-allowed" style="accent-color: rgb(var(--c-fg))"/>`;
+    const sec = (title, sub) => `<div class="pt-6"><div class="text-[12.5px] font-semibold tracking-wide uppercase text-fg2">${title}</div>${sub ? `<div class="text-[12.5px] text-muted mt-0.5">${sub}</div>` : ""}</div>`;
+    v.innerHTML = `<div class="anim max-w-[980px]"><div class="card overflow-hidden">
+      <div class="flex flex-wrap items-center gap-3 px-5 py-3 border-b border-border"><a href="#vulns" class="inline-flex items-center gap-1.5 rounded-full bg-surface2 px-3 py-1.5 text-[12.5px] text-fg2 hover:text-fg">${ph("arrow-left", "text-[13px]")}Back to Vulnerabilities</a><span class="h-5 w-px bg-border"></span><span class="text-[14px] font-semibold text-fg">Settings</span>
+        <a href="#remediation" class="ml-auto text-[12.5px] text-accent hover:underline">Remediation Hub</a></div>
+      <div class="px-5 sm:px-7 pb-7">
+        <div class="pt-5">${tabStrip([["risk", "Risk configuration", null]], "risk", "data-rct")}</div>
+        <div class="mt-5 flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-border">
+          <div><div class="text-[15px] font-semibold text-fg">Risk configuration</div><div class="text-[12.5px] text-muted mt-0.5 max-w-[560px]">Risk is scored in two layers: threat (how dangerous the vulnerability is) and asset context (how exposed the service is). It ranks findings, solutions and plans in this console only — the scanner's own scoring is unchanged.</div></div>
+          <div class="flex items-center gap-2">${admin ? `<button type="button" data-reset class="h-10 px-3 rounded-lg inline-flex items-center gap-1.5 text-[13px] font-medium text-fg2 hover:bg-surface2">${ph("arrow-counter-clockwise", "text-[15px]")}Reset to defaults</button>
+            <button type="button" data-apply disabled class="btn btn-accent h-10 px-4 text-[13px] disabled:opacity-45 disabled:cursor-not-allowed">Apply changes</button>` : `<span class="text-[12px] text-muted">Read only — an administrator changes these.</span>`}</div></div>
+        ${sec(`${ph("info", "text-[14px] align-[-2px] mr-1")}How risk is scored`)}
+        <div data-ex class="mt-2 rounded-xl border border-border bg-surface2/60 p-4 font-mono text-[12.5px] text-fg2 leading-relaxed overflow-x-auto"></div>
+        ${sec("Threat — how dangerous is the vulnerability?", "Balance technical impact (CVSS) against exploitation likelihood (EPSS, the chance of exploitation in the next 30 days).")}
+        <div class="mt-3 flex items-center justify-between text-[13.5px] font-semibold text-fg"><span data-wl></span><span data-wi></span></div>
+        <div class="mt-2">${slider("w_impact", 0, 100, 5, "Technical impact weight")}</div>
+        <div class="flex justify-between text-[12px] text-muted mt-1"><span>All likelihood</span><span>All impact</span></div>
+        ${sec("KEV handling")}
+        <div class="mt-3 flex items-start justify-between gap-4"><div><div class="text-[13.5px] font-semibold text-fg">Raise score for KEV-listed vulnerabilities</div><div class="text-[12.5px] text-muted mt-0.5 max-w-[640px]">Findings on the CISA Known Exploited Vulnerabilities list get a threat of at least the floor below, whatever their severity and EPSS.</div></div>
+          <label class="relative inline-flex items-center cursor-pointer shrink-0"><input type="checkbox" data-kev class="sr-only peer" ${C.kev_on ? "checked" : ""} ${dis} aria-label="Raise score for KEV-listed vulnerabilities"/><span class="w-11 h-6 rounded-full bg-border peer-checked:bg-fg transition-colors"></span><span class="absolute left-0.5 top-0.5 size-5 rounded-full bg-surface shadow transition-transform peer-checked:translate-x-5"></span></label></div>
+        <div class="mt-4 flex items-end justify-between"><div><div class="text-[13.5px] font-semibold text-fg">KEV score floor</div><div class="text-[12.5px] text-muted">Minimum threat for a KEV-listed vulnerability</div></div><span data-kf class="font-mono text-[22px] font-semibold text-fg tnum"></span></div>
+        <div class="mt-2">${slider("kev_floor", 0, 100, 1, "KEV score floor")}</div>
+        ${sec("Asset context — how exposed is the service?", "Context scales the threat. It can never make a harmless finding critical — the multiplier is capped at ×1.5.")}
+        <div class="mt-3 flex items-end justify-between"><div><div class="text-[13.5px] font-semibold text-fg">Exposed remote-access, database and file-sharing services</div><div class="text-[12.5px] text-muted">Multiplies the risk of a finding on RDP, Telnet, databases, SMB, Redis, Elasticsearch … — ×1.00 means no effect</div></div><span data-xm class="font-mono text-[22px] font-semibold text-fg tnum"></span></div>
+        <div class="mt-2">${slider("exposure", 100, 150, 5, "Exposure multiplier")}</div>
+        <div class="mt-8 rounded-2xl border border-border p-5">
+          <div class="flex items-start justify-between gap-4"><div><div class="text-[12.5px] font-semibold tracking-wide uppercase text-fg2">Prioritization threshold</div><div class="text-[12.5px] text-muted mt-0.5">Minimum score to prioritize a vulnerability</div></div><span data-th class="font-mono text-[26px] font-semibold text-fg tnum"></span></div>
+          <div class="mt-3">${slider("threshold", 0, 100, 1, "Prioritization threshold")}</div>
+          <div class="relative mt-2 h-3 rounded-full" style="background:linear-gradient(90deg, rgb(var(--c-good)), rgb(var(--c-warn)) 55%, rgb(var(--c-crit)))"><span data-thm class="absolute -top-1 h-5 w-0.5 bg-fg"></span></div>
+          <div class="flex justify-between text-[12px] text-muted mt-1.5"><span>Low risk</span><span>High risk</span></div>
+          <div data-hist class="mt-4 h-16 flex items-end gap-[3px]" aria-hidden="true"></div>
+          <div data-prev class="mt-3 rounded-xl border border-border px-4 py-3 text-[13px] text-fg2"></div></div>
+        <div class="mt-8"><div class="text-[12.5px] font-semibold tracking-wide uppercase text-fg2">Plan priority thresholds</div><div class="text-[12.5px] text-muted mt-0.5">Standard deviations from the mean risk reduction. Plans and solutions above each threshold get that priority level.</div>
+          ${[["sd_critical", "Critical", "bg-crit", "Top ~7% (default +1.5 SD)"], ["sd_high", "High", "bg-serious", "Top ~31% (default +0.5 SD)"], ["sd_medium", "Medium", "bg-warn", "Middle ~38% (default −0.5 SD)"]].map(([k, l, dot, sub]) => `
+          <div class="mt-5 flex items-end justify-between"><div><div class="flex items-center gap-2 text-[14px] font-semibold text-fg"><span class="size-3 rounded-full ${dot}"></span>${l}</div><div class="text-[12.5px] text-muted ml-5">${sub}</div></div><span data-sd="${k}" class="font-mono text-[22px] font-semibold text-fg tnum"></span></div>
+          <div class="mt-2">${slider(k, -3, 3, 0.1, l + " plan threshold")}</div>`).join("")}
+          <div data-ord class="mt-4 text-[13.5px] font-medium inline-flex items-center gap-2"></div></div></div></div></div>`;
+    const fx = (n) => Number(n).toFixed(2);
+    const sd = (n) => (n >= 0 ? "+" : "−") + Math.abs(Number(n)).toFixed(1) + " SD";
+    const paint = () => {
+      $("[data-wi]", v).textContent = `Technical impact ${C.w_impact}%`;
+      $("[data-wl]", v).textContent = `Exploitation likelihood ${100 - C.w_impact}%`;
+      $("[data-kf]", v).textContent = fx(C.kev_floor / 100);
+      $("[data-xm]", v).textContent = "×" + fx(C.exposure / 100);
+      $("[data-th]", v).textContent = C.threshold + "%";
+      $("[data-thm]", v).style.left = `calc(${C.threshold}% - 1px)`;
+      ["sd_critical", "sd_high", "sd_medium"].forEach((k) => { $(`[data-sd="${k}"]`, v).textContent = sd(C[k]); });
+      const ok = C.sd_critical >= C.sd_high && C.sd_high >= C.sd_medium;
+      $("[data-ord]", v).className = `mt-4 text-[13.5px] font-medium inline-flex items-center gap-2 ${ok ? "text-good" : "text-crit"}`;
+      $("[data-ord]", v).innerHTML = ok ? `${ph("check", "text-[16px]")}Thresholds ordered correctly: critical ≥ high ≥ medium` : `${ph("warning", "text-[16px]")}Thresholds must be ordered: critical ≥ high ≥ medium`;
+      const dirty = JSON.stringify(C) !== JSON.stringify(saved);
+      const ap = $("[data-apply]", v); if (ap) ap.disabled = !dirty || !ok;
+      const E = P.example;
+      $("[data-ex]", v).innerHTML = `<div class="text-muted">Example: CVSS ${E.cvss} · EPSS ${Math.round(E.epss * 100)}% · KEV-listed, on an exposed database service</div>
+        <div class="grid grid-cols-[18px_96px_56px_1fr] gap-x-2 mt-2 items-baseline min-w-[560px]">
+          <span></span><b class="text-fg">Threat</b><b class="text-fg tnum">${fx(E.threat)}</b><span>${C.w_impact}% technical impact (${fx(E.impact)}) + ${100 - C.w_impact}% exploitation likelihood (${fx(E.likelihood)})${E.kev_raised ? `, raised to the KEV floor` : C.kev_on ? ", above the KEV floor" : ""}</span>
+          <span>×</span><b class="text-fg">Context</b><b class="text-fg tnum">${fx(E.context)}</b><span>exposed service ×${fx(C.exposure / 100)}</span>
+          <span class="col-span-4 border-t border-border my-1.5"></span>
+          <span>=</span><b class="text-fg">Risk score</b><b class="text-fg tnum text-[14px]">${fx(E.score)}</b><span>${E.prioritized ? `at or above the ${C.threshold}% threshold — prioritized` : `below the ${C.threshold}% threshold — not prioritized`} (shown as ${(E.score * 10).toFixed(1)} of 10)</span></div>`;
+      const H = P.histogram || [], mx = Math.max(1, ...H);
+      $("[data-hist]", v).innerHTML = H.map((n, i) => `<span class="flex-1 rounded-t ${i * 5 >= C.threshold ? "bg-accent/70" : "bg-border"}" style="height:${Math.max(2, Math.round(n / mx * 100))}%" title="${i * 5}–${i * 5 + 5}%: ${n} findings"></span>`).join("");
+      const pv = P.preview;
+      $("[data-prev]", v).innerHTML = dirty
+        ? `With these settings <b class="text-fg tnum">${fmt(pv.prioritized)}</b> of ${fmt(pv.unified)} unified vulnerabilities are prioritized <span class="text-muted">(now ${fmt(pv.current)}, ${pv.prioritized - pv.current >= 0 ? "+" : "−"}${fmt(Math.abs(pv.prioritized - pv.current))})</span>.`
+        : `Adjust weights or threshold to preview the impact on prioritized vulnerabilities — now <b class="text-fg tnum">${fmt(pv.current)}</b> of ${fmt(pv.unified)}.`;
+    };
+    const preview = () => { clearTimeout(timer); timer = setTimeout(async () => {
+      try { P = await api("/remed/config/preview?" + new URLSearchParams(Object.entries(C).map(([k, x]) => [k, String(x)])).toString()); if (!viewStale(v)) paint(); } catch { /* keep the last preview */ } }, 180); };
+    v.querySelectorAll("[data-k]").forEach((s) => s.oninput = () => { const k = s.dataset.k; C[k] = k.startsWith("sd_") ? Math.round(+s.value * 10) / 10 : +s.value; paint(); preview(); });
+    const kv = $("[data-kev]", v); kv.onchange = () => { C.kev_on = kv.checked; paint(); preview(); };
+    const ap = $("[data-apply]", v);
+    if (ap) ap.onclick = async () => {
+      try { const r = await api("/remed/config", { method: "POST", body: C }); Object.assign(saved, r.config); C = { ...r.config }; toast("Risk configuration applied"); preview(); paint(); } catch (e) { toast(e.message, true); } };
+    const rs = $("[data-reset]", v);
+    if (rs) rs.onclick = async () => {
+      if (!(await askConfirm({ title: "Reset to defaults?", body: "Weights and thresholds return to their defaults and apply at once.", verb: "Reset" }))) return;
+      try { const r = await api("/remed/config", { method: "POST", body: { reset: true } }); Object.assign(saved, r.config); C = { ...r.config };
+        v.querySelectorAll("[data-k]").forEach((s) => { s.value = C[s.dataset.k]; }); kv.checked = C.kev_on; toast("Defaults restored"); preview(); paint(); } catch (e) { toast(e.message, true); } };
+    paint();
+  }
+
   window.REMED = { vulnHeader, openPlan, openSolution, planDialog, drawer, tabStrip, pager, sevPill, priPill, kevPill, cvssPill, epssBar, scorePill, statusPill, segBtn, kfmt, qs, download, isAdmin, PRI, PRI_BORDER, SEVS, PLAN_ST, inpCls, selCls, info };
   VIEWS.remediation = hubView;
+  VIEWS.riskconfig = riskConfigView;
+  if (!NAV.some((n) => n[0] === "riskconfig")) {
+    const at = NAV.findIndex((n) => n[0] === "settings");
+    NAV.splice(at < 0 ? NAV.length : at + 1, 0,
+      ["riskconfig", "Risk configuration", "Configurations", "sliders", "Weights for CVSS, EPSS, KEV and exposure, the prioritization threshold and plan priority levels."]);
+  }
   if (!NAV.some((n) => n[0] === "remediation")) {
     const at = NAV.findIndex((n) => n[0] === "vulns");
     NAV.splice(at < 0 ? NAV.length : at + 1, 0,
