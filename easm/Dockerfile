@@ -124,11 +124,11 @@ RUN for i in 1 2 3 4 5 6; do \
 
 # ---- 2b. toolbase: pybase + every scan tool except Chromium ----
 FROM pybase AS toolbase
-# No ProjectDiscovery cloud: no PDCP key, nuclei's result upload off (read by nuclei's runner); ZAP silent. The nuclei
-# template tree is the pinned, stripped one from the templates stage (the scanner passes it with -t).
+# No ProjectDiscovery cloud: nuclei's result upload off (read by nuclei's runner; the process runner also drops any
+# PDCP_* key from every tool's environment, egress.tool_env); ZAP silent. The nuclei template tree is the pinned,
+# stripped one from the templates stage (the scanner passes it with -t).
 ENV DISABLE_CLOUD_UPLOAD=true \
     DISABLE_CLOUD_UPLOAD_WRN=true \
-    PDCP_API_KEY= \
     ZAP_SILENT=1 \
     NUCLEI_TEMPLATES_DIR=/root/nuclei-templates
 # System scanners + web/TLS tools that the app uses "if installed":
