@@ -1371,6 +1371,170 @@ def scan_artifacts(job_id: int = None, scan_id: int = None, tool: str = "", phas
     return {"rows": rows, "live": live[-limit:]}
 
 
+# ------------------------------------------------------------------ scan progress (read-only, for the Scan progress page)
+# Which stage of the per-host pipeline a recorded command belongs to. The command's own phase text wins where it is
+# unambiguous (the port sweep and the passive look-ups run several tools); otherwise the executable decides.
+_STAGE_ORDER = ("passive", "discovery", "nmap", "web", "cve", "done")
+_STAGE_TOOLS = {
+    "discovery": {"masscan", "naabu", "rustscan", "zmap"},
+    "nmap": {"nmap"},
+    "web": {"curl", "whatweb", "openssl", "sslscan", "testssl", "testssl.sh", "chromium", "chromium-browser", "chrome",
+            "hakrawler", "gospider", "xnlinkfinder", "katana", "nuclei", "zap", "nikto", "wafw00f", "httpx", "wget",
+            "sslyze", "tlsx", "ffuf", "gowitness"},
+    "passive": {"dig", "assetfinder", "findomain", "subfinder", "whois", "bbot", "amass", "host", "dnsx", "puredns"},
+}
+
+
+def _artifact_stage(tool, phase):
+    ph = str(phase or "").lower()
+    t = os.path.basename(str(tool or "")).lower()
+    if "fast port discovery" in ph or "port discovery" in ph or ph.startswith("cdn"):
+        return "discovery"   # the sweep may run nmap alone (masscan missing or Port discovery = nmap)
+    for stage, tools in _STAGE_TOOLS.items():
+        if t in tools:
+            return stage
+    if ph.startswith("passive") or "recon" in ph:
+        return "passive"
+    return "web" if ("web" in ph or "tls" in ph or "nuclei" in ph) else "other"
+
+
+def _artifact_failure(a):
+    """A plain reason for a failed command, or '' when it succeeded."""
+    if a.get("cancelled"):
+        return "stopped because the scan was cancelled"
+    if a.get("timed_out"):
+        return "ran past its time limit and was stopped"
+    code = a.get("exit_code")
+    if code is None or code == 0:
+        return ""
+    out = str(a.get("output") or "").lower()
+    if "not found" in out and ("command" in out or "no such file" in out):
+        return "the tool is not installed on this scanner"
+    if "certificate verify failed" in out or "self signed certificate" in out or "unable to get local issuer" in out:
+        return "a TLS certificate could not be verified (an intercepting proxy may be in the way)"
+    if "timed out" in out or "timeout" in out:
+        return "the target did not answer in time"
+    if "connection refused" in out:
+        return "the target refused the connection"
+    if "permission denied" in out or "operation not permitted" in out:
+        return "the scanner lacks the permission it needs (raw sockets need root or NET_RAW)"
+    return f"exited with code {code}"
+
+
+@app.get("/api/easm/scan/progress")
+def scan_progress(job_id: int = None, scan_id: int = None, host_limit: int = 500):
+    """Everything the Scan progress page shows for one run, in one read: the job's live state (phase, counts, elapsed,
+    ETA, phase timeline), the scan row and its notes, each host's current pipeline stage (from the commands recorded
+    for it), and per-tool timings and failures. Read-only; works for a live job and for a finished scan."""
+    if not job_id and not scan_id:
+        raise HTTPException(400, "Pass job_id or scan_id")
+    job = None
+    if job_id:
+        views = [_job_view(j) for j in scanner.jobs_snapshot()] + (remote.remote_views() if int(job_id) < 0 else [])
+        job = next((v for v in views if v.get("job_id") == int(job_id)), None)
+        if job and not scan_id:
+            scan_id = job.get("scan_id")
+    elif scan_id:
+        job = next((_job_view(j) for j in scanner.jobs_snapshot() if j.get("scan_id") == int(scan_id)), None)
+        if job:
+            job_id = job.get("job_id")
+    run = db.one("SELECT * FROM scans WHERE id=?", (int(scan_id),)) if scan_id else None
+    if job is None and run is None:
+        if job_id:
+            # a job id that was never a scan here, or a finished one whose scan row was removed: say so plainly
+            arts = db.one("SELECT MAX(scan_id) sid FROM scan_artifacts WHERE job_id=?", (int(job_id),))
+            if arts and arts.get("sid"):
+                return scan_progress(scan_id=int(arts["sid"]), host_limit=host_limit)
+        raise HTTPException(404, "No such scan — it may have finished and been cleared from the live list")
+    if job is not None:
+        job = dict(job)
+        job.pop("artifacts", None)
+        if not job.get("running"):
+            job.pop("live", None)
+    # commands: the durable rows, plus the live list for a job whose scan row does not exist yet
+    where, args = [], []
+    if scan_id:
+        where.append("scan_id=?")
+        args.append(int(scan_id))
+    if job_id and int(job_id) > 0:
+        where.append("job_id=?")
+        args.append(int(job_id))
+    arts = db.rows(f"""SELECT id, ip, phase, tool, exit_code, duration_ms, timed_out, cancelled, created_at,
+                              substr(output, -600) output
+                       FROM scan_artifacts WHERE {' OR '.join(where)} ORDER BY id""", tuple(args)) if where else []
+    if job_id and int(job_id) > 0 and not arts:
+        live = next((j for j in scanner.jobs_snapshot() if j.get("job_id") == int(job_id)), None)
+        arts = [dict(a, output=str(a.get("output") or "")[-600:]) for a in ((live or {}).get("artifacts") or [])]
+    tools, hosts, fails = {}, {}, []
+    for a in arts:
+        stage = _artifact_stage(a.get("tool"), a.get("phase"))
+        why = _artifact_failure(a)
+        t = tools.setdefault(a.get("tool") or "?", {"tool": a.get("tool") or "?", "stage": stage, "runs": 0, "failed": 0,
+                                                    "timed_out": 0, "total_ms": 0, "max_ms": 0, "hosts": set()})
+        ms = int(a.get("duration_ms") or 0)
+        t["runs"] += 1
+        t["total_ms"] += ms
+        t["max_ms"] = max(t["max_ms"], ms)
+        t["failed"] += 1 if why else 0
+        t["timed_out"] += 1 if a.get("timed_out") else 0
+        ip = str(a.get("ip") or "")
+        if ip and "/" not in ip:
+            t["hosts"].add(ip)
+            h = hosts.setdefault(ip, {"ip": ip, "stages": [], "stage": stage, "last_tool": "", "last_at": "",
+                                      "commands": 0, "failed": 0, "ms": 0})
+            if stage not in h["stages"]:
+                h["stages"].append(stage)
+            h["stage"], h["last_tool"], h["last_at"] = stage, a.get("tool") or "", a.get("created_at") or ""
+            h["commands"] += 1
+            h["failed"] += 1 if why else 0
+            h["ms"] += ms
+        if why:
+            fails.append({"id": a.get("id"), "tool": a.get("tool"), "ip": ip, "stage": stage, "reason": why,
+                          "exit_code": a.get("exit_code"), "duration_ms": ms, "created_at": a.get("created_at"),
+                          "tail": str(a.get("output") or "")[-300:]})
+    # hosts the scan touched but no single-host command named (discovered in a sweep, waiting for nmap)
+    counts = {"ports": {}, "vulns": {}, "cve": {}}
+    if scan_id:
+        for r in db.rows("SELECT ip, COUNT(*) n FROM ports WHERE last_scan_id=? AND state='open' GROUP BY ip", (int(scan_id),)):
+            counts["ports"][r["ip"]] = r["n"]
+        for r in db.rows("""SELECT ip, COUNT(*) n, SUM(CASE WHEN source LIKE '%cve-match%' THEN 1 ELSE 0 END) c
+                            FROM vulns WHERE last_scan_id=? AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY ip""", (int(scan_id),)):
+            counts["vulns"][r["ip"]] = r["n"]
+            counts["cve"][r["ip"]] = r["c"] or 0
+        for ip in set(counts["ports"]) | set(counts["vulns"]):
+            hosts.setdefault(ip, {"ip": ip, "stages": ["discovery"], "stage": "discovery", "last_tool": "", "last_at": "",
+                                  "commands": 0, "failed": 0, "ms": 0})
+    finished = not (job or {}).get("running")
+    for ip, h in hosts.items():
+        h["ports"] = counts["ports"].get(ip, 0)
+        h["vulns"] = counts["vulns"].get(ip, 0)
+        h["cve_matches"] = counts["cve"].get(ip, 0)
+        if h["cve_matches"] and "cve" not in h["stages"]:
+            h["stages"].append("cve")
+        if finished:
+            h["stage"] = "done"
+    host_rows = sorted(hosts.values(), key=lambda h: (_STAGE_ORDER.index(h["stage"]) if h["stage"] in _STAGE_ORDER else 9,
+                                                       -(h["vulns"] or 0), h["ip"]))
+    by_stage = {}
+    for h in host_rows:
+        by_stage[h["stage"]] = by_stage.get(h["stage"], 0) + 1
+    tool_rows = []
+    for t in tools.values():
+        t["hosts"] = len(t["hosts"])
+        t["avg_ms"] = int(t["total_ms"] / t["runs"]) if t["runs"] else 0
+        tool_rows.append(t)
+    tool_rows.sort(key=lambda t: -t["total_ms"])
+    failures = db.rows("""SELECT ip, engine, error, status, attempts, updated_at FROM scan_engine_failures
+                          WHERE scan_id=? ORDER BY updated_at DESC LIMIT 100""", (int(scan_id),)) if scan_id else []
+    message = (run or {}).get("message") or (job or {}).get("message") or ""
+    notes = [n.strip() for n in str(message).split(" · ") if n.strip()]
+    lim = max(1, min(int(host_limit or 500), 5000))
+    return {"job": job, "scan": run, "running": bool((job or {}).get("running")), "notes": notes,
+            "hosts": host_rows[:lim], "hosts_total": len(host_rows), "by_stage": by_stage,
+            "tools": tool_rows, "failed_commands": fails[-100:], "failed_total": len(fails),
+            "engine_failures": failures, "commands": len(arts)}
+
+
 @app.get("/api/easm/scan/artifacts/runs")
 def scan_artifact_runs(limit: int = 100):
     """Every run that recorded commands, newest first, built from the artifacts themselves — so a run whose scan row
@@ -1605,9 +1769,11 @@ def ports(request: Request):
 
 
 # ------------------------------------------------------------------ vulnerabilities
-@app.get("/api/easm/vulns")
-def vulns(request: Request):
-    p = dict(request.query_params)
+def _vuln_filters(p):
+    """The WHERE clauses of the findings list for query params `p`, shared by the list, the grouped view and the CSV
+    export so all three always agree on what a filter means. Returns (st, sevs, base, cnt, full) where each of base /
+    cnt / full is a (where-list, params) pair: base = without the evidence filter (for the evidence chips), cnt = without
+    the severity filter (for the severity tiles), full = every filter."""
     # status: one value, several separated by | (open|in-progress), or "all"; in-progress also matches the old
     # "accepted" state the table shows under the same label
     st = str(p.get("status") or "open").strip().lower() or "open"
@@ -1683,8 +1849,40 @@ def vulns(request: Request):
     if sevs:
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
+    return st, sevs, (base_where, base_prm), (cnt_where, cnt_prm), (w, prm)
+
+
+# sortable columns of the findings list: key -> ORDER BY (ties always fall back to severity, then CVSS)
+_SEV_ORDER = "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END"
+_VULN_SORTS = {
+    "severity": f"{_SEV_ORDER} {{d}}, v.cvss {{d}}",
+    "cvss": "COALESCE(v.cvss,0) {d}",
+    "epss": "COALESCE(v.epss,0) {d}",
+    "kev": "COALESCE(v.kev,0) {d}, COALESCE(v.epss,0) {d}",
+    "first_seen": "v.first_seen {d}",
+    "last_seen": "v.last_seen {d}",
+    "ip": "v.ip {d}, v.port",
+    "port": "COALESCE(v.port,0) {d}",
+    "name": "v.name COLLATE NOCASE {d}",
+    "cve": "v.vuln_id COLLATE NOCASE {d}",
+    "source": "v.source {d}",
+}
+
+
+def _vuln_order(p, default=f"{_SEV_ORDER} DESC, v.cvss DESC"):
+    key = str(p.get("sort") or "").strip().lower()
+    if key not in _VULN_SORTS:
+        return default
+    d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
+    return _VULN_SORTS[key].format(d=d) + f", {_SEV_ORDER} DESC, v.id DESC"
+
+
+@app.get("/api/easm/vulns")
+def vulns(request: Request):
+    p = dict(request.query_params)
+    st, sevs, (base_where, base_prm), (cnt_where, cnt_prm), (w, prm) = _vuln_filters(p)
     out = _paged(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
-                 "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC")
+                 _vuln_order(p))
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
@@ -1700,6 +1898,107 @@ def vulns(request: Request):
         "SELECT source FROM vulns WHERE COALESCE(source,'')<>'' AND vuln_id NOT LIKE 'telco-exposure-%'") for t in evidence.tokens(r)})
     out["categories"] = [r["category"] for r in db.rows("SELECT DISTINCT category FROM vulns WHERE COALESCE(category,'')<>'' AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY category")]
     return out
+
+
+_VULN_GROUP_SORTS = {
+    "severity": "sev_rank {d}, max_cvss {d}",
+    "hosts": "hosts {d}",
+    "instances": "instances {d}",
+    "cvss": "max_cvss {d}",
+    "epss": "max_epss {d}",
+    "kev": "kev {d}, max_epss {d}",
+    "first_seen": "first_seen {d}",
+    "last_seen": "last_seen {d}",
+    "name": "name COLLATE NOCASE {d}",
+    "cve": "vuln_id COLLATE NOCASE {d}",
+}
+
+
+def _vuln_grouped_sql(w):
+    return f"""SELECT v.vuln_id, MAX(v.name) name, MAX({_SEV_ORDER}) sev_rank, MAX(COALESCE(v.cvss,0)) max_cvss,
+                      MAX(COALESCE(v.epss,0)) max_epss, MAX(COALESCE(v.kev,0)) kev, COUNT(DISTINCT v.ip) hosts,
+                      COUNT(*) instances, MIN(v.first_seen) first_seen, MAX(v.last_seen) last_seen,
+                      GROUP_CONCAT(DISTINCT v.port) ports, GROUP_CONCAT(DISTINCT v.source) sources,
+                      MAX(v.remediation) remediation, MAX(v.category) category
+               FROM vulns v WHERE {' AND '.join(w) or '1=1'} GROUP BY v.vuln_id"""
+
+
+_SEV_NAMES = {5: "critical", 4: "high", 3: "medium", 2: "low", 1: "info"}
+
+
+def _grouped_row(r, ips=None):
+    r["severity"] = _SEV_NAMES.get(int(r.pop("sev_rank") or 1), "info")
+    r["cvss"] = r.pop("max_cvss") or None
+    r["epss"] = r.pop("max_epss") or 0
+    r["ports"] = sorted({int(x) for x in str(r.get("ports") or "").split(",") if x.strip().isdigit()})
+    r["engines"] = sorted({t.split("-", 1)[0] for t in evidence.tokens(r.get("sources") or "")})
+    if ips is not None:
+        r["sample_ips"] = ips
+    return r
+
+
+@app.get("/api/easm/vulns/grouped")
+def vulns_grouped(request: Request):
+    """The findings list grouped by finding (CVE or check id) across hosts: one row per finding with how many hosts
+    and instances carry it, its worst severity / CVSS / EPSS, KEV, first and last seen, ports and engines, and up to
+    five sample hosts. Takes the same filters as /vulns, plus sort=severity|hosts|instances|cvss|epss|kev|first_seen|
+    last_seen|name|cve and dir=asc|desc."""
+    p = dict(request.query_params)
+    _st, _sevs, _base, _cnt, (w, prm) = _vuln_filters(p)
+    key = str(p.get("sort") or "severity").strip().lower()
+    d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
+    order = _VULN_GROUP_SORTS.get(key, _VULN_GROUP_SORTS["severity"]).format(d=d) + ", hosts DESC, vuln_id"
+    sql = _vuln_grouped_sql(w)
+    out = _paged(f"SELECT * FROM ({sql})", prm, p, order)
+    for r in out["rows"]:
+        ips = [x["ip"] for x in db.rows(f"""SELECT DISTINCT v.ip FROM vulns v WHERE {' AND '.join(w + ['v.vuln_id=?'])}
+                                            ORDER BY v.ip LIMIT 5""", list(prm) + [r["vuln_id"]])]
+        _grouped_row(r, ips)
+    return out
+
+
+_VULN_CSV_COLS = ["severity", "vuln_id", "name", "ip", "hostname", "port", "cvss", "epss", "kev", "status", "source",
+                  "category", "first_seen", "last_seen", "asn", "asn_holder", "remediation"]
+_VULN_GROUP_CSV_COLS = ["severity", "vuln_id", "name", "hosts", "instances", "cvss", "epss", "kev", "ports", "engines",
+                        "first_seen", "last_seen", "category", "remediation"]
+
+
+@app.get("/api/easm/vulns/export")
+def vulns_export(request: Request):
+    """The findings on screen as CSV — every row that matches the same filters as /vulns (not just one page), in the
+    same order. group=1 exports one row per finding across hosts instead. Capped at 100,000 rows."""
+    import csv
+    import io
+    p = dict(request.query_params)
+    _st, _sevs, _base, _cnt, (w, prm) = _vuln_filters(p)
+    grouped = str(p.get("group") or "") in ("1", "true", "yes")
+    if grouped:
+        key = str(p.get("sort") or "severity").strip().lower()
+        d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
+        order = _VULN_GROUP_SORTS.get(key, _VULN_GROUP_SORTS["severity"]).format(d=d) + ", hosts DESC, vuln_id"
+        rows = [_grouped_row(r) for r in db.rows(f"SELECT * FROM ({_vuln_grouped_sql(w)}) ORDER BY {order} LIMIT 100000", prm)]
+        cols = _VULN_GROUP_CSV_COLS
+    else:
+        rows = db.rows(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
+                           WHERE {' AND '.join(w) or '1=1'} ORDER BY {_vuln_order(p)} LIMIT 100000""", prm)
+        cols = _VULN_CSV_COLS
+    buf = io.StringIO()
+    wr = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    wr.writeheader()
+    for r in rows:
+        r = dict(r)
+        for k in ("ports", "engines"):
+            if isinstance(r.get(k), list):
+                r[k] = " ".join(str(x) for x in r[k])
+        for k, val in list(r.items()):
+            # a cell that starts with = + - @ is a formula to a spreadsheet: neutralise it
+            if isinstance(val, str) and val[:1] in ("=", "+", "-", "@"):
+                r[k] = "'" + val
+        wr.writerow(r)
+    stamp = db.iso()[:10]
+    name = f"easm-findings{'-grouped' if grouped else ''}-{stamp}.csv"
+    return PlainTextResponse(buf.getvalue(), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 _VULN_STATUSES = ("open", "in-progress", "fixed", "accepted")
