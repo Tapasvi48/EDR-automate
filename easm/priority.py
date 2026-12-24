@@ -162,10 +162,21 @@ def _context(ips=None):
     return out
 
 
+def enabled(s=None):
+    """Finding priority scoring is OFF unless the setting vuln_priority_enabled is 1. The owner (Dec 24) keeps
+    vulnerability prioritisation in their VulnManagement product; this scorer stays for a later link."""
+    if s is None:
+        from . import db
+        s = db.get_settings()
+    return str(s.get("vuln_priority_enabled") or "0") == "1"
+
+
 def refresh(ips=None, commit=True, s=None):
     """Recompute and store vulns.priority for the findings of `ips` (or every host). -> rows changed."""
     from . import db
     s = s or db.get_settings()
+    if not enabled(s):
+        return 0          # off by default (owner, Dec 24): prioritisation lives in VulnManagement, not here
     ctx = _context(ips)
     c = db.get_conn()
     n = 0

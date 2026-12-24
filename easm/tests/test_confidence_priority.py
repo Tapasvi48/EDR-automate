@@ -165,6 +165,7 @@ class StoredModelTests(unittest.TestCase):
 
     def setUp(self):
         _fresh()
+        db.set_settings({"vuln_priority_enabled": "1"})   # the scorer is off by default; these tests exercise it
         self.s = db.get_settings()
         self.n = mock.patch.object(scanner.notify, "dispatch", return_value={})
         self.n.start()
@@ -226,3 +227,13 @@ class StoredModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PriorityOffByDefault(unittest.TestCase):
+    def test_scoring_is_off_unless_enabled(self):
+        _fresh()
+        from easm import priority
+        self.assertEqual(db.DEFAULT_SETTINGS["vuln_priority_enabled"], "0")
+        self.assertFalse(priority.enabled())
+        self.assertEqual(priority.refresh(), 0)
+

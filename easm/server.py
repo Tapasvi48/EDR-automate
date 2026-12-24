@@ -2549,6 +2549,9 @@ def priority_rollup(request: Request):
     """Per-seed (by=seed, default) or per-host (by=host) priority rollups: the worst open finding's 0-100 priority
     plus a little for each further serious one, and counts per band. possible=1 also counts possible findings."""
     p = dict(request.query_params)
+    if not priority.enabled():
+        return {"enabled": False, "by": str(p.get("by") or "seed"), "rows": [],
+                "note": "Finding prioritisation is off (setting vuln_priority_enabled)"}
     poss = str(p.get("possible") or "") == "1"
     if str(p.get("by") or "seed") == "host":
         roll = priority.host_rollups(include_possible=poss)
@@ -2569,6 +2572,9 @@ def vuln_priority(vid: int):
                   LEFT JOIN targets t ON t.id=h.target_id WHERE v.id=?""", (vid,))
     if not r:
         raise HTTPException(404, "No such finding")
+    if not priority.enabled():
+        return {"id": vid, "enabled": False, "priority": 0, "band": "none",
+                "note": "Finding prioritisation is off (setting vuln_priority_enabled)"}
     exp = None
     if r["port"]:
         pr = db.one("SELECT MAX(risk) r FROM ports WHERE ip=? AND port=? AND state='open'", (r["ip"], r["port"]))

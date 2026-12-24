@@ -257,6 +257,7 @@ CREATE INDEX IF NOT EXISTS ix_remote_jobs_target ON remote_jobs(target_id, statu
 
 DEFAULT_SETTINGS = {
     # ---- prioritisation (easm/priority.py): weights and factors in percent ----
+    "vuln_priority_enabled": "0",   # finding priority scoring off: prioritisation lives in VulnManagement (owner, Dec 24)
     "prio_w_cvss": "55", "prio_w_threat": "30", "prio_w_exposure": "15",
     "prio_conf_confirmed": "100", "prio_conf_likely": "85", "prio_conf_possible": "50",
     "prio_crit_high": "125", "prio_crit_normal": "100", "prio_crit_low": "70",
