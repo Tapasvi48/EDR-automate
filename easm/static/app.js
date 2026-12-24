@@ -364,6 +364,7 @@ const NAV = [
   ["vulns", "Vulnerabilities", "Risk", "warning", "Findings from passive and active scans, ranked by risk."],
   ["takeover", "Takeover Risk", "Risk", "link-break", "Dangling sub-domains that point at claimable third-party services."],
   ["events", "Events", "Risk", "eye", "Alerts and deviations in one stream — open and closed."],
+  ["reports", "Reports & SLA", "Risk", "file-text", "Change digest, executive summary, exports, certificate expiry, finding SLA and bulk seed import."],
   ["workspace", "Query Builder", "Queries & Automation", "terminal-window", "Build a query across every asset type."],
   ["savedqueries", "Saved Queries", "Queries & Automation", "bookmark-simple", "Query definitions your team has reused."],
   ["referencelists", "Reference Lists", "Queries & Automation", "list-bullets", "Curated value lists that queries can match against."],

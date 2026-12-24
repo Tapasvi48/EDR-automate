@@ -573,5 +573,17 @@ class BudgetTests(Base):
         self.assertTrue(b["weekly_scan"])
 
 
+# ------------------------------------------------------------------ UI page wiring
+class PageTests(Base):
+    def test_reports_page_is_served_and_registered(self):
+        page = self.ok(self.client.get("/static/reports.js")).text
+        self.assertIn("Object.assign(VIEWS, { reports: view })", page)
+        for path in ("/reports/digest", "/reports/executive", "/reports/export/", "/reports/certificates", "/workflow/sla",
+                     "/workflow/findings", "/seeds/import", "/seeds/budget"):
+            self.assertIn(path, page)
+        self.assertIn('<script src="/static/reports.js"></script>', self.ok(self.client.get("/")).text)
+        self.assertIn('["reports", "Reports & SLA"', self.ok(self.client.get("/static/app.js")).text)
+
+
 if __name__ == "__main__":
     unittest.main()
