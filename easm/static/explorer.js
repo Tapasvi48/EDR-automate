@@ -61,7 +61,13 @@
     category: { label: "Tag", icon: "tag" },
     os: { label: "OS", icon: "desktop" }, netname: { label: "Network", icon: "network" },
     attribution: { label: "Attribution", icon: "git-fork", fmt: (e) => cap(e.value) }, tag: { label: "Tag", icon: "tag" },
+    source: { label: "Sources", icon: "stack", gap: true, fmt: (e) => EX.srcLabel(e.value) },
   };
+  // engine tokens as people know them (the table shows these; the filter still sends the token)
+  const SRC = { masscan: "Masscan", nmap: "Nmap", "nmap-vulners": "Nmap vulners", internetdb: "InternetDB", curl: "curl", whatweb: "WhatWeb", openssl: "OpenSSL",
+    sslscan: "SSLScan", zap: "ZAP", nuclei: "Nuclei", httpx: "httpx", tlsx: "tlsx", nikto: "Nikto", nessus: "Nessus", shodan: "Shodan", censys: "Censys", crtsh: "crt.sh",
+    findomain: "Findomain", subfinder: "subfinder", assetfinder: "assetfinder", dns: "DNS", seed: "Seed", virustotal: "VirusTotal", bbot: "BBOT", testssl: "testssl", qualys: "Qualys", import: "Import" };
+  EX.srcLabel = (t) => SRC[String(t || "").toLowerCase()] || String(t || "");
   const fmtVal = (key, e) => { const d = EX.FACETS[key] || {}; return d.fmt ? d.fmt(e) : String(e.value); };
 
   /* One bar of filter pills. o = { keys, facets, get(key) -> [values], set(key, values), total, totalAll, noun, extra }
@@ -146,62 +152,83 @@
      Lays out a facet bar above the qpage table and returns the fetch function qpage expects, extended with
      .colValues (column filter choices from the server facets) and .csv (export every matching row). */
   EX.qfetch = (o) => {
+    /* Binds a qpage table (tables.js) to an /explore endpoint. Every filter lives in the URL (#route?k=v), so a shared
+       link or a back step lands on exactly that slice. Returns the fetch function qpage calls, carrying
+       `.filters` — the field list, the values with counts, the active pills, set / clear / apply — which qpage turns
+       into the filter pills, + Filter and the column funnels.
+       o = { v, route, key, path, heads, colParams {head: param}, sortMap {colIndex: sortKey}, facets [keys],
+             extraFacets [keys], scope [param names passed through as filters], fixed {param: value}, noun, views } */
     const rq = state.routeQuery || {};
     const plain = o.heads.map((h) => String(h).replace(/<[^>]*>/g, "").trim());
-    const colOf = Object.fromEntries(Object.entries(o.colParams).map(([h, prm]) => [prm, plain.indexOf(h)]));
-    let st = (state[o.key] = Object.assign({ q: "", page: 1, size: 25, sort: null, hidden: {}, colFilters: {} }, state[o.key] || {}));
-    // the URL is the source of truth for every filter: a shared link or a back step lands on exactly that slice
+    const st = (state[o.key] = Object.assign({ q: "", page: 1, size: 25, sort: null, hidden: {}, colFilters: {} }, state[o.key] || {}));
     st.q = rq.q || ""; st.page = Math.max(1, +rq.page || 1); st.size = [25, 50, 100, 200].includes(+rq.size) ? +rq.size : (st.size || 25);
-    st.colFilters = {}; st.ex = {};
-    Object.entries(colOf).forEach(([prm, i]) => { if (rq[prm] && i >= 0) st.colFilters[i] = EX.list(rq[prm]); });
-    o.facets.forEach((k) => { if (!(k in colOf) && rq[k]) st.ex[k] = EX.list(rq[k]); });
-    if (rq.sort) { const i = Object.entries(o.sortMap).find(([, s]) => s === rq.sort); st.sort = i ? { i: +i[0], dir: rq.dir === "desc" ? -1 : 1 } : null; } else st.sort = null;
-    const scope = Object.fromEntries((o.scope || []).filter((k) => rq[k]).map((k) => [k, rq[k]]));
-    o.v.innerHTML = `<div class="space-y-3 anim"><div data-exbar class="card px-4 py-3"></div><div data-extable></div></div>`;
-    const bar = o.v.querySelector("[data-exbar]"), table = o.v.querySelector("[data-extable]");
-    let facets = {}, lastSig = null, last = null;
-    const get = (k) => (k in colOf ? st.colFilters[colOf[k]] || [] : st.ex[k] || []);
-    const filterParams = () => {
-      const f = { ...scope, q: st.q };
-      Object.entries(colOf).forEach(([prm, i]) => { if ((st.colFilters[i] || []).length) f[prm] = st.colFilters[i]; });
-      Object.entries(st.ex || {}).forEach(([k, vals]) => { if (vals && vals.length) f[k] = vals; });
-      if (st.sort && o.sortMap[st.sort.i]) { f.sort = o.sortMap[st.sort.i]; f.dir = st.sort.dir < 0 ? "desc" : "asc"; }
+    st.colFilters = {};
+    if (rq.sort) { const i = Object.entries(o.sortMap || {}).find(([, s]) => s === rq.sort); st.sort = i ? { i: +i[0], dir: rq.dir === "desc" ? -1 : 1 } : null; } else st.sort = null;
+    const keys = [...new Set([...(o.facets || []), ...(o.extraFacets || []), ...Object.values(o.colParams || {}), ...(o.scope || []), "source"])];
+    const NOTURL = new Set(["q", "page", "size", "sort", "dir", "tab", "source_mode", ...Object.keys(o.fixed || {})]);
+    let flt = {};
+    const readUrl = (obj) => { flt = {}; Object.entries(obj || {}).forEach(([k, val]) => { if (!NOTURL.has(k) && val !== "" && val != null) flt[k] = EX.list(val); }); flt.source_mode = obj && obj.source_mode === "not" ? ["not"] : []; };
+    readUrl(rq);
+    o.v.innerHTML = `<div data-extable></div>`;
+    const table = o.v.querySelector("[data-extable]");
+    let facets = {}, lastSig = null, last = null, pushNext = false;
+    const params = (s) => {
+      const f = { ...(o.fixed || {}), q: s.q };
+      Object.entries(flt).forEach(([k, vals]) => { if (vals && vals.length) f[k] = vals; });
+      if (s.sort && (o.sortMap || {})[s.sort.i]) { f.sort = o.sortMap[s.sort.i]; f.dir = s.sort.dir < 0 ? "desc" : "asc"; }
       return f;
     };
-    const reload = () => { const r = table.querySelector("#q-ref"); if (r) r.click(); };
-    const set = (k, vals) => {
-      if (k in colOf) { if (vals.length) st.colFilters[colOf[k]] = vals; else delete st.colFilters[colOf[k]]; }
-      else st.ex[k] = vals;
-      st.page = 1; pushNext = true; reload();
+    const reload = () => { const s = state[o.key]; s.page = 1; pushNext = true; if (fetch_.reload) fetch_.reload(); };
+    const LABEL = { watched: "Watched", critical: "Critical exposure", new30: "First seen", new7: "First seen", vt: "VirusTotal", ips: "Addresses", domain: "Domain",
+      cidr: "Range", state: "State", risky: "Risk", new: "New since baseline", evidence: "Evidence", ip: "IP", new_ports: "New ports", type: "Type" };
+    const VAL = { new30: () => "last 30 days", new7: () => "last 7 days", risky: () => "≥ 80", new: () => "yes", watched: () => "yes", critical: () => "yes", new_ports: () => "last 7 days", vt: (x) => x === "flagged" ? "flagged" : x };
+    const fdef = (k) => Object.assign({ label: LABEL[k] || cap(k), icon: "funnel-simple" }, EX.FACETS[k] || {});
+    const fmtV = (k, x) => { const e = (facets[k] || []).find((y) => String(y.value) === String(x)) || { value: x }; return VAL[k] ? VAL[k](x) : fmtVal(k, e); };
+    const filters = {
+      fields: () => keys.filter((k) => (o.facets || []).includes(k) || (o.extraFacets || []).includes(k) || Object.values(o.colParams || {}).includes(k))
+        .map((k) => { const d = fdef(k); return { key: k, label: d.label, icon: d.icon, on: (flt[k] || []).length > 0 }; }),
+      field: (k) => { const d = fdef(k); return { label: d.label, single: !!d.single || !!d.toggle, mono: !!d.mono, gap: !!d.gap }; },
+      values: (k) => (facets[k] || []).map((e) => ({ value: String(e.value), label: fmtVal(k, e), n: e.n })),
+      get: (k) => flt[k] || [],
+      isNot: (k) => k === "source" && (flt.source_mode || [])[0] === "not",
+      set: (k, vals, opt) => { flt[k] = vals || []; if (k === "source") flt.source_mode = vals && vals.length && opt && opt.not ? ["not"] : []; reload(); },
+      chips: () => Object.entries(flt).filter(([k, vals]) => k !== "source_mode" && vals && vals.length).map(([k, vals]) => {
+        const d = fdef(k), txt = vals.map((x) => fmtV(k, x));
+        return { key: k, k: d.label, v: d.toggle ? "yes" : txt.slice(0, 2).join(", ") + (txt.length > 2 ? ` +${txt.length - 2}` : ""), not: filters.isNot(k),
+          clear: () => { flt[k] = []; if (k === "source") flt.source_mode = []; reload(); } };
+      }),
+      clearAll: () => { flt = {}; reload(); },
+      qs: () => EX.qs(Object.fromEntries(Object.entries(flt).filter(([, x]) => x && x.length))),
+      apply: (qs, view) => { readUrl(Object.fromEntries(new URLSearchParams(qs || ""))); const s = state[o.key]; if (view && "q" in view) s.q = view.q || ""; if (view && "sort" in view) s.sort = view.sort || null; reload(); },
     };
-    let pushNext = false;
-    const paint = (d) => EX.facetBar(bar, { keys: o.facets, facets, get, set, total: d.total, totalAll: d.total_all, noun: o.noun, took: d.took_ms,
-      extraChips: Object.keys(scope).map((k) => ({ label: `${k === "target" ? "Seed" : cap(k)}: ${scope[k]}`, clear: () => { delete scope[k]; st.page = 1; pushNext = true; reload(); } })),
-      clearAll: () => { st.colFilters = {}; st.ex = {}; Object.keys(scope).forEach((k) => delete scope[k]); st.q = ""; const qq = table.querySelector("#q-q"); if (qq) qq.value = ""; st.page = 1; pushNext = true; reload(); } });
     const fetch_ = async (s) => {
-      st = s;   // qpage keeps its own copy of state[key]: read the filters from the object it passes in
-      const f = filterParams(), sig = EX.qs({ ...f, sort: "", dir: "" });
+      const f = params(s), sig = EX.qs({ ...f, sort: "", dir: "" });
       const want = sig !== lastSig || !last;
-      const qp = EX.qs({ ...f, page: s.page, size: s.size, facets: want ? [...o.facets, ...(o.extraFacets || [])].join(",") : "0" });
+      const fk = [...new Set([...(o.facets || []), ...(o.extraFacets || [])])];
+      const qp = EX.qs({ ...f, page: s.page, size: s.size, facets: want && fk.length ? fk.join(",") : "0" });
       const d = await api(`${o.path}?${qp}`);
-      if (want) { facets = d.facets || {}; lastSig = sig; }
+      if (want) { facets = Object.assign({}, facets, d.facets || {}); if (d.facets) lastSig = sig; }
       last = d;
-      EX.setUrl(o.route, { ...f, page: s.page > 1 ? s.page : "", size: s.size !== 25 ? s.size : "" }, pushNext); pushNext = false;
-      if (!viewStale(o.v)) paint(d);
+      const u = { ...f, page: s.page > 1 ? s.page : "", size: s.size !== 25 ? s.size : "" };
+      Object.keys(o.fixed || {}).forEach((k) => delete u[k]);
+      if ((flt.source_mode || [])[0] === "not") u.source_mode = "not";
+      if (o.urlExtra) Object.assign(u, o.urlExtra());
+      EX.setUrl(o.route, u, pushNext); pushNext = false;
+      if (o.onData) o.onData(d);
       return d;
     };
+    fetch_.route = o.route;
     fetch_.colParams = o.colParams;
-    fetch_.colValues = (head) => { const prm = o.colParams[head]; const k = (o.colFacets || {})[prm] || prm; return (facets[k] || []).map((e) => String(e.value)); };
-    fetch_.csv = () => EX.download(`${o.path}?${EX.qs({ ...filterParams(), format: "csv" })}`, `${fmt((last && last.total) || 0)} ${o.noun}`);
+    fetch_.filters = filters;
+    fetch_.views = o.views;
+    fetch_.colValues = (head) => { const prm = (o.colParams || {})[head]; return (facets[prm] || []).map((e) => String(e.value)); };
+    fetch_.csv = () => EX.download(`${o.path}?${EX.qs({ ...params(state[o.key]), format: "csv" })}`, `${fmt((last && last.total) || 0)} ${o.noun}`);
+    fetch_.refresh = () => { lastSig = null; };
+    fetch_.onSize = () => { pushNext = true; };
     fetch_.afterRender = () => {
       const qq = table.querySelector("#q-q");
-      if (qq) { qq.setAttribute("data-ex-search", ""); qq.placeholder = "Search IP, CIDR, hostname, port, service, CVE…"; qq.title = SEARCH_HELP; qq.style.width = "min(360px, 72vw)"; }
-      // a page-size choice next to the pager, kept in the URL
-      const foot = table.querySelector("#q-foot");
-      if (foot && !foot.querySelector("[data-exsize]")) {
-        foot.insertAdjacentHTML("beforeend", `<label class="ml-3 inline-flex items-center gap-1.5 text-[12px]">Rows<select data-exsize class="h-7 rounded-md border border-border bg-surface px-1.5 text-[12px]">${[25, 50, 100, 200].map((n) => `<option ${n === st.size ? "selected" : ""}>${n}</option>`).join("")}</select></label>`);
-        foot.querySelector("[data-exsize]").onchange = (e) => { st.size = +e.target.value; st.page = 1; reload(); };
-      }
+      if (qq) { qq.setAttribute("data-ex-search", ""); qq.placeholder = o.searchPh || "Search IP, CIDR, hostname, port, service, CVE…"; qq.title = SEARCH_HELP; }
+      if (o.afterRender) o.afterRender(table);
     };
     fetch_.host = table;
     return fetch_;
@@ -212,159 +239,115 @@
   const ASSET_SORTS = { ip: "ip", network: "netname", asn: "asn", owner: "org", os: "os", ports: "ports", findings: "findings", risk: "risk", last: "last_seen" };
 
   async function exAssets(v) {
+    /* Asset inventory: a Censys-style asset-type tab strip ("3,736 Assets · 1,500 Hosts · 1,105 Web Entities · 682
+       Domains · 449 Certificates") over the one table design (tables.js). The Hosts tab is the host list over
+       /explore/hosts (sources, ports, owner, findings, risk, Nessus); the other tabs list /explore/inventory rows of
+       that type (Assets = every type). "Highlighting items that are new within the last week" tints new rows. */
+    if (!window.AQ || !AQ.qpage) return;   // tables.js (the table design) has not loaded yet; it draws this page when it does
     const rq = state.routeQuery || {};
-    const prev = state.exAssets || {};
-    const S = (state.exAssets = {
-      q: rq.q || "", page: Math.max(1, +rq.page || 1), size: [25, 50, 100, 200].includes(+rq.size) ? +rq.size : prev.size || 25,
-      sort: rq.sort || "", dir: rq.dir === "asc" ? "asc" : rq.sort ? "desc" : "",
-      watched: rq.watched === "1", critical: rq.critical === "1", new_ports: rq.new_ports === "1",
-      f: Object.fromEntries(ASSET_FACETS.map((k) => [k, EX.list(rq[k])])),
-      scope: Object.fromEntries(["cidr", "domain", "ips"].filter((k) => rq[k]).map((k) => [k, rq[k]])),
-      selected: prev.selected || [],
-    });
-    const nd = (s) => `<span class="inline-flex items-center gap-1">${s}</span>`;
-    const sortTh = (key, label, cls) => { const on = S.sort === ASSET_SORTS[key];
-      return `<th class="${cls} py-3 font-semibold whitespace-nowrap">${ASSET_SORTS[key] ? `<button type="button" data-exsort="${key}" class="group inline-flex items-center gap-1 hover:text-fg" title="Sort by ${esc(label)}">${label}<span class="${on ? "text-accent" : "text-muted opacity-0 group-hover:opacity-70"}">${ph(on ? (S.dir === "asc" ? "caret-up" : "caret-down") : "arrows-down-up", "text-[12px]")}</span></button>` : nd(label)}</th>`; };
-    v.innerHTML = `<div class="space-y-4 anim">
-      <div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab on shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab shrink-0">Seeds</button></div>
-      <div class="flex flex-wrap items-end justify-between gap-3">
-        <div><div class="text-[22px] font-semibold tracking-tight">Assets</div>
-          <div class="text-[12px] text-muted uppercase tracking-wide mt-0.5"><span id="as-total" class="tnum">—</span> assets in the unified model</div></div>
-        <div class="flex flex-wrap items-center gap-2">
-          <button id="as-csv" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px]" title="Download every asset that matches the current filters">${ph("download-simple", "text-[14px]")}Export CSV</button>
-          <button id="as-scan" class="btn btn-accent h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px]">${ph("play", "text-[13px]")}Scan surface</button>
-          <button id="as-nessus" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px] disabled:opacity-40 disabled:cursor-not-allowed"></button>
-          <button id="as-wf" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px] disabled:opacity-40 disabled:cursor-not-allowed">${ph("flow-arrow", "text-[14px]")}Run workflow ${ph("caret-down", "text-[11px]")}</button></div></div>
-      <div class="card px-4 py-3 space-y-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="relative flex-1 min-w-[240px] max-w-[520px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="as-q" data-ex-search type="search" value="${esc(S.q)}" placeholder="Search IP, CIDR, hostname, port, service, CVE…" title="${esc(SEARCH_HELP)}" autocomplete="off" class="h-9 w-full rounded-xl border border-border bg-surface pl-9 pr-9 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/>${EX.searchHint}</div>
-          <button id="as-watch" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${S.watched ? "bg-[#fff4d6] border-[#e6c15a] text-[#7a5a00]" : "border-border text-fg2 hover:border-borderStrong"}">${ph(S.watched ? "star-fill" : "star", "text-[13px]")}Watchlist</button>
-          <button id="as-crit" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${S.critical ? "bg-crit/10 border-crit/40 text-crit" : "border-border text-fg2 hover:border-borderStrong"}">${ph("warning-octagon", "text-[13px]")}Critical only</button>
-          <button id="as-newp" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${S.new_ports ? "bg-accent/10 border-accent/40 text-accent" : "border-border text-fg2 hover:border-borderStrong"}">${ph("clock-counter-clockwise", "text-[13px]")}New ports · 7d</button>
-          <span id="as-tokens" class="flex flex-wrap items-center gap-1"></span></div>
-        <div id="as-facets"></div></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="text-[13px] w-full min-w-[1440px]">
-        <thead><tr class="border-b border-border text-left text-fg2">
-          <th class="pl-5 pr-2 py-3 w-9"><input id="as-select-page" type="checkbox" aria-label="Select page assets"/></th>
-          ${sortTh("ip", "Asset", "pl-3 pr-2")}${sortTh("type", "Type", "px-2")}${sortTh("ipver", "IP version", "px-2")}${sortTh("network", "Network", "px-2")}
-          ${sortTh("asn", "ASN", "px-2")}${sortTh("public", "Public?", "px-2")}${sortTh("cloud", "Cloud provider", "px-2")}${sortTh("owner", "Owner / Org", "px-2")}
-          ${sortTh("os", "Operating System", "px-2")}${sortTh("ports", "Open ports", "px-2")}${sortTh("nessus", "Nessus scan", "px-2")}${sortTh("findings", "Findings", "px-2")}
-          ${sortTh("risk", "Risk", "px-2")}${sortTh("last", "Last seen", "pl-2 pr-5")}</tr></thead>
-        <tbody id="as-body"></tbody></table></div>
-        <div id="as-pager" class="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
-    const COLS = 15;
-    const body = $("#as-body", v);
-    let facets = {}, lastSig = null, data = { rows: [], total: 0 }, seq = 0, pushNext = false;
-    const params = () => ({ ...S.scope, q: S.q, watched: S.watched, critical: S.critical, new_ports: S.new_ports, ...S.f, sort: S.sort, dir: S.sort ? S.dir : "" });
-    const urlState = () => ({ ...params(), page: S.page > 1 ? S.page : "", size: S.size !== 25 ? S.size : "" });
-
-    const skel = () => { body.innerHTML = Array.from({ length: 8 }).map(() => `<tr class="border-b border-border/50 last:border-0">${Array.from({ length: COLS }).map((_, i) => `<td class="${i ? "px-2" : "pl-5 pr-2"} py-3.5"><span class="inline-block h-3 ${i === 1 ? "w-32" : i ? "w-14" : "w-4"} rounded bg-surface2 animate-pulse"></span></td>`).join("")}</tr>`).join(""); };
-    const portNums = (r) => [...new Set((r.ports || []).map((p) => +p.port).filter((n) => Number.isFinite(n)))].sort((a, b) => a - b);
-    const boolPill = (on) => `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium ${on ? "bg-good/12 text-good" : "bg-surface2 text-fg2"}">${ph(on ? "check-circle" : "prohibit", "text-[13px]")}${on ? "True" : "False"}</span>`;
-    const nessusPill = (s) => { const val = typeof s === "object" && s ? s.status : s; const cfg = { pending: ["Pending", "bg-warn/12 text-warn"], running: ["Running", "bg-accent/12 text-accent"], ok: ["Complete", "bg-good/12 text-good"], imported: ["Imported", "bg-good/12 text-good"], error: ["Failed", "bg-crit/12 text-crit"], not_configured: ["Not configured", "bg-surface2 text-muted"] }[String(val || "unknown").toLowerCase()] || [cap(val || "Unknown"), "bg-surface2 text-muted"];
-      return `<span title="${esc(typeof s === "object" && s ? s.message || "" : "")}" class="inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-medium ${cfg[1]}">${cfg[0]}</span>`; };
-    const rowTr = (r) => {
-      const ip = r.ip || "", a = r.asset || {}, sub = r.hostname || a.name || "";
-      const portAll = portNums(r), portShow = portAll.slice(0, 6).join(", ") + (portAll.length > 6 ? ` +${portAll.length - 6}` : "");
-      const org = r.org || a.lobs || "—", meta = [r.country, r.seed, a.lobs].filter(Boolean).join(" · ");
-      return `<tr data-host="${esc(ip)}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
-        <td class="pl-5 pr-2 py-3.5"><input data-select-ip="${esc(ip)}" type="checkbox" ${S.selected.includes(ip) ? "checked" : ""} aria-label="Select ${esc(ip)}"/></td>
-        <td class="pl-3 pr-2 py-3.5"><div class="flex items-start gap-1.5"><button data-watch="${esc(ip)}" class="shrink-0 mt-0.5 ${r.watched ? "text-[#d29a00]" : "text-muted hover:text-[#d29a00]"} transition-colors" title="${r.watched ? "Remove from watchlist" : "Add to watchlist"}" aria-label="${r.watched ? "Remove from watchlist" : "Add to watchlist"}">${ph(r.watched ? "star-fill" : "star", "text-[15px]")}</button><div class="min-w-[170px]">${ipLink(ip)}${sub ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]" title="${esc(sub)}">${esc(sub)}</div>` : ""}</div></div></td>
-        <td class="px-2 py-3.5 text-fg2">IP address</td>
-        <td class="px-2 py-3.5 text-fg2">${ip.includes(":") ? "IPv6" : "IPv4"}</td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || "")}">${esc(r.netname || "—")}</span></td>
-        <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
-        <td class="px-2 py-3.5">${boolPill(isPublicIp(ip))}</td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[140px]">${esc(cloudOf(org) || "—")}</span></td>
-        <td class="px-2 py-3.5"><div class="text-fg2 truncate max-w-[220px]" title="${esc(org)}">${esc(org)}</div>${meta ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]" title="${esc(meta)}">${esc(meta)}</div>` : ""}</td>
-        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: a.os })}</span></td>
-        <td class="px-2 py-3.5"><span class="tnum text-fg">${fmt(portAll.length || r.open_ports || 0)}</span>${portShow ? `<div class="text-[11.5px] text-muted font-mono" style="white-space:nowrap" title="${esc(portAll.join(", "))}">${esc(portShow)}</div>` : ""}</td>
-        <td class="px-2 py-3.5">${nessusPill(r.nessus_status)}</td>
-        <td class="px-2 py-3.5"><span class="tnum ${r.vulns ? "text-crit font-medium" : "text-muted"}">${fmt(r.vulns || 0)}</span>${r.vulns_critical ? `<span class="text-[11px] text-crit font-medium"> · ${fmt(r.vulns_critical)} critical</span>` : ""}${r.vulns_high ? `<span class="text-[11px] text-serious"> · ${fmt(r.vulns_high)} high</span>` : ""}${r.kev ? `<div class="mt-0.5">${kev()}</div>` : ""}</td>
-        <td class="px-2 py-3.5">${riskPill(r.risk || 0)}${r.critical_ports ? `<div class="text-[10.5px] text-crit mt-0.5">${plural(r.critical_ports, "critical port")}</div>` : ""}</td>
-        <td class="pl-2 pr-5 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}${r.new_ports_7d ? `<div class="text-[10.5px] text-accent mt-0.5">${plural(r.new_ports_7d, "new port")} · 7d</div>` : ""}${r.last_change_at ? `<div class="text-[10.5px] text-muted mt-0.5">changed ${rel(r.last_change_at)}</div>` : ""}</td></tr>`;
+    const HOSTKEYS = ["cidr", "domain", "ips", "watched", "critical", "new_ports", "new30", "vt", "severity", "kev", "port", "service", "asn", "country", "web", "cert", "os", "netname", "attribution", "tag"];
+    const TABS = [["all", "Assets"], ["hosts", "Hosts"], ["web", "Web Entities"], ["domain", "Domains"], ["cert", "Certificates"]];
+    let tab = rq.tab && TABS.some(([k]) => k === rq.tab) ? rq.tab : (state.asTab && !Object.keys(rq).length ? state.asTab : (HOSTKEYS.some((k) => rq[k]) ? "hosts" : "all"));
+    state.asTab = tab;
+    const HL = [["", "off"], ["day", "day"], ["week", "week"], ["month", "month"]];
+    v.innerHTML = `<div class="space-y-3 anim">
+      <div class="flex flex-wrap items-center justify-end gap-x-4 gap-y-2 -mt-1">
+        <button id="as-hl" type="button" class="inline-flex items-center gap-2 text-[13px] text-fg2 hover:text-fg">${ph("calendar-dots", "text-[18px] text-muted")}<span>Highlighting items that are new within the last</span><span class="font-semibold text-accent inline-flex items-center gap-0.5" data-hlv></span></button>
+        <a href="#assets?tab=seeds" id="as-seeds" class="inline-flex items-center gap-1.5 text-[13px] text-fg2 hover:text-accent">${ph("plant", "text-[15px]")}Discovery seeds</a>
+        <button id="as-scan" type="button" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("play", "text-[12px]")}Scan surface</button></div>
+      <div class="aq-tabs" role="tablist" id="as-tabs"></div>
+      <div id="as-body"></div></div>`;
+    const tabsEl = $("#as-tabs", v), body = $("#as-body", v);
+    let counts = null;
+    const paintHl = () => { const cur = AQ.hlNew(); $("[data-hlv]", v).innerHTML = `${cur || "off"}${ph("caret-down", "text-[11px]")}`; };
+    const paintTabs = () => {
+      const c = counts || {}, n = (k) => (c.tabs || {})[k === "hosts" ? "host" : k], nw = (k) => (c.tabs_new || {})[k === "hosts" ? "host" : k];
+      tabsEl.innerHTML = TABS.map(([k, l]) => `<button type="button" role="tab" aria-selected="${k === tab}" data-astab="${k}" class="aq-tab ${k === tab ? "on" : ""}"><b class="tnum">${n(k) == null ? "—" : fmt(n(k))}</b>${l}${AQ.hlDays() === 7 && nw(k) ? `<span class="nw tnum" title="First seen in the last 7 days">+${fmt(nw(k))} new</span>` : ""}</button>`).join("");
+      tabsEl.querySelectorAll("[data-astab]").forEach((b) => b.onclick = () => { if (b.dataset.astab === tab) return; state.asTab = b.dataset.astab; location.hash = `#assets?tab=${b.dataset.astab}`; });
     };
-    const updateSel = () => {
-      const n = S.selected.length, nb = $("#as-nessus", v), wf = $("#as-wf", v);
-      if (nb) { nb.disabled = !n; nb.innerHTML = `${ph("shield-check", "text-[14px]")}Nessus for selected${n ? ` (${n})` : ""}`; }
-      if (wf) wf.disabled = !n;
-    };
-    const paintFacets = () => EX.facetBar($("#as-facets", v), {
-      keys: ASSET_FACETS, facets, get: (k) => S.f[k] || [], set: (k, vals) => { S.f[k] = vals; S.page = 1; pushNext = true; load(); },
-      total: data.total, totalAll: data.total_all, noun: "hosts", took: data.took_ms,
-      extraChips: Object.keys(S.scope).map((k) => ({ label: `${k === "cidr" ? "Range" : k === "ips" ? "Addresses" : "Domain"}: ${S.scope[k].length > 40 ? S.scope[k].slice(0, 40) + "…" : S.scope[k]}`, clear: () => { delete S.scope[k]; S.page = 1; pushNext = true; load(); } })),
-      clearAll: () => { ASSET_FACETS.forEach((k) => { S.f[k] = []; }); S.scope = {}; S.q = ""; $("#as-q", v).value = ""; S.watched = S.critical = S.new_ports = false; S.page = 1; pushNext = true; exAssetsRepaint(); },
-    });
-    const exAssetsRepaint = () => { EX.setUrl("assets", urlState(), true); exAssets(v); };
-    const paintTokens = (toks) => { $("#as-tokens", v).innerHTML = (toks || []).filter((t) => t.kind !== "text").map((t) => `<span class="inline-flex items-center h-6 px-2 rounded-md bg-surface2 border border-border text-[11.5px] text-fg2" title="How the search reads this term">${esc({ ip: "IP", ipprefix: "IP prefix", cidr: "Range", port: "Port", service: "Service", product: "Product", cve: "CVE", asn: "ASN", country: "Country", host: "Host", tech: "Tech", seed: "Seed" }[t.kind] || t.kind)}<span class="ml-1 font-mono text-fg">${esc(t.value)}</span></span>`).join(""); };
-    const draw = () => {
-      const rows = data.rows || [], total = data.total || 0, pages = Math.max(1, Math.ceil(total / S.size));
-      const from = total ? (S.page - 1) * S.size + 1 : 0, to = Math.min(total, S.page * S.size);
-      $("#as-total", v).textContent = fmt(data.total_all ?? total);
-      const any = !!(S.q || S.watched || S.critical || S.new_ports || Object.keys(S.scope).length || ASSET_FACETS.some((k) => S.f[k].length));
-      body.innerHTML = rows.length ? rows.map(rowTr).join("") : emptyRow(COLS, any ? "No assets match these filters." : "No assets yet — run a scan to populate the unified model.", any ? null : ["Run a scan", "#dashboard"]);
-      $("#as-pager", v).innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(total)}${total !== data.total_all ? ` <span class="text-muted">(filtered from ${fmt(data.total_all)})</span>` : ""}</span>
-        <div class="flex items-center gap-2"><label class="inline-flex items-center gap-1.5 text-[12px] mr-2">Rows<select id="as-size" class="h-8 rounded-md border border-border bg-surface px-1.5 text-[12px]">${[25, 50, 100, 200].map((n) => `<option ${n === S.size ? "selected" : ""}>${n}</option>`).join("")}</select></label>
-          <button id="as-prev" ${S.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${fmt(S.page)} of ${fmt(pages)}</span><button id="as-next" ${to >= total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
-      $("#as-prev", v).onclick = () => { S.page--; pushNext = true; load(); };
-      $("#as-next", v).onclick = () => { S.page++; pushNext = true; load(); };
-      $("#as-size", v).onchange = (e) => { S.size = +e.target.value; S.page = 1; load(); };
-      body.querySelectorAll("tr[data-host]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("button,a,input,select,label")) return; if (typeof openHost === "function") openHost(tr.dataset.host); });
-      body.querySelectorAll("[data-select-ip]").forEach((cb) => { cb.onclick = (e) => e.stopPropagation(); cb.onchange = (e) => { const ip = e.target.dataset.selectIp; S.selected = e.target.checked ? [...new Set([...S.selected, ip])] : S.selected.filter((x) => x !== ip); updateSel(); syncPageBox(); }; });
-      body.querySelectorAll("[data-watch]").forEach((b) => b.onclick = async (e) => {
-        e.preventDefault(); e.stopPropagation(); b.disabled = true;
-        const on = !(rows.find((r) => r.ip === b.dataset.watch) || {}).watched;
-        try { await api(`/hosts/${encodeURIComponent(b.dataset.watch)}/watch`, { method: "PUT", body: { watched: on } }); toast(on ? "Added to watchlist" : "Removed from watchlist"); lastSig = null; load(); }
-        catch (err) { toast(err.message, true); b.disabled = false; }
-      });
-      syncPageBox(); updateSel();
-    };
-    const syncPageBox = () => { const pb = $("#as-select-page", v), ips = (data.rows || []).map((r) => r.ip); if (pb) { pb.checked = ips.length > 0 && ips.every((ip) => S.selected.includes(ip)); pb.indeterminate = !pb.checked && ips.some((ip) => S.selected.includes(ip)); } };
-    const load = async () => {
-      const my = ++seq, p = params(), sig = EX.qs({ ...p, sort: "", dir: "" });
-      const want = sig !== lastSig;
-      if (!data.rows.length) skel(); else body.style.opacity = ".55";
-      let d;
-      try { d = await api(`/explore/hosts?${EX.qs({ ...p, page: S.page, size: S.size, facets: want ? ASSET_FACETS.join(",") : "0" })}`); }
-      catch (e) { if (my === seq && !viewStale(v)) body.innerHTML = emptyRow(COLS, e.message || "Could not load assets."); return; }
-      if (my !== seq || viewStale(v)) return;   // a newer search, or the reader navigated away mid-fetch
-      body.style.opacity = "";
-      data = d; if (want) { facets = d.facets || {}; lastSig = sig; }
-      const pages = Math.max(1, Math.ceil((d.total || 0) / S.size)); if (S.page > pages) { S.page = pages; return load(); }
-      EX.setUrl("assets", urlState(), pushNext); pushNext = false;
-      paintTokens(d.query); paintFacets(); draw();
-    };
-
-    v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { if (b.dataset.assetTab !== "seeds") return; state.r7asTab = "seeds"; location.hash = "#assets?tab=seeds"; });
-    v.querySelectorAll("[data-exsort]").forEach((b) => b.onclick = () => { const s = ASSET_SORTS[b.dataset.exsort]; if (S.sort === s) S.dir = S.dir === "asc" ? "desc" : "asc"; else { S.sort = s; S.dir = ["ip", "netname", "asn", "org", "os"].includes(s) ? "asc" : "desc"; } S.page = 1; pushNext = true;
-      v.querySelectorAll("[data-exsort]").forEach((x) => { const on = ASSET_SORTS[x.dataset.exsort] === S.sort; const g = x.querySelector("span"); g.className = on ? "text-accent" : "text-muted opacity-0 group-hover:opacity-70"; g.innerHTML = ph(on ? (S.dir === "asc" ? "caret-up" : "caret-down") : "arrows-down-up", "text-[12px]"); }); load(); });
-    let tm; $("#as-q", v).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { S.q = e.target.value.trim(); S.page = 1; load(); }, 250); };
-    $("#as-q", v).onkeydown = (e) => { if (e.key === "Enter") { clearTimeout(tm); S.q = e.target.value.trim(); S.page = 1; pushNext = true; load(); } if (e.key === "Escape" && e.target.value) { e.stopPropagation(); e.target.value = ""; S.q = ""; S.page = 1; load(); } };
-    const toggle = (k) => () => { S[k] = !S[k]; S.page = 1; exAssetsRepaint(); };
-    $("#as-watch", v).onclick = toggle("watched"); $("#as-crit", v).onclick = toggle("critical"); $("#as-newp", v).onclick = toggle("new_ports");
-    $("#as-select-page", v).onchange = (e) => { const ips = (data.rows || []).map((r) => r.ip); S.selected = e.target.checked ? [...new Set([...S.selected, ...ips])] : S.selected.filter((ip) => !ips.includes(ip)); draw(); };
-    $("#as-csv", v).onclick = () => EX.download(`/explore/hosts?${EX.qs({ ...params(), format: "csv" })}`, `${fmt(data.total || 0)} assets`);
-    $("#as-scan", v).onclick = async () => { try { const r = await api("/scan", { method: "POST", body: { mode: "full" } }); toast(r.ok ? "Surface scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); } catch (e) { toast(e.message, true); } };
-    $("#as-wf", v).onclick = (e) => {
+    paintHl(); paintTabs();
+    api("/explore/inventory?size=1").then((d) => { counts = d; if (!viewStale(v)) paintTabs(); }).catch(() => { });
+    $("#as-hl", v).onclick = (e) => {
       e.stopPropagation();
-      if (!S.selected.length) { toast("Select one or more assets first", true); return; }
-      const ips = [...S.selected];
-      const pop = qsMenu(e.currentTarget, `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Run workflow · ${ips.length} selected</div>` + WF_ITEMS.map((t) => `<button data-bw="${esc(t)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 truncate">${esc(t)}</button>`).join(""));
-      pop.querySelectorAll("[data-bw]").forEach((b) => b.onclick = () => {
-        pop.remove();
-        if (b.dataset.bw === "Scan now") scanIpsNow(ips);
-        else if (b.dataset.bw === "Set owner & LOB") setOwnerLobFor(ips);
-        else if (ips.length !== 1) toast("Tag applies to one asset at a time — select just one", true);
-        else runWorkflow("Tag Object", ips[0]);
-      });
+      const pop = AQ.menu(e.currentTarget, `<div class="px-2.5 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Highlight new items</div>${HL.map(([k, l]) => `<button type="button" data-hl="${k}" class="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-surface2 flex items-center gap-2 ${AQ.hlNew() === k ? "text-accent font-semibold" : ""}">${ph(AQ.hlNew() === k ? "check" : "dot-outline", "text-[13px]")}${k ? `First seen within the last ${l}` : "Don't highlight"}</button>`).join("")}`, 270);
+      pop.querySelectorAll("[data-hl]").forEach((b) => b.onclick = () => { pop.remove(); AQ.setHlNew(b.dataset.hl); render(); });
     };
-    $("#as-nessus", v).onclick = async () => {
-      if (!S.selected.length) { toast("Select one or more assets first", true); return; }
-      try { const r = await api("/scan", { method: "POST", body: { mode: "nessus", ips: S.selected } }); toast(r.ok ? `Nessus scan started for ${S.selected.length} selected assets` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
-      catch (e) { toast(e.message, true); }
-    };
-    updateSel();
-    await load();
+    $("#as-scan", v).onclick = async () => { try { const r = await api("/scan", { method: "POST", body: { mode: "full" } }); toast(r.ok ? "Surface scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); } catch (e) { toast(e.message, true); } };
+
+    const srcCell = (list) => { const a = (list || []).map(EX.srcLabel); if (!a.length) return `<span class="text-muted">—</span>`;
+      return `<span class="inline-flex items-center gap-1 max-w-[240px] overflow-hidden" title="${esc(a.join(", "))}">${a.slice(0, 2).map((x) => `<span class="aq-chip">${esc(x)}</span>`).join("")}${a.length > 2 ? `<span class="text-[11.5px] text-accent font-medium whitespace-nowrap">+${a.length - 2} more</span>` : ""}</span>`; };
+    const newDot = (r) => AQ.isNew(r) ? `<span class="aq-dot mr-1.5" title="First seen ${esc(dform(r.first_seen))}"></span>` : "";
+    const ROWEND = (type, ip, noHost) => `<td class="relative"><button data-qm-open class="aq-ico" style="width:28px;height:28px" aria-label="Actions">${ph("dots-three-vertical", "text-[16px]")}</button>${wfMenu(type, ip, noHost)}</td>`;
+    const keepTab = () => ({ tab });
+
+    if (tab === "hosts") {
+      const HEADS = ["Name", "Sources", "Hostname", "Open Ports", "ASN", "Owner / Organization", "Operating System", "Findings", "Risk", "Nessus Scan", "First Seen", "Last Seen"];
+      const f = EX.qfetch({ v: body, route: "assets", key: "ashosts", path: "/explore/hosts", heads: HEADS, noun: "hosts",
+        colParams: { "Sources": "source", "Open Ports": "port", "ASN": "asn", "Operating System": "os", "Owner / Organization": "netname" },
+        sortMap: { 0: "ip", 2: "hostname", 3: "ports", 4: "asn", 5: "org", 6: "os", 7: "findings", 8: "risk", 10: "first_seen", 11: "last_seen" },
+        facets: ASSET_FACETS, extraFacets: ["source", "os", "netname", "attribution", "tag"],
+        scope: ["cidr", "domain", "ips", "watched", "critical", "new_ports", "new30", "new7", "vt"], urlExtra: keepTab,
+        afterRender: (host) => host.querySelectorAll("[data-watch]").forEach((b) => b.onclick = async (e) => {
+          e.preventDefault(); e.stopPropagation(); b.disabled = true; const on = b.dataset.on !== "1";
+          try { await api(`/hosts/${encodeURIComponent(b.dataset.watch)}/watch`, { method: "PUT", body: { watched: on } }); toast(on ? "Added to watchlist" : "Removed from watchlist"); f.refresh(); f.reload(); }
+          catch (err) { toast(err.message, true); b.disabled = false; }
+        }) });
+      f.viewName = "All Hosts"; f.hlNew = true;
+      f.bulkExtra = [{ label: "Nessus scan", icon: "shield-check", run: async (ips) => {
+        try { const r = await api("/scan", { method: "POST", body: { mode: "nessus", ips } }); toast(r.ok ? `Nessus scan started for ${plural(ips.length, "asset")}` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); } catch (e) { toast(e.message, true); } } }];
+      const nessusPill = (s) => { const val = typeof s === "object" && s ? s.status : s; const cfg = { pending: ["Pending", "bg-warn/12 text-warn"], running: ["Running", "bg-accent/12 text-accent"], ok: ["Complete", "bg-good/12 text-good"], imported: ["Imported", "bg-good/12 text-good"], error: ["Failed", "bg-crit/12 text-crit"], not_configured: ["Not configured", "bg-surface2 text-muted"] }[String(val || "unknown").toLowerCase()] || [cap(val || "Unknown"), "bg-surface2 text-muted"];
+        return `<span title="${esc(typeof s === "object" && s ? s.message || "" : "")}" class="inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-medium ${cfg[1]}">${cfg[0]}</span>`; };
+      await qpage(f.host, "ashosts", "All Hosts", "IPADDRESS", HEADS, "Name", f, (r) => {
+        const ip = r.ip || "", a = r.asset || {};
+        const ports = [...new Set((r.ports || []).map((p) => +p.port).filter((n) => Number.isFinite(n)))].sort((x, y) => x - y);
+        const org = r.org || r.asn_holder || a.lobs || "—";
+        return `<tr data-host="${esc(ip)}">
+          <td><span class="inline-flex items-center gap-1.5">${newDot(r)}<button type="button" data-watch="${esc(ip)}" data-on="${r.watched ? 1 : 0}" class="${r.watched ? "text-[#d29a00]" : "text-muted/60 hover:text-[#d29a00]"}" title="${r.watched ? "Remove from watchlist" : "Add to watchlist"}" aria-label="${r.watched ? "Remove from watchlist" : "Add to watchlist"}">${ph(r.watched ? "star-fill" : "star", "text-[14px]")}</button><a href="#" data-qrow="${esc(ip)}" class="text-fg hover:text-accent font-medium tnum">${esc(ip)}</a></span></td>
+          <td>${srcCell(r.sources)}</td>
+          <td><span class="block truncate max-w-[220px] text-fg2" title="${esc(r.hostname || "")}">${esc(r.hostname || "—")}</span></td>
+          <td><span class="tnum">${fmt(ports.length || r.open_ports || 0)}</span>${ports.length ? `<span class="ml-1.5 text-[11.5px] text-muted font-mono" title="${esc(ports.join(", "))}">${esc(ports.slice(0, 4).join(", ") + (ports.length > 4 ? ` +${ports.length - 4}` : ""))}</span>` : ""}</td>
+          <td class="font-mono text-[12px] text-fg2">${esc(r.asn || "—")}</td>
+          <td><span class="block truncate max-w-[220px] text-fg2" title="${esc(org)}">${esc(org)}${r.country ? `<span class="text-muted"> · ${esc(r.country)}</span>` : ""}</span></td>
+          <td><span class="block truncate max-w-[190px] text-fg2">${osCell({ ...r, os: a.os })}</span></td>
+          <td>${r.kev ? kev() : ""}<span class="tnum ${r.vulns ? "text-crit font-medium" : "text-muted"}">${fmt(r.vulns || 0)}</span>${r.vulns_critical ? `<span class="text-[11.5px] text-crit"> · ${fmt(r.vulns_critical)} crit</span>` : ""}</td>
+          <td>${riskPill(r.risk || 0)}</td>
+          <td>${nessusPill(r.nessus_status)}</td>
+          <td class="text-fg2 tnum">${dform(r.first_seen)}</td>
+          <td class="text-fg2 tnum">${dform(r.last_seen)}</td>
+          ${ROWEND("IPADDRESS", ip)}</tr>`;
+      }, "No assets yet — run a scan to populate the inventory.");
+      return;
+    }
+
+    const HEADS = ["Asset", "Type", "Sources", "Details", "IP Address", "Risk", "Findings", "First Seen", "Last Seen"];
+    const KIND = { host: ["Host", "desktop-tower"], web: ["Web entity", "globe"], domain: ["Domain", "globe-hemisphere-west"], cert: ["Certificate", "certificate"] };
+    const f = EX.qfetch({ v: body, route: "assets", key: "asinv-" + tab, path: "/explore/inventory", heads: HEADS, noun: "assets",
+      colParams: { "Sources": "source" }, sortMap: { 0: "name", 1: "kind", 4: "ip", 5: "risk", 7: "first_seen", 8: "last_seen" },
+      facets: [], extraFacets: ["source"], scope: ["new7", "target"], fixed: tab === "all" ? {} : { type: tab }, urlExtra: keepTab,
+      searchPh: "Search name, address, title…",
+      views: [[`All ${TABS.find(([k]) => k === tab)[1]}`, ""], ["First seen in the last 7 days", "new7=1"], ["Coverage gap: not seen by Nmap", "source=nmap&source_mode=not"], ["Passive only: InternetDB", "source=internetdb"]],
+      onData: (d) => { if (d.tabs) { counts = { tabs: d.tabs, tabs_new: d.tabs_new }; if (!viewStale(v)) paintTabs(); } } });
+    f.viewName = `All ${TABS.find(([k]) => k === tab)[1]}`; f.hlNew = true;
+    await qpage(f.host, "asinv-" + tab, f.viewName, tab === "cert" ? "CERTIFICATE" : tab === "domain" ? "DOMAIN" : "ASSET", HEADS, "Asset", f, (r) => {
+      const [kl, ki] = KIND[r.kind] || [r.kind, "cube"];
+      let link;
+      if (r.kind === "host") link = `data-qrow="${esc(r.ip)}"`;
+      else if (r.kind === "web") link = `data-qkind="service" data-qrow="${esc(qreg("service", r.id, { ip: r.ip, port: r.port, proto: "tcp" }))}"`;
+      else if (r.kind === "domain") link = `data-qkind="domain" data-qrow="${esc(qreg("domain", r.name, { name: r.name, type: "Domain", ip: r.ip || "", ipsFull: r.ip || "", first: r.first_seen, last: r.last_seen, active: !!r.ip }))}"`;
+      else link = `data-qrow="${esc(r.ip)}"`;
+      const sub = r.kind === "cert" ? String(r.sub || "").replace(/^CN=/, "") : r.sub;
+      return `<tr>
+        <td><span class="inline-flex items-center min-w-0">${newDot(r)}<a href="#" ${link} class="text-accent hover:underline font-medium truncate max-w-[320px]" title="${esc(r.name)}">${esc(r.name)}</a></span></td>
+        <td><span class="inline-flex items-center gap-1.5 text-fg2">${ph(ki, "text-[14px] text-muted")}${kl}</span></td>
+        <td>${srcCell(r.sources)}</td>
+        <td><span class="block truncate max-w-[300px] text-fg2" title="${esc(sub || "")}">${esc(sub || "—")}</span></td>
+        <td class="tnum text-fg2">${r.ip ? esc(r.ip) + (r.port ? `<span class="text-muted">:${esc(r.port)}</span>` : "") : "—"}</td>
+        <td>${r.kind === "domain" ? `<span class="text-muted">—</span>` : riskPill(r.risk || 0)}</td>
+        <td><span class="tnum ${r.findings ? "text-crit font-medium" : "text-muted"}">${fmt(r.findings || 0)}</span></td>
+        <td class="text-fg2 tnum">${dform(r.first_seen)}</td>
+        <td class="text-fg2 tnum">${dform(r.last_seen)}</td>
+        ${ROWEND(r.kind === "cert" ? "CERTIFICATE" : r.kind === "domain" ? "DOMAIN" : r.kind === "web" ? "NETWORKSERVICE" : "IPADDRESS", r.ip || r.name, !r.ip)}</tr>`;
+    }, "No assets of this type yet — run a scan to populate the inventory.");
   }
   window.exAssets = exAssets;
 
