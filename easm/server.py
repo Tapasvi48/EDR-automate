@@ -42,6 +42,7 @@ app.add_middleware(gzipbody.GzipRequestBody)
 # outside integrations (ticketing, SIEM export, scheduled export/report) and the attribution review queue
 app.include_router(integrations.router)
 app.include_router(attribution.router)
+from . import ui_exposure; app.include_router(ui_exposure.router)  # noqa: E402,E702  Exposure dashboard
 
 
 # ------------------------------------------------------------------ security headers + optional API token

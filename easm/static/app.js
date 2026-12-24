@@ -346,6 +346,7 @@ const ipLink = (ip, extra = "") => `<a href="#" data-host="${esc(ip)}" class="fo
 
 /* routes: id, label, group, icon, subtitle, action?, tag? — sidebar is split into two clearly-labelled sections: Rapid7 Surface Command features (group "__r7__" band) and FireCompass features (group "FireCompass" band). */
 const NAV = [
+  ["exposure", "Exposure", "", "gauge", "How exposed you are right now, and what changed in the last scan."],
   ["overview", "Overview", "", "compass", "Your attack surface at a glance — the ASM overview."],
   ["dashboards", "Dashboards", "", "chart-pie-left", "External attack-surface insights — summary, vulnerabilities, risky services, applications."],
   ["dashboard", "Scan Console", "", "radar", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
@@ -4703,7 +4704,7 @@ function parseHash() {
   if (HIDDEN.has(route) || HIDDEN.has(NAV_PARENT[route])) { route = "overview"; qs = ""; history.replaceState(null, "", "#overview"); }
   const pseudo = NAV.find((n) => n[0] === route && n[5]);   // Search is an action, not a page
   const moved = ROUTE_ALIASES[route];
-  state.route = pseudo ? "overview" : (moved || route || "overview");
+  state.route = pseudo ? "overview" : (moved || route || (VIEWS.exposure ? "exposure" : "overview"));   // empty hash lands on Exposure
   state.routeQuery = Object.fromEntries(new URLSearchParams(qs || ""));
   if (moved) { const next = `#${moved}${qs ? "?" + qs : ""}`; history.length > 1 ? history.replaceState(null, "", next) : (location.hash = moved); }
   if (pseudo && pseudo[5] === "cmd") setTimeout(openCmd, 0);
