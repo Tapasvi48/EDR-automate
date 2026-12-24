@@ -29,7 +29,7 @@ from . import attribution, auth, db, evidence, integrations, intel, ml, notify, 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source")
 from .cache import cached_call
-from . import gzipbody, nettrust, sync
+from . import gzipbody, nettrust, sync, ui_certweb
 
 # a console behind a TLS-inspecting proxy (Zscaler …) trusts its root CA for intel feeds and local scans:
 # EASM_EXTRA_CA_FILE=/path/to/root.crt, or a folder mounted at /certs (docs/zscaler-and-https.md)
@@ -78,6 +78,7 @@ async def _api_token(request, call_next):
 app.include_router(auth.router)
 # single sign-on (OpenID Connect: Entra ID / Azure AD, Okta, Keycloak) — the login page asks it whether to offer the door
 app.include_router(sso.router)
+app.include_router(ui_certweb.router)   # certificates + web exposure views (read-only)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 

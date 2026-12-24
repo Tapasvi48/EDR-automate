@@ -35,6 +35,33 @@ TECH = ["nginx", "Apache", "jQuery 3.5.1", "Bootstrap 4", "WordPress 6.2", "PHP 
 ASNS = [("AS64500", "DEMO-TELCO-MOBILE", "IN"), ("AS64501", "DEMO-TELCO-BROADBAND", "IN"), ("AS64502", "DEMO-ENTERPRISE", "IN"), ("AS64503", "DEMO-INFRA", "SG")]
 
 
+# certificates reused on several endpoints (one wildcard deployed on many load balancers): same serial everywhere
+SHARED_CERTS = [("*.demo.example", "DigiCert TLS RSA SHA256 2020 CA1", "0a1b2c3d4e5f6071", 210),
+                ("*.cdn.demo.example", "Sectigo RSA DV", "5c0ffee0ddba11", 18),
+                ("vpn.demo.example", "R11 (Let's Encrypt)", "3be11e5ca7", 4)]
+
+
+def vary_tls(tls, r, now):
+    """Variety the certificate view needs (own RNG, so every other demo row stays exactly as before): named hosts,
+    deprecated TLS 1.0 / 1.1, certificates shared across endpoints, and a few blobs without days_left or any date."""
+    if r.random() < .5:
+        tls["subject"] = "CN=" + r.choice(["portal", "vpn", "mail", "api", "www", "sso", "owa", "selfcare"]) + ".demo.example"
+    if r.random() < .12:
+        tls["protocols"] = tls["protocols"] + (["TLSv1.1", "TLSv1.0"] if r.random() < .5 else ["TLSv1.0"])
+        tls["grade"] = "C" if tls.get("grade") in ("A", "B") else tls.get("grade")
+    if r.random() < .09:
+        cn, issuer, serial, dl = r.choice(SHARED_CERTS)
+        tls.update({"subject": "CN=" + cn, "issuer": issuer, "serial": serial, "self_signed": False, "days_left": dl,
+                    "expires": iso(now + timedelta(days=dl))})
+    roll = r.random()
+    if roll < .03:
+        tls.pop("days_left", None)               # older engines stored only the date
+    elif roll < .045:
+        tls.pop("days_left", None)
+        tls.pop("expires", None)                 # no date at all: the "no expiry date" bucket
+    return tls
+
+
 def iso(d):
     return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -46,6 +73,7 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
     rnd = random.Random(a.seed)
+    tls_rnd = random.Random(a.seed + 1)
     db.init_db()
     c = db.get_conn()
     if c.execute("SELECT COUNT(*) FROM hosts").fetchone()[0] and not a.force:
@@ -83,6 +111,7 @@ def main(argv=None):
                 tls = {"subject": f"CN={'*.' if rnd.random() < .2 else ''}demo.example", "issuer": rnd.choice(["R11 (Let's Encrypt)", "DigiCert TLS RSA SHA256 2020 CA1", "Sectigo RSA DV"]),
                        "self_signed": rnd.random() < .1, "days_left": dl, "expires": iso(now + timedelta(days=dl)), "protocols": ["TLSv1.3", "TLSv1.2"],
                        "key": "RSA 2048", "sig_algo": "sha256-with-rsa", "serial": f"{rnd.getrandbits(64):x}", "grade": rnd.choice(["A", "A", "B", "C", "F"])}
+                vary_tls(tls, tls_rnd, now)
             c.execute("INSERT OR REPLACE INTO ports(ip,port,proto,service,product,version,state,tls,risk,first_seen,last_seen,last_scan_id) VALUES(?,?,?,?,?,?,'open',?,?,?,?,2)",
                       (ip, port, "udp" if port in (161, 500) else "tcp", svc, prod, ver, json.dumps(tls) if tls else None, RISKY.get(port, 10), iso(first), iso(s2)))
             nports += 1
