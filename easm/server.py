@@ -88,6 +88,7 @@ from . import ui_overview as _ui_overview; app.include_router(_ui_overview.route
 from . import ui_dashboards as _ui_dashboards; app.include_router(_ui_dashboards.router)   # Dashboards page tabs (read-only aggregates)
 from . import ui_assetpage as _ui_assetpage; app.include_router(_ui_assetpage.router)   # asset page: certs, related hosts, logbook, commands per IP
 from . import ui_risks as _ui_risks; app.include_router(_ui_risks.router)   # Risks: findings and exposures grouped by risk type (read-only)
+from . import ui_remed as _ui_remed; app.include_router(_ui_remed.router)   # Remediation Hub, vulnerability funnel, remediation plans, risk configuration
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
