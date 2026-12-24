@@ -309,7 +309,7 @@
       $("#as-prev", v).onclick = () => { S.page--; pushNext = true; load(); };
       $("#as-next", v).onclick = () => { S.page++; pushNext = true; load(); };
       $("#as-size", v).onchange = (e) => { S.size = +e.target.value; S.page = 1; load(); };
-      body.querySelectorAll("tr[data-host]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("button,a,input,select,label")) return; if (typeof openHost === "function") openHost(tr.dataset.host); });
+      body.querySelectorAll("tr[data-host]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("button,a,input,select,label")) return; if (typeof openAssetPanel === "function") openAssetPanel(tr.dataset.host); else if (typeof openHost === "function") openHost(tr.dataset.host); });
       body.querySelectorAll("[data-select-ip]").forEach((cb) => { cb.onclick = (e) => e.stopPropagation(); cb.onchange = (e) => { const ip = e.target.dataset.selectIp; S.selected = e.target.checked ? [...new Set([...S.selected, ip])] : S.selected.filter((x) => x !== ip); updateSel(); syncPageBox(); }; });
       body.querySelectorAll("[data-watch]").forEach((b) => b.onclick = async (e) => {
         e.preventDefault(); e.stopPropagation(); b.disabled = true;

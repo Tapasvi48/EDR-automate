@@ -492,10 +492,10 @@ def asset_graph(ip: str, depth: int = Query(1, ge=1, le=2)):
     # host names
     names = {}
     for name, sid, f, l in _host_names(ip, h):
-        names.setdefault(name, set()).add(sid or "scan")
+        names.setdefault(name, set()).add(sid or "reverse DNS")
     for name, srcs in list(names.items())[:20]:
         nid = f"dns:{name}"
-        if node({"id": nid, "type": "hostname", "label": name, "sub": ", ".join(sorted(s for s in srcs if s)), "hop": 1, "risk": 0,
+        if node({"id": nid, "type": "hostname", "label": name, "sub": ", ".join(sorted(srcs)), "hop": 1, "risk": 0,
                  "data": {"name": name, "sources": sorted(s for s in srcs if s)}}):
             edge(nid, center, "RESOLVES_TO")
     # ASN and netblock
@@ -591,3 +591,16 @@ def asset_graph(ip: str, depth: int = Query(1, ge=1, le=2)):
         counts[n["type"]] = counts.get(n["type"], 0) + 1
     return {"ip": ip, "depth": depth, "nodes": list(nodes.values()), "edges": edges, "counts": counts,
             "truncated": truncated["value"], "limit": _GRAPH_MAX}
+
+
+@router.get("/api/easm/graph-pick")
+def graph_pick(q: str = "", limit: int = Query(10, ge=1, le=50)):
+    """Addresses to centre the relationship graph on: the riskiest live hosts, or those matching an IP / host-name
+    fragment."""
+    q = str(q or "").strip()[:100]
+    if q:
+        rows = db.rows("""SELECT ip, hostname, risk, open_ports FROM hosts WHERE ip LIKE ? OR hostname LIKE ?
+                          ORDER BY risk DESC, ip_num LIMIT ?""", (f"{q}%", f"%{q}%", limit))
+    else:
+        rows = db.rows("SELECT ip, hostname, risk, open_ports FROM hosts WHERE up=1 ORDER BY risk DESC, open_ports DESC, ip_num LIMIT ?", (limit,))
+    return {"hosts": rows}

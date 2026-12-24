@@ -411,7 +411,7 @@
       // (watch star, checkbox, links) keep their own behaviour.
       v.querySelectorAll("#as-body tr[data-host]").forEach((tr) => tr.onclick = (e) => {
         if (e.target.closest("button,a,input,select,label")) return;
-        if (typeof openHost === "function") openHost(tr.dataset.host);
+        if (typeof openAssetPanel === "function") openAssetPanel(tr.dataset.host); else if (typeof openHost === "function") openHost(tr.dataset.host);
       });
       const updateNessus = () => { const w = $("#as-wf", v); if (w) w.disabled = !st.selected.length; const b = $("#as-nessus", v); if (b) { b.disabled = !st.selected.length; b.innerHTML = `${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}`; } };
       v.querySelectorAll("[data-select-ip]").forEach((cb) => { cb.onclick = (e) => e.stopPropagation(); cb.onchange = (e) => { e.stopPropagation(); st.selected = e.target.checked ? [...new Set([...st.selected, e.target.dataset.selectIp])] : st.selected.filter((ip) => ip !== e.target.dataset.selectIp); updateNessus(); }; });
