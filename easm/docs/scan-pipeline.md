@@ -311,7 +311,9 @@ Kept on purpose:
 ## Known limits
 
 - **Hosts on a range with no common port open** (only an unusual high port) are not given the full sweep, because
-  only hosts that answered masscan's top-port pass are. Single addresses and asset scans always get the full sweep.
+  only hosts that answered masscan's top-port pass are. Single addresses and asset scans always get the full sweep —
+  except one-address seeds swept together in a batch, which are judged as one range (see Scale below;
+  `full_sweep_batch_one_stage = 1` gives every seed its own one-stage sweep again).
 - **masscan through Docker Desktop on macOS drops packets** at 3,000 pps (port 80 was missed once). On a Linux scanner
   host this is far less likely. Lower `fast_rate` if a sweep looks incomplete. The nmap safety net covers major and
   known ports, but **not** unusual ports a sweep missed.
@@ -323,3 +325,35 @@ Kept on purpose:
 - nikto prints a harmless update-check warning (`Failed to check for updates: 400`).
 - scanme.nmap.org is a shared public server; under nuclei's web pass it times out on port 80 (nuclei marks it skipped,
   and its findings are kept open rather than closed).
+
+## Scale: 1,000-2,000 addresses a day from one scanner
+
+Measured with `python easm/scripts/bench_scale.py` (every tool faked with a realistic duration; 2,000 addresses, 300
+live hosts, first scan; Dec 2026):
+
+| scope | before | after |
+|---|---|---|
+| 2,000 one-address seeds, one scan | ~32 h (2,000 masscan, 2,000 nmap -sV, 2,000 nmap -sU) | ~2.4 h (22 masscan, 327 nmap -sV, 63 nmap -sU) |
+| the same, all due, through the scheduler | ~32 h (2,000 scans, 3 at a time) | ~2.5 h (8 batch scans) |
+| one /21 seed | ~4.1 h | ~2.3 h |
+
+What does it:
+
+- **Batch scans.** The scheduler packs small due seeds into one scan (`scan_batch_ips`, `scan_batch_seeds`); inside a
+  scan, small seeds are swept together (`discovery_batch_ips` per masscan run). `daily_spread = 1` spreads the day's due
+  seeds over the remaining minutes of the day.
+- **One pipeline per scan.** A host goes from its sweep straight to nmap -sV, then crawl / nuclei / web & TLS, then
+  its page snapshot / mirror / screenshots, on scan-wide pools (`verify_workers`, `deep_workers`, `post_workers`).
+  Large ranges are swept in blocks (`discovery_stream_ips`) and 65,535-port sweeps in groups of hosts
+  (`discovery_stream_hosts`); each block's / group's hosts go on to nmap at once.
+- **Honest rate.** `discovery_parallel` sweeps run at once across all scans, each at `fast_rate / discovery_parallel`.
+- **Batched checks.** Seeds that answered nothing get their major-port nmap check `silent_verify_batch` addresses per
+  run; UDP runs `udp_batch_hosts` hosts per nmap (`udp_workers` at once).
+- **Restarts.** A scan still running at start-up is marked an error with `interrupted_at`; its seeds are due again
+  after `resume_interrupted_minutes`, and that run skips the slow engines on hosts the interrupted scan had finished
+  (same services, within `resume_window_hours`).
+- **SQLite.** WAL, a 30 s busy timeout, the indexes behind every per-scan query, and per-seed lookups that start
+  from the seed's hosts (21 ms -> 0.03 ms a seed on 20,000 ports).
+
+The deep pool (`deep_workers`, nuclei / web & TLS per host) is now the main lever: with every engine on, 300 live
+hosts keep 6 deep workers busy for most of the scan.

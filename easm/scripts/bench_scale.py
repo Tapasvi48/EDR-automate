@@ -17,7 +17,14 @@ Scenarios
   db      SQLite only: 2,000 hosts x 10 ports (+ findings, web rows) written through _apply_host (partial, then the
           final diff), then the scan's hot read queries timed and their query plans checked for full-table scans
 
-Usage:  python -m easm.scripts.bench_scale [seeds|range|sched|all] [--scale 0.002] [--live 300] [--ips 2000]
+Measured (Dec 2026, scale 0.002, 2,000 addresses / 300 live; real-world estimates):
+              before (08038b7)                       after
+  seeds       first 32.5 h, daily repeat 32.0 h      first 2.4 h, daily repeat 2.5 h   (masscan 2,000 -> 22)
+  sched       32.1 h (2,000 scans), RSS 397 MB       2.5 h (8 batch scans), RSS 174 MB
+  range       first 4.1 h, daily repeat 2.3 h        first 2.3 h, daily repeat 2.2 h
+  db          known TCP ports of one of 2,000 seeds: 21.5 ms -> 0.027 ms
+
+Usage:  python easm/scripts/bench_scale.py [seeds|range|sched|db|all] [--scale 0.002] [--live 300] [--ips 2000] [--repeat]
 """
 import argparse
 import ipaddress
