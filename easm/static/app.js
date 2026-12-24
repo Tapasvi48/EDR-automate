@@ -1520,6 +1520,7 @@ async function asIpPanel(ip) {
     <div class="px-5 pt-4 shrink-0" style="border-bottom:1px solid #e4e6eb">
       <div class="flex items-start gap-1.5">
         <div id="asd-title" class="truncate flex-1 pt-1" style="font-size:20px;font-weight:600;line-height:1.25;letter-spacing:-0.015em;color:#17181c">${esc(ip)}</div>
+        <button id="asd-full" class="btn btn-ghost h-9 px-3 shrink-0 inline-flex items-center gap-1.5 text-[12.5px]" title="Open the full asset page">${ph("arrows-out-simple", "text-[14px]")}<span class="hidden sm:inline">Open full page</span></button>
         <div class="relative shrink-0">
           <button id="asd-menu" class="btn btn-ghost size-9 grid place-items-center" aria-label="Workflows">${ph("dots-three-vertical", "text-[16px]")}</button>
           <div id="asd-menu-pop" class="hidden absolute right-0 top-10 z-10 w-[300px] card p-1.5 text-[13px] max-h-[60vh] overflow-y-auto">
@@ -1540,6 +1541,7 @@ async function asIpPanel(ip) {
   const close = () => { back.remove(); panel.remove(); };
   back.onclick = close; escClose(panel, close);
   $("#asd-x", panel).onclick = close;
+  $("#asd-full", panel).onclick = () => { close(); openHost(ip); };
   $("#asd-menu", panel).onclick = (e) => { e.stopPropagation(); $("#asd-menu-pop", panel).classList.toggle("hidden"); };
   // any click outside the menu folds it — a { once: true } document listener only ever worked for the first click
   panel.addEventListener("click", (e) => { if (!e.target.closest("#asd-menu-pop,#asd-menu")) $("#asd-menu-pop", panel)?.classList.add("hidden"); });
