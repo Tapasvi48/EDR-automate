@@ -799,3 +799,294 @@ def domain_activity(domain: str = ""):
         "records": recs,
         "events": logbook_rows({"domain": d}, 50, 0),
     }
+
+
+# ================================================================== rules & alerts
+# Every rule here is a switch (and sometimes a threshold) the console already has in its settings; the scanner,
+# reports.py and integrations.py read the same keys. `alerts`: alert kinds the rule raises; `changes`: change kinds it
+# evaluates; `eval`: where its last evaluation is recorded (scan = end of each scan, else an ops / integration job).
+RULES = [
+    {"key": "new_port", "name": "Newly opened port", "category": "Deviation alert", "switch": "alert_new_port",
+     "severity": "high", "alerts": ("new_port",), "changes": ("new_port",), "eval": "scan", "tags": ["Deviation", "Ports"],
+     "frequency": "At the end of every scan (final results only)",
+     "description": "A port that was not open before is open now, verified by the service scan. A scan that dies half way, "
+                    "or a host whose verification failed, raises nothing."},
+    {"key": "new_vuln", "name": "New or returning vulnerability", "category": "Deviation alert", "switch": "alert_new_vuln",
+     "threshold": ("alert_min_vuln_severity", "Lowest severity that alerts", ["critical", "high", "medium", "low", "info"]),
+     "alerts": ("new_vuln", "vuln_reopened"), "changes": ("new_vuln", "vuln_reopened"), "eval": "scan",
+     "tags": ["Deviation", "Vulnerabilities"], "frequency": "At the end of every scan (final results only)",
+     "description": "An active engine measured a new finding, or a fixed one came back, at the chosen severity or above. "
+                    "Claims from third-party data (internet databases, banners) are leads on the Risks page, not alerts."},
+    {"key": "host_down", "name": "Host stopped answering", "category": "Deviation alert", "switch": "alert_new_host",
+     "severity": "low", "alerts": ("host_down",), "changes": ("host_down",), "eval": "scan", "tags": ["Deviation", "Hosts"],
+     "frequency": "At the end of every scan",
+     "description": "A host that answered before missed several scans in a row (Settings: port_close_misses) while host "
+                    "discovery itself was reliable."},
+    {"key": "cert_expiring", "name": "Certificate about to expire", "category": "Threshold alert", "switch": "cert_alert_enabled",
+     "threshold": ("alert_cert_days", "Days before expiry", None), "severity": "medium", "alerts": ("cert_expiring",),
+     "changes": (), "eval": "ops:last_hourly", "tags": ["Threshold", "Certificates"], "frequency": "Every hour",
+     "description": "A certificate on an open port expires within the chosen number of days (high at 7 days or fewer). "
+                    "Raised once per certificate; more than five at once are notified as one summary."},
+    {"key": "new_subdomain", "name": "New sub-domain", "category": "Deviation event", "switch": "alert_new_subdomain",
+     "severity": "info", "alerts": (), "changes": ("new-subdomain",), "eval": "scan", "tags": ["Deviation", "Domains"],
+     "frequency": "At the end of every scan",
+     "description": "A sub-domain appears on a seed that was already mapped. It is recorded in the logbook and on the Events "
+                    "page; no notification is sent for it."},
+    {"key": "digest", "name": "Change digest", "category": "Notification", "switch": "digest_enabled",
+     "threshold": ("digest_hours", "Every (hours)", None), "severity": "info", "alerts": (), "changes": (),
+     "eval": "ops:last_digest_result", "tags": ["Report", "Routing"], "frequency": "Every digest window",
+     "description": "Sends what changed in the window (new ports, findings, hosts, certificates) through the alert channels."},
+    {"key": "auto_ticket", "name": "Automatic tickets for confirmed findings", "category": "Notification",
+     "switch": "ticket_auto_enabled", "threshold": ("ticket_auto_min_severity", "Lowest severity that opens a ticket", ["critical", "high", "medium", "low"]),
+     "severity": "info", "alerts": (), "changes": (), "eval": "job:auto_ticket", "tags": ["Ticketing", "Routing"],
+     "frequency": "Every minute",
+     "description": "New confirmed findings at or above the chosen severity open a ticket in the configured system (Jira or ServiceNow)."},
+    {"key": "siem_splunk", "name": "Forward findings to Splunk", "category": "Notification", "switch": "siem_splunk_enabled",
+     "threshold": ("siem_push_minutes", "Every (minutes)", None), "severity": "info", "alerts": (), "changes": (),
+     "eval": "job:siem", "tags": ["SIEM", "Routing"], "frequency": "Every push interval",
+     "description": "Pushes new and changed findings to the Splunk HTTP Event Collector."},
+    {"key": "siem_webhook", "name": "Forward findings to a SIEM webhook", "category": "Notification", "switch": "siem_webhook_enabled",
+     "threshold": ("siem_push_minutes", "Every (minutes)", None), "severity": "info", "alerts": (), "changes": (),
+     "eval": "job:siem", "tags": ["SIEM", "Routing"], "frequency": "Every push interval",
+     "description": "Pushes new and changed findings to a signed SIEM webhook."},
+    {"key": "report", "name": "Scheduled summary report", "category": "Notification", "switch": "report_enabled",
+     "threshold": ("report_hours", "Every (hours)", None), "severity": "info", "alerts": (), "changes": (),
+     "eval": "job:report", "tags": ["Report", "Routing"], "frequency": "Every report interval",
+     "description": "Sends the summary report through the alert channels."},
+]
+RULE = {r["key"]: r for r in RULES}
+CHANNELS = [("webhook", "Webhook (Slack-compatible)", "webhook_url", None), ("teams", "Microsoft Teams", "teams_webhook_url", "notify_teams"),
+            ("splunk", "Splunk HEC", "splunk_hec_url", "notify_splunk")]
+
+
+def _table(name):
+    return bool(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+
+
+def _last_eval(rule, last_scan):
+    """(when, ok, detail) of the rule's last evaluation, from where its evaluator records it."""
+    ev = rule["eval"]
+    if ev == "scan":
+        return (last_scan["finished_at"], True, f"Scan #{last_scan['id']}") if last_scan else (None, None, "")
+    if ev.startswith("ops:") and _table("ops_state"):
+        r = db.one("SELECT value FROM ops_state WHERE key=?", (ev[4:],))
+        if not r:
+            return None, None, ""
+        try:
+            v = json.loads(r["value"])
+            if isinstance(v, dict):
+                return v.get("at"), bool(v.get("ok")), str(v.get("detail") or "")[:300]
+        except ValueError:
+            pass
+        return r["value"], True, ""
+    if ev.startswith("job:") and _table("integration_runs"):
+        r = db.one("SELECT at, ok, detail FROM integration_runs WHERE job=? ORDER BY id DESC LIMIT 1", (ev[4:],))
+        if r:
+            return r["at"], bool(r["ok"]), str(r["detail"] or "")[:300]
+    return None, None, ""
+
+
+def _channel_state(s):
+    from . import notify
+    return {k: notify.channel_state(s, k) for k, *_ in CHANNELS}
+
+
+def _rule_row(rule, s, stats, last_scan, chan):
+    enabled = s.get(rule["switch"], "0") == "1"
+    st = stats.get(rule["key"]) or {}
+    when, ok, detail = _last_eval(rule, last_scan)
+    if rule["key"] in ("siem_splunk", "siem_webhook"):
+        ready = all(str(s.get(k) or "").strip() for k in (("splunk_hec_url", "splunk_hec_token") if rule["key"] == "siem_splunk" else ("siem_webhook_url",)))
+    elif rule["key"] == "auto_ticket":
+        sysname = s.get("ticket_auto_system") or "jira"
+        ready = s.get(f"{sysname}_enabled") == "1" and bool(str(s.get(f"{sysname}_url") or "").strip())
+    elif rule["category"] == "Notification":
+        ready = any(v == "ready" for v in chan.values())
+    else:
+        ready = True
+    if not enabled:
+        evaluation = ("off", "Off")
+    elif not ready:
+        evaluation = ("not_configured", "Not configured")
+    elif ok is False:
+        evaluation = ("failed", "Failed")
+    elif st.get("open"):
+        evaluation = ("alerting", "Alerting")
+    elif when:
+        evaluation = ("done", "Done")
+    else:
+        evaluation = ("never", "Not run yet")
+    th = rule.get("threshold")
+    sev = rule.get("severity") or "info"
+    if rule["key"] == "new_vuln":
+        sev = s.get("alert_min_vuln_severity") or "medium"
+    actions = ["Events page"] + ([n for k, n, *_ in CHANNELS if chan.get(k) == "ready"] if rule["alerts"] or rule["category"] == "Notification" else [])
+    if rule["key"] == "auto_ticket":
+        actions = [(s.get("ticket_auto_system") or "jira").title()]
+    elif rule["key"].startswith("siem_"):
+        actions = ["Splunk HEC" if rule["key"] == "siem_splunk" else "SIEM webhook"]
+    elif rule["key"] == "new_subdomain":
+        actions = ["Events page", "Logbook"]
+    return {
+        "key": rule["key"], "name": rule["name"], "category": rule["category"], "description": rule["description"],
+        "severity": sev, "enabled": enabled, "switch": rule["switch"], "tags": rule["tags"], "frequency": rule["frequency"],
+        "threshold": ({"key": th[0], "label": th[1], "value": s.get(th[0], ""), "choices": th[2]} if th else None),
+        "findings": st.get("n", 0), "open": st.get("open", 0), "first_triggered": st.get("first"), "last_triggered": st.get("last"),
+        "evaluation": evaluation[0], "evaluation_label": evaluation[1], "last_evaluated": when, "last_detail": detail,
+        "actions": actions, "ready": ready, "raises_alerts": bool(rule["alerts"]),
+    }
+
+
+def _rule_stats(days=30):
+    since = db.iso(db.now() - timedelta(days=days))
+    by_kind = {r["kind"]: r for r in db.rows("""SELECT kind, COUNT(*) n, SUM(status='open') open, MIN(at) first, MAX(at) last
+                                                 FROM alerts WHERE at>=? GROUP BY kind""", (since,))}
+    out = {}
+    for rule in RULES:
+        rows = [by_kind[k] for k in rule["alerts"] if k in by_kind]
+        if rule["key"] == "new_subdomain":
+            r = db.one("SELECT COUNT(*) n, MIN(at) first, MAX(at) last FROM changes WHERE kind='new-subdomain' AND at>=?", (since,)) or {}
+            out[rule["key"]] = {"n": r.get("n") or 0, "open": 0, "first": r.get("first"), "last": r.get("last")}
+            continue
+        if rule["key"] == "auto_ticket" and _table("tickets"):
+            r = db.one("SELECT COUNT(*) n, MIN(created_at) first, MAX(created_at) last FROM tickets WHERE auto=1 AND created_at>=?", (since,)) or {}
+            out[rule["key"]] = {"n": r.get("n") or 0, "open": 0, "first": r.get("first"), "last": r.get("last")}
+            continue
+        out[rule["key"]] = {"n": sum(r["n"] for r in rows), "open": sum(r["open"] or 0 for r in rows),
+                            "first": min([r["first"] for r in rows if r["first"]] or [None]), "last": max([r["last"] for r in rows if r["last"]] or [None])}
+    return out
+
+
+def _last_scan():
+    return db.one("SELECT id, finished_at FROM scans WHERE finished_at IS NOT NULL AND LOWER(COALESCE(status,'')) IN ('ok','done','completed','partial') ORDER BY finished_at DESC LIMIT 1")
+
+
+@router.get("/api/easm/ops/rules")
+def rules(request: Request):
+    """The console's alert rules and notification routing: severity, findings (last 30 days), on / off, last
+    evaluation and tags. ?q= · ?severity= · ?evaluation= · ?tag= · ?alerting=1."""
+    p = request.query_params
+    s = db.get_settings()
+    chan = _channel_state(s)
+    stats, last = _rule_stats(), _last_scan()
+    rows = [_rule_row(r, s, stats, last, chan) for r in RULES]
+    allrows = rows
+    if p.get("q"):
+        q = str(p["q"]).lower()
+        rows = [r for r in rows if q in r["name"].lower() or q in r["description"].lower() or any(q in t.lower() for t in r["tags"])]
+    if p.get("severity"):
+        rows = [r for r in rows if r["severity"] == p["severity"]]
+    if p.get("evaluation"):
+        rows = [r for r in rows if r["evaluation"] == p["evaluation"]]
+    if p.get("tag"):
+        rows = [r for r in rows if p["tag"] in r["tags"]]
+    if p.get("alerting") == "1":
+        rows = [r for r in rows if r["evaluation"] == "alerting"]
+    return {"rows": rows, "total": len(allrows), "alerting": sum(r["evaluation"] == "alerting" for r in allrows),
+            "tags": sorted({t for r in allrows for t in r["tags"]}), "channels": chan, "admin_note": "Switches save through PUT /api/easm/settings."}
+
+
+@router.get("/api/easm/ops/rules/{key}")
+def rule_detail(key: str, days: int = 14):
+    """One rule: its details, alerts per day (?days 1-90), evaluation history and the latest alerts with delivery."""
+    rule = RULE.get(key)
+    if not rule:
+        raise HTTPException(404, "No such rule")
+    days = _int(days, 14, 1, 90)
+    s = db.get_settings()
+    chan = _channel_state(s)
+    row = _rule_row(rule, s, _rule_stats(), _last_scan(), chan)
+    since = db.iso(db.now() - timedelta(days=days))
+    daily = {}
+    kinds = list(rule["alerts"])
+    if kinds:
+        for r in db.rows(f"""SELECT SUBSTR(at,1,10) d, COUNT(*) n FROM alerts WHERE kind IN ({_marks(len(kinds))}) AND at>=? GROUP BY 1""", kinds + [since]):
+            daily[r["d"]] = r["n"]
+    elif rule["changes"]:
+        for r in db.rows(f"""SELECT SUBSTR(at,1,10) d, COUNT(*) n FROM changes WHERE kind IN ({_marks(len(rule['changes']))}) AND at>=? GROUP BY 1""",
+                         list(rule["changes"]) + [since]):
+            daily[r["d"]] = r["n"]
+    today = db.now().date()
+    series = [{"day": (today - timedelta(days=i)).isoformat(), "n": daily.get((today - timedelta(days=i)).isoformat(), 0)} for i in range(days - 1, -1, -1)]
+    evals = []
+    if rule["eval"] == "scan":
+        scans = db.rows("""SELECT s.id, s.status, s.started_at, s.finished_at, s.scope, t.label seed FROM scans s LEFT JOIN targets t ON t.id=s.target_id
+                           WHERE s.finished_at IS NOT NULL ORDER BY s.finished_at DESC LIMIT 20""")
+        ids = [x["id"] for x in scans]
+        matched, alerted = {}, {}
+        if ids and rule["changes"]:
+            ck = list(rule["changes"])
+            for r in db.rows(f"""SELECT c.scan_id sid, COUNT(*) n, COUNT(a.id) a FROM changes c LEFT JOIN alerts a ON a.change_id=c.id
+                                 WHERE c.scan_id IN ({_marks(len(ids))}) AND c.kind IN ({_marks(len(ck))}) GROUP BY c.scan_id""", ids + ck):
+                matched[r["sid"]], alerted[r["sid"]] = r["n"], r["a"]
+        for x in scans:
+            ok = str(x["status"] or "").lower() in _DONE
+            evals.append({"at": x["finished_at"], "ok": ok, "scan_id": x["id"], "scope": x["seed"] or x["scope"],
+                          "matched": matched.get(x["id"], 0), "alerted": alerted.get(x["id"], 0),
+                          "detail": ("Evaluated on the final results" if ok else f"Not evaluated: the scan ended as {x['status']}"),
+                          "duration_s": _secs(x["started_at"], x["finished_at"])})
+    elif rule["eval"].startswith("job:") and _table("integration_runs"):
+        for r in db.rows("SELECT at, ok, detail FROM integration_runs WHERE job=? ORDER BY id DESC LIMIT 20", (rule["eval"][4:],)):
+            evals.append({"at": r["at"], "ok": bool(r["ok"]), "detail": str(r["detail"] or "")[:300]})
+    else:
+        when, ok, detail = _last_eval(rule, None)
+        if when:
+            evals.append({"at": when, "ok": ok is not False, "detail": detail or "Evaluated"})
+    recent = []
+    if kinds:
+        recent = db.rows(f"""SELECT id, at, kind, severity, ip, port, title, status FROM alerts WHERE kind IN ({_marks(len(kinds))})
+                             ORDER BY at DESC, id DESC LIMIT 20""", kinds)
+        if recent:
+            ids = [r["id"] for r in recent]
+            dl = {}
+            for d in db.rows(f"SELECT alert_id, channel, status, detail FROM alert_delivery WHERE alert_id IN ({_marks(len(ids))})", ids):
+                dl.setdefault(d["alert_id"], []).append(d)
+            for r in recent:
+                r["delivery"] = dl.get(r["id"], [])
+    th = row["threshold"]
+    steps = [{"title": "Input", "detail": {"scan": "Changes the scan committed on its final apply", "ops:last_hourly": "Certificates on open ports",
+                                            "ops:last_digest_result": "Changes in the digest window"}.get(rule["eval"], "New and changed findings")},
+             {"title": "Condition", "detail": (f"{th['label']}: {th['value']}" if th else "Any match") + ("" if row["enabled"] else " · the rule is switched off")},
+             {"title": "Actions", "detail": ", ".join(row["actions"]) or "None"}]
+    return {**row, "daily": series, "evaluations": evals, "recent": recent, "steps": steps}
+
+
+@router.get("/api/easm/ops/channels")
+def channels():
+    """Where notifications go: each channel's state (ready / off / not configured — never its URL or token), its
+    switch, the last delivery and the last 30 days' sent / failed counts; ticketing and SIEM destinations; and which
+    rules reach which channel."""
+    s = db.get_settings()
+    chan = _channel_state(s)
+    since = db.iso(db.now() - timedelta(days=30))
+    counts = {r["channel"]: r for r in db.rows("""SELECT channel, SUM(status='sent') sent, SUM(status='failed') failed
+                                                   FROM alert_delivery WHERE updated_at>=? GROUP BY channel""", (since,))}
+    out = []
+    for k, name, _key, switch in CHANNELS:
+        last = db.one("SELECT status, detail, updated_at FROM alert_delivery WHERE channel=? ORDER BY updated_at DESC LIMIT 1", (k,))
+        c = counts.get(k) or {}
+        out.append({"key": k, "name": name, "state": chan[k], "switch": switch, "switch_on": (s.get(switch, "1") == "1") if switch else None,
+                    "last": last, "sent": c.get("sent") or 0, "failed": c.get("failed") or 0, "testable": True})
+    other = [{"key": "jira", "name": "Jira", "kind": "Ticketing", "state": "ready" if s.get("jira_enabled") == "1" and s.get("jira_url") else ("off" if s.get("jira_url") else "not_configured"), "switch": "jira_enabled"},
+             {"key": "servicenow", "name": "ServiceNow", "kind": "Ticketing", "state": "ready" if s.get("servicenow_enabled") == "1" and s.get("servicenow_url") else ("off" if s.get("servicenow_url") else "not_configured"), "switch": "servicenow_enabled"},
+             {"key": "siem_splunk", "name": "Splunk (SIEM push)", "kind": "SIEM", "state": "ready" if s.get("siem_splunk_enabled") == "1" and s.get("splunk_hec_url") else ("off" if s.get("splunk_hec_url") else "not_configured"), "switch": "siem_splunk_enabled"},
+             {"key": "siem_webhook", "name": "SIEM webhook", "kind": "SIEM", "state": "ready" if s.get("siem_webhook_enabled") == "1" and s.get("siem_webhook_url") else ("off" if s.get("siem_webhook_url") else "not_configured"), "switch": "siem_webhook_enabled"}]
+    groups = [("Deviation alerts", ["new_port", "new_vuln", "host_down", "new_subdomain"]), ("Threshold alerts", ["cert_expiring"]), ("Reports", ["digest"])]
+    matrix = []
+    for g, keys in groups:
+        items = []
+        for k in keys:
+            r = RULE[k]
+            on = s.get(r["switch"], "0") == "1"
+            cells = {"app": "on" if on else "rule_off"}
+            for ck, *_ in CHANNELS:
+                if not r["alerts"] and k != "digest":
+                    cells[ck] = "none"
+                elif not on:
+                    cells[ck] = "rule_off"
+                else:
+                    cells[ck] = "on" if chan[ck] == "ready" else chan[ck]
+            items.append({"key": k, "name": r["name"], "switch": r["switch"], "enabled": on, "cells": cells})
+        matrix.append({"group": g, "rows": items})
+    return {"channels": out, "destinations": other, "matrix": matrix,
+            "columns": [{"key": "app", "name": "In app"}] + [{"key": k, "name": n.split(" (")[0]} for k, n, *_ in CHANNELS]}
