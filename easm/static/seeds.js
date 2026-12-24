@@ -501,7 +501,7 @@
       b.querySelectorAll("[data-dda]").forEach((x) => { x.innerHTML = ph(x.dataset.dda === S.dSort ? (S.dDir === "asc" ? "arrow-up" : "arrow-down") : "arrow-down", `text-[12px] ${x.dataset.dda === S.dSort ? "text-fg" : "opacity-40"}`); });
       $("#dd-rows", b).innerHTML = rows.length ? rows.map((r) => `<tr class="border-b border-border/60 last:border-0 hover:bg-surface2/50">
         <td class="pl-4 pr-2 py-2.5"><input type="checkbox" data-ddsel="${esc(r.key)}" ${S.dSel.includes(r.key) ? "checked" : ""} aria-label="Select ${esc(r.name)}"/></td>
-        <td class="px-2 py-2.5"><button data-ddopen="${esc(r.key)}" class="text-accent hover:underline ${r.kind === "ip" ? "font-mono text-[12.5px]" : ""} text-left truncate max-w-[280px]" title="${esc(r.name)}">${esc(r.name)}</button></td>
+        <td class="px-2 py-2.5"><button data-ddopen="${esc(r.key)}" class="text-accent hover:underline ${r.kind === "ip" ? "font-mono text-[12.5px]" : ""} text-left truncate max-w-[280px]" title="${esc(r.name)}">${esc(r.name)}</button>${r.hostname ? `<div class="text-[11px] text-muted truncate max-w-[280px]">${esc(r.hostname)}</div>` : ""}</td>
         <td class="px-2 py-2.5 text-fg2">${esc(r.type)}</td>
         <td class="px-2 py-2.5">${sevMark(r.severity)}</td>
         <td class="px-2 py-2.5">${reviewPill(r.status)}</td>

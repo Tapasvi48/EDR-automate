@@ -565,14 +565,15 @@ def discoveries_all():
         out[key] = {"key": key, "kind": kind, "name": value, "type": "IP Address" if kind == "ip" else "Domain",
                     "severity_rank": kw.get("severity_rank", 0), "first_seen": kw.get("first_seen"), "last_seen": kw.get("last_seen"),
                     "owner": kw.get("owner") or "", "via": [kw["via"]] if kw.get("via") else [], "seed": kw.get("seed") or "",
-                    "attr_status": kw.get("attr_status") or ""}
+                    "attr_status": kw.get("attr_status") or "", "hostname": kw.get("hostname") or ""}
 
     for h in db.rows("SELECT ip, ip_num, target_id, hostname, first_seen, last_seen FROM hosts WHERE up=1"):
         if spans.covers(h["ip_num"]) or ":" in h["ip"]:
             continue
         t = seed_by_id.get(h["target_id"]) or {}
         add("ip", h["ip"], severity_rank=sev_ip.get(h["ip"], 0), first_seen=h["first_seen"], last_seen=h["last_seen"],
-            owner=t.get("owner"), via="DNS of " + (t.get("label") or t.get("value") or "a seed") if t else "Scan", seed=t.get("value", ""))
+            owner=t.get("owner"), via="DNS of " + (t.get("label") or t.get("value") or "a seed") if t else "Scan", seed=t.get("value", ""),
+            hostname=h["hostname"] or "")
     for s in db.rows("SELECT target_id, LOWER(host) host, ips, source, first_seen, last_seen FROM subdomains WHERE host IS NOT NULL AND host!=''"):
         if s["host"] in seed_names:
             continue
@@ -650,7 +651,8 @@ def discoveries(request: Request):
             rows = [r for r in rows if r[col] and (r[col][:10] >= d if op == ">=" else r[col][:10] <= d)]
     q = str(p.get("q") or "").strip().lower()
     if q:
-        rows = [r for r in rows if q in r["name"] or q in (r["via"] or "").lower() or q in (r["owner"] or "").lower()]
+        rows = [r for r in rows if q in r["name"] or q in (r["hostname"] or "").lower() or q in (r["via"] or "").lower()
+                or q in (r["owner"] or "").lower() or q in (r["seed"] or "").lower()]
     sort = str(p.get("sort") or "first_seen")
     desc = str(p.get("dir") or ("asc" if sort == "name" else "desc")).lower() != "asc"
     keyf = {"name": lambda r: (r["name"],), "type": lambda r: (r["type"], r["name"]),
