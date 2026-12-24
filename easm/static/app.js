@@ -363,6 +363,9 @@ const NAV = [
   ["dashboard", "Scan Console", "", "broadcast", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
   ["artifacts", "Scan Artifacts", "", "scroll", "Every command a scan ran — exact arguments, exit code, duration and output tail."],
   ["policies", "Scan Policies", "", "sliders-horizontal", "Which tools run in a Scan now and in the weekly scan — per stage, per tool."],
+  ["scans", "Scan Records", "Scanning", "clock-counter-clockwise", "Every scan that ran — coverage, issues by severity, targets, scanned URLs and scanner evidence."],
+  ["logbook", "Activity Logbook", "Attack Surface", "notebook", "Every observation change on the surface, newest first — filter by type and expand to see what changed."],
+  ["rules", "Rules & Alerts", "Configurations", "bell-ringing", "The console's alert rules, their last evaluation, and where notifications are sent."],
   ["assets", "Assets", "Inventory", "monitor", "Every asset with its owner and running services."],
   ["qips", "IP Addresses", "Inventory", "wifi-high", "Every external IP address — the unified query view."],
   ["qservices", "Network Services", "Inventory", "plugs-connected", "Every service endpoint exposed on the surface."],
@@ -4699,7 +4702,7 @@ function gauge(id, color, pct) {
 }
 
 // old route ids that no longer have a page of their own — redirected, never "Page not found"
-const ROUTE_ALIASES = { scans: "dashboard", console: "dashboard", remediation: "vulns", modules: "settings" };
+const ROUTE_ALIASES = { console: "dashboard", remediation: "vulns", modules: "settings" };
 
 /* modules this deployment turns off (production edition: EASM_EDITION / EASM_HIDE_MODULES on the server). Their code
    stays; they leave the rail and their links land on the overview. */

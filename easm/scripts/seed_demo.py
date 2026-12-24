@@ -365,6 +365,13 @@ def seed_ops_extras(c, rnd, now, s2, sid=2):
             first = now - timedelta(days=rnd.randint(1, 90), hours=rnd.randint(0, 23))
             c.execute("INSERT OR IGNORE INTO dns_records(target_id,host,type,value,first_seen,last_seen) VALUES(?,?,?,?,?,?)",
                       (tid, host, typ, val, iso(first), iso(s2)))
+    # a cancelled run of the Enterprise block and a quick scan of the domain seeds that found nothing
+    c.execute("INSERT OR IGNORE INTO scans(id,target_id,scope,kind,profile,status,started_at,finished_at,ips_total,ips_up,ports_found,vulns_found,changes,tool,message,trigger,scan_profile) "
+              "VALUES(5,3,'198.18.8.0/22','full','standard','cancelled',?,?,1022,212,388,0,0,'masscan+nmap','Cancelled by admin during the service scan','manual','medium')",
+              (iso(now - timedelta(days=3, hours=2)), iso(now - timedelta(days=3, hours=1, minutes=38))))
+    c.execute("INSERT OR IGNORE INTO scans(id,target_id,scope,kind,profile,status,started_at,finished_at,ips_total,ips_up,ports_found,vulns_found,changes,tool,trigger,scan_profile,target_ids) "
+              "VALUES(6,5,'demo.example, demo-shop.example','full','standard','ok',?,?,3,3,4,0,0,'masscan+nmap','seed-added','fast','[5, 6]')",
+              (iso(now - timedelta(days=5)), iso(now - timedelta(days=5) + timedelta(minutes=4, seconds=12))))
     # the latest scan: a few hosts that answered before and not now, and engines that failed on some addresses
     ips = [r[0] for r in c.execute("SELECT ip FROM hosts ORDER BY ip_num")]
     for ip in rnd.sample(ips, 6):

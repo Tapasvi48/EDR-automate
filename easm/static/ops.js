@@ -1,0 +1,399 @@
+/* ops.js — Scan Records, Activity Logbook, Rules & alerts and Domain security (loads after app.js and r7views.js).
+
+   #scans                      completed scan history (seed, profile, result, issues by severity, coverage)
+   #scans?id=N[&tab=…]         one scan: summary boxes, profile / duration / targets / checks / settings, a dashed
+                               warning when coverage was incomplete, tabs Issues · Targets · Scanned URLs · Evidence,
+                               and the screenshot viewer (&shots=1 opens it)
+   #logbook                    every observation change, filter tree by type, expandable diffs; Changes card
+   #logbook?domain=x           one domain's activity, discovery path and overview
+   #rules[?rule=key]           alert rules, routing and notification channels; one rule's evaluation history
+   #domains?tab=security       SPF / DMARC / MX / CAA / DNSSEC checks from the recorded DNS records
+
+   Backend: easm/ui_ops.py (read-only). Switches go through PUT /api/easm/settings, tests through POST /notify/test. */
+(function () {
+  "use strict";
+
+  const SEVS = [["critical", "Critical", "bg-crit/10", "text-crit"], ["high", "High", "bg-serious/10", "text-serious"],
+    ["medium", "Medium", "bg-warn/10", "text-warn"], ["low", "Low", "bg-info/10", "text-info"], ["info", "Info", "bg-surface2", "text-muted"]];
+  const SEVL = Object.fromEntries(SEVS.map((s) => [s[0], s]));
+  const Q = () => state.routeQuery || {};
+  const n0 = (x) => Number(x) || 0;
+  const isAdmin = () => typeof AUTH === "undefined" || !AUTH.user || AUTH.user.role === "admin";
+  const qs = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== "" && v != null && v !== false)).toString();
+  const go = (route, o) => { const s = qs(o || {}); location.hash = `#${route}${s ? "?" + s : ""}`; };
+  const dfull = (iso) => { if (!iso) return "—"; const d = tsDate(iso); return isNaN(d) ? "—" : d.toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }); };
+  const sevPill = (s) => { const m = SEVL[s] || SEVL.info; return `<span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${m[2]} ${m[3]}">${m[1]}</span>`; };
+  const pill = (txt, cls, icon) => `<span class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap ${cls}">${icon ? ph(icon, "text-[12px]") : ""}${esc(txt)}</span>`;
+  const seg = (items, cur, attr) => `<div class="flex items-center gap-1 flex-wrap">${items.map(([k, l, n]) => `<button type="button" data-${attr}="${esc(k)}" class="h-8 px-3 rounded-lg text-[12.5px] font-medium transition-colors ${cur === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${esc(l)}${n != null ? `<span class="ml-1.5 tnum ${cur === k ? "text-accent/70" : "text-muted"}">${fmt(n)}</span>` : ""}</button>`).join("")}</div>`;
+  const tabs = (items, cur, attr) => `<div class="flex items-end gap-6 border-b border-border overflow-x-auto">${items.map(([k, l, n, extra]) => `<button type="button" data-${attr}="${esc(k)}" class="relative pb-2.5 pt-1 text-[13.5px] whitespace-nowrap transition-colors ${cur === k ? "text-accent font-semibold" : "text-fg2 hover:text-fg"}">${esc(l)}${n != null ? ` <span class="tnum text-[12px] ${cur === k ? "text-accent/70" : "text-muted"}">${fmt(n)}</span>` : ""}${extra || ""}${cur === k ? `<span class="absolute left-0 right-0 -bottom-px h-[3px] rounded-t bg-accent"></span>` : ""}</button>`).join("")}</div>`;
+  const inp = "h-9 rounded-lg border border-border bg-surface px-3 text-[12.5px] text-fg outline-none focus:border-borderStrong";
+  const sel = (id, opts, cur, cls = "") => `<select id="${id}" class="${inp} pr-8 ${cls}">${opts.map(([k, l]) => `<option value="${esc(k)}" ${String(cur || "") === String(k) ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+  const empty = (msg, icon = "tray") => `<div class="py-14 text-center text-[13px] text-muted flex flex-col items-center gap-2">${ph(icon, "text-[26px] text-muted/70")}<span>${esc(msg)}</span></div>`;
+  const pager = (total, offset, limit, attr) => total <= limit ? "" : `<div class="flex items-center justify-between px-4 py-3 border-t border-border text-[12px] text-muted">
+      <span class="tnum">${fmt(offset + 1)}–${fmt(Math.min(total, offset + limit))} of ${fmt(total)}</span>
+      <span class="flex gap-1.5"><button data-${attr}="${Math.max(0, offset - limit)}" ${offset ? "" : "disabled"} class="btn btn-ghost h-8 px-2.5 disabled:opacity-40">${ph("caret-left", "text-[13px]")}</button>
+      <button data-${attr}="${offset + limit}" ${offset + limit < total ? "" : "disabled"} class="btn btn-ghost h-8 px-2.5 disabled:opacity-40">${ph("caret-right", "text-[13px]")}</button></span></div>`;
+  const loading = () => `<div class="py-12 grid place-items-center text-muted">${ph("circle-notch", "spin text-[22px]")}</div>`;
+  const debounce = (fn, ms = 280) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+  const copyText = async (t) => { try { await navigator.clipboard.writeText(t); toast("Copied"); } catch { toast("Copy is not allowed here", true); } };
+  const download = (name, text) => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+
+  // ================================================================== Scan Records
+  const RESULT = {
+    passed: ["Passed", "text-good", "check-circle-fill"], issues: ["Issues found", "text-crit", "warning-fill"],
+    running: ["Running", "text-accent", "circle-notch"], failed: ["Failed", "text-crit", "x-circle-fill"], cancelled: ["Cancelled", "text-muted", "prohibit"],
+  };
+  const TRIG = { manual: "Manual scan", schedule: "Scheduled scan", "seed-added": "New seed scan", "daily-delta": "Daily delta scan", "weekly-full": "Weekly full scan", api: "API scan", remote: "Remote scan" };
+  const scanTitle = (r) => TRIG[r.trigger] || (r.trigger ? r.trigger.replace(/[-_]/g, " ").replace(/^./, (c) => c.toUpperCase()) + " scan" : "Scan");
+  const resultCell = (r) => { const m = RESULT[r.result] || RESULT.passed;
+    return `<span class="inline-flex items-center gap-1.5 text-[12.5px] font-semibold ${m[1]}">${ph(m[2], "text-[15px] " + (r.result === "running" ? "spin" : ""))}${m[0]}</span>`; };
+  const sevChips = (r) => {
+    if (r.result === "running") return `<span class="text-[12px] text-muted">In progress</span>`;
+    if (!r.issues) return `<span class="text-[12px] text-muted">No issues</span>`;
+    if (r.breakdown_partial && !SEVS.some(([k]) => r.severity[k])) return `<span class="text-[12px] text-fg2 tnum">${fmt(r.issues)} issues</span><span class="block text-[11px] text-muted">by severity: only kept for each seed's latest scan</span>`;
+    return `<span class="inline-flex flex-wrap gap-1">${SEVS.slice(0, 4).map(([k, l, bg, tx]) => `<span title="${l}" class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold tnum ${r.severity[k] ? bg + " " + tx : "bg-surface2 text-muted/70"}">${l[0]} ${fmt(r.severity[k])}</span>`).join("")}</span>`;
+  };
+
+  async function scansView(v) {
+    const q = Q();
+    if (q.id) return scanDetail(v, q.id);
+    const f = { status: q.status || "completed", q: q.q || "", profile: q.profile || "", result: q.result || "", from: q.from || "", to: q.to || "", offset: n0(q.offset) };
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="card overflow-hidden">
+        <div class="px-4 pt-3 border-b border-border flex flex-wrap items-start gap-2"><div id="sr-tabs" class="min-w-0"></div>
+          <a href="#dashboard" class="ml-auto mb-3 btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("broadcast", "text-[13px]")}Scan console</a></div>
+        <div class="px-4 py-3 flex flex-wrap items-center gap-2 border-b border-border">
+          <label class="relative"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span>
+            <input id="sr-q" value="${esc(f.q)}" placeholder="Search seed, scope or #id" class="${inp} pl-8 w-[240px]"/></label>
+          <span id="sr-prof"></span>
+          ${sel("sr-res", [["", "Any result"], ["issues", "Issues found"], ["passed", "Passed"], ["incomplete", "Incomplete coverage"]], f.result)}
+          <label class="inline-flex items-center gap-1.5 text-[12px] text-muted">From<input id="sr-from" type="date" value="${esc(f.from)}" class="${inp} w-[150px]"/></label>
+          <label class="inline-flex items-center gap-1.5 text-[12px] text-muted">To<input id="sr-to" type="date" value="${esc(f.to)}" class="${inp} w-[150px]"/></label>
+          <button id="sr-clear" class="size-9 grid place-items-center rounded-lg border border-border text-muted hover:text-fg hover:border-borderStrong" title="Clear filters">${ph("x", "text-[14px]")}</button>
+        </div>
+        <div id="sr-body">${loading()}</div></div></div>`;
+    const set = (o) => go("scans", { ...f, offset: 0, ...o, status: (o.status ?? f.status) === "completed" ? "" : (o.status ?? f.status) });
+    let d;
+    try { d = await api(`/ops/scans?${qs({ status: f.status, q: f.q, profile: f.profile, result: f.result, from: f.from, to: f.to, offset: f.offset, limit: 25 })}`); }
+    catch (e) { $("#sr-body", v).innerHTML = `<div class="p-6 text-crit text-[13px]">${esc(e.message)}</div>`; return; }
+    if (viewStale(v)) return;
+    $("#sr-tabs", v).innerHTML = seg([["completed", "Completed", d.counts.completed], ["running", "Running", d.counts.running], ["failed", "Failed or cancelled", d.counts.failed], ["all", "All", d.counts.all]], f.status, "srt").replace('class="flex', 'class="pb-3 flex');
+    $("#sr-prof", v).innerHTML = sel("sr-pf", [["", "Any profile"], ...(d.profiles || []).map((p) => [p.key, p.label])], f.profile);
+    const rows = d.rows || [];
+    $("#sr-body", v).innerHTML = rows.length ? `<div class="overflow-x-auto"><table class="w-full min-w-[980px] text-[12.5px]">
+      <thead><tr class="text-left text-muted border-b border-border"><th class="pl-5 pr-2 py-2.5 font-medium">Scan</th><th class="px-2 py-2.5 font-medium">Issues</th>
+        <th class="px-2 py-2.5 font-medium">Targets scanned</th><th class="px-2 py-2.5 font-medium">Duration</th><th class="px-2 py-2.5 font-medium text-right">Result</th><th class="pl-2 pr-5 py-2.5 w-12"></th></tr></thead>
+      <tbody>${rows.map((r) => `<tr data-sr-open="${r.id}" class="border-b border-border/60 last:border-0 hover:bg-surface2/50 cursor-pointer align-top">
+        <td class="pl-5 pr-2 py-3.5"><div class="flex items-center gap-2"><span class="text-[13.5px] font-semibold text-fg">${esc(scanTitle(r))}</span><span class="text-[11.5px] text-muted tnum">#${r.id}</span></div>
+          <div class="mt-1.5 flex flex-wrap items-center gap-1.5"><span class="inline-flex items-center gap-1 rounded-md bg-surface2 px-2 py-0.5 text-[11.5px] font-medium text-fg2">${ph("timer", "text-[12px]")}${esc(r.profile_label)}</span>
+            <span class="text-[12px] text-fg2 truncate max-w-[280px]" title="${esc(r.scope)}">${esc(r.seed)}</span>${r.seed !== r.scope ? `<span class="font-mono text-[11px] text-muted">${esc(r.scope)}</span>` : ""}</div></td>
+        <td class="px-2 py-3.5">${sevChips(r)}</td>
+        <td class="px-2 py-3.5 text-fg2"><span class="tnum">${fmt(r.answered)} of ${fmt(r.addresses)}</span><span class="block text-[11px] text-muted">addresses answered</span></td>
+        <td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${fmtDur(r.duration_s)}</td>
+        <td class="px-2 py-3.5 text-right whitespace-nowrap">${resultCell(r)}${r.incomplete ? `<span class="block mt-0.5 text-[11px] text-warn">${ph("warning", "text-[11px]")} Incomplete coverage</span>` : ""}<span class="block text-[11.5px] text-muted mt-0.5" title="${esc(dfull(r.started_at))}">${esc(dfull(r.finished_at || r.started_at))}</span></td>
+        <td class="pl-2 pr-5 py-3.5 text-right"><span class="size-8 inline-grid place-items-center rounded-full border border-border text-accent">${ph("dots-three", "text-[16px]")}</span></td></tr>`).join("")}</tbody></table></div>${pager(d.total, f.offset, 25, "srp")}`
+      : empty(f.status === "failed" ? "No failed or cancelled scans." : f.status === "running" ? "Nothing is running right now." : "No scans match these filters.", "clock-counter-clockwise");
+    v.querySelectorAll("[data-srt]").forEach((b) => b.onclick = () => set({ status: b.dataset.srt }));
+    v.querySelectorAll("[data-srp]").forEach((b) => b.onclick = () => go("scans", { ...f, status: f.status === "completed" ? "" : f.status, offset: b.dataset.srp }));
+    v.querySelectorAll("[data-sr-open]").forEach((tr) => tr.onclick = () => go("scans", { id: tr.dataset.srOpen }));
+    const qi = $("#sr-q", v); qi.oninput = debounce(() => set({ q: qi.value.trim() }), 450);
+    $("#sr-pf", v).onchange = (e) => set({ profile: e.target.value });
+    $("#sr-res", v).onchange = (e) => set({ result: e.target.value });
+    $("#sr-from", v).onchange = (e) => set({ from: e.target.value });
+    $("#sr-to", v).onchange = (e) => set({ to: e.target.value });
+    $("#sr-clear", v).onclick = () => go("scans", f.status === "completed" ? {} : { status: f.status });
+  }
+
+  /* ---------------- one scan */
+  const SCAN_TABS = [["issues", "Issues"], ["targets", "Targets"], ["urls", "Scanned URLs"], ["evidence", "Evidence"]];
+
+  async function scanDetail(v, sid) {
+    const q = Q(), tab = SCAN_TABS.some(([k]) => k === q.tab) ? q.tab : "issues";
+    v.innerHTML = loading();
+    let d;
+    try { d = await api(`/ops/scans/${encodeURIComponent(sid)}`); }
+    catch (e) { v.innerHTML = `<div class="card p-8 text-center"><div class="text-[15px] font-semibold">Scan #${esc(sid)} not found</div><p class="text-[12.5px] text-muted mt-1">${esc(e.message)}</p><a href="#scans" class="btn btn-ghost inline-flex h-9 px-3 items-center mt-4">Back to scan records</a></div>`; return; }
+    if (viewStale(v)) return;
+    const seed = d.target_id ? `seed=${d.target_id}` : "";
+    const reports = [
+      ["Executive summary", "HTML · one page for owners", `/api/easm/reports/executive?${seed}&download=1`, "presentation-chart"],
+      ["What changed in this scan", "CSV · change digest", `/api/easm/reports/digest?period=last-scan&format=csv&download=1&${seed}`, "git-diff"],
+      ["Findings", "CSV · every open finding", `/api/easm/reports/export/findings?fmt=csv&${seed}`, "warning"],
+      ["Change digest", "HTML · readable report", `/api/easm/reports/digest?period=last-scan&format=html&download=1&${seed}`, "file-html"],
+    ];
+    const done = d.bucket !== "running";
+    const box = (label, n, k) => { const m = SEVL[k]; return `<div class="rounded-lg ${m[2]} px-3.5 py-2.5 min-w-0"><div class="text-[12px] font-medium text-fg2">${label}</div><div class="text-[20px] font-semibold tnum ${n ? m[3] : "text-muted"}">${d.breakdown_partial && !SEVS.some(([x]) => d.severity[x]) ? "—" : fmt(n)}</div></div>`; };
+    const fact = (label, value, sub) => `<div class="min-w-0"><div class="text-[12px] font-semibold text-fg">${label}</div><div class="text-[15px] text-fg mt-1 tnum">${value}</div>${sub ? `<div class="text-[12px] text-muted mt-1 leading-relaxed line-clamp-3" title="${esc(String(sub).replace(/<[^>]+>/g, ""))}">${sub}</div>` : ""}</div>`;
+    const cov = d.coverage || [];
+    v.innerHTML = `<div class="space-y-5 anim">
+      <div class="card p-5 sm:p-6">
+        <div class="flex flex-wrap items-start gap-3">
+          <div class="min-w-0 flex-1">
+            <h1 class="text-[24px] font-semibold text-fg leading-tight">${esc(scanTitle(d))} <span class="text-muted font-normal text-[17px] tnum">#${d.id}</span></h1>
+            <div class="flex items-center gap-1.5 text-[12.5px] mt-1.5"><a href="#scans" class="text-fg2 underline underline-offset-2 hover:text-accent">Scan records</a>${ph("caret-right", "text-[11px] text-muted")}<span class="text-fg">Scan detail</span></div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2.5 text-[12.5px]">
+              ${d.issues ? `<span class="inline-flex items-center gap-1.5 font-semibold text-fg">${ph("warning-fill", "text-crit text-[15px]")}${fmt(d.issues)} issue${d.issues === 1 ? "" : "s"} found</span>` : `<span class="inline-flex items-center gap-1.5 font-semibold text-fg">${ph("check-circle-fill", "text-good text-[15px]")}No issues found</span>`}
+              <span class="text-fg2">${done ? `Scan ${d.result === "failed" ? "failed" : d.result === "cancelled" ? "cancelled" : "completed"} ${esc(dfull(d.finished_at || d.started_at))}` : `Running since ${esc(dfull(d.started_at))}`}</span>
+              <span class="text-muted">· ${esc(d.seed)}${d.scope && d.scope !== d.seed ? ` <span class="font-mono text-[11.5px]">${esc(d.scope)}</span>` : ""}</span></div>
+          </div>
+          <div class="flex items-center gap-2 relative">
+            ${d.screenshots ? `<button id="sd-shots" class="btn btn-ghost h-10 px-3.5 inline-flex items-center gap-1.5">${ph("images", "text-[15px]")}Screenshots <span class="tnum text-muted">${fmt(d.screenshots)}</span></button>` : ""}
+            <a href="#artifacts?scan=${d.id}" class="btn btn-ghost h-10 px-3.5 inline-flex items-center gap-1.5">${ph("scroll", "text-[15px]")}Commands</a>
+            <button id="sd-rep" class="btn btn-accent h-10 px-4 inline-flex items-center gap-2">${ph("download-simple", "text-[15px]")}Download report${ph("caret-down", "text-[12px]")}</button>
+            <div id="sd-rep-menu" class="hidden absolute right-0 top-12 z-30 w-[290px] card p-1.5 shadow-xl">${reports.map(([t, s, href, ic]) => `<a href="${href}" class="flex items-start gap-2.5 rounded-lg px-3 py-2 hover:bg-surface2" download>${ph(ic, "text-[16px] text-accent mt-0.5")}<span><span class="block text-[12.5px] font-medium text-fg">${esc(t)}</span><span class="block text-[11.5px] text-muted">${esc(s)}${d.target_id ? "" : " · all seeds"}</span></span></a>`).join("")}</div>
+          </div>
+        </div>
+        ${cov.length && done ? `<div class="mt-4 rounded-xl border-2 border-dashed border-warn/60 bg-warn/5 px-4 py-3">
+          <div class="flex items-start gap-2.5">${ph("warning", "text-warn text-[18px] mt-px")}<div class="min-w-0"><div class="text-[13px] font-semibold text-fg">This scan may not have provided full coverage</div>
+            <ul class="mt-1 space-y-0.5 text-[12.5px] text-fg2">${cov.slice(0, 6).map((c) => `<li class="flex items-center gap-1.5"><span class="size-1 rounded-full bg-warn shrink-0"></span>${esc(c.text)}${c.kind === "hosts_down" ? ` <button data-sd-go="targets:down" class="text-accent hover:underline">Show hosts</button>` : c.kind === "engine" ? ` <button data-sd-go="targets:failed" class="text-accent hover:underline">Show addresses</button>` : c.kind === "timeout" ? ` <button data-sd-go="evidence:timeout:${esc(c.tool)}" class="text-accent hover:underline">Show commands</button>` : c.kind === "error" ? ` <button data-sd-go="evidence:error:${esc(c.tool)}" class="text-accent hover:underline">Show commands</button>` : ""}</li>`).join("")}${cov.length > 6 ? `<li class="text-muted">and ${cov.length - 6} more</li>` : ""}</ul></div></div></div>` : ""}
+        <div class="mt-5 flex flex-wrap lg:flex-nowrap items-stretch gap-3">
+          <div class="pr-4 lg:border-r border-border shrink-0"><div class="text-[13px] font-semibold text-fg">Issues</div><div class="text-[26px] font-semibold tnum text-fg leading-tight mt-0.5">${fmt(d.issues)}</div></div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 flex-1 min-w-[260px]">${box("Critical", d.severity.critical, "critical")}${box("High", d.severity.high, "high")}${box("Medium", d.severity.medium, "medium")}${box("Low", d.severity.low, "low")}</div>
+          <div class="lg:pl-4 lg:border-l border-border flex flex-col justify-center gap-1.5 text-[12.5px] text-fg2 shrink-0">
+            <span class="inline-flex items-center gap-1.5">${ph("info", "text-[14px] text-muted")}<b class="tnum">${fmt(d.severity.info)}</b> informational</span>
+            <span class="inline-flex items-center gap-1.5">${ph("check-square", "text-[14px] text-muted")}<b class="tnum">${fmt(d.closed_since)}</b> closed since</span></div>
+        </div>
+        <div class="mt-6 grid grid-cols-2 lg:grid-cols-5 gap-5">
+          ${fact("Profile", esc(d.profile_label), esc(d.profile_note))}
+          ${fact("Duration", fmtDur(d.duration_s), `Scan started ${esc(dfull(d.started_at))}`)}
+          ${fact("Targets scanned", `${fmt(d.answered)} of ${fmt(d.addresses)}`, `addresses answered · ${fmt(d.hosts_scanned)} hosts recorded`)}
+          ${fact("Checks run", fmt(d.commands), `commands by ${fmt((d.tools || []).length)} tools${d.timed_out ? ` · ${fmt(d.timed_out)} timed out` : ""}`)}
+          ${fact("Scan settings", esc((d.settings.kind || "full").replace(/^./, (c) => c.toUpperCase()) + " scan"), [d.settings.trigger && `Started ${esc((TRIG[d.settings.trigger] || d.settings.trigger).replace(/ scan$/, "").toLowerCase())}`, d.settings.engines && `Discovery: ${esc(d.settings.engines)}`, d.settings.policy && `Policy: ${esc(d.settings.policy)}`].filter(Boolean).join(" · "))}
+        </div>
+      </div>
+      <div class="card">
+        <div class="px-5 pt-3" id="sd-tabs">${tabs([["issues", "Issues", d.issues], ["targets", "Targets", d.hosts_scanned], ["urls", "Scanned URLs", d.web_services], ["evidence", "Evidence", d.commands]], tab, "sdt")}</div>
+        <div id="sd-body" class="p-4 sm:p-5">${loading()}</div>
+      </div></div>`;
+    const menu = $("#sd-rep-menu", v);
+    $("#sd-rep", v).onclick = (e) => { e.stopPropagation(); menu.classList.toggle("hidden"); };
+    v.addEventListener("click", (e) => { if (!e.target.closest("#sd-rep-menu,#sd-rep")) menu.classList.add("hidden"); });
+    const setTab = (t, extra) => { const o = { id: d.id, tab: t === "issues" ? "" : t, ...(extra || {}) }; history.replaceState(null, "", "#scans?" + qs(o)); state.routeQuery = Object.fromEntries(new URLSearchParams(qs(o))); paintTab(); };
+    v.querySelectorAll("[data-sdt]").forEach((b) => b.onclick = () => setTab(b.dataset.sdt));
+    v.querySelectorAll("[data-sd-go]").forEach((b) => b.onclick = () => { const [t, a, tool] = b.dataset.sdGo.split(":"); setTab(t, t === "targets" ? { state: a } : { only: a, tool }); });
+    if ($("#sd-shots", v)) $("#sd-shots", v).onclick = () => openShots(d.id, 0);
+    const body = $("#sd-body", v);
+    const paintTab = () => {
+      const t = Q().tab || "issues";
+      $("#sd-tabs", v).innerHTML = tabs([["issues", "Issues", d.issues], ["targets", "Targets", d.hosts_scanned], ["urls", "Scanned URLs", d.web_services], ["evidence", "Evidence", d.commands]], t, "sdt");
+      v.querySelectorAll("[data-sdt]").forEach((b) => b.onclick = () => setTab(b.dataset.sdt));
+      body.innerHTML = loading();
+      ({ issues: issuesTab, targets: targetsTab, urls: urlsTab, evidence: evidenceTab })[t](body, d);
+    };
+    paintTab();
+    if (Q().shots === "1" && d.screenshots) openShots(d.id, n0(Q().shot));
+  }
+
+  /* Issues: grouped list on the left, the selected occurrence with its scanner output on the right (p-139) */
+  async function issuesTab(box, d) {
+    const st = { q: Q().q || "", severity: Q().severity || "", ip: Q().ip || "", offset: 0, open: new Set(), sel: null };
+    box.innerHTML = `<div class="flex flex-wrap items-center gap-2 mb-4">
+        <label class="relative"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span><input id="si-q" value="${esc(st.q)}" placeholder="Search issue or CVE" class="${inp} pl-8 w-[220px]"/></label>
+        ${sel("si-sev", [["", "Any severity"], ["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["info", "Info"], ["critical|high", "Critical + High"]], st.severity)}
+        <input id="si-ip" value="${esc(st.ip)}" placeholder="Target address" class="${inp} w-[170px] font-mono"/>
+        <button id="si-clear" class="size-9 grid place-items-center rounded-lg border border-border text-muted hover:text-fg" title="Clear filters">${ph("x", "text-[14px]")}</button>
+        <span id="si-count" class="ml-auto text-[12px] text-muted"></span></div>
+      <div class="grid lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] rounded-xl border border-border overflow-hidden min-h-[420px]">
+        <div id="si-list" class="p-3 space-y-2 lg:border-r border-border bg-bg/40 max-h-[720px] overflow-y-auto"></div>
+        <div id="si-det" class="p-5 max-h-[720px] overflow-y-auto"></div></div>`;
+    const det = $("#si-det", box);
+    const blank = () => { det.innerHTML = `<div class="h-full min-h-[360px] grid place-items-center text-center"><div>${ph("cursor-click", "text-[34px] text-muted/60")}<div class="text-[13.5px] text-muted mt-2">Select an issue to see details</div></div></div>`; };
+    blank();
+    const load = async () => {
+      const list = $("#si-list", box);
+      list.innerHTML = loading();
+      let r;
+      try { r = await api(`/ops/scans/${d.id}/issues?${qs({ q: st.q, severity: st.severity, ip: st.ip, offset: st.offset, limit: 40 })}`); }
+      catch (e) { list.innerHTML = `<div class="p-4 text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }
+      if (!box.isConnected) return;
+      $("#si-count", box).textContent = `${fmt(r.total)} issue type${r.total === 1 ? "" : "s"}`;
+      list.innerHTML = r.rows.length ? r.rows.map((g, i) => `<div class="rounded-xl border border-border bg-surface overflow-hidden">
+          <button data-si-g="${i}" class="w-full flex items-start gap-2.5 px-3.5 py-3 text-left hover:bg-surface2/60">
+            <span class="mt-0.5 text-accent">${ph(st.open.has(g.vuln_id) ? "caret-down-fill" : "caret-right-fill", "text-[12px]")}</span>
+            <span class="min-w-0 flex-1"><span class="block text-[13px] font-semibold text-fg truncate">${esc(g.name)}</span>
+              <span class="block text-[11.5px] text-muted mt-0.5 truncate"><span class="font-mono">${esc(g.vuln_id)}</span> · ${fmt(g.count)} target${g.count === 1 ? "" : "s"}${g.kev ? " · known exploited" : ""}</span></span>${sevPill(g.severity)}</button>
+          ${st.open.has(g.vuln_id) ? `<div class="border-t border-border">${g.occurrences.map((o) => `<button data-si-o="${o.id}" class="w-full flex items-start gap-3 px-4 py-2.5 text-left border-b border-border/60 last:border-0 ${st.sel === o.id ? "bg-accent/10" : "hover:bg-surface2/60"}">
+              <span class="min-w-0 flex-1"><span class="block font-mono text-[12.5px] text-fg">${esc(o.ip)}${o.port ? ":" + o.port : ""}</span><span class="block text-[11.5px] text-muted truncate">${esc(o.hostname || "")}${o.hostname ? " · " : ""}${esc(o.source || "")}</span></span>
+              <span class="text-[11.5px] text-muted whitespace-nowrap">First seen ${esc(dshort(o.first_seen))}</span></button>`).join("")}${g.count > g.occurrences.length ? `<div class="px-4 py-2 text-[11.5px] text-muted">and ${fmt(g.count - g.occurrences.length)} more — filter by target address to narrow</div>` : ""}</div>` : ""}</div>`).join("") + pager(r.total, st.offset, 40, "sip")
+        : empty(st.q || st.severity || st.ip ? "No issues match these filters." : "This scan found no open issues.", "seal-check");
+      list.querySelectorAll("[data-si-g]").forEach((b) => b.onclick = () => { const g = r.rows[+b.dataset.siG]; st.open.has(g.vuln_id) ? st.open.delete(g.vuln_id) : st.open.add(g.vuln_id); load(); });
+      list.querySelectorAll("[data-si-o]").forEach((b) => b.onclick = () => { st.sel = +b.dataset.siO; list.querySelectorAll("[data-si-o]").forEach((x) => { const on = +x.dataset.siO === st.sel; x.classList.toggle("bg-accent/10", on); }); showIssue(st.sel); });
+      list.querySelectorAll("[data-sip]").forEach((b) => b.onclick = () => { st.offset = +b.dataset.sip; load(); });
+      if (!st.open.size && r.rows[0]) { st.open.add(r.rows[0].vuln_id); const o = r.rows[0].occurrences[0]; if (o && !st.sel) { st.sel = o.id; showIssue(o.id); } load(); }
+    };
+    const showIssue = async (id) => {
+      det.innerHTML = loading();
+      let r;
+      try { r = await api(`/ops/scans/${d.id}/issue?id=${id}`); } catch (e) { det.innerHTML = `<div class="text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }
+      const f = r.finding, ev = r.evidence;
+      const kv = (k, val) => val == null || val === "" ? "" : `<div><div class="text-[12px] font-semibold text-fg">${k}</div><div class="text-[13px] text-fg2 mt-0.5">${val}</div></div>`;
+      det.innerHTML = `<div class="flex items-start gap-3"><div class="min-w-0 flex-1"><div class="text-[16px] font-semibold text-fg">${esc(f.name || f.vuln_id)}</div>
+          <div class="text-[12px] text-muted mt-0.5"><span class="font-mono">${esc(f.vuln_id)}</span> · ${esc(f.ip)}${f.port ? ":" + f.port : ""}</div></div>${sevPill(String(f.severity || "info").toLowerCase())}</div>
+        <div class="mt-4 text-[13px] font-semibold text-fg">Scanner output</div>
+        ${ev ? `<pre class="mt-2 rounded-lg bg-surface2 border border-border p-3 text-[11.5px] leading-relaxed font-mono text-fg2 whitespace-pre-wrap break-all max-h-[260px] overflow-auto">${esc(ev.output || "(the command printed nothing)")}</pre>
+          <div class="flex flex-wrap items-center gap-3 mt-2 text-[12px]"><span class="text-muted min-w-0 truncate">Check: <span class="font-mono text-fg2" title="${esc(ev.command)}">${esc(ev.tool)}</span> · exit ${ev.timed_out ? "timed out" : esc(ev.exit_code ?? "—")} · ${fmtDur((ev.duration_ms || 0) / 1000)}</span>
+            <span class="ml-auto flex gap-3"><button id="si-copy" class="text-accent hover:underline inline-flex items-center gap-1">${ph("copy", "text-[13px]")}Copy</button><button id="si-dl" class="text-accent hover:underline inline-flex items-center gap-1">${ph("download-simple", "text-[13px]")}Download .txt file</button></span></div>
+          <div class="mt-1.5 font-mono text-[11px] text-muted break-all">$ ${esc(ev.command || "")}</div>`
+        : `<div class="mt-2 rounded-lg border border-dashed border-border p-4 text-[12.5px] text-muted">No command output was kept for this address in this scan (output capture is limited by the artifact settings).</div>`}
+        <div class="mt-5 text-[13px] font-semibold text-fg">Occurrence</div>
+        <div class="mt-2 grid sm:grid-cols-2 gap-4">
+          ${kv("Target", `<a href="#" data-host="${esc(f.ip)}" class="font-mono text-accent hover:underline">${esc(f.ip)}</a>${f.hostname ? ` <span class="text-muted">${esc(f.hostname)}</span>` : ""}`)}
+          ${kv("Port", f.port ? esc(f.port) : "—")}${kv("Reported by", esc(f.source || "—"))}${kv("CVSS", f.cvss != null ? esc(f.cvss) : "")}
+          ${kv("First seen", esc(dfull(f.first_seen)))}${kv("Last scanned", esc(dfull(f.last_seen)))}
+          ${kv("Exploit likelihood (EPSS)", f.epss ? `${Math.round(f.epss * 1000) / 10}%` : "")}${kv("Known exploited", f.kev ? `<span class="text-crit font-medium">Yes (CISA KEV)</span>` : "No")}</div>
+        ${f.info ? `<div class="mt-4"><div class="text-[12px] font-semibold text-fg">Details</div><div class="text-[12.5px] text-fg2 mt-1 whitespace-pre-wrap break-words">${esc(String(f.info).slice(0, 1500))}</div></div>` : ""}
+        ${f.remediation ? `<div class="mt-4 rounded-lg bg-accent/5 border border-accent/20 p-3"><div class="text-[12px] font-semibold text-fg">${ph("wrench", "text-[13px] text-accent")} Remediation</div><div class="text-[12.5px] text-fg2 mt-1">${esc(f.remediation)}</div></div>` : ""}`;
+      if (ev) {
+        $("#si-copy", det).onclick = () => copyText(ev.output || "");
+        $("#si-dl", det).onclick = () => download(`scan-${d.id}-${f.ip}-${ev.tool}.txt`, `$ ${ev.command}\n\n${ev.output || ""}`);
+      }
+    };
+    const qi = $("#si-q", box), ii = $("#si-ip", box);
+    qi.oninput = debounce(() => { st.q = qi.value.trim(); st.offset = 0; st.open.clear(); load(); });
+    ii.oninput = debounce(() => { st.ip = ii.value.trim(); st.offset = 0; st.open.clear(); load(); });
+    $("#si-sev", box).onchange = (e) => { st.severity = e.target.value; st.offset = 0; st.open.clear(); load(); };
+    $("#si-clear", box).onclick = () => { st.q = st.ip = st.severity = ""; qi.value = ii.value = ""; $("#si-sev", box).value = ""; st.offset = 0; st.open.clear(); load(); };
+    load();
+  }
+
+  async function targetsTab(box, d) {
+    const st = { q: "", state: Q().state || "", offset: 0 };
+    const load = async () => {
+      let r;
+      try { r = await api(`/ops/scans/${d.id}/targets?${qs({ q: st.q, state: st.state, offset: st.offset, limit: 50 })}`); }
+      catch (e) { box.innerHTML = `<div class="text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }
+      if (!box.isConnected) return;
+      const focus = document.activeElement && document.activeElement.id === "st-q";
+      box.innerHTML = `${r.seeds.length ? `<div class="mb-5"><div class="text-[13px] font-semibold text-fg mb-2">Seeds in this scan</div><div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">${r.seeds.map((s) => `<a href="#assets?target=${s.id}" class="rounded-xl border border-border p-3.5 hover:border-borderStrong block">
+            <div class="flex items-center gap-2"><span class="text-[13px] font-semibold text-fg truncate">${esc(s.label || s.value)}</span>${s.failures ? pill(`${s.failures} failed`, "bg-warn/10 text-warn", "warning") : pill("Covered", "bg-good/10 text-good", "check")}</div>
+            <div class="font-mono text-[11.5px] text-muted mt-0.5">${esc(s.value)}</div>
+            <div class="flex gap-4 mt-2.5 text-[12px] text-fg2"><span><b class="tnum">${fmt(s.up)}</b> live</span><span><b class="tnum">${fmt(s.ports)}</b> ports</span><span><b class="tnum">${fmt(s.findings)}</b> findings</span></div></a>`).join("")}</div></div>` : ""}
+        <div class="flex flex-wrap items-center gap-2 mb-3">${seg([["", "All hosts"], ["down", "Did not answer", r.down], ["failed", "Engine failures", r.failed]], st.state, "sts")}
+          <label class="relative ml-auto"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span><input id="st-q" value="${esc(st.q)}" placeholder="Address or host name" class="${inp} pl-8 w-[230px]"/></label></div>
+        <div class="rounded-xl border border-border overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[760px] text-[12.5px]"><thead><tr class="text-left text-muted border-b border-border bg-surface2/50">
+          <th class="pl-4 pr-2 py-2 font-medium">Target</th><th class="px-2 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium">Open ports</th><th class="px-2 py-2 font-medium">Findings</th><th class="px-2 py-2 font-medium">Risk</th><th class="pl-2 pr-4 py-2 font-medium">Coverage</th></tr></thead>
+          <tbody>${r.rows.length ? r.rows.map((h) => `<tr class="border-b border-border/60 last:border-0 hover:bg-surface2/40">
+            <td class="pl-4 pr-2 py-2.5">${ipLink(h.ip)}<span class="block text-[11.5px] text-muted truncate max-w-[260px]">${esc(h.hostname || "")}</span></td>
+            <td class="px-2 py-2.5 text-fg2">${esc(h.seed || "—")}</td><td class="px-2 py-2.5 tnum">${fmt(h.open_ports)}</td>
+            <td class="px-2 py-2.5 tnum">${h.findings ? `${fmt(h.findings)}${h.critical ? ` <span class="text-crit text-[11.5px]">· ${h.critical} critical</span>` : h.high ? ` <span class="text-serious text-[11.5px]">· ${h.high} high</span>` : ""}` : `<span class="text-muted">0</span>`}</td>
+            <td class="px-2 py-2.5">${riskPill(h.risk || 0)}</td>
+            <td class="pl-2 pr-4 py-2.5">${h.not_answered ? pill("Did not answer", "bg-warn/10 text-warn", "plugs") : ""}${(h.failures || []).map((f) => `<span title="${esc(f.error || "")}" class="ml-1">${pill(f.engine + " failed", "bg-crit/10 text-crit")}</span>`).join("")}${!h.not_answered && !(h.failures || []).length ? pill("Scanned", "bg-good/10 text-good", "check") : ""}</td></tr>`).join("")
+            : `<tr><td colspan="6">${empty(st.state ? "No hosts in this group." : "No hosts recorded for this scan.")}</td></tr>`}</tbody></table></div>${pager(r.total, st.offset, 50, "stp")}</div>`;
+      box.querySelectorAll("[data-sts]").forEach((b) => b.onclick = () => { st.state = b.dataset.sts; st.offset = 0; load(); });
+      box.querySelectorAll("[data-stp]").forEach((b) => b.onclick = () => { st.offset = +b.dataset.stp; load(); });
+      const qi = $("#st-q", box); qi.oninput = debounce(() => { st.q = qi.value.trim(); st.offset = 0; load(); });
+      if (focus) { qi.focus(); qi.setSelectionRange(qi.value.length, qi.value.length); }
+    };
+    load();
+  }
+
+  async function urlsTab(box, d) {
+    const st = { q: "", offset: 0 };
+    let shots = null;
+    const load = async () => {
+      let r;
+      try { r = await api(`/ops/scans/${d.id}/urls?${qs({ q: st.q, offset: st.offset, limit: 50 })}`); }
+      catch (e) { box.innerHTML = `<div class="text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }
+      if (!box.isConnected) return;
+      const focus = document.activeElement && document.activeElement.id === "su-q";
+      const stc = (s) => !s ? "text-muted" : s < 300 ? "text-good" : s < 400 ? "text-info" : s < 500 ? "text-warn" : "text-crit";
+      box.innerHTML = `<div class="flex flex-wrap items-center gap-2 mb-3"><label class="relative"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span><input id="su-q" value="${esc(st.q)}" placeholder="Search URL, title or server" class="${inp} pl-8 w-[260px]"/></label>
+          <span class="text-[12px] text-muted">${fmt(r.total)} web service${r.total === 1 ? "" : "s"} fingerprinted</span>
+          ${d.screenshots ? `<button id="su-shots" class="ml-auto btn btn-ghost h-9 px-3 inline-flex items-center gap-1.5">${ph("images", "text-[14px]")}View screenshots</button>` : ""}</div>
+        <div class="rounded-xl border border-border overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[880px] text-[12.5px]"><thead><tr class="text-left text-muted border-b border-border bg-surface2/50">
+          <th class="pl-4 pr-2 py-2 font-medium">URL</th><th class="px-2 py-2 font-medium">Status</th><th class="px-2 py-2 font-medium">Title</th><th class="px-2 py-2 font-medium">Server</th><th class="px-2 py-2 font-medium">TLS</th><th class="px-2 py-2 font-medium">Missing headers</th><th class="pl-2 pr-4 py-2 font-medium text-right">Screenshot</th></tr></thead>
+          <tbody>${r.rows.length ? r.rows.map((w) => `<tr class="border-b border-border/60 last:border-0 hover:bg-surface2/40">
+            <td class="pl-4 pr-2 py-2.5"><span class="font-mono text-[12px] text-fg break-all">${esc(w.url)}</span>${w.hostname ? `<span class="block text-[11.5px] text-muted">${esc(w.hostname)}</span>` : ""}</td>
+            <td class="px-2 py-2.5 tnum font-medium ${stc(w.status)}">${esc(w.status || "—")}</td><td class="px-2 py-2.5 text-fg2 truncate max-w-[200px]" title="${esc(w.title || "")}">${esc(w.title || "—")}</td>
+            <td class="px-2 py-2.5 text-fg2">${esc(w.server || "—")}</td><td class="px-2 py-2.5">${w.scheme === "https" ? gradePill(w.tls_grade) : `<span class="text-muted text-[12px]">plain HTTP</span>`}</td>
+            <td class="px-2 py-2.5 tnum ${w.missing_headers ? "text-warn" : "text-muted"}">${fmt(w.missing_headers)}</td>
+            <td class="pl-2 pr-4 py-2.5 text-right">${w.screenshot ? `<button data-su-shot="${esc(w.screenshot)}" class="inline-block rounded-md overflow-hidden border border-border hover:border-accent"><img src="/shots/${encodeURIComponent(w.screenshot)}" alt="" loading="lazy" class="w-20 h-12 object-cover object-top"/></button>` : `<span class="text-muted text-[12px]">—</span>`}</td></tr>`).join("")
+            : `<tr><td colspan="7">${empty(st.q ? "No URLs match." : "This scan fingerprinted no web services.", "globe")}</td></tr>`}</tbody></table></div>${pager(r.total, st.offset, 50, "sup")}</div>`;
+      box.querySelectorAll("[data-sup]").forEach((b) => b.onclick = () => { st.offset = +b.dataset.sup; load(); });
+      const qi = $("#su-q", box); qi.oninput = debounce(() => { st.q = qi.value.trim(); st.offset = 0; load(); });
+      if (focus) { qi.focus(); qi.setSelectionRange(qi.value.length, qi.value.length); }
+      if ($("#su-shots", box)) $("#su-shots", box).onclick = () => openShots(d.id, 0);
+      box.querySelectorAll("[data-su-shot]").forEach((b) => b.onclick = async () => {
+        shots = shots || (await api(`/ops/scans/${d.id}/shots`).catch(() => ({ rows: [] }))).rows;
+        openShots(d.id, Math.max(0, shots.findIndex((s) => s.file === b.dataset.suShot)), shots);
+      });
+    };
+    load();
+  }
+
+  async function evidenceTab(box, d) {
+    const st = { q: "", tool: Q().tool || "", only: Q().only || "", offset: 0, open: new Set() };
+    const load = async () => {
+      let r;
+      try { r = await api(`/ops/scans/${d.id}/evidence?${qs({ q: st.q, tool: st.tool, only: st.only, offset: st.offset, limit: 40 })}`); }
+      catch (e) { box.innerHTML = `<div class="text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }
+      if (!box.isConnected) return;
+      const focus = document.activeElement && document.activeElement.id === "se-q";
+      box.innerHTML = `<div class="flex flex-wrap items-center gap-2 mb-3">
+          ${sel("se-tool", [["", "All tools"], ...(r.tools || []).map((t) => [t.tool, `${t.tool} (${fmt(t.n)})`])], st.tool)}
+          ${seg([["", "All commands"], ["timeout", "Timed out", d.timed_out], ["error", "Exited with an error", d.errors]], st.only, "seo")}
+          <label class="relative ml-auto"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span><input id="se-q" value="${esc(st.q)}" placeholder="Address, command or stage" class="${inp} pl-8 w-[240px]"/></label></div>
+        <div class="rounded-xl border border-border divide-y divide-border/70 overflow-hidden">${r.rows.length ? r.rows.map((a) => {
+          const bad = a.timed_out ? ["Timed out", "bg-warn/10 text-warn"] : a.exit_code != null && a.exit_code !== 0 ? [`Exit ${a.exit_code}`, "bg-crit/10 text-crit"] : ["Exit 0", "bg-good/10 text-good"];
+          return `<div><button data-se="${a.id}" class="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-surface2/50">
+              <span class="text-accent">${ph(st.open.has(a.id) ? "caret-down-fill" : "caret-right-fill", "text-[11px]")}</span>
+              <span class="w-[86px] shrink-0"><span class="inline-flex rounded-md bg-surface2 px-1.5 py-0.5 text-[11.5px] font-semibold text-fg2">${esc(a.tool)}</span></span>
+              <span class="font-mono text-[12px] text-fg w-[118px] shrink-0 truncate">${esc(a.ip || "—")}</span>
+              <span class="font-mono text-[11.5px] text-muted truncate flex-1 min-w-0" title="${esc(a.command)}">${esc(a.command)}</span>
+              ${pill(bad[0], bad[1])}<span class="text-[11.5px] text-muted tnum w-[64px] text-right shrink-0">${fmtDur((a.duration_ms || 0) / 1000)}</span>
+              <span class="hidden md:inline text-[11.5px] text-muted w-[92px] text-right shrink-0">${esc(rel(a.created_at))}</span></button>
+            ${st.open.has(a.id) ? `<div class="px-4 pb-3"><div class="text-[11.5px] text-muted mb-1.5">${esc(a.phase || "")} · ${fmt(a.size || 0)} characters kept${a.truncated ? " (cut at the artifact size limit)" : ""}</div>
+              <pre class="rounded-lg bg-surface2 border border-border p-3 text-[11.5px] leading-relaxed font-mono text-fg2 whitespace-pre-wrap break-all max-h-[300px] overflow-auto">${esc(a.tail || "(no output)")}</pre>
+              <div class="flex gap-3 mt-2 text-[12px]"><button data-se-full="${a.id}" class="text-accent hover:underline">Download whole output</button><button data-se-copy="${a.id}" class="text-accent hover:underline">Copy command</button></div></div>` : ""}</div>`; }).join("")
+          : empty("No commands match these filters.", "scroll")}${pager(r.total, st.offset, 40, "sep")}</div>`;
+      box.querySelectorAll("[data-se]").forEach((b) => b.onclick = () => { const id = +b.dataset.se; st.open.has(id) ? st.open.delete(id) : st.open.add(id); load(); });
+      box.querySelectorAll("[data-seo]").forEach((b) => b.onclick = () => { st.only = b.dataset.seo; st.offset = 0; load(); });
+      box.querySelectorAll("[data-sep]").forEach((b) => b.onclick = () => { st.offset = +b.dataset.sep; load(); });
+      box.querySelectorAll("[data-se-copy]").forEach((b) => b.onclick = () => copyText((r.rows.find((x) => x.id === +b.dataset.seCopy) || {}).command || ""));
+      box.querySelectorAll("[data-se-full]").forEach((b) => b.onclick = async () => { try { const a = await api(`/ops/scans/${d.id}/evidence/${b.dataset.seFull}`); download(`scan-${d.id}-${a.tool}-${a.id}.txt`, `$ ${a.command}\n\n${a.output || ""}`); } catch (e) { toast(e.message, true); } });
+      $("#se-tool", box).onchange = (e) => { st.tool = e.target.value; st.offset = 0; load(); };
+      const qi = $("#se-q", box); qi.oninput = debounce(() => { st.q = qi.value.trim(); st.offset = 0; load(); });
+      if (focus) { qi.focus(); qi.setSelectionRange(qi.value.length, qi.value.length); }
+    };
+    load();
+  }
+
+  /* screenshot viewer modal (p-141): port/proto/service, capture time, host, picture, previous / next */
+  async function openShots(sid, start, rows) {
+    rows = rows || (await api(`/ops/scans/${sid}/shots`).catch(() => ({ rows: [] }))).rows;
+    if (!rows.length) { toast("This scan took no screenshots"); return; }
+    let i = Math.min(Math.max(0, start || 0), rows.length - 1);
+    const prev = document.activeElement;
+    const back = el(`<div class="easm-drawer fixed inset-0 z-[96]" style="background:rgba(15,18,24,.55)"></div>`);
+    const panel = el(`<div role="dialog" aria-modal="true" aria-label="Screenshot viewer" class="easm-drawer fixed z-[97] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(980px,96vw)] max-h-[94vh] overflow-y-auto card p-0 shadow-2xl"></div>`);
+    const paint = () => {
+      const s = rows[i];
+      let host = s.ip; try { host = new URL(s.url).hostname; } catch { /* keep the address */ }
+      panel.innerHTML = `<div class="px-5 sm:px-8 pt-6 pb-6">
+        <div class="flex items-start gap-4"><div class="min-w-0 flex-1"><div class="text-[22px] font-semibold text-fg font-mono">${esc(s.label)}</div>
+            <div class="text-[13px] text-fg2 mt-1">Screenshot captured at: ${esc(dfull(s.captured))}</div>
+            <div class="text-[20px] font-semibold text-fg mt-3 break-all">${esc(host)}</div>
+            <div class="text-[12px] text-muted mt-0.5 break-all"><span class="font-mono">${esc(s.url)}</span>${s.title ? ` · ${esc(s.title)}` : ""}</div></div>
+          <button data-x class="size-11 shrink-0 grid place-items-center rounded-full border border-border text-accent hover:border-accent" aria-label="Close">${ph("x", "text-[18px]")}</button></div>
+        <a href="/shots/${encodeURIComponent(s.file)}" target="_blank" rel="noopener" class="block mt-5 rounded-lg overflow-hidden border border-border bg-surface2"><img src="/shots/${encodeURIComponent(s.file)}" alt="Screenshot of ${esc(s.url)}" class="w-full max-h-[56vh] object-contain object-top"/></a>
+        <div class="flex flex-wrap items-center gap-3 mt-5">
+          <button data-prev ${i ? "" : "disabled"} class="h-12 px-6 rounded-full border border-border text-[14px] font-semibold text-accent inline-flex items-center gap-2 disabled:opacity-40 hover:border-accent outline-none focus-visible:ring-2 focus-visible:ring-accent/40">${ph("arrow-left", "text-[16px]")}Previous image</button>
+          <button data-next ${i < rows.length - 1 ? "" : "disabled"} class="h-12 px-6 rounded-full border border-border text-[14px] font-semibold text-accent inline-flex items-center gap-2 disabled:opacity-40 hover:border-accent outline-none focus-visible:ring-2 focus-visible:ring-accent/40">Next image${ph("arrow-right", "text-[16px]")}</button>
+          <span class="ml-auto text-[12.5px] text-muted tnum">${i + 1} of ${rows.length}</span>
+          <button data-host="${esc(s.ip)}" class="btn btn-ghost h-9 px-3 text-[12.5px]">Open asset</button></div></div>`;
+      panel.querySelector("[data-x]").onclick = close;
+      panel.querySelector("[data-prev]").onclick = () => { if (i) { i--; paint(); } };
+      panel.querySelector("[data-next]").onclick = () => { if (i < rows.length - 1) { i++; paint(); } };
+      panel.querySelector("[data-host]").addEventListener("click", () => close());
+    };
+    const onKey = (e) => { if (e.key === "ArrowLeft" && i) { i--; paint(); } if (e.key === "ArrowRight" && i < rows.length - 1) { i++; paint(); } };
+    const close = () => { back.remove(); panel.remove(); window.removeEventListener("keydown", onKey); if (prev && prev.isConnected) prev.focus(); };
+    document.body.append(back, panel);
+    back.onclick = close; escClose(panel, close); window.addEventListener("keydown", onKey);
+    paint();
+    panel.querySelector("[data-next]")?.focus();
+  }
+
+  VIEWS.scans = scansView;
+  window.OPS = { openShots };
+})();
