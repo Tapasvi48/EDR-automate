@@ -1542,7 +1542,9 @@
         test: c.fields && c.fields.length ? c.fields[0].k : (c.sw || c.tok), paid: c.paid || false });
     });
     out.push({ id: "rdap", n: "RDAP whois + RIPEstat", p: "RIRs", i: "identification-card", cat: "Passive Data Sources", ver: "keyless",
-      desc: "Owner, net range, abuse contact, announced prefix and origin AS for every discovered address. Always on.", detected: true, on: true, sw: null, fields: [], locked: true, note: "Core attribution data — always queried, cannot be turned off." });
+      desc: "Owner, net range, abuse contact, announced prefix and origin AS for every discovered address. Always on.", detected: true, on: true, sw: null, locked: true,
+      fields: [r7f("outside_tls_insecure", "Allow untrusted certificates for outside lookups (1 = on, 0 = off)")],
+      note: "Core attribution data — always queried, cannot be turned off. With “Allow untrusted certificates” on (the default), RDAP, RIPEstat, InternetDB, crt.sh and the reputation / OSINT lookups work through a network that re-signs HTTPS (Zscaler) with no CA file; set 0 to check certificates (then put the proxy's root CA in easm/certs)." });
     out.push({ id: "nessus", n: "Nessus", p: "Tenable", i: "bug", cat: "Vulnerabilities", ver: r7ver(n.version) || "",
       desc: "Authenticated deep vulnerability scanning. On Manager / Tenable.io / Tenable.sc, EASM launches scans over the API. On Nessus Essentials / Professional (where Tenable blocks the scan API), run the scan in the Nessus UI and use “Import results now” to pull the findings in.", detected: true,
       on: s.nessus_enabled === "1", sw: "nessus_enabled", test: "nessus", importAction: "/nessus/import-results", paid: true, status: n.ok ? `connected · ${esc(n.licence || "ok")} ${esc(n.version || "")}` : (n.enabled ? esc(n.error || "unreachable") : "not configured"),
@@ -1751,7 +1753,7 @@
             <span class="text-[12.5px] ${c.on ? "text-[#1e7f4f]" : "text-[#6b7280]"}">${c.on ? "Turned on" : "Turned off"}</span></div></div>`;
         b.innerHTML = `<div class="text-[14px] font-semibold text-[#17181c] mb-1">Connector settings</div>
           <div class="text-[13px] text-[#6b7280] mb-4 leading-relaxed">${esc(c.note || "Saved to the Aether settings store — the next scan picks it up.")}</div>
-          ${c.locked ? `<div class="r7card p-4 text-[13px] text-[#6b7280] leading-relaxed">Always on, no credentials and nothing to tune: this is core platform data that every scan uses.</div>` : `
+          ${c.locked && !(c.fields || []).length ? `<div class="r7card p-4 text-[13px] text-[#6b7280] leading-relaxed">Always on, no credentials and nothing to tune: this is core platform data that every scan uses.</div>` : `
             ${swRow}${rows || `<div class="py-3 text-[13px] text-[#6b7280]">No settings for this connector — use the switch above.</div>`}
             <div class="flex items-center gap-2 mt-5 flex-wrap">
               <button data-cn-save class="h-9 px-4 rounded-md text-[14px] font-medium text-white" style="background:#2b4bf2">Save configuration</button>

@@ -2546,6 +2546,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         phases = [p for p in ("passive", "fast", "active")
                   if s.get(f"{p}_enabled", "1") == "1"] or ["active"]
     notes = []
+    from . import tlsrelax as _tlsrelax
+    if "passive" in phases and _tlsrelax.enabled():
+        notes.append("outside lookups ran without certificate checks (setting outside_tls_insecure = 1)")
     if not use_nmap and any(p in phases for p in ("fast", "active")):
         notes.append("Nmap is unavailable or disabled; active service checks were skipped (no simulated findings created)")
     if "fast" in phases and not have("masscan") and use_nmap:

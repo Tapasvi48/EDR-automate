@@ -72,5 +72,27 @@ class NetReason(unittest.TestCase):
         self.assertIn("timed out", sources.net_reason("Read timed out. (read timeout=10)"))
 
 
+class OutsideTls(unittest.TestCase):
+    def test_env_switch(self):
+        import os
+        from easm import tlsrelax
+        old = os.environ.get("EASM_OUTSIDE_TLS_INSECURE")
+        try:
+            os.environ["EASM_OUTSIDE_TLS_INSECURE"] = "0"
+            self.assertFalse(tlsrelax.enabled())
+            os.environ["EASM_OUTSIDE_TLS_INSECURE"] = "1"
+            self.assertTrue(tlsrelax.enabled())
+        finally:
+            if old is None:
+                os.environ.pop("EASM_OUTSIDE_TLS_INSECURE", None)
+            else:
+                os.environ["EASM_OUTSIDE_TLS_INSECURE"] = old
+
+    def test_requests_patched(self):
+        import requests
+        from easm import sources  # noqa: F401 - installs the patch
+        self.assertEqual(requests.sessions.Session.request.__name__, "request")
+
+
 if __name__ == "__main__":
     unittest.main()

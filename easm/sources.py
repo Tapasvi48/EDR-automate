@@ -66,6 +66,10 @@ TOOLS = [
     {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (replaced katana)", "wired": "Crawl phase"},
     {"key": "chromium", "label": "Chromium", "bins": ["chromium", "chromium-browser", "google-chrome"], "cat": "web", "what": "Headless screenshots with background services off (replaced httpx -ss)", "wired": "Screenshots"},
 ]
+
+from . import tlsrelax as _tlsrelax
+_tlsrelax.install()   # outside lookups through a re-signing proxy (setting outside_tls_insecure)
+
 _TOOL_CACHE = {"at": 0, "data": None}
 _TOOL_LOCK = threading.Lock()
 
@@ -226,8 +230,8 @@ def net_reason(err):
     low = e.lower()
     if "certificate verify failed" in low or "sslcertverification" in low or "self-signed certificate" in low \
             or "unable to get local issuer" in low:
-        return ("certificate not trusted: a proxy such as Zscaler re-signs HTTPS on this network. Put its root CA "
-                "(.crt / .cer / .pem) in easm/certs and restart the container")
+        return ("certificate not trusted: a proxy such as Zscaler re-signs HTTPS on this network. Switch on 'Allow "
+                "untrusted certificates for outside lookups' (Connectors page), or put its root CA in easm/certs")
     if "proxyerror" in low or "407" in low:
         return "the network proxy refused the connection"
     if "ssl" in low and ("eof" in low or "handshake" in low or "wrong version" in low):

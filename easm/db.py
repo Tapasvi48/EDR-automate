@@ -391,6 +391,7 @@ DEFAULT_SETTINGS = {
     "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
     "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 20, standard 30, thorough 60)
     "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
+    "outside_tls_insecure": "1",           # 1 = outside lookups (RDAP, RIPEstat, InternetDB, crt.sh, feeds) skip certificate checks, for a network that re-signs HTTPS (Zscaler); 0 = verify (put the proxy root CA in easm/certs)
     "verify_workers": "16",                # nmap verification runs at once (one per live host)
     "identity_workers": "8",               # RDAP / whois owner lookups at once at the end of a scan
     "curl_timeout": "8",                   # curl web probe per URL (s)
