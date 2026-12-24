@@ -1557,6 +1557,27 @@ def scan_progress(job_id: int = None, scan_id: int = None, host_limit: int = 500
             "engine_failures": failures, "commands": len(arts)}
 
 
+@app.get("/api/easm/scan/tool-times")
+def scan_tool_times(days: int = 30):
+    """How long each tool has taken per host on this console, from the recorded commands of the last `days` days:
+    runs, hosts, average and slowest run, and the average tool time per host (a tool that runs once per web port is
+    counted per host). The Scan Policies page turns these into a time per host for each profile. Read-only."""
+    days = max(1, min(int(days or 30), 365))
+    since = db.iso(db.now() - timedelta(days=days))
+    rows = db.rows("""SELECT tool, COUNT(*) runs, COUNT(DISTINCT ip) hosts, SUM(duration_ms) total_ms, MAX(duration_ms) max_ms,
+                             SUM(CASE WHEN timed_out=1 THEN 1 ELSE 0 END) timed_out
+                      FROM scan_artifacts WHERE created_at>=? AND COALESCE(ip,'')<>'' AND ip NOT LIKE '%/%'
+                        AND COALESCE(cancelled,0)=0 GROUP BY tool""", (since,))
+    out = {}
+    for r in rows:
+        if not r.get("tool"):
+            continue
+        out[r["tool"]] = {"runs": r["runs"], "hosts": r["hosts"], "avg_ms": int((r["total_ms"] or 0) / max(1, r["runs"])),
+                          "max_ms": r["max_ms"] or 0, "per_host_ms": int((r["total_ms"] or 0) / max(1, r["hosts"])),
+                          "timed_out": r["timed_out"] or 0}
+    return {"days": days, "tools": out}
+
+
 @app.get("/api/easm/scan/artifacts/runs")
 def scan_artifact_runs(limit: int = 100):
     """Every run that recorded commands, newest first, built from the artifacts themselves — so a run whose scan row

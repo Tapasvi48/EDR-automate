@@ -120,6 +120,19 @@ class ConsoleViewApiTests(DBTestCase):
             with scanner._JOBS_LOCK:
                 scanner.JOBS.pop(job["job_id"], None)
 
+    def test_tool_times_average_per_host_and_skip_ranges_and_cancelled(self):
+        sid = self.scan()
+        self.art(sid, "10.0.0.1", "curl", ms=1000)
+        self.art(sid, "10.0.0.1", "curl", ms=3000)     # a second web port on the same host
+        self.art(sid, "10.0.0.2", "curl", ms=2000)
+        self.art(sid, "10.0.0.0/24", "masscan", ms=60000)
+        self.c.execute("UPDATE scan_artifacts SET cancelled=1 WHERE ip='10.0.0.2'")
+        self.c.commit()
+        d = self.client.get("/api/easm/scan/tool-times").json()
+        self.assertNotIn("masscan", d["tools"], "a range sweep has no per-host time")
+        self.assertEqual(d["tools"]["curl"], {"runs": 2, "hosts": 1, "avg_ms": 2000, "max_ms": 3000, "per_host_ms": 4000,
+                                              "timed_out": 0})
+
     # -------------------------------------------------------------- findings: sort, group, export
     def seed_findings(self):
         self.vuln("10.0.0.1", 443, "CVE-2024-1111", "critical", cvss=9.8, kev=1, epss=0.9)

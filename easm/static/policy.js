@@ -19,7 +19,8 @@
   const TOOL_KEYS = ["passive", "engines", "web"];
   const hours = (m) => m % 1440 === 0 ? plural(m / 1440, "day") : m % 60 === 0 ? plural(m / 60, "hour") : plural(m, "minute");
   const ICON = { ondemand: "lightning", weekly: "calendar-check" };
-  const isOn = (p, k) => TOOL_KEYS.includes(k) ? p[k].length > 0 : k === "ports" || k === "deep" ? p[k] !== "off" : !!p[k];
+  // nmap_mode is a setting of verification, not a stage of its own: it is "on" exactly when verification is
+  const isOn = (p, k) => k === "nmap_mode" ? !!p.verify : TOOL_KEYS.includes(k) ? p[k].length > 0 : k === "ports" || k === "deep" ? p[k] !== "off" : !!p[k];
 
   /* the pipeline, in the order the scan runs it: what each stage takes in and what it hands on */
   const STAGES = [
@@ -29,7 +30,7 @@
     { keys: ["ports", "engines"], icon: "target", title: "Port discovery", tone: "#2f6bed",
       input: "Every address of the seed", output: "Open TCP ports per live host",
       next: "Handed to nmap verification" },
-    { keys: ["verify"], icon: "crosshair", title: "Service verification", tone: "#5a3fd1",
+    { keys: ["verify", "nmap_mode"], icon: "crosshair", title: "Service verification", tone: "#5a3fd1",
       input: "Ports from discovery + ports claimed by passive sources + ports open in earlier scans + ~50 major ports",
       output: "Confirmed services, product and version, OS, version-matched CVEs with CVSS (vulners), Heartbleed, SMBv1",
       next: "Web services go to the web stages; ports not confirmed are closed" },
@@ -68,7 +69,9 @@
 
   async function policiesView(v) {
     let d;
-    try { d = await api("/policies"); } catch (e) { v.innerHTML = `<div class="card p-6 text-crit text-[13px]">${esc(e.message)}</div>`; return; }
+    let TT = {};
+    try { [d, TT] = await Promise.all([api("/policies"), api("/scan/tool-times").then((x) => x.tools || {}).catch(() => ({}))]); }
+    catch (e) { v.innerHTML = `<div class="card p-8 text-center"><div class="text-[15px] font-semibold">Scan policies could not load</div><p class="text-[13px] text-muted mt-1.5">${esc(e.message)} — check that the EASM service is running, then try again.</p><button onclick="render()" class="btn btn-accent h-9 px-4 mt-4">Try again</button></div>`; return; }
     if (typeof viewStale === "function" && viewStale(v)) return;
     const canEdit = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
     const cads = d.cadences.map((c) => c.key);
@@ -182,7 +185,7 @@
       const edited = keys.some((k) => changed(cad, k)) || (keys.includes("passive") && ["reputation_feeds", "osint_sources"].some((k) => changed(cad, k)));
       const controls = keys.includes("ports")
         ? `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-lg border border-border text-[12.5px] font-medium text-fg2">Sweep${control(cad, "ports")}</label>`
-        : keys.map((k) => `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-lg border border-border text-[12.5px] font-medium text-fg2">${keys.length > 1 ? esc({ web: "Web / TLS", katana: "Crawl", screenshots: "Home pages", mirror: "Site mirror" }[k] || byKey[k].label) : (isOn(p, k) ? "Enabled" : "Disabled")}${control(cad, k)}</label>`).join("");
+        : keys.map((k) => `<label class="inline-flex items-center gap-2.5 h-9 pl-3 pr-2 rounded-lg border border-border text-[12.5px] font-medium text-fg2">${keys.length > 1 ? esc({ web: "Web / TLS", katana: "Crawl", screenshots: "Home pages", mirror: "Site mirror", verify: "Verification", nmap_mode: "Nmap mode" }[k] || byKey[k].label) : (isOn(p, k) ? "Enabled" : "Disabled")}${control(cad, k)}</label>`).join("");
       const tools = stageTools(sg);
       const cards = tools.map(([k, t, label, selectable]) => toolCard(cad, k, t, label, selectable, selectable ? (p[k] || []).includes(t) : isOn(p, k), TEST_OF[t] || (k === "mirror" || k === "screenshots" ? "screenshot" : t))).join("");
       const stageTests = tools.filter(([k, t, , sel_]) => !sel_ || (p[k] || []).includes(t)).map(([k, t]) => TEST_OF[t] || (k === "mirror" || k === "screenshots" ? "screenshot" : t));
@@ -260,15 +263,65 @@
     /* scan profiles: a whole policy in one click. The edited policy shows which profile it still matches. */
     const PROFILES = d.profiles || [];
     const profileOf = (pol) => (PROFILES.find((pr) => Object.keys(pr.steps).every((k) => JSON.stringify(pol[k]) === JSON.stringify(pr.steps[k]))) || {}).key || "custom";
+    /* rough tool time per live host for a policy: this console's own measured averages where it has run the tool
+       (Scan Artifacts, last 30 days), otherwise a typical figure for a host with a couple of web ports */
+    const TYP = { nmap: { fast: 20, standard: 45, thorough: 150 }, udp: 40, httpx: 8, tlsx: 4, sslscan: 20, testssl: 90, nikto: 180, zap: 120,
+      whatweb: 30, wafw00f: 8, katana: 30, screenshots: 15, mirror: 90, passive: 3, identity: 1 };
+    const MEAS = { httpx: ["curl", "whatweb"], tlsx: ["openssl"], sslscan: ["sslscan"], testssl: ["testssl.sh", "testssl"], nikto: ["nikto"], zap: ["zap"],
+      whatweb: ["whatweb"], wafw00f: ["wafw00f"], katana: ["hakrawler"], screenshots: ["chromium", "chromium-browser"] };
+    const measured = (k) => { const hit = (MEAS[k] || []).map((t) => TT[t]).filter(Boolean); return hit.length ? hit.reduce((a, x) => a + x.per_host_ms, 0) / 1000 : null; };
+    const estimate = (pol) => {
+      let sec = 0, meas = 0; const add = (k, typ) => { const m = measured(k); sec += m ?? typ; if (m != null) meas++; };
+      if (pol.verify) sec += (TYP.nmap[pol.nmap_mode || "standard"] || 45);
+      (pol.web || []).forEach((t) => add(t, TYP[t] ?? 10));
+      if (pol.udp) sec += TYP.udp; if (pol.katana) add("katana", TYP.katana); if (pol.screenshots) add("screenshots", TYP.screenshots);
+      if (pol.mirror) sec += TYP.mirror; if ((pol.passive || []).length) sec += TYP.passive; if (pol.identity) sec += TYP.identity;
+      const rate = +st.fast_rate || 3000, nports = pol.ports === "full" ? 65535 : (+top || 1000) + 90;
+      return { sec, meas, sweep: nports / rate, nports };
+    };
+    const NM = (byKey.nmap_mode || {}).choices || { fast: "Fast", standard: "Standard", thorough: "Thorough" };
+    const profileFacts = (pol) => [
+      ["Ports", pol.ports === "off" ? "No sweep" : `${SWEEP[pol.ports] || pol.ports} · ${(pol.engines || []).join(" → ") || "—"}`],
+      ["Nmap", pol.verify ? `${NM[pol.nmap_mode] || pol.nmap_mode} mode` : "Off"],
+      ["Web & TLS", (pol.web || []).map((t) => toolLabel(byKey.web || {}, t)).join(", ") || "Off"],
+      ["Also", [pol.udp && "UDP", pol.katana && "crawl", pol.screenshots && "screenshots", pol.mirror && "site mirror", pol.deep !== "off" && "deep scan", (pol.passive || []).length && `${pol.passive.length} passive sources`].filter(Boolean).join(", ") || "nothing else"],
+    ];
     const profileBar = () => {
       if (!PROFILES.length) return "";
       const now = profileOf(work[cur]);
-      const btn = (pr) => `<button type="button" data-useprofile="${pr.key}" ${canEdit ? "" : "disabled"} title="${esc(pr.note)}"
-        class="h-8 px-3 rounded-md text-[12.5px] font-medium transition-all ${now === pr.key ? "bg-surface text-fg shadow-[0_1px_2px_rgba(16,24,40,.10)]" : "text-muted hover:text-fg"}">${esc(pr.label)}</button>`;
-      const cur_ = PROFILES.find((pr) => pr.key === now);
-      return `<div class="mt-4 flex flex-wrap items-center gap-3"><span class="text-[12px] font-medium text-fg2">Profile</span>
-        <div class="inline-flex p-1 rounded-lg bg-surface2">${PROFILES.map(btn).join("")}${now === "custom" ? `<span class="h-8 px-3 inline-flex items-center rounded-md text-[12.5px] font-medium bg-surface text-fg shadow-[0_1px_2px_rgba(16,24,40,.10)]">Custom</span>` : ""}</div>
-        <span class="text-[12px] text-muted max-w-[90ch]">${esc(cur_ ? cur_.note : "Changed from a profile by hand. Pick a profile to start again from it.")}</span></div>`;
+      const card = (pr) => {
+        const on = now === pr.key, e = estimate(pr.steps);
+        return `<div class="relative flex flex-col rounded-xl border p-4 transition-shadow ${on ? "border-accent/60 bg-accent/[.04] shadow-[0_0_0_3px_rgba(47,107,237,.10)]" : "border-border bg-surface hover:shadow-[0_4px_14px_-6px_rgba(16,24,40,.14)]"}">
+          <div class="flex items-center gap-2"><span class="text-[15px] font-semibold text-fg">${esc(pr.label)}</span>${on ? `<span class="rounded-full bg-accent text-white px-2 py-0.5 text-[10.5px] font-semibold">In use</span>` : ""}
+            ${pr.key === "basic" ? `<span class="rounded-full bg-good/10 text-good px-2 py-0.5 text-[10.5px] font-semibold">1,000-2,000 IPs a day</span>` : ""}</div>
+          <div class="mt-2 flex items-baseline gap-1.5"><span class="text-[22px] font-semibold tnum text-fg">~${fmtDur(e.sec)}</span><span class="text-[12px] text-muted">tool time per live host</span></div>
+          <div class="text-[11.5px] text-muted">port sweep ~${e.sweep < 1 ? e.sweep.toFixed(1) + " s" : fmtDur(e.sweep)} per address (${fmt(e.nports)} ports at ${fmt(+st.fast_rate || 3000)} packets/s)</div>
+          <dl class="mt-3 space-y-1 text-[12px]">${profileFacts(pr.steps).map(([k, val]) => `<div class="flex gap-2"><dt class="w-[70px] shrink-0 text-muted">${k}</dt><dd class="min-w-0 text-fg2">${esc(val)}</dd></div>`).join("")}</dl>
+          <details class="mt-2 text-[12px] text-muted"><summary class="cursor-pointer text-[11.5px] text-accent">What it leaves out</summary><p class="mt-1 leading-snug">${esc(pr.note)}</p></details>
+          <div class="mt-auto pt-3">${on ? `<span class="inline-flex h-8 items-center text-[12.5px] text-accent font-medium">${ph("check-circle", "text-[14px] mr-1")}This policy matches ${esc(pr.label)}</span>`
+            : `<button type="button" data-useprofile="${pr.key}" ${canEdit ? "" : "disabled"} class="btn btn-ghost h-8 px-3 text-[12.5px] disabled:opacity-50">Use ${esc(pr.label)}</button>`}</div></div>`;
+      };
+      const anyMeas = PROFILES.some((pr) => estimate(pr.steps).meas);
+      return `<div class="mt-5"><div class="flex flex-wrap items-end gap-2 mb-2.5"><h3 class="text-[13.5px] font-semibold text-fg">Scan profiles</h3>
+          <span class="text-[12px] text-muted">${now === "custom" ? "This policy was changed by hand — pick a profile to start again from it." : "A whole policy in one click; save to apply."}</span></div>
+        <div class="grid md:grid-cols-3 gap-3">${PROFILES.map(card).join("")}</div>
+        <p class="mt-2 text-[11.5px] text-muted">Times are a guide: ${anyMeas ? "this console's measured tool averages (last 30 days) where it has run a tool, typical figures otherwise" : "typical figures for a host with a couple of web ports — they become this console's own averages once scans have run"}. Hosts run in parallel, so a scan takes far less than hosts × this.</p></div>`;
+    };
+    /* the two choices that decide speed most, up front: how ports are found, how hard nmap looks */
+    const keySettings = () => {
+      const p = work[cur], dis = !canEdit;
+      const eng = (p.engines || []).includes("masscan") ? "masscan" : "nmap";
+      const box = (title, sub, ctl, cmdStep, cmdTool) => `<div class="rounded-xl border border-border bg-surface p-3.5 min-w-[230px] flex-1">
+          <div class="flex items-center gap-2"><span class="text-[12.5px] font-semibold text-fg">${title}</span><span class="ml-auto">${cmdBtn(cmdStep, cmdTool)}</span></div>
+          <div class="mt-1.5">${ctl}</div><p class="text-[11.5px] text-muted mt-1.5 leading-snug">${sub}</p></div>`;
+      return `<div class="mt-5"><h3 class="text-[13.5px] font-semibold text-fg mb-2.5">Speed settings <span class="font-normal text-[12px] text-muted">· the choices that decide how long a host takes</span></h3>
+        <div class="flex flex-wrap gap-3">
+        ${box("Port discovery", eng === "masscan" ? "masscan sweeps every address fast; nmap then verifies what answered. Falls back to nmap alone where masscan is not installed." : "nmap sweeps by itself: fine for single hosts and small ranges, slower on large ranges.",
+          `<select data-eng ${dis ? "disabled" : ""} class="${sel} w-full" aria-label="Port discovery"><option value="masscan" ${eng === "masscan" ? "selected" : ""}>masscan, then nmap</option><option value="nmap" ${eng === "nmap" ? "selected" : ""}>nmap only</option></select>`, "engines", eng)}
+        ${box("Port sweep", "Which ports discovery looks at. All 65,535 ports finds the most and takes the longest.", control(cur, "ports").replace(`class="${sel}"`, `class="${sel} w-full"`), "ports", eng)}
+        ${box("Nmap mode", p.verify ? ({ fast: "Light version probes and the vulnerability scripts only, no OS guess — quickest.", standard: "Light version probes, safe default scripts, vulnerability scripts and one OS guess.", thorough: "Full version probes and longer script time — slowest, most detail." }[p.nmap_mode] || "") : "Verification is off in this policy, so nmap does not run.",
+          p.verify ? control(cur, "nmap_mode").replace(`class="${sel}"`, `class="${sel} w-full"`) : `<span class="text-[12.5px] text-muted">Off</span>`, "verify", "nmap")}
+        </div></div>`;
     };
     const policyTab = (c) => {
       const cd = d.cadences.find((x) => x.key === c);
@@ -303,6 +356,7 @@
             ${cur === "weekly" ? `<label class="inline-flex items-center gap-2.5 h-9 px-3 rounded-lg border border-border text-[12.5px] font-medium text-fg2">Run every week ${sw(!!d.weekly_enabled, `id="pol-weekly" aria-label="Run the weekly scan"`, !canEdit)}</label>` : ""}
             <span class="ml-auto flex items-center gap-2">${canEdit ? `<button id="pol-reset" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[12.5px]">${ph("arrow-counter-clockwise", "text-[14px]")}Reset to defaults</button><button type="button" data-testall class="btn btn-accent h-9 px-4 inline-flex items-center gap-1.5 text-[12.5px]">${ph("play", "text-[13px]")}Check everything</button>` : `<span class="text-[12px] text-muted">${ph("lock-simple", "text-[13px]")} Admin only</span>`}</span></div>
           ${profileBar()}
+          ${keySettings()}
           ${cd.note ? `<p class="mt-3 text-[13px] leading-relaxed text-muted max-w-[110ch]">${esc(cd.note)}</p>` : ""}
           <div class="mt-4 flex flex-wrap gap-2.5">${kpi("Stages enabled", facts[0][0])}${kpi("Port sweep", facts[1][0], "one pass up to " + (st.full_sweep_one_stage_max || 256) + " addresses")}${kpi("Deep scan", facts[2][0])}${runnerTile()}</div>
         </section>
@@ -460,6 +514,7 @@
         } else p[k] = inp.checked;
         settle(p, k, byKey); paint();
       });
+      v.querySelectorAll("select[data-eng]").forEach((s_) => s_.onchange = () => { const p = work[cur]; p.engines = [s_.value]; settle(p, "engines", byKey); paint(); });
       v.querySelectorAll("select[data-step]").forEach((s) => s.onchange = () => { const p = work[s.dataset.cad]; p[s.dataset.step] = s.value; settle(p, s.dataset.step, byKey); paint(); });
       v.querySelectorAll("button[data-tstep]").forEach((b) => b.onclick = () => {
         const p = work[b.dataset.cad], k = b.dataset.tstep, t = b.dataset.tool;
