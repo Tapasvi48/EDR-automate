@@ -153,7 +153,7 @@
   const OWN = { hosts: ["port", "service", "asn", "country", "attribution", "target", "tag", "source"],
     services: ["asn", "port", "proto", "service", "product", "country", "target", "source"],
     findings: ["port", "category", "asn", "country", "target", "source"], inventory: ["target", "source"] };
-  const COLKEYS = { hosts: ["ip", "hostname", "version", "port", "service", "asn", "org", "country", "os", "netname", "findings", "risk", "first_seen", "last_seen", "attribution", "target", "tag", "source", "vt", "watched"],
+  const COLKEYS = { hosts: ["ip", "hostname", "version", "port", "service", "asn", "org", "country", "os", "netname", "findings", "risk", "first_seen", "last_seen", "attribution", "target", "tag", "source"],
     services: ["ip", "asn", "port", "proto", "hostname", "service", "product", "version", "response", "risk", "state", "country", "target", "first_seen", "last_seen", "source"],
     findings: ["severity", "cve", "name", "ip", "hostname", "asset", "port", "category", "status", "exploit", "cvss", "asn", "country", "target", "first_seen", "last_seen", "source"],
     inventory: ["name", "kind", "sub", "ip", "risk", "findings", "first_seen", "last_seen", "target", "source"] };
