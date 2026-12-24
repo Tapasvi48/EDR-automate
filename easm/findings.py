@@ -68,6 +68,34 @@ EXPOSURE_RULES = (
      "Take the controller off the internet; reach it only through a secured OT remote-access path."),
 )
 _UNKNOWN_SVC = {"", "unknown", "tcpwrapped"}
+# An exposure finding says "this service faces the internet"; a probe on the same port that proved the service hands
+# out data without authentication is the same issue, measured more precisely. One row per real issue: the proven
+# finding stands, the exposure is folded into it (its engine stays on the row's source).
+SUBSUMED_BY = {
+    "exposed-docker-api": ("docker-api-unauthenticated",),
+    "exposed-vnc": ("vnc-no-auth",),
+    "exposed-x11": ("x11-open-access",),
+    "exposed-database-nosql": ("redis-unauthenticated", "mongodb-unauthenticated", "memcached-unauthenticated",
+                               "couchdb-unauthenticated", "elasticsearch-unauthenticated"),
+    "exposed-ftp": ("ftp-anonymous-login",),
+    "exposed-snmp": ("snmp-public-community",),
+    "exposed-nfs": ("nfs-exports-listed",),
+    "exposed-rsync": ("rsync-modules-listed",),
+}
+
+
+def subsumed(vulns):
+    """(kept, folded): the exposure findings that a stronger finding on the same port subsumes are taken out of
+    `vulns`; folded lists (exposure id, port, the stronger id) so the caller can fold a stored row too."""
+    have = {(v.get("vuln_id"), v.get("port") or 0) for v in vulns or []}
+    kept, folded = [], []
+    for v in vulns or []:
+        strong = next((x for x in SUBSUMED_BY.get(v.get("vuln_id"), ()) if (x, v.get("port") or 0) in have), None)
+        if strong:
+            folded.append((v["vuln_id"], v.get("port") or 0, strong))
+        else:
+            kept.append(v)
+    return kept, folded
 
 
 def exposure_findings(ports, have=()):
@@ -87,6 +115,8 @@ def exposure_findings(ports, have=()):
                 continue
             if vid == "exposed-docker-api" and (p["port"] == 2376 or svc.startswith("docker-s")):
                 break   # 2376 is the TLS (client-certificate) port: not an unauthenticated API by itself
+            if any((x, p["port"]) in have for x in SUBSUMED_BY.get(vid, ())):
+                break   # a probe already proved the stronger issue on this port
             if (vid, p["port"]) not in have:
                 have.add((vid, p["port"]))
                 what = " ".join(x for x in (p.get("product") or svc or "", p.get("version") or "") if x).strip()
@@ -102,7 +132,7 @@ def exposure_findings(ports, have=()):
                         "severity": "high", "cvss": 7.5, "source": "nmap", "category": "Unauthenticated service",
                         "kev": 0, "epss": 0, "remediation": "Remove the public / private communities; use SNMPv3 with authentication.",
                         "info": {"extrainfo": str(p.get("extrainfo") or "")[:200]}})
-    return out
+    return subsumed(out)[0]
 
 
 # ------------------------------------------------------------------ nmap safe scripts that show missing authentication

@@ -1170,6 +1170,26 @@ VULN_ALIASES = {
     "zap-10098": "http-cors-misconfig",                                     # cross-domain misconfiguration
     "zap-10033": "http-directory-listing",                                  # directory browsing
     "zap-10035": "http-missing-hsts", "zap-10038": "http-missing-csp", "zap-10020": "http-clickjacking",
+    "zap-10106": "http-no-https-redirect",                                  # HTTP Only Site
+    # testssl.sh rows whose fact another engine reports under its own id (an expired certificate is mapped in
+    # enrich._testssl_house_id; the expiration row of a certificate that is only close to expiry is this one)
+    "testssl-cert-expirationstatus": "tls-cert-expiring",
+    "testssl-logjam-common-primes": "nse-ssl-dh-params", "testssl-dh-groups": "nse-ssl-dh-params",
+    # Nessus plugins without a CVE that test exactly what our engines report (a plugin with a CVE is stored under
+    # its CVE and meets the other engines there)
+    "nessus-45411": "tls-hostname-mismatch",       # SSL Certificate with Wrong Hostname
+    "nessus-57582": "tls-self-signed",             # SSL Self-Signed Certificate
+    "nessus-15901": "tls-expired-cert",            # SSL Certificate Expiry
+    "nessus-42981": "tls-cert-expiring",           # SSL Certificate Expiry - Future Expiry
+    "nessus-69551": "tls-weak-key",                # SSL Certificate Chain Contains RSA Keys Less Than 2048 bits
+    "nessus-104743": "ssl-proto-tls10",            # TLS Version 1.0 Protocol Detection
+    "nessus-157288": "ssl-proto-tls10",            # TLS Version 1.1 Deprecated Protocol
+    "nessus-26928": "ssl-weak-cipher",             # SSL Weak Cipher Suites Supported
+    "nessus-84502": "http-missing-hsts", "nessus-142960": "http-missing-hsts",   # HSTS Missing From HTTPS Server
+    "nessus-57608": "smb-signing-not-required",    # SMB Signing not required
+    "nessus-96982": "smbv1-enabled",               # Server Message Block (SMB) Protocol Version 1 Enabled
+    "nessus-42263": "exposed-telnet",              # Unencrypted Telnet Server
+    "nessus-10940": "exposed-rdp",                 # Remote Desktop Protocol Service Detection
 }
 
 
@@ -1206,27 +1226,136 @@ def merge_duplicate_findings():
             c.execute("UPDATE vulns SET vuln_id=? WHERE id=?", (canon, r["id"]))
             n += 1
             continue
-        worse = SEV_RANK.get((r["severity"] or "unknown").lower(), 1) > SEV_RANK.get((keep["severity"] or "unknown").lower(), 1)
-        sets = ["source=?", "severity=?", "cvss=MAX(COALESCE(cvss,0),?)", "kev=MAX(COALESCE(kev,0),?)", "epss=MAX(COALESCE(epss,0),?)",
-                "first_seen=MIN(first_seen,?)", "last_seen=MAX(last_seen,?)",
-                # triage wins over detection state: an accepted / in-progress alias row makes an open or (stale)
-                # fixed canonical row accepted / in-progress, and an alias row still open re-opens a fixed one
-                # (otherwise the next scan reports the finding as "back after being fixed")
-                "status=CASE WHEN status IN ('open','fixed') AND ? IN ('accepted','in-progress') THEN ? "
-                "WHEN status='in-progress' AND ?='accepted' THEN 'accepted' "
-                "WHEN status='fixed' AND ?='open' THEN 'open' ELSE status END"]
-        vals = [evidence.merge(keep["source"], r["source"]), r["severity"] if worse else keep["severity"], r["cvss"] or 0,
-                r["kev"] or 0, r["epss"] or 0, r["first_seen"] or keep["first_seen"], r["last_seen"] or keep["last_seen"],
-                r["status"], r["status"], r["status"], r["status"]]
-        # triage the analyst did on the alias row survives (ticket columns exist once the ticketing module ran)
-        for col in ("remark", "ticket_key", "ticket_url", "ticket_status"):
-            if col in r:
-                sets.append(f"{col}=COALESCE(NULLIF({col},''),?)")
-                vals.append(r[col])
-        c.execute(f"UPDATE vulns SET {', '.join(sets)} WHERE id=?", (*vals, keep["id"]))
-        _move_workflow(c, r["id"], keep["id"])
-        c.execute("DELETE FROM vulns WHERE id=?", (r["id"],))
+        _fold_into(c, keep, r)
         n += 1
+    c.commit()
+    return n + merge_cert_duplicates() + merge_subsumed_duplicates()
+
+
+def merge_subsumed_duplicates():
+    """Start-up companion of findings.subsumed: an exposure row stored beside the stronger finding a probe proved on
+    the same port (exposed-database-nosql beside redis-unauthenticated) folds into it. -> rows merged."""
+    c = db.get_conn()
+    n = 0
+    for weak_id, strongs in findings.SUBSUMED_BY.items():
+        for w in db.rows("SELECT * FROM vulns WHERE vuln_id=? AND status IN ('open','in-progress','accepted')", (weak_id,)):
+            strong = db.one(f"SELECT * FROM vulns WHERE ip=? AND port=? AND vuln_id IN ({','.join('?' * len(strongs))}) "
+                            "ORDER BY first_seen LIMIT 1", (w["ip"], w["port"], *strongs))
+            if strong:
+                _fold_into(c, strong, w)
+                n += 1
+    c.commit()
+    return n
+
+
+def _fold_into(c, keep, r):
+    """Fold vulns row `r` into row `keep` (same weakness): sources merged, the worse severity / higher CVSS / KEV /
+    EPSS kept, the earliest first_seen and latest last_seen, triage and the finding workflow carried over; `r` is
+    deleted."""
+    from . import workflow   # lazy: the finding workflow table the triage moves to
+    workflow.ensure()
+    worse = SEV_RANK.get((r["severity"] or "unknown").lower(), 1) > SEV_RANK.get((keep["severity"] or "unknown").lower(), 1)
+    sets = ["source=?", "severity=?", "cvss=MAX(COALESCE(cvss,0),?)", "kev=MAX(COALESCE(kev,0),?)", "epss=MAX(COALESCE(epss,0),?)",
+            "first_seen=MIN(first_seen,?)", "last_seen=MAX(last_seen,?)",
+            # triage wins over detection state: an accepted / in-progress alias row makes an open or (stale)
+            # fixed canonical row accepted / in-progress, and an alias row still open re-opens a fixed one
+            # (otherwise the next scan reports the finding as "back after being fixed")
+            "status=CASE WHEN status IN ('open','fixed') AND ? IN ('accepted','in-progress') THEN ? "
+            "WHEN status='in-progress' AND ?='accepted' THEN 'accepted' "
+            "WHEN status='fixed' AND ?='open' THEN 'open' ELSE status END"]
+    vals = [evidence.merge(keep["source"], r["source"]), r["severity"] if worse else keep["severity"], r["cvss"] or 0,
+            r["kev"] or 0, r["epss"] or 0, r["first_seen"] or keep["first_seen"], r["last_seen"] or keep["last_seen"],
+            r["status"], r["status"], r["status"], r["status"]]
+    # triage the analyst did on the alias row survives (ticket columns exist once the ticketing module ran)
+    for col in ("remark", "ticket_key", "ticket_url", "ticket_status"):
+        if col in r:
+            sets.append(f"{col}=COALESCE(NULLIF({col},''),?)")
+            vals.append(r[col])
+    c.execute(f"UPDATE vulns SET {', '.join(sets)} WHERE id=?", (*vals, keep["id"]))
+    _move_workflow(c, r["id"], keep["id"])
+    c.execute("DELETE FROM vulns WHERE id=?", (r["id"],))
+
+
+# Weaknesses of the CERTIFICATE, not of the service: the same certificate served on 443 and 8443 is one expired (or
+# self-signed, weak-key ...) certificate with two locations, so it is one finding. Protocol and cipher findings stay per
+# port — two listeners on one host can be configured differently.
+CERT_LEVEL = frozenset({"tls-expired-cert", "tls-cert-expiring", "tls-self-signed", "tls-weak-signature", "tls-weak-key",
+                        "tls-hostname-mismatch", "ssl-known-key", "ssl-cert-intaddr", "nse-rsa-vuln-roca"})
+
+
+def cert_key(tls):
+    """Identity of the certificate in a port's tls record (subject, names, expiry), or None when too thin to tell."""
+    t = _jload(tls) if not isinstance(tls, dict) else tls
+    if not isinstance(t, dict) or t.get("intercepted"):
+        return None
+    names = tuple(sorted(_cert_names(t)))
+    exp = str(t.get("expires") or "")[:10]
+    if not names or not exp:
+        return None
+    return names, exp, str(t.get("issuer") or "").strip().lower()
+
+
+def fold_cert_findings(ip, vulns, tls_by_port):
+    """One finding per (certificate weakness, certificate) on a host: the copies on the other ports that serve the
+    same certificate fold into one record whose info.locations lists every port. The kept port is the one an earlier
+    scan stored the finding on, when it is still a location (so the row is stable), else the lowest. Pure apart from
+    reading that earlier row."""
+    groups, out = {}, []
+    for v in vulns:
+        vid = _norm_vuln_id(v.get("vuln_id"))
+        key = cert_key(tls_by_port.get(v.get("port"))) if vid in CERT_LEVEL and v.get("port") else None
+        if key is None:
+            out.append(v)
+            continue
+        groups.setdefault((vid, key), []).append(v)
+    for (vid, _key), vs in groups.items():
+        ports = sorted({int(v["port"]) for v in vs})
+        prior = db.one(f"SELECT port FROM vulns WHERE ip=? AND vuln_id=? AND port IN ({','.join('?' * len(ports))}) "
+                       "ORDER BY CASE WHEN status IN ('open','in-progress','accepted') THEN 0 ELSE 1 END, first_seen LIMIT 1",
+                       (ip, vid, *ports)) if len(ports) > 1 else None
+        keep_port = prior["port"] if prior else ports[0]
+        best = dict(next(v for v in vs if int(v["port"]) == keep_port))
+        for v in vs:
+            if v is best or int(v["port"]) == keep_port and v.get("source") == best.get("source"):
+                continue
+            best["source"] = evidence.merge(best.get("source"), v.get("source"))
+            if SEV_RANK.get((v.get("severity") or "unknown").lower(), 1) > SEV_RANK.get((best.get("severity") or "unknown").lower(), 1):
+                best["severity"] = v["severity"]
+            best["cvss"] = max(float(best.get("cvss") or 0), float(v.get("cvss") or 0))
+        if len(ports) > 1:
+            best["info"] = {**(best.get("info") or {}), "locations": ports}
+            best["name"] = str(best.get("name") or vid) + f" (ports {', '.join(map(str, ports))})" \
+                if "(ports " not in str(best.get("name") or "") else best["name"]
+        out.append(best)
+    return out
+
+
+def merge_cert_duplicates():
+    """Start-up companion of fold_cert_findings for rows stored before it: open copies of one certificate weakness
+    on several ports of a host that serve the same certificate fold into the oldest row. -> rows merged."""
+    c = db.get_conn()
+    n = 0
+    ids = ",".join("?" * len(CERT_LEVEL))
+    rows = db.rows(f"""SELECT v.*, p.tls ptls FROM vulns v LEFT JOIN ports p ON p.ip=v.ip AND p.port=v.port AND p.proto='tcp'
+                       WHERE v.vuln_id IN ({ids}) AND v.port<>0 AND v.status IN ('open','in-progress','accepted')
+                       ORDER BY v.ip, v.vuln_id, v.first_seen, v.id""", sorted(CERT_LEVEL))
+    groups = {}
+    for r in rows:
+        key = cert_key(r.pop("ptls"))
+        if key:
+            groups.setdefault((r["ip"], r["vuln_id"], key), []).append(r)
+    for (_ip, _vid, _key), rs in groups.items():
+        if len(rs) < 2:
+            continue
+        keep = rs[0]
+        ports = sorted({x["port"] for x in rs})
+        for r in rs[1:]:
+            _fold_into(c, keep, r)
+            n += 1
+        info = _jload(keep.get("info"), {}) if keep.get("info") else {}
+        info = info if isinstance(info, dict) else {}
+        info["locations"] = ports
+        c.execute("UPDATE vulns SET info=? WHERE id=?", (json.dumps(info), keep["id"]))
     c.commit()
     return n
 
@@ -2268,6 +2397,12 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
     for v in findings.exposure_findings(confirmed, have_ids):
         have_ids.add((v["vuln_id"], v["port"]))
         rec["vulns"].append(v)
+    # an exposure finding a probe on the same port surpassed (exposed-database-nosql + redis-unauthenticated) is one
+    # issue: drop it from the record and fold a row an earlier apply stored into the stronger finding's row
+    rec["vulns"], subsumed_by = findings.subsumed(rec["vulns"])
+    # one certificate weakness per certificate: the copies on other ports serving the same certificate fold into one
+    rec["vulns"] = fold_cert_findings(ip, rec["vulns"], {p["port"]: p.get("tls") for p in rec["ports"]
+                                                         if (p.get("proto") or "tcp") == "tcp"})
     # vulnerabilities
     for v in rec["vulns"]:
         v["vuln_id"] = _norm_vuln_id(v["vuln_id"])
@@ -2329,6 +2464,31 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
         elif was["status"] == "fixed":
             # a finding that was fixed (by a scan or by hand) is back: that regression is a change, not a silent reopen
             _change(scan_id, ip, v["port"], "vuln_reopened", sev, f"{v['vuln_id']} is back after being fixed: {v.get('name')} ({sev}){tag}")
+    # every proven finding absorbs the exposure row an earlier scan stored for its port (findings.SUBSUMED_BY), whether
+    # or not this scan's record still carried the exposure
+    subsumes = {}
+    for weak_id, strongs in findings.SUBSUMED_BY.items():
+        for x in strongs:
+            subsumes.setdefault(x, []).append(weak_id)
+    pairs = set(subsumed_by) | {(w, v["port"], v["vuln_id"]) for v in rec["vulns"] for w in subsumes.get(v["vuln_id"], ())}
+    for weak_id, wport, strong_id in sorted(pairs, key=str):
+        weak = db.one("SELECT * FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, wport, weak_id))
+        strong = db.one("SELECT * FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, wport, strong_id))
+        if weak and strong:
+            _fold_into(c, strong, weak)
+    # rows an earlier apply stored for the other locations of a folded certificate weakness join the kept row (a
+    # progressive apply that had no full certificate record yet stored one per port)
+    for v in rec["vulns"]:
+        locs = (v.get("info") or {}).get("locations") if isinstance(v.get("info"), dict) else None
+        if not locs or v["vuln_id"] not in CERT_LEVEL:
+            continue
+        keep = db.one("SELECT * FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, v["port"], v["vuln_id"]))
+        for other in locs:
+            if keep and other != v["port"]:
+                dup = db.one("SELECT * FROM vulns WHERE ip=? AND port=? AND vuln_id=?", (ip, other, v["vuln_id"]))
+                if dup:
+                    _fold_into(c, keep, dup)
+                    keep = db.one("SELECT * FROM vulns WHERE id=?", (keep["id"],))
     # web fingerprints
     for w in rec.get("web", []):
         was_web = db.one("SELECT source, tech FROM web WHERE ip=? AND port=?", (ip, w["port"]))

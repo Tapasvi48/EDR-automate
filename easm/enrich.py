@@ -803,6 +803,8 @@ def _testssl_house_id(test_id, finding):
         return "tls-self-signed"
     if tid == "cert_expirationstatus" and re.search(r"\bexpired\b", finding, re.I):
         return "tls-expired-cert"
+    if tid == "cert_trust" and re.search(r"does(n't| not) match", finding, re.I):
+        return "tls-hostname-mismatch"   # the name the scan was given is not on the certificate
     try:   # the merge's own alias table (testssl-tls1 -> ssl-proto-tls10, ...); lazy: scanner imports this module
         from .scanner import VULN_ALIASES
     except ImportError:
