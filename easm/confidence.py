@@ -1,27 +1,24 @@
 """Finding confidence: how sure we are that a finding is real, in the style of the commercial EASM products.
 
 The evidence class (easm/evidence.py) answers "who observed this" — our own engine (active), a third-party database
-(passive) or nobody we can name (unverified). It cannot tell a CVE an nmap NSE script proved from a CVE that was only
-looked up for the product version a banner printed: both are `active`, or — for the console's own CVE matcher
-(source `cve-match`) — `unverified`, which kept every version-matched CVE out of the default view.
-
-Confidence answers "is it real", on three levels, each with a plain-English `why`:
+(passive) or nobody we can name (unverified). Confidence answers "is it real", on three levels, each with a plain-English
+`why`:
 
   confirmed   a probe proved it: an NSE vulnerability script answered VULNERABLE, Heartbleed leaked memory, a .git
               directory was served, a database answered without authentication, a TLS weakness was negotiated,
               a dangerous service was measured open.
-  likely      a version match on an exact version (the banner / CPE names a precise release that is in the affected
-              range), a CVE on CISA KEV matched by version, a probe that only says LIKELY VULNERABLE, or a finding a
-              vulnerability scanner reported (Nessus / OpenVAS / Qualys import).
-  possible    a version match that cannot be trusted on its own: an imprecise version (2.4, 5.x, a range), or a build
-              from a Linux distribution. Distributions (Ubuntu, Debian, RHEL / CentOS / Rocky / Alma, Amazon Linux,
-              SUSE ...) backport security fixes into the same upstream version string, so "OpenSSH 8.2p1 Ubuntu
-              4ubuntu0.11" or "Apache httpd 2.4.41 (Ubuntu)" is usually patched against CVEs that the upstream 8.2p1 /
-              2.4.41 carry. Third-party database claims (InternetDB / Shodan) and findings with no engine we can
-              attribute are possible too.
+  likely      a probe that only says LIKELY VULNERABLE, or a finding a vulnerability scanner reported (Nessus /
+              OpenVAS / Qualys import): real checks, not re-tested by this console.
+  possible    a third-party database's claim (InternetDB / Shodan "vulns", themselves inferred from banners), a
+              finding with no engine we can attribute, or a CVE claimed only from a product version.
 
-The default "active" view of the Vulnerabilities page shows confirmed + likely; possible stays one filter away. The
-module is pure (records in, records out) except for `refresh`, which re-assesses stored rows."""
+A product version in a CVE's affected range is NOT evidence (the owner's rule, Dec 24): the version-match path is gone.
+nmap's vulners script and the console's CVE matcher no longer run, and a row they left behind is rated `possible` with
+a why that says so (easm/vulnview.py retires them at start-up, so they are not counted anywhere).
+
+"Active" findings (confirmed + likely, or measured by one of our engines, and open) are what every count shows by
+default (easm/vulnview.py). The module is pure (records in, records out) except for `refresh`, which re-assesses stored
+rows."""
 import json
 import re
 
@@ -31,8 +28,8 @@ LEVELS = ("confirmed", "likely", "possible")
 RANK = {"confirmed": 3, "likely": 2, "possible": 1}
 SHOWN_BY_DEFAULT = ("confirmed", "likely")
 
-# Engines that infer a CVE from the product version instead of testing for it.
-VERSION_ONLY = {"nmap-vulners", "cve-match", "vulners"}
+# Engines that inferred a CVE from the product version instead of testing for it (retired: easm/vulnview.py).
+VERSION_ONLY = evidence.VERSION_ONLY
 # Vulnerability scanners whose exports we import or drive: they ran real checks, but we did not re-test them here.
 SCANNERS = {"nessus", "openvas", "greenbone", "osp", "qualys", "import", "sn1per"}
 _SCANNER_NAME = {"nessus": "Nessus", "openvas": "OpenVAS", "greenbone": "Greenbone", "osp": "OpenVAS", "qualys": "Qualys",
@@ -145,29 +142,13 @@ def assess(v, port=None):
     scanners = sorted(t for t in toks if t in SCANNERS)
     if scanners:
         return "likely", f"Reported by {_SCANNER_NAME.get(scanners[0], scanners[0])}; this console did not re-test it."
-    # 3. a version match
+    # 3. a CVE claimed from the product version alone: not evidence, whatever the version or KEV says
     if any(t in VERSION_ONLY for t in raw):
         product = " ".join(x for x in (port.get("product") or "", port.get("version") or "") if x).strip() \
             or str(info.get("product") or "").strip()
-        cv = _cpe_version(info.get("cpe"))
-        ver = str(port.get("version") or "").strip() or cv
-        precision = version_precision(ver or info.get("product"))
-        distro = distro_of(port.get("product"), port.get("version"), port.get("extrainfo"), info.get("product"),
-                           info.get("cpe"), v.get("name"))
-        label = product or "the detected version"
-        backport = (f" The banner shows a {distro} package build; {distro} backports security fixes without changing "
-                    "the upstream version number, so the installed package may already be patched — check the "
-                    "package changelog (or an authenticated scan) before acting.") if distro else ""
-        if kev:
-            return "likely", (f"Version match: {label} is in the affected range of {vid or 'this CVE'}, which CISA lists "
-                              "as exploited in the wild (KEV). Not exploited by this scan." + backport)
-        if distro:
-            return "possible", f"Version match only on {label}." + backport
-        if precision != "exact":
-            return "possible", (f"Version match on an imprecise version ({ver or 'none reported'}): the exact build "
-                                "is unknown, so the CVE may not apply.")
-        return "likely", (f"Version match: {label} (an exact version from the service banner / CPE) is in the affected "
-                          f"range of {vid or 'this CVE'}. Not exploited by this scan to prove it.")
+        return "possible", (f"Version match only: {vid or 'this CVE'} was listed for {product or 'the detected version'} "
+                            "because the version is in its affected range. A version does not prove the vulnerability "
+                            "exists (no probe tested it), so this is not a finding and is not counted.")
     # 4. a third-party claim
     passive = sorted(t for t in toks if t in evidence.PASSIVE)
     if passive:
@@ -181,8 +162,7 @@ def assess(v, port=None):
 
 def view_class(evidence_class, confidence):
     """The evidence bucket a finding is listed under on the Vulnerabilities page: `active` holds everything we
-    measured plus every confirmed / likely finding (a version match on an exact version is a work item, even though
-    its source token is our own CVE matcher rather than a packet engine)."""
+    measured plus every confirmed / likely finding (easm/vulnview.py)."""
     return "active" if confidence in SHOWN_BY_DEFAULT else evidence_class
 
 

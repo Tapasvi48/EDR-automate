@@ -257,7 +257,7 @@ def fresh_db(tmp):
     if hasattr(scanner, "_DISC_SEM"):   # absent before the scale work: the script also measures older code
         scanner._DISC_SEM["sem"] = None
     db.init_db()
-    db.set_settings({"cve_match_enabled": "0", "first_scan_deep": "0", "deep_scan_biweekly": "0",
+    db.set_settings({"first_scan_deep": "0", "deep_scan_biweekly": "0",
                      "deep_recheck_hours": "0", "bbot_enabled": "0", "artifacts_enabled": "1"})
     return db.get_conn()
 
@@ -362,7 +362,7 @@ def scenario_db(n_hosts, tmp):
         ports = [{"port": p, "proto": "tcp", "service": "http" if p in WEB else "ssh", "product": "svc",
                   "version": "1.0", "source": "nmap"} for p in (22, 25, 80, 443, 3389, 8080, 8443, 3306, 5432, 6379)]
         vulns = [{"port": 80, "vuln_id": f"CVE-2024-{i}", "name": "x", "severity": "medium", "cvss": 5.0,
-                  "source": "nmap-vulners", "info": {}} for i in range(3)]
+                  "source": "nuclei", "info": {}} for i in range(3)]
         web = [{"port": p, "scheme": "http", "status": 200, "title": "t"} for p in (80, 8080)]
         return {"ports": ports, "vulns": vulns, "web": web, "hostname": "", "os_guess": ""}
     out = {}

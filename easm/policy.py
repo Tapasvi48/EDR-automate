@@ -84,8 +84,8 @@ STEPS = [
      "what": "Which sub-domain databases the 'OSINT sources' source queries for domain seeds."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
      "what": "nmap -sV on the ports the sweep found, the ports passive sources claim and the ports already known open — "
-             "confirms, versions and closes; safe NSE scripts add version-matched CVEs with CVSS (vulners), Heartbleed "
-             "and SMBv1."},
+             "confirms, versions and closes; safe NSE scripts test for Heartbleed, SMBv1 "
+             "and the other probe-proven weaknesses (no CVE is claimed from a version alone)."},
     {"key": "nmap_mode", "label": "Nmap mode", "type": "choice",
      "choices": NMAP_MODE_LABEL,
      "what": "How hard nmap verifies the open ports. Fast: light version probes and the vulnerability scripts only, no OS "
@@ -127,17 +127,17 @@ PROFILE_LABEL = {"fast": "Fast", "basic": "Basic", "medium": "Medium", "standard
 PROFILE_NOTE = {
     "fast": "Quickest, a few seconds a host (2,000 addresses well under an hour on one laptop): masscan on the top 100 + "
             "major ports and the ports InternetDB already knows, nmap fast mode (light versions + the safe vulnerability "
-            "scripts) on what is open, version-to-CVE matching, the web title / technology / headers and the TLS "
+            "scripts) on what is open, the web title / technology / headers and the TLS "
             "certificate, and the owner lookup. Tight per-tool limits and more hosts at once. No sub-domain search, UDP, "
             "crawl, screenshots, sslscan / testssl, nikto or ZAP.",
     "basic": "Fastest, for 1,000-2,000 addresses a day: top 1,000 + major ports (no full sweep), nmap fast mode (light "
-             "versions + the safe vulnerability scripts), version-to-CVE matching, httpx and the tlsx TLS "
+             "versions + the safe vulnerability scripts), httpx and the tlsx TLS "
              "certificate on web ports, InternetDB and the owner lookup. No UDP, crawl, sslscan / testssl, nikto, "
              "screenshots, reputation feeds or OSINT archives.",
     "standard": "Fast and enough for a normal external scan: every passive source except the slow URL archives, the top "
                 "1,000 ports plus the major ports and every port seen open before (a full 65,535 sweep for new hosts and "
-                "every full_sweep_days), nmap verification, UDP, a short katana crawl, nuclei templates, httpx / tlsx / sslscan, testssl on each host's first TLS port, "
-                "version-to-CVE matching and landing-page screenshots. No nikto, OWASP ZAP, deeper whatweb, wafw00f, site mirror or deep scan.",
+                "every full_sweep_days), nmap verification, UDP, a short katana crawl, nuclei templates, httpx / tlsx / sslscan, testssl on each host's first TLS port "
+                "and landing-page screenshots. No nikto, OWASP ZAP, deeper whatweb, wafw00f, site mirror or deep scan.",
     "complete": "Everything: all 65,535 ports on every scan, nuclei templates, every web / TLS tool (testssl, nikto, the OWASP ZAP passive baseline, wafw00f), the site "
                 "mirror with page screenshots, and a deep scan when one is due. Several times slower than Standard.",
     "medium": "Between Fast and Standard: top 1,000 + major ports (no full sweep), nmap standard mode (safe default and "
@@ -149,7 +149,7 @@ FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the U
 STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan", "testssl"]   # testssl: first TLS port per host, within testssl_timeout
 PROFILES = {
     # Basic: for 1,000-2,000 addresses a day. Top + major ports only (no full sweep), nmap in fast mode (light
-    # versions, the safe vulnerability scripts, no OS guess), CVE match by version, httpx and tlsx on web
+    # versions, the safe vulnerability scripts, no OS guess), httpx and tlsx on web
     # / TLS ports (no nuclei: the slowest step per host), InternetDB + owner lookup, sub-domains + DNS for domain seeds. No UDP, crawl, sslscan / testssl,
     # screenshots, reputation feeds or slow OSINT archives.
     "basic": {"passive": ["internetdb", "subfinder", "dnsx"], "ports": "top", "engines": ["masscan"], "verify": True,

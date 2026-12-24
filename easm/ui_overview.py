@@ -16,10 +16,13 @@ Certificates page so both count the same rows). It answers in a few tens of mill
   inventory  asset counts by type (IP addresses, services, web apps, certificates, domains, sub-domains, identities)
              and the on-premises / cloud split over every live host.
   seeds      per seed: live hosts, open services, open findings (critical, high, KEV), last scan.
-"""
-from fastapi import APIRouter
 
-from . import db, ui_certweb, ui_exposure
+Every finding number counts the ?evidence= kind of easm/vulnview.py: active (default) | passive | all; the trend's
+`now`, each seed and the response carry findings_active / findings_all beside it.
+"""
+from fastapi import APIRouter, Request
+
+from . import db, ui_certweb, ui_exposure, vulnview
 
 router = APIRouter()
 
@@ -54,24 +57,25 @@ def _q(route, **kw):
     return f"#{route}" + (f"?{qs}" if qs else "")
 
 
-def _insights(c):
+def _insights(c, kind="active"):
     out = []
+    vk = vulnview.sql(kind, "")
 
     def add(key, sev, title, detail, count, assets, href, noun):
         if count:
             out.append({"key": key, "severity": sev, "title": title, "detail": detail, "count": _int(count),
                         "assets": _int(assets), "noun": noun, "href": href})
 
-    # findings: every open one (the Vulnerabilities page with evidence=all counts the same rows)
+    # findings of the kind (the Vulnerabilities page with the same evidence= counts the same rows)
     k = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip), COUNT(DISTINCT vuln_id) FROM vulns
-                      WHERE status='open' AND kev=1 AND {_NOT_TELCO}""").fetchone()
+                      WHERE {vk} AND kev=1""").fetchone()
     add("kev", "critical", "Known-exploited vulnerabilities",
         f"{_int(k[2])} CVE{'s' if _int(k[2]) != 1 else ''} on the CISA KEV list — remediate first", k[0], k[1],
-        _q("vulns", kev=1, evidence="all"), "finding")
+        _q("vulns", kev=1, evidence=kind), "finding")
     cr = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip) FROM vulns
-                       WHERE status='open' AND severity='critical' AND {_NOT_TELCO}""").fetchone()
+                       WHERE {vk} AND severity='critical'""").fetchone()
     add("critical", "critical", "Critical findings", "Open findings rated critical", cr[0], cr[1],
-        _q("vulns", severity="critical", evidence="all"), "finding")
+        _q("vulns", severity="critical", evidence=kind), "finding")
 
     # certificates: the Certificates page's own loader, so the counts match its tiles and filters
     certs, _groups, _icpt = ui_certweb._load_certs()
@@ -123,9 +127,10 @@ def _insights(c):
     return out, {"total": len(certs), "expired": len(exp), "soon": len(soon)}
 
 
-def _trend(c, limit=12):
+def _trend(c, limit=12, kind="active"):
+    hist = f"status<>'{vulnview.RETIRED}' AND {vulnview.evidence_sql(kind, '')}"   # the kind, at any past time
     pts = [dict(r) for r in c.execute(
-        f"""SELECT s.id, s.finished_at, s.started_at, s.status, s.scope, s.ips_up, s.ports_found, s.vulns_found, s.changes,
+        f"""SELECT s.id, s.finished_at, s.started_at, s.status, s.scope, s.ips_up, s.ports_found, s.vulns_found, s.vulns_found_all, s.changes,
                    t.label target_label FROM scans s LEFT JOIN targets t ON t.id=s.target_id
             WHERE {ui_exposure._ended('s.')} ORDER BY s.finished_at DESC, s.id DESC LIMIT ?""", (limit,))]
     pts.reverse()
@@ -134,11 +139,13 @@ def _trend(c, limit=12):
         p["hosts"] = c.execute("SELECT COUNT(*) FROM hosts WHERE first_seen<=? AND (up=1 OR last_seen>=?)", (t, t)).fetchone()[0]
         p["ports"] = c.execute("""SELECT COUNT(*) FROM ports WHERE first_seen<=? AND
                                   (state='open' OR (state NOT IN ('claimed','unverified') AND last_seen>=?))""", (t, t)).fetchone()[0]
-        p["findings"] = c.execute(f"""SELECT COUNT(*) FROM vulns WHERE {_NOT_TELCO} AND first_seen<=? AND
-                                     (status='open' OR last_seen>=?)""", (t, t)).fetchone()[0]
+        p["findings"] = c.execute(f"""SELECT COUNT(*) FROM vulns WHERE {_NOT_TELCO} AND {hist} AND first_seen<=? AND
+                                     (status IN ('open','in-progress') OR last_seen>=?)""", (t, t)).fetchone()[0]
     now = {"hosts": c.execute("SELECT COUNT(*) FROM hosts WHERE up=1").fetchone()[0],
            "ports": c.execute("SELECT COUNT(*) FROM ports WHERE state='open'").fetchone()[0],
-           "findings": c.execute(f"SELECT COUNT(*) FROM vulns WHERE status='open' AND {_NOT_TELCO}").fetchone()[0]}
+           "findings": c.execute(f"SELECT COUNT(*) FROM vulns WHERE {vulnview.sql(kind, '')}").fetchone()[0]}
+    vt = vulnview.totals()
+    now.update(findings_active=vt["active"], findings_all=vt["all"])
     return {"points": pts, "now": now}
 
 
@@ -184,37 +191,44 @@ def _inventory(c, certs_total):
     }
 
 
-def _seeds(c):
+def _seeds(c, kind="active"):
     seeds = [dict(r) for r in c.execute("""SELECT id, label, kind, value, enabled, last_scan_at, COALESCE(NULLIF(surface,''),'external') surface
                                            FROM targets ORDER BY id""")]
     hc = dict(c.execute("SELECT target_id, COUNT(*) FROM hosts WHERE up=1 GROUP BY target_id").fetchall())
     pc = dict(c.execute("SELECT h.target_id, COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' GROUP BY h.target_id").fetchall())
-    vc = {r[0]: r[1:] for r in c.execute(f"""SELECT h.target_id, COUNT(*), SUM(v.severity='critical'), SUM(v.severity='high'), SUM(v.kev=1)
-                                             FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open' AND v.{_NOT_TELCO}
+    vkv = vulnview.sql(kind, "v")
+    vc = {r[0]: r[1:] for r in c.execute(f"""SELECT h.target_id, SUM(CASE WHEN {vkv} THEN 1 ELSE 0 END),
+                                                    SUM(CASE WHEN {vkv} AND v.severity='critical' THEN 1 ELSE 0 END),
+                                                    SUM(CASE WHEN {vkv} AND v.severity='high' THEN 1 ELSE 0 END),
+                                                    SUM(CASE WHEN {vkv} AND v.kev=1 THEN 1 ELSE 0 END),
+                                                    {vulnview.count_cols('v', 'findings')}
+                                             FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.open_sql('v')}
                                              GROUP BY h.target_id""")}
     for s in seeds:
-        tot, crit, high, kev = vc.get(s["id"], (0, 0, 0, 0))
+        tot, crit, high, kev, f_act, _f_pas, f_all = vc.get(s["id"], (0, 0, 0, 0, 0, 0, 0))
         s.update(hosts=_int(hc.get(s["id"])), services=_int(pc.get(s["id"])), findings=_int(tot), critical=_int(crit),
-                 high=_int(high), kev=_int(kev))
+                 high=_int(high), kev=_int(kev), findings_active=_int(f_act), findings_all=_int(f_all))
     seeds.sort(key=lambda s: (-s["critical"], -s["findings"], -s["hosts"], s["id"]))
     return seeds
 
 
-def build():
+def build(kind="active"):
     c = db.get_conn()
-    insights, certs = _insights(c)
+    insights, certs = _insights(c, kind)
+    vt = vulnview.totals()
     return {
         "generated_at": db.iso(),
+        "evidence_kind": kind, "findings_active": vt["active"], "findings_all": vt["all"],
         "insights": insights,
         "certs": certs,
-        "trend": _trend(c),
+        "trend": _trend(c, kind=kind),
         "since": _since(c),
         "inventory": _inventory(c, certs["total"]),
-        "seeds": _seeds(c),
+        "seeds": _seeds(c, kind),
     }
 
 
 @router.get("/api/easm/overview/insights")
-def overview_insights():
-    return build()
+def overview_insights(request: Request):
+    return build(vulnview.kind(dict(request.query_params)))
 

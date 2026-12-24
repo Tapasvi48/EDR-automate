@@ -20,7 +20,7 @@ info (0 = no SLA for that severity).
 """
 from datetime import datetime, timedelta, timezone
 
-from . import db, evidence
+from . import db, evidence, vulnview
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS finding_workflow (
@@ -91,6 +91,8 @@ def status_of(vuln_status, resolution):
     st = (vuln_status or "open").lower()
     if st == "accepted":
         return resolution if resolution in ("accepted_risk", "false_positive") else "accepted_risk"
+    if st == "retired":   # a version-only CVE the console no longer treats as a finding (easm/vulnview.py)
+        return "retired"
     return st if st in STATUSES else "open"
 
 
@@ -231,6 +233,8 @@ def _status_sql(statuses):
             parts.append("(v.status='accepted' AND COALESCE(w.resolution,'')<>'false_positive')")
         elif st == "false_positive":
             parts.append("(v.status='accepted' AND w.resolution='false_positive')")
+        elif st == "retired":   # version-only CVEs (vulnview.retire_version_only), listed only when asked for
+            parts.append("v.status='retired'")
         else:
             parts.append("v.status=?")
             prm.append(st)
@@ -239,7 +243,8 @@ def _status_sql(statuses):
 
 def query(p, seed_sql=None, seed_prm=(), limit=None):
     """Findings with their workflow fields. p: status (| list, default open|in-progress, 'all'), severity (| list),
-    assignee ('-' = unassigned), overdue=1, kev=1, cve=only, min_cvss, evidence, ip, q, since_days.
+    assignee ('-' = unassigned), overdue=1, kev=1, cve=only, min_cvss, evidence (active — the default — | passive |
+    all | unverified; easm/vulnview.py), ip, q, since_days.
     Returns (rows, total) where rows are decorated and, when overdue=1, filtered in Python (due dates may come from
     the SLA, which SQL does not know)."""
     ensure()
@@ -248,7 +253,7 @@ def query(p, seed_sql=None, seed_prm=(), limit=None):
     if raw != "all":
         sts = [x.replace(" ", "_") for x in raw.split("|") if x]
         sts = [{"accepted": "accepted_risk"}.get(x, x) for x in sts]
-        bad = [x for x in sts if x not in STATUSES]
+        bad = [x for x in sts if x not in STATUSES and x != "retired"]
         if bad:
             raise ValueError(f"status must be one of {', '.join(STATUSES)} (or all)")
         if sts:
@@ -275,11 +280,12 @@ def query(p, seed_sql=None, seed_prm=(), limit=None):
             prm.append(float(p["min_cvss"]))
         except (TypeError, ValueError):
             raise ValueError("min_cvss must be a number")
-    kind = str(p.get("evidence") or "").lower()
-    if kind in ("active", "passive", "unverified"):
-        eq, ep = evidence.clause("v.source", kind)
+    if str(p.get("evidence") or "").lower() == "unverified":
+        eq, ep = evidence.clause("v.source", "unverified")
         w.append(eq)
         prm += ep
+    else:
+        w.append(vulnview.evidence_sql(vulnview.kind(p), "v"))
     if p.get("ip"):
         w.append("v.ip=?")
         prm.append(str(p["ip"]))
@@ -305,9 +311,11 @@ def query(p, seed_sql=None, seed_prm=(), limit=None):
     return decorate(rows), total
 
 
-def sla_summary(seed_sql=None, seed_prm=()):
-    """Per severity: open (open + in-progress), overdue, due within 7 days, oldest age. Per assignee: open, overdue."""
-    rows, _ = query({"status": "open|in-progress"}, seed_sql, seed_prm)
+def sla_summary(seed_sql=None, seed_prm=(), kind="active"):
+    """Per severity: open (open + in-progress), overdue, due within 7 days, oldest age. Per assignee: open, overdue.
+    Over the active findings by default (kind: active | passive | all, easm/vulnview.py); `open_all` / `open_active`
+    give both totals whatever the kind."""
+    rows, _ = query({"status": "open|in-progress", "evidence": kind}, seed_sql, seed_prm)
     days = sla_days()
     soon = db.iso(db.now() + timedelta(days=7))
     now_iso = db.iso()
@@ -332,8 +340,10 @@ def sla_summary(seed_sql=None, seed_prm=()):
         st_counts[k] = st_counts.get(k, 0) + r["n"]
     total_open = sum(b["open"] for b in by_sev.values())
     total_over = sum(b["overdue"] for b in by_sev.values())
-    return {"by_severity": list(by_sev.values()), "by_assignee": sorted(by_owner.values(), key=lambda x: (-x["overdue"], -x["open"])),
-            "statuses": {s: st_counts.get(s, 0) for s in STATUSES}, "open": total_open, "overdue": total_over,
+    tot = vulnview.totals(seed_sql.replace("{ip}", "v.ip") if seed_sql else "1=1", list(seed_prm))
+    return {"evidence_kind": vulnview.kind({"evidence": kind}), "open_active": tot["active"], "open_all": tot["all"],
+            "open_passive": tot["passive"],"by_severity": list(by_sev.values()), "by_assignee": sorted(by_owner.values(), key=lambda x: (-x["overdue"], -x["open"])),
+            "statuses": {s: st_counts.get(s, 0) for s in STATUSES + ("retired",)}, "open": total_open, "overdue": total_over,
             "within_sla_pct": round(100 * (total_open - total_over) / total_open, 1) if total_open else 100.0,
             "sla_days": days}
 

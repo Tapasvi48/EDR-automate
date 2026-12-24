@@ -581,7 +581,9 @@ def ingest(job, payload, cancelled=False):
 
     total_up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND up=1", (sid,))["n"]
     total_ports = db.one("SELECT COUNT(*) n FROM ports WHERE last_scan_id=? AND state='open'", (sid,))["n"]
-    total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source', with_likely=True)}", (sid,))["n"]
+    from . import vulnview   # active findings of this scan (open, measured or confirmed / likely); all beside it
+    vt_scan = vulnview.totals("v.last_scan_id=?", (sid,))
+    total_vulns = vt_scan["active"]
     total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
     state = "cancelled" if cancelled else ("error" if scan_status == "error" else "ok")
     summary = "Baseline captured" if first_baseline else f"{total_changes} change(s)"
@@ -599,12 +601,12 @@ def ingest(job, payload, cancelled=False):
         base += f" · {offline} host(s) offline"
     if errors:
         base += " · DEGRADED: " + "; ".join(errors[:2])
-    c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, changes=?, message=?
-                 WHERE id=?""",
-              (state, _iso(), len(recs), total_up, total_ports, total_vulns, total_changes, base[:2000], sid))
+    c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, vulns_found_all=?,
+                 changes=?, message=? WHERE id=?""",
+              (state, _iso(), len(recs), total_up, total_ports, total_vulns, vt_scan["all"], total_changes, base[:2000], sid))
     c.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (_iso(), sid, tid))
     c.commit()
-    return {"status": state, "hosts": total_up, "ports": total_ports, "vulns": total_vulns,
+    return {"status": state, "hosts": total_up, "ports": total_ports, "vulns": total_vulns, "vulns_all": vt_scan["all"],
             "changes": total_changes, "ingested": applied, "errors": errors[:10]}
 
 
