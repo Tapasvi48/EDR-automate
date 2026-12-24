@@ -18,7 +18,7 @@
   const cache = { ip: "", h: null, d: null, at: 0 };
   const ui = { svcAll: false, svcQ: "", vSev: "", vStatus: "open", vSel: new Set(), histF: "", cmdQ: "" };
   const enc = encodeURIComponent;
-  const hostHref = (ip, tab) => `#host?ip=${enc(ip)}${tab && tab !== "overview" ? "&tab=" + tab : ""}`;
+  const hostHref = (ip, tab) => `#host?ip=${enc(ip)}${tab && tab !== "overview" ? "&tab=" + tab : ""}${window.FMODE && FMODE.get("host") !== "active" ? "&mode=" + FMODE.get("host") : ""}`;
 
   /* ------------------------------------------------------------------ small pieces */
   const card = (title, body, opts = {}) => `<section class="card overflow-hidden ${opts.cls || ""}">
@@ -98,7 +98,7 @@
         <div class="flex items-center gap-3 shrink-0">
           ${ring(h.risk || 0, 62)}
           <div class="leading-tight"><div class="text-[11px] text-muted">Risk score</div><div class="text-[14px] font-semibold ${riskWord(h.risk || 0)[1]}">${riskWord(h.risk || 0)[0]}</div>
-            <div class="text-[11px] text-muted tnum mt-0.5">${fmt(d.counts.vulns_open)} open finding${d.counts.vulns_open === 1 ? "" : "s"}</div></div>
+            <div class="text-[11px] text-muted tnum mt-0.5">${fmt(d.counts.vulns_open)} ${({ active: "active ", passive: "passive " })[h.finding_mode] || "open "}finding${d.counts.vulns_open === 1 ? "" : "s"}${h.finding_modes && h.finding_mode !== "all" ? ` · ${fmt(h.finding_modes.all)} total` : ""}</div></div>
         </div>
         <div class="w-full lg:w-auto flex flex-wrap items-center gap-2 lg:ml-2">
           <div class="relative">
@@ -402,10 +402,11 @@
 
   /* ------------------------------------------------------------------ the view */
   async function load(ip, force) {
-    if (!force && cache.ip === ip && cache.h && Date.now() - cache.at < 30000) return;
+    const fm = window.FMODE ? FMODE.get("host") : "";   // Active / Passive / All (active.js): the findings listed
+    if (!force && cache.ip === ip && cache.h && cache.fm === fm && Date.now() - cache.at < 30000) return;
     const [h, d] = await Promise.all([api("/host/" + enc(ip)), api("/host/" + enc(ip) + "/detail")]);
     if (cache.ip !== ip) { ui.vSel.clear(); ui.svcQ = ""; ui.cmdQ = ""; ui.histF = ""; ui.vSev = ""; ui.vStatus = "open"; ui.svcAll = false; }
-    Object.assign(cache, { ip, h, d, at: Date.now() });
+    Object.assign(cache, { ip, h, d, fm, at: Date.now() });
   }
 
   function emptyState(v, msg) {
@@ -438,6 +439,7 @@
   function paint(v) {
     recount();
     const { h, d } = cache;
+    if (window.FMODE) FMODE.local(h.finding_modes, "Findings on this asset");   // the switch counts this asset's open findings
     const tab = TABS.some((t) => t[0] === (state.routeQuery || {}).tab) ? state.routeQuery.tab : "overview";
     v.innerHTML = `<div class="space-y-4 assetpage-v" data-ap-root>
       <nav class="flex items-center gap-1.5 text-[12.5px] text-muted" aria-label="Breadcrumb"><a href="#qips" class="hover:text-accent">IP Addresses</a>${ph("caret-right", "text-[11px]")}<span class="font-mono text-fg">${esc(h.ip)}</span>

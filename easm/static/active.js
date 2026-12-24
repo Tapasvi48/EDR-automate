@@ -97,9 +97,12 @@
     return s;
   }
 
+  // a page that shows one slice (one asset) gives its own counts with FMODE.local(n, caption); a route change clears them
+  let scoped = null;
   function paintHead(s, n) {
     const cur = get();
-    s.innerHTML = `<span class="hidden md:inline text-[11.5px] text-muted">Findings</span>${seg(cur, n)}`;
+    const sc = scoped && scoped.route === state.route ? scoped : null;
+    s.innerHTML = `<span class="hidden md:inline text-[11.5px] text-muted">${esc(sc ? sc.caption : "Findings")}</span>${seg(cur, sc ? sc.n : n)}`;
     s.querySelectorAll("[data-fm]").forEach((b) => b.onclick = () => { if (b.dataset.fm !== get()) set(b.dataset.fm); });
   }
 
@@ -110,6 +113,7 @@
     // a stored choice that is not the default is written into the URL, so the address always says what is shown
     const m = get(); if (m !== "active" && !(state.routeQuery || {}).mode) history.replaceState(null, "", hashWith(m));
     const route = state.route;
+    scoped = null;   // the page sets its own counts again when it paints
     paintHead(s, cache.d);
     counts().then((d) => { if (d && state.route === route) paintHead(s, d); });
   }
@@ -124,7 +128,13 @@
     a.setAttribute("href", href + (href.includes("?") ? "&" : "?") + "mode=" + m);
   }, true);
 
-  window.FMODE = { get, set, path, seg, line, counts, MODES, ROUTES };
+  function local(n, caption) {
+    scoped = n ? { route: state.route, n, caption: caption || "Findings here" } : null;
+    const s = document.getElementById("page-fmode");
+    if (s && !s.classList.contains("hidden")) paintHead(s, cache.d);
+  }
+
+  window.FMODE = { get, set, path, seg, line, counts, local, MODES, ROUTES };
   window.fmodePath = path;
   window.fmodeHead = head;
 })();
