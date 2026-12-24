@@ -86,6 +86,7 @@ from . import ui_scanlive as _ui_scanlive; app.include_router(_ui_scanlive.route
 from . import ui_logic as _ui_logic; app.include_router(_ui_logic.router)   # consistent counts: domain names list, consistency check
 from . import ui_overview as _ui_overview; app.include_router(_ui_overview.router)   # Overview insights, trend, since last scan
 from . import ui_dashboards as _ui_dashboards; app.include_router(_ui_dashboards.router)   # Dashboards page tabs (read-only aggregates)
+from . import ui_assetpage as _ui_assetpage; app.include_router(_ui_assetpage.router)   # asset page: certs, related hosts, logbook, commands per IP
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
