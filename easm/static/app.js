@@ -3493,7 +3493,7 @@ const VIEWS = {
     let facets = { sources: [], categories: [] };
     const fbtn = (key, on) => `<button type="button" data-vf="${key}" title="Filter" aria-label="Filter this column" class="ml-1 inline-grid place-items-center size-5 rounded align-middle transition-colors ${on ? "text-accent bg-accent/10" : "text-muted/70 hover:text-fg hover:bg-surface2"}">${ph("funnel-simple", "text-[11.5px]")}</button>`;
     const th = (label, key, cls, style) => `<th ${style ? `style="${style}"` : ""} class="${cls} py-3 font-medium text-[12px] text-fg2 whitespace-nowrap">${label}${key ? `<span data-vfh="${key}"></span>` : ""}</th>`;
-    v.innerHTML = `<div class="space-y-4 anim">
+    v.innerHTML = `<div class="space-y-4 anim">${window.REMED ? `<div id="remed-vhead"></div>` : ""}
       <div id="v-counts" class="grid grid-cols-3 md:grid-cols-6 gap-2.5"></div>
       <div class="card px-3 py-2.5"><div class="flex flex-wrap items-center gap-2">
         <div class="relative flex-1 min-w-[220px] max-w-[420px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="v-q" data-ex-search value="${esc(F.q)}" placeholder="Search findings, IPs, CIDR, port, or paste CVE ids" title="${esc(EX.SEARCH_HELP)}" class="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-9 text-[13px] outline-none focus:border-borderStrong"/>${EX.searchHint}</div>
@@ -3515,6 +3515,7 @@ const VIEWS = {
         ${th("Exploit", "exploit", "px-2", "width:6.5%")}${th("Tags", "category", "px-2", "width:8%")}${th("First seen", "first", "px-2", "width:6.5%")}${th("Last seen", "last", "px-2", "width:6.5%")}
         ${th("Source", "source", "px-2", "width:7%")}${th("Status", "status", "pl-2 pr-5", "width:9%")}</tr></thead><tbody id="v-body"></tbody></table></div>
         <div id="v-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
+    if (window.REMED) REMED.vulnHeader(v);   // remed.js: risk header, funnel and the Unified / Prioritized / Plans tabs
     let timer, vFacets = {}, vSig = null, vLast = null, vReplace = false;
     // every filter as URL / API parameters (the column filters, the evidence toggle and the explorer facets)
     const vParams = () => {

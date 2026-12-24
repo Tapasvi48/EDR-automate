@@ -839,7 +839,7 @@ def summary(request: Request):
             "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
 
-_UNI_SORT = {"score": lambda u: (u["score"], u["kev"], u["cvss"] or 0), "cvss": lambda u: (u["cvss"] or -1, u["score"]),
+_UNI_SORT = {"score": lambda u: (u["score"], u["kev"], u["epss"] or 0, u["cvss"] or 0), "cvss": lambda u: (u["cvss"] or -1, u["score"]),
              "epss": lambda u: (u["epss"] or -1, u["score"]), "severity": lambda u: (SEV_RANK[u["severity"]], u["score"]),
              "asset": lambda u: ui_risks._ip_key(u["ip"]), "cve": lambda u: u["vuln_id"], "name": lambda u: u["name"].lower(),
              "first_seen": lambda u: u["first_seen"] or "", "kev": lambda u: (u["kev"], u["score"])}
@@ -906,13 +906,8 @@ def _plan_rows(plan_ids=None):
     snap = snapshot()
     cfg = snap["cfg"]
     active = {(u["ip"], u["vuln_id"]): u for u in snap["uni"]}
-    where, prm = "", []
-    if plan_ids is not None:
-        if not plan_ids:
-            return [], snap, active
-        where = f" WHERE id IN ({','.join('?' * len(plan_ids))})"
-        prm = list(plan_ids)
-    plans = db.rows(f"SELECT * FROM remed_plans{where} ORDER BY id", prm)
+    # every plan is loaded (a priority level is relative to the other plans); plan_ids only filters the answer
+    plans = db.rows("SELECT * FROM remed_plans ORDER BY id")
     if not plans:
         return [], snap, active
     ids = [p["id"] for p in plans]
@@ -937,6 +932,9 @@ def _plan_rows(plan_ids=None):
     lvl = _levels([o["risk_reduction"] for o in out if o["status"] != "done"], cfg)
     for o in out:
         o["priority"] = lvl(o["risk_reduction"]) if o["open"] else "low"
+    if plan_ids is not None:
+        want = set(plan_ids)
+        out = [o for o in out if o["id"] in want]
     return out, snap, active
 
 

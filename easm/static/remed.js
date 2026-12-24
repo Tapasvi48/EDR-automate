@@ -391,7 +391,7 @@
           <td class="px-3 py-2.5 text-fg2 truncate" title="${esc(r.target)}">${esc(r.target || "—")}</td>
           <td class="px-3 py-2.5 text-fg2 truncate" title="${esc(r.detail)}">${esc(r.detail || "—")}</td>
           <td class="px-3 py-2.5"><div class="flex flex-wrap gap-1">${r.findings.slice(0, 3).map((f) => `<span class="rounded-md bg-surface2 border border-border px-1.5 py-0.5 text-[11px] text-fg2 font-mono truncate max-w-full" title="${esc(f)}">${esc(f)}</span>`).join("")}${r.kev ? kevPill() : ""}</div></td>
-          <td class="px-3 py-2.5 text-fg2 leading-snug"><span class="line-clamp-2" title="${esc(r.proof)}">${esc(r.proof || "—")}</span></td>
+          <td class="px-3 py-2.5 text-fg2 leading-snug"><span class="block line-clamp-2 break-words" title="${esc(r.proof)}">${esc(r.proof || "—")}</span></td>
           <td class="px-3 py-2.5">${scorePill(r.score)}</td>
           <td class="px-3 py-2.5 text-fg2 whitespace-nowrap">${esc(dshort(r.first_seen))}</td></tr>`).join("")
         : `<tr><td colspan="8" class="px-4 py-10 text-center text-muted">No impacted asset matches.</td></tr>`;
@@ -415,7 +415,279 @@
         <td class="px-2 py-2.5"><a href="${link(m)}" class="size-7 grid place-items-center rounded-md hover:bg-surface2 text-muted hover:text-accent" title="Open in ${m.kind === "finding" ? "Vulnerabilities" : "Risks"}">${ph("arrow-square-out", "text-[14px]")}</a></td></tr>`).join("")}</tbody></table></div></div>`;
   }
 
-  window.REMED = { openSolution, planDialog, drawer, tabStrip, pager, sevPill, priPill, kevPill, cvssPill, epssBar, scorePill, statusPill, segBtn, kfmt, qs, download, isAdmin, PRI, PRI_BORDER, SEVS, PLAN_ST, inpCls, selCls, info };
+  /* ================================================================== Vulnerabilities: header, funnel, tabs */
+  const VTABS = ["vulns", "unified", "prioritized", "plans"];
+
+  function sankey(host, f) {
+    const W = Math.max(320, host.clientWidth || 900), phone = W < 640, H = phone ? 220 : 250, bw = 12, gap = phone ? 6 : 10;
+    const src = f.sources.length ? f.sources : [{ label: "No findings", count: 0 }];
+    const total = Math.max(1, src.reduce((a, s) => a + s.count, 0));
+    const k = (H - gap * (src.length - 1)) / total;
+    const x1 = Math.round(W * 0.34), x2 = Math.round(W * 0.66), x3 = W - bw;
+    const col = (v, a) => `rgb(var(--c-${v}) / ${a})`;
+    const ribbon = (ax, ay0, ay1, bx, by0, by1, c) => { const m = (ax + bx) / 2;
+      return `<path d="M${ax},${ay0} C${m},${ay0} ${m},${by0} ${bx},${by0} L${bx},${by1} C${m},${by1} ${m},${ay1} ${ax},${ay1} Z" style="fill:${c}"/>`; };
+    const label = (x, y, txt, anchor = "start", strong) => `<text x="${x}" y="${y}" dy="0.35em" text-anchor="${anchor}" style="fill:rgb(var(--c-${strong ? "fg" : "fg2"}));font-size:${phone ? 11 : 12.5}px;${strong ? "font-weight:600" : ""}">${esc(txt)}</text>`;
+    const uH = Math.max(4, f.unified * k), uY = (H - uH) / 2;
+    const pH = Math.max(f.prioritized ? 3 : 2, f.prioritized * k), pY = (H - pH) / 2;
+    const lH = Math.max(3, Math.min(pH, (f.planned || 0) * k)), lY = (H - lH) / 2;
+    let out = "", y = 0, uy = uY;
+    src.forEach((s) => {
+      const h = Math.max(2, s.count * k), seg = uH * (s.count / total);
+      out += ribbon(bw, y, y + h, x1, uy, uy + seg, col("good", 0.22));
+      out += `<rect x="0" y="${y}" width="${bw}" height="${h}" rx="2" style="fill:${col("good", 0.9)}"/>`;
+      out += label(bw + 8, y + h / 2, `${kfmt(s.count)} ${s.label}`);
+      y += h + gap; uy += seg;
+    });
+    out += ribbon(x1 + bw, uY, uY + uH, x2, pY, pY + pH, col("accent", 0.18));
+    out += ribbon(x2 + bw, pY, pY + pH, x3, lY, lY + lH, col("crit", 0.14));
+    out += `<rect x="${x1}" y="${uY}" width="${bw}" height="${uH}" rx="2" style="fill:${col("accent", 1)}"/>`;
+    out += `<rect x="${x2}" y="${pY}" width="${bw}" height="${pH}" rx="2" style="fill:${col("crit", 0.9)}"/>`;
+    out += `<rect x="${x3}" y="${lY}" width="${bw}" height="${lH}" rx="2" style="fill:${col("warn", 0.95)}"/>`;
+    out += label(x1 + bw + 8, H / 2, `${kfmt(f.unified)} Unified`, "start", true);
+    out += label(x2 + bw + 8, H / 2, `${kfmt(f.prioritized)} Prioritized`, "start", true);
+    out += label(x3 - 8, H / 2, `${kfmt(f.plans)} Remediation plan${f.plans === 1 ? "" : "s"}`, "end", true);
+    host.innerHTML = `<svg role="img" aria-label="Funnel: ${f.total} findings from ${src.length} engines, ${f.unified} unified, ${f.prioritized} prioritized, ${f.plans} remediation plans" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="block max-w-full">${out}</svg>`;
+  }
+
+  async function vulnHeader(v) {
+    const host = v.querySelector("#remed-vhead");
+    if (!host) return;
+    const rq = state.routeQuery || {};
+    let tab = VTABS.includes(rq.rtab) ? rq.rtab : "vulns", S = null;
+    host.innerHTML = `<div class="space-y-4">
+      <div data-vk class="grid grid-cols-2 lg:grid-cols-4 gap-3">${Array.from({ length: 4 }, () => `<div class="skel h-[112px]"></div>`).join("")}</div>
+      <div class="card px-5 pt-4 pb-5"><div class="flex items-center justify-between gap-3 mb-3"><h3 class="text-[15px] font-semibold text-fg">Total Vulnerabilities</h3><span data-vfn class="text-[11.5px] text-muted"></span></div><div data-vsk class="w-full"><div class="skel h-[240px]"></div></div></div>
+      <div data-vtabs></div></div>
+      <div data-vpanel class="hidden mt-4"></div>`;
+    const panel = host.querySelector("[data-vpanel]");
+    const siblings = (show) => { [...host.parentElement.children].forEach((c) => { if (c !== host) c.style.display = show ? "" : "none"; }); };
+    const setTab = (t, push) => {
+      tab = t;
+      paintTabs();
+      siblings(t === "vulns");
+      panel.classList.toggle("hidden", t === "vulns");
+      const cur = new URLSearchParams(location.hash.split("?")[1] || "");
+      if (t === "vulns") cur.delete("rtab"); else cur.set("rtab", t);
+      if (push) history.replaceState(null, "", "#vulns" + (cur.toString() ? "?" + cur.toString() : ""));
+      if (t === "unified" || t === "prioritized") uniPanel(panel, t === "prioritized", S, refresh);
+      else if (t === "plans") plansPanel(panel, S, refresh);
+    };
+    const paintTabs = () => {
+      const T = (S && S.tabs) || {};
+      host.querySelector("[data-vtabs]").innerHTML = tabStrip([["vulns", "Vulnerabilities", T.vulnerabilities != null ? kfmt(T.vulnerabilities) : null], ["unified", "Unified", T.unified != null ? kfmt(T.unified) : null],
+        ["prioritized", "Prioritized", T.prioritized != null ? kfmt(T.prioritized) : null], ["plans", "Remediation plans", T.plans != null ? kfmt(T.plans) : null]], tab, "data-vt");
+      host.querySelectorAll("[data-vt]").forEach((b) => b.onclick = () => setTab(b.dataset.vt, true));
+    };
+    async function refresh() {
+      try { S = await api("/remed/summary"); } catch (e) { host.querySelector("[data-vk]").innerHTML = `<div class="col-span-full text-crit text-[13px]">${esc(e.message)}</div>`; return; }
+      if (viewStale(v)) return;
+      const card = (label, val, sub, extra = "") => `<div class="card px-5 py-4 min-h-[112px] flex flex-col"><div class="flex items-center justify-between gap-2"><span class="text-[13px] text-fg2">${label}</span>${extra}</div>
+        <div class="text-[30px] font-semibold tnum text-fg leading-tight mt-2">${val}</div>${sub ? `<div class="text-[12px] text-muted mt-1">${sub}</div>` : ""}</div>`;
+      host.querySelector("[data-vk]").innerHTML = [
+        card("Overall risk score", S.overall_score.toFixed(1), `out of 10 · threshold ${S.threshold}%`, `<a href="#riskconfig" class="size-7 grid place-items-center rounded-md text-muted hover:text-accent hover:bg-surface2" title="Risk score configuration" aria-label="Risk score configuration">${ph("pencil-simple", "text-[15px]")}</a>`),
+        card("Unresolved vulnerabilities", fmt(S.unresolved), `${fmt(S.kev)} known exploited`),
+        card("Critical findings", fmt(S.critical.total), `${fmt(S.critical.prioritized)} prioritized · ${fmt(S.critical.without_plan)} without a plan`),
+        card("Active remediation plans", fmt(S.active_plans), `${fmt(S.funnel.planned)} of ${fmt(S.funnel.prioritized)} prioritized in a plan`),
+      ].join("");
+      host.querySelector("[data-vfn]").textContent = `${fmt(S.funnel.total)} reports from ${plural(S.funnel.sources.length, "engine")} → ${fmt(S.funnel.unified)} unified`;
+      sankey(host.querySelector("[data-vsk]"), S.funnel);
+      paintTabs();
+    }
+    await refresh();
+    if (tab !== "vulns") setTab(tab, false); else paintTabs();
+  }
+
+  /* ------------------------------------------------------------------ Unified / Prioritized tabs */
+  async function uniPanel(P, prioritized, S, onChange) {
+    const U = { q: "", severity: "", source: "", kev: false, plan: "", sort: "score", dir: "", page: 1 };
+    const sel = new Set();
+    const admin = isAdmin();
+    P.innerHTML = `<div class="space-y-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex-1 min-w-[200px] max-w-[320px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input data-uq placeholder="Search" aria-label="Search findings" class="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-3 text-[13px] text-fg outline-none focus:border-borderStrong"/></div>
+        <select data-usev class="${selCls}" aria-label="Severity"><option value="">Severity</option>${["critical", "high", "medium", "low", "info"].map((s) => `<option value="${s}">${SEVS[s][0]}</option>`).join("")}</select>
+        <select data-usrc class="${selCls}" aria-label="Source"><option value="">Source</option></select>
+        <select data-uplan class="${selCls}" aria-label="Plan"><option value="">Any plan</option><option value="none">Without a plan</option><option value="any">In a plan</option></select>
+        <button type="button" data-ukev aria-pressed="false" class="h-9 px-3 rounded-lg border border-border bg-surface text-[12.5px] text-fg2">Known exploited</button>
+        <span data-utook class="ml-auto text-[11.5px] text-muted tnum"></span></div>
+      ${prioritized ? `<div data-uban class="rounded-xl border border-accent/25 bg-accent/[0.06] px-4 py-3 flex flex-wrap items-center gap-3 text-[13px] text-fg2"></div>` : ""}
+      <div class="flex items-center gap-2 text-[12px] text-muted"><span class="size-2 rounded-full bg-good"></span>Risk = CVSS, EPSS and KEV weighted by the <a href="#riskconfig" class="text-accent hover:underline">risk configuration</a>; one row per asset and finding (duplicates across ports and engines merged).</div>
+      <div data-ubulk class="hidden items-center gap-2 rounded-xl border border-accent/30 bg-accent/5 px-4 py-2.5 text-[13px]"></div>
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="w-full min-w-[1040px] table-fixed text-[13px]"><thead><tr data-uh class="border-b border-border text-left"></tr></thead><tbody data-ub><tr><td colspan="11" class="p-4"><div class="skel h-48"></div></td></tr></tbody></table></div>
+        <div data-uf class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
+    const cols = prioritized
+      ? [["cb", "", "width:40px"], ["cve", "CVE", "width:14%"], ["asset", "Asset", "width:15%"], ["score", "Risk", "width:7%"], ["severity", "Severity", "width:9%"], ["cvss", "CVSS", "width:7%"], ["epss", "EPSS", "width:13%"], ["kev", "KEV", "width:7%"], ["", "Context", ""], ["", "Plan", "width:14%"]]
+      : [["cb", "", "width:40px"], ["name", "Vulnerability", ""], ["cve", "CVE", "width:13%"], ["asset", "Asset", "width:14%"], ["severity", "Severity", "width:9%"], ["cvss", "CVSS", "width:7%"], ["epss", "EPSS", "width:12%"], ["kev", "KEV", "width:7%"], ["", "Sources", "width:9%"], ["score", "Risk", "width:7%"]];
+    let D = null;
+    const paintHead = () => {
+      P.querySelector("[data-uh]").innerHTML = cols.map(([k, l, w]) => k === "cb" ? `<th style="${w}" class="pl-4 pr-1 py-3"><input data-uall type="checkbox" class="size-4 accent-[#2f6bed]" aria-label="Select all on this page" ${admin ? "" : "disabled"}/></th>`
+        : `<th style="${w}" class="px-2.5 py-3 text-[12.5px] font-medium text-fg2 whitespace-nowrap">${k ? `<button type="button" data-us="${k}" class="inline-flex items-center gap-1 hover:text-fg ${U.sort === k ? "text-fg" : ""}">${l}${U.sort === k ? ph(U.dir === "asc" ? "arrow-up" : "arrow-down", "text-[11px]") : ph("arrows-down-up", "text-[11px] text-muted/70")}</button>` : l}</th>`).join("");
+      P.querySelectorAll("[data-us]").forEach((b) => b.onclick = () => { const k = b.dataset.us; U.dir = U.sort === k ? (U.dir === "asc" ? "" : "asc") : (["asset", "cve", "name"].includes(k) ? "asc" : ""); U.sort = k; U.page = 1; load(); });
+      const all = P.querySelector("[data-uall]");
+      if (all) all.onchange = () => { (D ? D.rows : []).forEach((r) => all.checked ? sel.add(r.ip + "|" + r.vuln_id) : sel.delete(r.ip + "|" + r.vuln_id)); paintRows(); };
+    };
+    const assetCell = (r) => `<a href="#" data-host="${esc(r.ip)}" class="font-mono text-[12.5px] text-accent hover:underline">${esc(r.ip)}</a>${r.ports.length ? `<span class="text-[11.5px] text-muted font-mono">:${esc(r.ports.slice(0, 2).join(","))}${r.ports.length > 2 ? "…" : ""}</span>` : ""}${r.hostname ? `<div class="text-[11.5px] text-muted truncate">${esc(r.hostname)}</div>` : ""}`;
+    const cveCell = (r) => `<span class="font-mono text-[12.5px] text-fg">${esc(r.vuln_id)}</span>`;
+    const srcCell = (r) => `<span class="inline-flex items-center gap-1">${r.sources.slice(0, 4).map((s) => typeof engIcon === "function" ? `<span title="${esc(s)}">${engIcon(s, "15px")}</span>` : `<span class="text-[11px]">${esc(s)}</span>`).join("")}${r.rows > 1 ? `<span class="text-[11px] text-muted tnum" title="${r.rows} reports merged">×${r.rows}</span>` : ""}</span>`;
+    const planCell = (r) => r.plan ? `<button type="button" data-uplanopen="${r.plan_id}" class="text-[12px] text-accent hover:underline truncate max-w-full text-left" title="${esc(r.plan)}">${esc(r.plan)}</button>` : `<span class="text-muted">—</span>`;
+    const paintRows = () => {
+      const rows = D.rows;
+      P.querySelector("[data-ub]").innerHTML = rows.length ? rows.map((r) => {
+        const key = r.ip + "|" + r.vuln_id, cb = `<td class="pl-4 pr-1 py-2.5"><input type="checkbox" data-ucb="${esc(key)}" ${sel.has(key) ? "checked" : ""} ${admin ? "" : "disabled"} class="size-4 accent-[#2f6bed]" aria-label="Select ${esc(r.vuln_id)} on ${esc(r.ip)}"/></td>`;
+        const td = (h, c = "") => `<td class="px-2.5 py-2.5 ${c}">${h}</td>`;
+        const cells = prioritized
+          ? [cb, td(cveCell(r) + `<div class="text-[11.5px] text-muted truncate" title="${esc(r.name)}">${esc(r.name)}</div>`, "min-w-0"), td(assetCell(r), "min-w-0"), td(scorePill(r.score)), td(sevPill(r.severity)), td(cvssPill(r.cvss)), td(epssBar(r.epss)),
+            td(r.kev ? kevPill() : `<span class="text-muted">—</span>`), td(r.exposed ? `<span class="inline-flex items-center gap-1 rounded-md bg-serious/10 text-serious px-1.5 py-0.5 text-[11.5px] truncate max-w-full" title="${esc(r.exposed)}">${ph("plugs-connected", "text-[12px]")}${esc(r.exposed.replace(/ exposed$/, ""))}</span>` : (r.new ? `<span class="rounded-md bg-accent/10 text-accent px-1.5 py-0.5 text-[11.5px]">New in last scan</span>` : `<span class="text-[12px] text-muted">${r.age_days != null ? r.age_days + " days old" : ""}</span>`), "min-w-0"), td(planCell(r), "min-w-0")]
+          : [cb, td(`<div class="truncate text-fg" title="${esc(r.name)}">${esc(r.name)}</div>`, "min-w-0"), td(cveCell(r)), td(assetCell(r), "min-w-0"), td(sevPill(r.severity)), td(cvssPill(r.cvss)), td(epssBar(r.epss)),
+            td(r.kev ? kevPill() : `<span class="text-muted">—</span>`), td(srcCell(r)), td(scorePill(r.score))];
+        return `<tr class="border-b border-border/70 last:border-0 hover:bg-surface2/50 ${sel.has(key) ? "bg-accent/5" : ""}">${cells.join("")}</tr>`;
+      }).join("") : `<tr><td colspan="11" class="px-4 py-12 text-center text-muted text-[13px]">No finding matches.</td></tr>`;
+      P.querySelectorAll("[data-ucb]").forEach((c) => c.onchange = () => { c.checked ? sel.add(c.dataset.ucb) : sel.delete(c.dataset.ucb); paintBulk(); c.closest("tr").classList.toggle("bg-accent/5", c.checked); });
+      P.querySelectorAll("[data-uplanopen]").forEach((b) => b.onclick = () => openPlan(+b.dataset.uplanopen, onChange));
+      pager(P.querySelector("[data-uf]"), D.page, D.size, D.total, (pg) => { U.page = pg; load(); });
+      paintBulk();
+    };
+    const paintBulk = () => {
+      const b = P.querySelector("[data-ubulk]");
+      b.classList.toggle("hidden", !sel.size); b.classList.toggle("flex", !!sel.size);
+      if (!sel.size) return;
+      b.innerHTML = `<span class="font-medium text-fg">${plural(sel.size, "finding")} selected</span>
+        ${D && D.total > sel.size ? `<button type="button" data-uselall class="text-accent hover:underline text-[12.5px]">Select all ${fmt(D.total)} matching</button>` : ""}
+        <button type="button" data-uaddp class="ml-auto btn btn-accent h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5">${ph("clipboard-text", "text-[14px]")}Add to plan</button>
+        <button type="button" data-uclr class="h-8 px-2.5 text-[12.5px] text-muted hover:text-fg">Clear</button>`;
+      b.querySelector("[data-uclr]").onclick = () => { sel.clear(); paintRows(); };
+      const sa = b.querySelector("[data-uselall]");
+      if (sa) sa.onclick = async () => { try { const d = await api("/remed/unified?" + qs({ ...params(), keys: 1 })); d.items.forEach((x) => sel.add(x.ip + "|" + x.vuln_id)); paintRows(); } catch (e) { toast(e.message, true); } };
+      b.querySelector("[data-uaddp]").onclick = async () => {
+        const items = [...sel].map((k) => { const i = k.indexOf("|"); return { ip: k.slice(0, i), vuln_id: k.slice(i + 1) }; });
+        const first = D.rows.find((r) => sel.has(r.ip + "|" + r.vuln_id));
+        if (await planDialog({ items, count: items.length, title: first ? `Fix ${first.vuln_id}${items.length > 1 ? " and related findings" : ` on ${first.ip}`}` : "" })) { sel.clear(); load(); onChange && onChange(); }
+      };
+    };
+    const params = () => ({ prioritized, q: U.q, severity: U.severity, source: U.source, kev: U.kev, plan: U.plan, sort: U.sort, dir: U.dir });
+    async function load() {
+      paintHead();
+      try { D = await api("/remed/unified?" + qs({ ...params(), page: U.page, size: 50 })); } catch (e) { P.querySelector("[data-ub]").innerHTML = `<tr><td colspan="11" class="p-6 text-crit">${esc(e.message)}</td></tr>`; return; }
+      U.page = D.page;
+      const ss = P.querySelector("[data-usrc]");
+      if (ss.options.length <= 1) ss.innerHTML = `<option value="">Source</option>` + D.sources.map((s) => `<option value="${esc(s.source)}">${esc(s.label)}</option>`).join("");
+      P.querySelector("[data-utook]").textContent = `${fmt(D.total)} ${prioritized ? "prioritized" : "unified"} · ${D.took_ms} ms`;
+      const ban = P.querySelector("[data-uban]");
+      if (ban && S) {
+        const planned = S.funnel.planned, pri = S.funnel.prioritized;
+        ban.innerHTML = `${ph("info", "text-[17px] text-accent")}<span class="flex-1 min-w-[240px]">These <b class="text-fg tnum">${fmt(pri)}</b> prioritized vulnerabilities score at or above the ${S.threshold}% threshold; <b class="text-fg tnum">${fmt(planned)}</b> are organized into <b class="text-fg tnum">${fmt(S.active_plans)}</b> remediation plan${S.active_plans === 1 ? "" : "s"}${pri - planned > 0 ? ` and <b class="text-fg tnum">${fmt(pri - planned)}</b> have no plan yet` : ""}.</span>
+          <span class="ml-auto inline-flex items-center gap-3">${admin && pri - planned > 0 ? `<button type="button" data-unplanned class="text-[12.5px] font-medium text-accent hover:underline">Plan the unplanned</button>` : ""}<a href="#vulns?rtab=plans" data-uviewplans class="text-[13px] font-semibold text-accent inline-flex items-center gap-1">View plans ${ph("caret-right", "text-[12px]")}</a></span>`;
+        const vp = ban.querySelector("[data-uviewplans]");
+        vp.onclick = (e) => { e.preventDefault(); const t = document.querySelector('[data-vt="plans"]'); if (t) t.click(); };
+        const up = ban.querySelector("[data-unplanned]");
+        if (up) up.onclick = async () => { try { const d = await api("/remed/unified?" + qs({ prioritized: true, plan: "none", keys: 1 })); if (await planDialog({ items: d.items, count: d.total, title: "Prioritized findings without a plan" })) { load(); onChange && onChange(); } } catch (e) { toast(e.message, true); } };
+      }
+      paintRows();
+    }
+    let t;
+    P.querySelector("[data-uq]").oninput = (e) => { clearTimeout(t); t = setTimeout(() => { U.q = e.target.value.trim(); U.page = 1; load(); }, 250); };
+    P.querySelector("[data-usev]").onchange = (e) => { U.severity = e.target.value; U.page = 1; load(); };
+    P.querySelector("[data-usrc]").onchange = (e) => { U.source = e.target.value; U.page = 1; load(); };
+    P.querySelector("[data-uplan]").onchange = (e) => { U.plan = e.target.value; U.page = 1; load(); };
+    const kb = P.querySelector("[data-ukev]");
+    kb.onclick = () => { U.kev = !U.kev; kb.setAttribute("aria-pressed", U.kev); kb.className = `h-9 px-3 rounded-lg border text-[12.5px] ${U.kev ? "border-crit/40 bg-crit/10 text-crit font-medium" : "border-border bg-surface text-fg2"}`; U.page = 1; load(); };
+    load();
+  }
+
+  /* ------------------------------------------------------------------ Remediation plans tab (p-079) + plan drawer (p-078) */
+  async function plansPanel(P, S, onChange) {
+    const Q = { q: "", priority: "", status: "active", sort: "risk" };
+    const admin = isAdmin();
+    P.innerHTML = `<div class="space-y-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex-1 min-w-[200px] max-w-[320px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input data-pq placeholder="Search plans, owners, CVEs" aria-label="Search plans" class="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-3 text-[13px] text-fg outline-none focus:border-borderStrong"/></div>
+        <select data-ppri class="${selCls}" aria-label="Priority"><option value="">Priority</option>${["critical", "high", "medium", "low"].map((s) => `<option value="${s}">${PRI[s][0]}</option>`).join("")}</select>
+        <select data-pst class="${selCls}" aria-label="Status"><option value="active">Active</option><option value="">All</option>${PLAN_ST.map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select>
+        <select data-psort class="${selCls}" aria-label="Sort"><option value="risk">Highest risk reduction</option><option value="due">Due date</option><option value="name">Name</option><option value="created">Newest</option></select>
+        ${admin ? `<button type="button" data-pnew class="ml-auto btn btn-accent h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px]">${ph("plus", "text-[14px]")}New plan</button>` : ""}</div>
+      <div data-plist class="space-y-3"><div class="skel h-28"></div><div class="skel h-28"></div></div></div>`;
+    const load = async () => {
+      let d;
+      try { d = await api("/remed/plans?" + qs(Q)); } catch (e) { P.querySelector("[data-plist]").innerHTML = `<div class="text-crit text-[13px]">${esc(e.message)}</div>`; return; }
+      const today = new Date().toISOString().slice(0, 10);
+      P.querySelector("[data-plist]").innerHTML = d.rows.length ? d.rows.map((p) => `<button type="button" data-popen="${p.id}" class="w-full text-left card border-2 ${PRI_BORDER[p.priority] || "border-border"} px-5 py-4 hover:shadow-md transition-shadow">
+          <div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0"><div class="text-[15px] font-semibold text-fg break-words">${esc(p.name)}</div><div class="text-[12.5px] text-muted mt-0.5">Owned by ${esc(p.owner || "—")}${p.note ? ` · <span class="text-fg2">${esc(p.note.slice(0, 120))}</span>` : ""}</div></div>
+            <div class="flex items-center gap-2 text-[12px] text-muted shrink-0">${p.due_at ? `<span class="inline-flex items-center gap-1 ${p.overdue ? "text-crit font-medium" : ""}">${ph("calendar-blank", "text-[13px]")}Due ${esc(dshort(p.due_at))}${p.overdue ? " · overdue" : ""}</span>` : ""}</div></div>
+          <div class="mt-2.5 flex flex-wrap items-center gap-1.5">${priPill(p.priority)}${statusPill(p.status)}${p.kev ? `<span class="inline-flex items-center gap-1 rounded-full border border-crit/30 text-crit px-2 py-0.5 text-[11.5px]">${ph("warning", "text-[11px]")}${p.kev} KEV</span>` : ""}
+            <span class="inline-flex items-center gap-2 rounded-full border border-good/30 text-good px-2 py-0.5 text-[11.5px]">${ph("check", "text-[11px]")}Progress ${p.progress}%<span class="w-16 h-1.5 rounded-full bg-good/15 overflow-hidden"><span class="block h-full bg-good" style="width:${p.progress}%"></span></span></span></div>
+          <div class="mt-2.5 flex flex-wrap items-center gap-2 text-[12px] text-fg2">${[[fmt(p.risk_reduction), "Risk reduction"], [fmt(p.cves), "CVEs covered"], [p.highest_cvss != null ? Number(p.highest_cvss).toFixed(1) : "—", "Highest CVSS"], [fmt(p.assets), "Assets"], [`${fmt(p.open)}/${fmt(p.items)}`, "Open findings"]]
+            .map(([n, l]) => `<span class="rounded-full border border-border bg-surface2/60 px-2.5 py-1"><b class="text-fg tnum">${n}</b> ${l}</span>`).join("")}</div></button>`).join("")
+        : `<div class="card px-6 py-12 text-center"><div class="size-12 rounded-2xl bg-accent/10 text-accent grid place-items-center mx-auto mb-3">${ph("clipboard-text", "text-[24px]")}</div><div class="text-[14px] font-medium text-fg">No remediation plans${Q.status === "active" ? " in progress" : ""}</div>
+            <p class="text-[12.5px] text-muted mt-1 max-w-[460px] mx-auto">Select findings on the Unified or Prioritized tab, or open a solution in the Remediation Hub, and add them to a plan with an owner and a due date.</p>
+            <div class="mt-4 flex justify-center gap-2"><a href="#remediation" class="btn btn-ghost h-9 px-3.5 text-[13px] inline-flex items-center">Open Remediation Hub</a></div></div>`;
+      P.querySelectorAll("[data-popen]").forEach((b) => b.onclick = () => openPlan(+b.dataset.popen, () => { load(); onChange && onChange(); }));
+    };
+    let t;
+    P.querySelector("[data-pq]").oninput = (e) => { clearTimeout(t); t = setTimeout(() => { Q.q = e.target.value.trim(); load(); }, 250); };
+    P.querySelector("[data-ppri]").onchange = (e) => { Q.priority = e.target.value; load(); };
+    P.querySelector("[data-pst]").onchange = (e) => { Q.status = e.target.value; load(); };
+    P.querySelector("[data-psort]").onchange = (e) => { Q.sort = e.target.value; load(); };
+    const nb = P.querySelector("[data-pnew]");
+    if (nb) nb.onclick = async () => { if (await planDialog({ items: [], count: 0 })) { load(); onChange && onChange(); } };
+    load();
+  }
+
+  async function openPlan(pid, onChange) {
+    let p;
+    try { p = await api(`/remed/plans/${pid}`); } catch (e) { return toast(e.message, true); }
+    const admin = isAdmin();
+    const dr = drawer({ icon: "clipboard-text", eyebrow: "Remediation plan", title: p.name,
+      chips: `${priPill(p.priority)}${statusPill(p.status)}<span class="text-[12px] text-muted">Owned by ${esc(p.owner || "—")}${p.due_at ? ` · due ${esc(dform(p.due_at))}` : ""}${p.created_by ? ` · created by ${esc(p.created_by)}` : ""}</span>${p.overdue ? `<span class="rounded-full bg-crit/10 text-crit px-2 py-0.5 text-[11.5px] font-medium">Overdue</span>` : ""}` });
+    const stat = (n, l) => `<div class="card px-4 py-3"><div class="text-[22px] font-semibold tnum text-fg">${n}</div><div class="text-[12.5px] text-muted">${l}</div></div>`;
+    dr.body.innerHTML = `<div class="space-y-5">
+      <div class="rounded-xl border border-accent/40 bg-accent/[0.04] px-4 py-3.5"><div class="flex items-center gap-2 text-[13.5px] font-semibold text-accent mb-1.5">${ph("sparkle", "text-[16px]")}Remediation summary</div><p class="text-[13px] text-fg2 leading-relaxed">${esc(p.summary)}</p></div>
+      <div class="grid grid-cols-2 lg:grid-cols-3 gap-3">${stat(fmt(p.risk_reduction), "Risk reduction")}${stat(fmt(p.cves), "CVEs covered")}${stat(fmt(p.kev), "CVEs in KEV")}${stat(p.highest_cvss != null ? Number(p.highest_cvss).toFixed(1) : "—", "Highest CVSS")}${stat(p.highest_epss != null ? (p.highest_epss * 100).toFixed(1) + "%" : "—", "Highest EPSS")}${stat(`${p.progress}%`, `Progress · ${fmt(p.resolved)} of ${fmt(p.items)} resolved`)}</div>
+      ${admin ? `<details class="card p-0 overflow-hidden group"><summary class="flex items-center justify-between px-4 py-3 cursor-pointer list-none text-[13.5px] font-medium text-fg">${ph("pencil-simple", "text-[15px] text-muted mr-2")}<span class="flex-1">Edit plan</span>${ph("caret-down", "text-[14px] text-muted group-open:rotate-180 transition-transform")}</summary>
+        <form data-pf class="px-4 pb-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="block sm:col-span-2"><span class="text-[12px] text-fg2">Name</span><input name="name" required maxlength="160" value="${esc(p.name)}" class="${inpCls} mt-1"/></label>
+          <label class="block"><span class="text-[12px] text-fg2">Owner</span><input name="owner" maxlength="120" value="${esc(p.owner || "")}" class="${inpCls} mt-1"/></label>
+          <label class="block"><span class="text-[12px] text-fg2">Due date</span><input name="due_at" type="date" value="${esc(p.due_at || "")}" class="${inpCls} mt-1"/></label>
+          <label class="block"><span class="text-[12px] text-fg2">Status</span><select name="status" class="${selCls} w-full mt-1">${PLAN_ST.map(([k, l]) => `<option value="${k}" ${p.status === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label class="block sm:col-span-2"><span class="text-[12px] text-fg2">Note</span><textarea name="note" maxlength="2000" rows="2" class="w-full rounded-lg border border-border bg-surface px-3 py-2 text-[13px] text-fg outline-none focus:border-borderStrong mt-1">${esc(p.note || "")}</textarea></label>
+          <div class="sm:col-span-2 flex items-center gap-2"><button type="submit" class="btn btn-accent h-9 px-4 text-[13px]">Save</button><button type="button" data-pdel class="ml-auto h-9 px-3 rounded-lg text-[13px] text-crit hover:bg-crit/10 inline-flex items-center gap-1.5">${ph("trash", "text-[14px]")}Delete plan</button></div></form></details>` : ""}
+      <div data-ptabs></div><div data-ppanel></div></div>`;
+    const reopen = () => { onChange && onChange(); openPlan(pid, onChange); };
+    const f = dr.body.querySelector("[data-pf]");
+    if (f) {
+      f.onsubmit = async (e) => { e.preventDefault(); const fd = new FormData(f);
+        try { await api(`/remed/plans/${pid}`, { method: "POST", body: { name: fd.get("name"), owner: fd.get("owner"), due_at: fd.get("due_at"), status: fd.get("status"), note: fd.get("note") } }); toast("Plan saved"); reopen(); } catch (ex) { toast(ex.message, true); } };
+      f.querySelector("[data-pdel]").onclick = async () => {
+        if (!(await askConfirm({ title: "Delete this plan?", body: `“${p.name}” and its list of ${plural(p.items, "finding")} are removed. The findings themselves stay.`, verb: "Delete", danger: true }))) return;
+        try { await api(`/remed/plans/${pid}`, { method: "DELETE" }); toast("Plan deleted"); dr.close(); onChange && onChange(); } catch (ex) { toast(ex.message, true); }
+      };
+    }
+    let tab = "assets";
+    const paint = () => {
+      dr.body.querySelector("[data-ptabs]").innerHTML = tabStrip([["assets", "Findings", fmt(p.item_total)], ["cves", "CVEs", fmt(p.cve_rows.length)]], tab, "data-ptab");
+      dr.body.querySelectorAll("[data-ptab]").forEach((b) => b.onclick = () => { tab = b.dataset.ptab; paint(); });
+      const pp = dr.body.querySelector("[data-ppanel]");
+      if (tab === "cves") {
+        pp.innerHTML = `<div class="mt-3 space-y-2">${p.cve_rows.map((c) => `<a href="#vulns?cve_id=${encodeURIComponent(c.vuln_id)}" class="flex items-center gap-3 rounded-xl border border-border bg-surface px-4 py-3 hover:border-borderStrong">
+          <span class="min-w-0 flex-1"><span class="block font-mono text-[13px] text-fg">${esc(c.vuln_id)}</span><span class="block text-[12px] text-muted truncate">${esc(c.name)}</span></span>${sevPill(c.severity)}${cvssPill(c.cvss)}${c.kev ? kevPill() : ""}<span class="text-[12px] text-fg2 tnum w-20 text-right">${plural(c.assets, "asset")}</span>${ph("caret-right", "text-[14px] text-muted")}</a>`).join("") || `<div class="text-center text-muted text-[13px] py-8">No open findings in this plan.</div>`}</div>`;
+        return;
+      }
+      pp.innerHTML = `<div class="mt-3 space-y-2">${p.item_rows.map((r) => `<div class="flex items-center gap-3 rounded-xl border border-border bg-surface px-4 py-3 ${r.state === "resolved" ? "opacity-70" : ""}">
+          <span class="size-8 rounded-lg bg-accent/10 text-accent grid place-items-center shrink-0">${ph("monitor", "text-[16px]")}</span>
+          <span class="min-w-0 flex-1"><a href="#" data-host="${esc(r.ip)}" class="font-mono text-[13px] text-fg hover:text-accent">${esc(r.ip)}</a>${r.hostname ? `<span class="text-[12px] text-muted"> · ${esc(r.hostname)}</span>` : ""}<span class="block text-[12px] text-muted truncate"><span class="font-mono">${esc(r.vuln_id)}</span> · ${esc(r.name)}</span></span>
+          ${r.state === "resolved" ? `<span class="rounded-full bg-good/10 text-good px-2 py-0.5 text-[11.5px] font-medium">Resolved</span>` : `${sevPill(r.severity)}${scorePill(r.score)}${r.kev ? kevPill() : ""}`}
+          ${admin ? `<button type="button" data-prm="${esc(r.ip)}|${esc(r.vuln_id)}" class="size-8 grid place-items-center rounded-md text-muted hover:text-crit hover:bg-crit/10" title="Remove from plan" aria-label="Remove ${esc(r.vuln_id)} on ${esc(r.ip)} from the plan">${ph("x", "text-[14px]")}</button>` : ""}</div>`).join("")
+        || `<div class="text-center text-muted text-[13px] py-8">No findings yet — add some from the Unified or Prioritized tab.</div>`}
+        ${p.item_total > p.item_rows.length ? `<div class="text-[12px] text-muted text-center">Showing ${fmt(p.item_rows.length)} of ${fmt(p.item_total)}</div>` : ""}</div>`;
+      pp.querySelectorAll("[data-prm]").forEach((b) => b.onclick = async () => {
+        const k = b.dataset.prm, i = k.indexOf("|");
+        try { await api(`/remed/plans/${pid}`, { method: "POST", body: { remove: [{ ip: k.slice(0, i), vuln_id: k.slice(i + 1) }] } }); toast("Removed from the plan"); reopen(); } catch (ex) { toast(ex.message, true); }
+      });
+    };
+    paint();
+  }
+
+  window.REMED = { vulnHeader, openPlan, openSolution, planDialog, drawer, tabStrip, pager, sevPill, priPill, kevPill, cvssPill, epssBar, scorePill, statusPill, segBtn, kfmt, qs, download, isAdmin, PRI, PRI_BORDER, SEVS, PLAN_ST, inpCls, selCls, info };
   VIEWS.remediation = hubView;
   if (!NAV.some((n) => n[0] === "remediation")) {
     const at = NAV.findIndex((n) => n[0] === "vulns");
