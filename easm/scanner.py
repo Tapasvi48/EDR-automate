@@ -4594,6 +4594,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 c.execute("UPDATE vulns SET status='fixed', miss_count=? WHERE ip=? AND status IN ('open','in-progress')",
                           (need, ip))
                 c.execute("UPDATE hosts SET open_ports=0 WHERE ip=?", (ip,))
+                findings.rescore_hosts([ip])   # nothing open is left to score: its old risk no longer applies
             c.commit()
         if cdn_ips:
             for ip, prov in cdn_ips.items():

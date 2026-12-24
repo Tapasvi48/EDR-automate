@@ -19,7 +19,7 @@ import secrets
 import threading
 from datetime import datetime, timezone
 
-from . import db, evidence, policy, scanner
+from . import db, evidence, findings, policy, scanner
 
 NODE_ONLINE_SECONDS = 120
 JOB_STALE_SECONDS = int(os.environ.get("EASM_NODE_STALE_SECONDS") or 900)
@@ -517,6 +517,7 @@ def ingest(job, payload, cancelled=False):
                 db.get_conn().execute("UPDATE vulns SET status='fixed', miss_count=? WHERE ip=? AND status IN ('open','in-progress')",
                                       (need, ip))
                 db.get_conn().execute("UPDATE hosts SET open_ports=0 WHERE ip=?", (ip,))
+                findings.rescore_hosts([ip])   # nothing open is left to score: its old risk no longer applies
                 offline += 1
             db.get_conn().commit()
 
