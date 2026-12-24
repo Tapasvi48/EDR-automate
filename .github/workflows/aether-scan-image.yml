@@ -87,4 +87,15 @@ jobs:
             done
             for t in nuclei naabu httpx subfinder dnsx katana tlsx asnmap mapcidr cdncheck bbot amass interactsh-client; do
               command -v "$t" >/dev/null && { echo "PRESENT (should be gone) $t"; exit 1; } || echo "gone $t"
-            done'
+            done
+            # OWASP ZAP is best-effort (its download may fail on a build link): reported, never a failure. Its
+            # call-out add-ons must be gone whenever ZAP is there.
+            for t in zap.sh java; do
+              command -v "$t" >/dev/null && echo "ok   $t" || echo "WARN missing $t (best-effort, ZAP step skipped)"
+            done
+            ls /opt/zap/zap-*.jar 2>/dev/null || true
+            if ls /opt/zap/plugin/oast-*.zap /opt/zap/plugin/callhome-*.zap /opt/zap/plugin/ascanrules*.zap >/dev/null 2>&1; then
+              echo "PRESENT (should be gone) ZAP oast / callhome / active-rule add-ons"; exit 1
+            else
+              echo "gone ZAP oast / callhome / active-rule add-ons"
+            fi'

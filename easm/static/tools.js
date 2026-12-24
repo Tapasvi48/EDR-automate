@@ -56,6 +56,10 @@
     nikto: { what: "Web server checks: dangerous files, misconfigurations, outdated software.", flags: {
       "-h": "Target URL", "-maxtime": "Stop after this long", "-Tuning": "Test groups (1 files · 2 misconfig · 3 info disclosure · b software · d web service · e admin console)",
       "-nointeractive": "Never prompt", "-ask": "Never ask to submit updates", "-Format": "Report format", "-o": "Report file" } },
+    zap: { what: "OWASP ZAP passive baseline: a one-minute same-site spider, then ZAP's passive rules (no active scan, no forms posted).", flags: {
+      "-cmd": "Command line, no GUI", "-silent": "No unsolicited requests (update checks, news, telemetry)", "-dir": "Fresh home directory for this run",
+      "-host": "ZAP's own proxy address (local only)", "-port": "ZAP's own proxy port", "-config": "One ZAP option (update checks off)",
+      "-autorun": "Automation plan: spider, passiveScan-wait, report", "-installdir": "ZAP's install directory", "-jar": "ZAP's jar", "-Xmx512m": "JVM heap limit" } },
     whatweb: { what: "Identifies the web technologies (CMS, frameworks, servers) from one request.", flags: {
       "--log-json=-": "JSON to stdout", "--no-errors": "Hide connection errors", "-a": "Aggression (1 = one polite request)" } },
     wafw00f: { what: "Detects a web application firewall in front of the site.", flags: {

@@ -7,6 +7,8 @@
   sslscan   protocol and cipher audit: SSLv2/3 and TLS 1.0/1.1, weak ciphers, Heartbleed.
   nikto     web-server misconfiguration scan — bounded in the standard pipeline, with the DoS / injection /
             command-execution tuning classes left out.
+  zap       OWASP ZAP passive baseline (Complete profile): a one-minute same-site spider and ZAP's passive rules, no
+            active scanner, no forms submitted, the OAST and call-home add-ons removed from the image, -silent.
   assetfinder + dig  passive sub-domain discovery and DNS records for domain targets (recorded as intelligence; never
             scanned automatically, because a discovered name is not an authorised target). Replaced subfinder + dnsx.
   hakrawler  crawler for extra same-site pages. Replaced katana.
@@ -23,6 +25,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from .jobctx import JobPool as ThreadPoolExecutor   # tasks keep the scan job, so their commands are recorded
@@ -97,7 +100,7 @@ def tls_ports(ports, web):
 # The engine tokens the scanner tracks per host (evidence's ran/failed sets). An installed binary is named after its
 # token — `testssl.sh`, `nikto.pl` — so matching on the prefix maps the file back to the engine it stands for.
 # Anything else (a curl fallback, a helper script) is not an engine and is not recorded.
-_ENGINE_TOKENS = ("curl", "openssl", "sslscan", "testssl", "nikto", "wafw00f", "whatweb", "hakrawler", "assetfinder", "dig")
+_ENGINE_TOKENS = ("curl", "openssl", "sslscan", "testssl", "nikto", "zap", "wafw00f", "whatweb", "hakrawler", "assetfinder", "dig")
 
 
 def _engine_token(binary):
@@ -107,7 +110,7 @@ def _engine_token(binary):
 
 # Which engines each pooled job runs. If the job itself dies — not one binary timing out, the whole task raising —
 # every engine it stood for has still not answered, and none of them may be credited with proving absence.
-_JOB_ENGINES = {"tls": ("openssl", "tlsx", "sslscan", "testssl"), "nikto": ("nikto",), "fp": ("wafw00f", "whatweb")}
+_JOB_ENGINES = {"tls": ("openssl", "tlsx", "sslscan", "testssl"), "nikto": ("nikto",), "zap": ("zap",), "fp": ("wafw00f", "whatweb")}
 
 
 def _artifact(cmd, started, code, out="", err="", **kw):
@@ -139,8 +142,9 @@ def _tset(key, default):
         return default
 
 
-def _run(cmd, stdin=None, timeout=120, engine=None):
-    """stdout of an engine, or "" when it answered with nothing.
+def _run(cmd, stdin=None, timeout=120, engine=None, cwd=None, env=None):
+    """stdout of an engine, or "" when it answered with nothing. `cwd` / `env` go to the process (ZAP runs from its
+    install directory).
 
     An empty string means two different things — "looked and found nothing" and "never got an answer" — and the
     scanner closes a previous finding only on the first of those. A timeout or an OS-level failure is therefore
@@ -150,7 +154,8 @@ def _run(cmd, stdin=None, timeout=120, engine=None):
     try:
         # its own process group, ended whole on timeout or cancel: testssl.sh's openssl children and httpx -ss's
         # Chromium used to outlive the time limit as orphans, pile up over a scan and slow every later step
-        p = procutil.run_bounded(cmd, timeout, input=stdin, cancel_event=jobctx.current_cancel())
+        extra = {k: v for k, v in (("cwd", cwd), ("env", env)) if v is not None}
+        p = procutil.run_bounded(cmd, timeout, input=stdin, cancel_event=jobctx.current_cancel(), **extra)
         _artifact(cmd, started, p.returncode, p.stdout, p.stderr, stdin=stdin)
         if p.returncode not in (0, None) and not (p.stdout or "").strip():
             # A tool that exits non-zero and printed nothing did not answer: its silence must not prove a finding
@@ -736,6 +741,238 @@ def nikto_probe(ip, port, scheme, maxtime=None):
     return out
 
 
+# ------------------------------------------------------------------ OWASP ZAP passive baseline (Complete profile)
+# A spider of the site (one minute, same site, no forms submitted) and ZAP's passive rules on what it fetched: the
+# zap-baseline equivalent, run through ZAP's automation framework (-cmd -autorun <plan>). No active scan job is in the
+# plan and the image deletes the active-rule add-ons, so nothing here sends attack payloads.
+# Nothing may call out (egress.py): the image deletes the OAST add-on (interactsh / BOAST callbacks) and the call-home
+# add-on (update checks, news, telemetry); -silent is ZAP's own switch for "no unsolicited requests"; the update
+# options below are off as a third line; and egress.py's DNS filter answers 0.0.0.0 for zaproxy.org and the OAST hosts.
+ZAP_RISK = {3: "high", 2: "medium", 1: "low", 0: "info"}
+ZAP_HEAP = "-Xmx512m"
+ZAP_SPIDER_MINUTES = 1
+ZAP_PASSIVE_WAIT_MINUTES = 1
+ZAP_MAX_FINDINGS = 25
+# ZAP plugins whose alert the web probe already reports on every host (http-missing-csp / -hsts / clickjacking):
+# kept out so one missing header is not two findings.
+ZAP_DUPLICATE_PLUGINS = {"10038", "10035", "10020"}
+# Options set on every run. Unknown keys are ignored by ZAP; the add-on removal in the image does not depend on them.
+ZAP_CONFIG = (
+    "start.checkForUpdates=false", "start.checkAddonUpdates=false", "start.installAddonUpdates=false",
+    "start.installScannerRules=false", "start.downloadNewRelease=false",
+    "start.reportReleases=false", "start.reportAddons=false", "start.reportScanRules=false",
+    "database.recoverylog=false", "database.compact=false",
+)
+_ZAP_SEM = {"sem": None}
+_ZAP_SEM_LOCK = threading.Lock()
+
+
+def _zap_semaphore():
+    """ZAP is a JVM (up to 512 MB each): at most `zap_parallel` (default 2) run at once in this process, whatever the
+    number of hosts enriched at once."""
+    with _ZAP_SEM_LOCK:
+        if _ZAP_SEM["sem"] is None:
+            _ZAP_SEM["sem"] = threading.BoundedSemaphore(max(1, min(8, _tset("zap_parallel", 2))))
+        return _ZAP_SEM["sem"]
+
+
+def _yaml_str(v):
+    """A YAML double-quoted scalar (JSON strings are valid YAML)."""
+    return json.dumps(str(v))
+
+
+def zap_plan(url, report_dir, report_file, spider_minutes=ZAP_SPIDER_MINUTES, wait_minutes=ZAP_PASSIVE_WAIT_MINUTES,
+             include_info=False):
+    """The automation-framework plan (YAML) for one web service: spider (same site, bounded, no form posts),
+    passiveScan-wait, report (traditional-json). No activeScan job."""
+    scope = re.escape(url.rstrip("/")) + ".*"
+    risks = (["info"] if include_info else []) + ["low", "medium", "high"]
+    lines = [
+        "env:",
+        "  contexts:",
+        "    - name: \"easm\"",
+        "      urls:",
+        f"        - {_yaml_str(url)}",
+        "      includePaths:",
+        f"        - {_yaml_str(scope)}",
+        "  parameters:",
+        "    failOnError: false",
+        "    failOnWarning: false",
+        "    progressToStdout: true",
+        "jobs:",
+        "  - type: passiveScan-config",
+        "    parameters:",
+        "      maxAlertsPerRule: 10",
+        "      scanOnlyInScope: true",
+        "      enableTags: false",
+        "  - type: spider",
+        "    parameters:",
+        "      context: \"easm\"",
+        f"      url: {_yaml_str(url)}",
+        f"      maxDuration: {max(1, int(spider_minutes))}",
+        "      maxDepth: 3",
+        "      maxChildren: 50",
+        "      threadCount: 4",
+        "      postForm: false",
+        "      processForm: false",
+        "      parseComments: true",
+        "      parseRobotsTxt: true",
+        "      parseSitemapXml: true",
+        "  - type: passiveScan-wait",
+        "    parameters:",
+        f"      maxDuration: {max(1, int(wait_minutes))}",
+        "  - type: report",
+        "    parameters:",
+        "      template: \"traditional-json\"",
+        f"      reportDir: {_yaml_str(report_dir)}",
+        f"      reportFile: {_yaml_str(report_file)}",
+        "      displayReport: false",
+        "    risks:",
+        *[f"      - {r}" for r in risks],
+        "    confidences:",
+        *[f"      - {c}" for c in ("low", "medium", "high", "confirmed")],
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _zap_text(html, cap):
+    """ZAP's description / solution fields are HTML paragraphs: plain text, capped."""
+    txt = re.sub(r"<[^>]+>", " ", str(html or ""))
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt if len(txt) <= cap else txt[: cap - 1].rstrip() + "…"
+
+
+def zap_items(report, port, include_info=False):
+    """Finding records from a ZAP traditional-json report. One record per ZAP plugin (vuln_id zap-<pluginId>): the
+    highest risk wins and the instances of the plugin's alerts are counted together. Info alerts only with
+    `include_info`; the header alerts the web probe already reports are left out."""
+    sites = (report or {}).get("site") if isinstance(report, dict) else None
+    if isinstance(sites, dict):
+        sites = [sites]
+    by_id = {}
+    for site in sites or []:
+        for a in (site or {}).get("alerts") or []:
+            if not isinstance(a, dict):
+                continue
+            pid = str(a.get("pluginid") or a.get("pluginId") or "").strip()
+            try:
+                risk = int(str(a.get("riskcode", "")).strip())
+            except ValueError:
+                continue
+            if not pid or risk not in ZAP_RISK or pid in ZAP_DUPLICATE_PLUGINS:
+                continue
+            if risk == 0 and not include_info:
+                continue
+            inst = [i for i in (a.get("instances") or []) if isinstance(i, dict)]
+            try:
+                count = int(a.get("count") or len(inst))
+            except (TypeError, ValueError):
+                count = len(inst)
+            first = inst[0] if inst else {}
+            name = _zap_text(a.get("alert") or a.get("name"), 140) or f"ZAP alert {pid}"
+            cur = by_id.get(pid)
+            if cur is not None:
+                cur["info"]["instances"] += count
+                if risk <= cur["_risk"]:
+                    continue
+                count = cur["info"]["instances"]
+            by_id[pid] = {
+                "_risk": risk, "port": port, "vuln_id": f"zap-{pid}", "name": name, "severity": ZAP_RISK[risk], "cvss": 0,
+                "source": "zap", "category": "Web finding (ZAP passive)", "kev": 0, "epss": 0,
+                "remediation": _zap_text(a.get("solution"), 300) or "Review the ZAP alert and fix the web application.",
+                "info": {"url": str(first.get("uri") or site.get("@name") or "")[:500],
+                         "evidence": str(first.get("evidence") or "")[:300],
+                         "cweid": str(a.get("cweid") or ""), "wascid": str(a.get("wascid") or ""),
+                         "instances": count, "alert_ref": str(a.get("alertRef") or "")},
+            }
+    order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    out = sorted(by_id.values(), key=lambda r: (order[r["severity"]], -r["info"]["instances"], r["vuln_id"]))
+    for r in out:
+        r.pop("_risk", None)
+    return out[:ZAP_MAX_FINDINGS]
+
+
+def _zap_launcher(exe):
+    """(argv prefix, cwd, env). The release tarball's jar is run with java directly, so the heap limit is exactly
+    ZAP_HEAP; anything else (a packaged zap.sh wrapper) runs zap.sh with the limit in _JAVA_OPTIONS, which the JVM
+    applies after the wrapper's own -Xmx."""
+    import glob
+    import shutil as _sh
+    real = os.path.realpath(exe)
+    home = os.path.dirname(real)
+    jars = sorted(glob.glob(os.path.join(home, "zap-*.jar")))
+    java = _sh.which("java")
+    if jars and java:
+        return [java, ZAP_HEAP, "-jar", jars[-1], "-installdir", home], home, None
+    return [exe], home, dict(os.environ, _JAVA_OPTIONS=ZAP_HEAP)
+
+
+def _free_port():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as so:
+        so.bind(("127.0.0.1", 0))
+        return so.getsockname()[1]
+
+
+def zap_command(exe, plan_path, home_dir, port=None):
+    """(argv, cwd, env) of one ZAP run: command line, no GUI, no unsolicited requests, its own home directory and
+    proxy port (two runs at once must not share either), then the plan."""
+    prefix, cwd, env = _zap_launcher(exe)
+    cmd = prefix + ["-cmd", "-silent", "-dir", home_dir, "-host", "127.0.0.1", "-port", str(port or _free_port())]
+    for c in ZAP_CONFIG:
+        cmd += ["-config", c]
+    return cmd + ["-autorun", plan_path], cwd, env
+
+
+def zap_probe(ip, port, scheme, timeout=None, include_info=None):
+    """OWASP ZAP passive baseline of one web service -> finding records. Bounded by `zap_timeout` (default 180 s):
+    a run that runs out, or never reached the site (no report, or the spider found no URL), marks the engine as not
+    having answered, so last scan's ZAP findings on this host are not closed by its silence."""
+    exe = sources.tool_exe("zap")
+    if not exe:
+        return []
+    timeout = timeout or _tset("zap_timeout", 180)   # also refreshes the settings read below
+    if include_info is None:
+        include_info = str((_TSET["s"] or {}).get("zap_include_info") or "0") == "1"
+    url = f"{scheme}://{ip}:{port}"
+    work = tempfile.mkdtemp(prefix="easm-zap-")
+    try:
+        plan = os.path.join(work, "plan.yaml")
+        with open(plan, "w") as fh:
+            fh.write(zap_plan(url, work, "zap-report.json", include_info=include_info))
+        cmd, cwd, env = zap_command(exe, plan, os.path.join(work, "home"))
+        with _zap_semaphore():
+            out = _run(cmd, timeout=timeout, engine="zap", cwd=cwd, env=env)
+        import glob
+        try:
+            path = (sorted(glob.glob(os.path.join(work, "zap-report*.json"))) or [os.path.join(work, "zap-report.json")])[0]
+            with open(path) as fh:
+                report = json.load(fh)
+        except (OSError, ValueError):
+            sink = _engine_sink.get()
+            if sink is not None:
+                sink.add("zap")
+            return []
+        found = [int(n) for n in re.findall(r"(?i)job spider found (\d+) urls", out or "")]
+        if found and max(found) == 0:   # the site never answered: an empty report proves nothing
+            sink = _engine_sink.get()
+            if sink is not None:
+                sink.add("zap")
+            return []
+        return zap_items(report, port, include_info=include_info)
+    finally:
+        import shutil as _sh
+        _sh.rmtree(work, ignore_errors=True)
+
+
+def _zap_host(ip, web_t, include_info=False):
+    """ZAP on a host's first two web services, one after another (one JVM per host at a time)."""
+    out = []
+    for port, scheme in web_t[:2]:
+        out += zap_probe(ip, port, scheme, include_info=include_info)
+    return out
+
+
 # ------------------------------------------------------------------ per-host entry point
 def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
     """Run the enabled web / TLS engines on one host record. Returns a record to merge ({ports, vulns, web}) and,
@@ -790,6 +1027,9 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         if s.get("nikto_enabled", "1") == "1" and web_t:
             phase(f"nikto {ip}")
             jobs += [("nikto", _submit(ex, nikto_probe, ip, port, scheme)) for port, scheme in web_t[:2]]
+        if s.get("zap_enabled", "0") == "1" and web_t and sources.tool_exe("zap"):
+            phase(f"zap {ip}")
+            jobs.append(("zap", _submit(ex, _zap_host, ip, web_t, s.get("zap_include_info") == "1")))
         if out["web"]:
             # works on the httpx rows in place (waf / tech fields only); the TLS merge below touches other fields
             jobs.append(("fp", _submit(ex, _augment_web_fingerprint, ip, out["web"], s, phase)))
@@ -816,7 +1056,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                         if w["port"] == port:
                             w["tls_grade"] = tls["grade"]
                             w["tls"] = tls
-            elif kind == "nikto":
+            elif kind in ("nikto", "zap"):
                 out["vulns"] += res or []
     out["failed"] = bad
     out["silent"] = silent_ports(ip)

@@ -36,6 +36,14 @@ the ProjectDiscovery chain `nuclei, subfinder, httpx, dnsx, naabu, katana` (Kali
 `httpx` is ProjectDiscovery's prober — the Kali package names the binary `httpx-toolkit`; the build installs it as
 `httpx` **after** pip so it wins over the python-httpx CLI.
 
+**OWASP ZAP (best-effort layer).** `openjdk-21-jre-headless` (17 as a fallback) and ZAP's cross-platform release
+tarball (`ZAP_<v>_Linux.tar.gz` from GitHub, versions tried in order from the `ZAP_VERSIONS` build arg) go to
+`/opt/zap`, linked as `/usr/local/bin/zap.sh`. A failed download prints `WARN` and the build goes on; scans then skip
+the `zap` web tool. The install deletes the OAST add-on (interactsh / BOAST callbacks), the call-home add-on (update
+checks, news, telemetry) and the active-scan rule add-ons. Scans run it as `java -Xmx512m -jar zap-<v>.jar -cmd
+-silent -autorun <plan>` with a spider + passive-scan plan only (Complete profile, `zap_timeout` per web port), and the
+DNS filter blocks `zaproxy.org` and the BOAST host as well.
+
 **nuclei template content is fetched at build time.** The nuclei binary ships without its detection templates (they
 are a separate download); with none on disk it exits rc=1 having sent nothing, and a web scan then reads as "0
 findings". The Dockerfile runs `nuclei -update-templates` with three retries and fails the log with a warning if the

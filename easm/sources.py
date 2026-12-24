@@ -49,6 +49,9 @@ TOOLS = [
     {"key": "testssl", "label": "testssl.sh", "bins": ["testssl.sh", "testssl"], "cat": "web", "what": "Fast TLS protocol and cipher checks", "wired": "TLS audit"},
     {"key": "sslscan", "label": "sslscan", "bins": ["sslscan"], "cat": "web", "what": "Protocol and cipher audit, Heartbleed", "wired": "TLS grade"},
     {"key": "nikto", "label": "nikto", "bins": ["nikto"], "cat": "active", "what": "Bounded web-server misconfiguration checks", "wired": "Web & TLS phase"},
+    # zap.sh starts a JVM, so its version is read from the jar beside it (zap-2.16.1.jar), never by running it
+    {"key": "zap", "label": "OWASP ZAP", "bins": ["zap.sh"], "cat": "active", "what": "Passive baseline: one-minute spider and passive rules, no active scan (Complete profile)",
+     "wired": "Web & TLS phase", "version_from": "zap_jar"},
     {"key": "tlsx", "label": "tlsx", "bins": ["tlsx"], "cat": "web", "what": "Certificate and TLS-version grabber", "wired": "TLS grade"},
     {"key": "dnsx", "label": "dnsx", "bins": ["dnsx"], "cat": "recon", "what": "Fast DNS resolution", "must_match": "current version", "wired": "Domain targets"},
     {"key": "asnmap", "label": "asnmap", "bins": ["asnmap"], "cat": "recon", "what": "Map an ASN / org to its network ranges", "wired": "Seed expansion"},
@@ -108,6 +111,16 @@ def _version_banner(path):
     return token
 
 
+def _zap_jar_version(path):
+    """ZAP's version from the zap-<version>.jar next to the real zap.sh ("" when there is none): running zap.sh to ask
+    would start a whole JVM, and an unknown flag starts ZAP itself."""
+    import glob
+    home = os.path.dirname(os.path.realpath(path))
+    vers = [re.sub(r"^zap-|\.jar$", "", os.path.basename(j)) for j in glob.glob(os.path.join(home, "zap-*.jar"))]
+    vers = [v for v in vers if re.fullmatch(r"\d+(\.\d+)+", v)]
+    return f"ZAP {sorted(vers, key=lambda v: [int(x) for x in v.split('.')])[-1]}" if vers else ""
+
+
 def _candidates(bins):
     seen, out = set(), []
     for b in bins:
@@ -130,7 +143,7 @@ def _resolve(t):
     if egress.banned(t["key"]) or any(egress.banned(b) for b in t["bins"]):
         return "", ""
     for path in _candidates(t["bins"]):
-        ver = _version_banner(path)
+        ver = _zap_jar_version(path) if t.get("version_from") == "zap_jar" else _version_banner(path)
         if t.get("must_match") and t["must_match"] not in ver.lower():
             continue  # e.g. the Python httpx CLI, not ProjectDiscovery's
         return path, ver

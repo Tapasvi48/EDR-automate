@@ -3241,7 +3241,7 @@ def _connector_test(name: str, request: Request):
 # connector is installable, not that a scan will call it — the switch decides that.
 ENGINE_SWITCH = {
     "nmap": "nmap_enabled", "naabu": "fast_enabled", "masscan": "fast_enabled", "nuclei": "nuclei_enabled",
-    "nikto": "nikto_enabled", "httpx": "httpx_enabled", "tlsx": "tlsx_enabled", "sslscan": "sslscan_enabled",
+    "nikto": "nikto_enabled", "zap": "zap_enabled", "httpx": "httpx_enabled", "tlsx": "tlsx_enabled", "sslscan": "sslscan_enabled",
     "testssl": "testssl_enabled", "katana": "katana_enabled", "whatweb": "whatweb_enabled",
     "wafw00f": "wafw00f_enabled", "cdncheck": "cdncheck_enabled", "subfinder": "subfinder_enabled",
     "amass": "amass_enabled", "dnsx": "dnsx_enabled", "theharvester": "theharvester_enabled",
@@ -3513,6 +3513,7 @@ _NUM_SETTINGS = {
     "port_close_misses": (1, 10), "max_tool_procs": (1, 64), "mirror_pages_per_host": (0, 2000),
     "siem_push_minutes": (0, 1440), "export_hours": (1, 720), "export_keep": (1, 365), "report_hours": (1, 720),
     "bbot_timeout": (10, 1800),             # read with int() per seed: an unvalidated value crashed every BBOT scan
+    "zap_timeout": (60, 1800), "zap_include_info": (0, 1), "zap_parallel": (1, 8),   # ZAP: a JVM start alone takes ~20 s
     "deep_recheck_hours": (0, 720),        # 0 = run the slow engines on every scan
     "artifact_max_kb": (0, 1024),          # 0 = the live feed still shows commands, nothing is written to the database
     "artifact_max_rows": (0, 20000), "artifact_max_mb": (0, 1024), "artifact_retention_days": (1, 3650),
