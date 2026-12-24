@@ -1,4 +1,4 @@
-/* exposure.js — the Exposure dashboard (loads after app.js; the landing page when the URL has no route).
+/* exposure.js — the Exposure dashboard (loads after app.js; the Overview is the landing page).
    One question per block: how exposed are we right now, and what did the last scan change?
    Backend: GET /api/easm/exposure[?target_id=N] (easm/ui_exposure.py), one aggregated call.
    Every number links to the page that lists those rows, with the filters that page reads from its URL:
@@ -223,8 +223,4 @@
 
   VIEWS.exposure = exposureView;
   if (typeof LIVE_ROUTES !== "undefined" && LIVE_ROUTES.add) LIVE_ROUTES.add("exposure");
-  // app.js parsed the URL before this file loaded: an empty hash fell back to the overview, so land on Exposure now
-  if (!location.hash.slice(1).split("?")[0] && state.route === "overview" && typeof render === "function" && document.getElementById("view")) {
-    state.route = "exposure"; render();
-  }
 })();

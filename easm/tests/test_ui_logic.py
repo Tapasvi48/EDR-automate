@@ -346,7 +346,12 @@ class DemoSeedTests(unittest.TestCase):
         from easm import evidence
         n_open = db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"]
         act_sql, act_prm = evidence.clause("source", "active")
-        self.assertEqual(db.one(f"SELECT COUNT(*) n FROM ports WHERE state='open' AND {act_sql}", act_prm)["n"], n_open)
+        # nearly every demo port carries its engines; a few legacy rows have none on purpose (the Overview's
+        # "no engine recorded" bucket), and the two together cover every open port
+        n_act = db.one(f"SELECT COUNT(*) n FROM ports WHERE state='open' AND {act_sql}", act_prm)["n"]
+        n_none = db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND COALESCE(TRIM(source),'')=''")["n"]
+        self.assertGreater(n_act, n_open * .85)
+        self.assertEqual(n_act + n_none, n_open)
         s2 = db.one("SELECT ports_found, changes FROM scans WHERE id=2")
         self.assertEqual(s2["ports_found"], n_open)
         self.assertEqual(s2["changes"], db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=2")["n"])

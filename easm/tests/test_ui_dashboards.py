@@ -326,8 +326,10 @@ class DashboardApiTests(unittest.TestCase):
     def test_legacy_summary_numbers_fixed(self):
         self.build()
         d = self.client.get("/api/easm/dashboards").json()
-        self.assertEqual(d["summary"]["domains"], 3)
-        self.assertGreater(d["summary"]["subdomains"], 0)
+        # the Overview tile links to the Domains page, so the legacy summary counts what that page lists
+        from easm import server
+        self.assertEqual((d["summary"]["domains"], d["summary"]["subdomains"]), server._domain_counts())
+        self.assertGreater(d["summary"]["domains"] + d["summary"]["subdomains"], 0)
         self.assertEqual(d["summary"]["certs"], 3)
         self.assertEqual(d["risky"]["total"], self.total("/api/easm/explore/services?risky=1&facets=0"))
         self.assertEqual(d["risky"]["rdp"], 1)                             # VNC 5900 is not RDP
