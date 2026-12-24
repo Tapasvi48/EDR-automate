@@ -46,7 +46,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import Response
 
-from . import db, ui_risks
+from . import db, ui_active, ui_risks
 
 router = APIRouter()
 
@@ -316,6 +316,7 @@ def _fingerprint(c):
         except Exception:   # noqa: BLE001 - a missing optional table only weakens the cache key
             parts.append(None)
     parts.append(db.get_settings().get(CFG_KEY))
+    parts.append(ui_active.current())   # the hub lists the request's findings mode (easm/ui_active.py)
     return hashlib.sha1(repr(parts).encode()).hexdigest()
 
 
@@ -323,12 +324,12 @@ def snapshot(force=False):
     c = db.get_conn()
     fp = _fingerprint(c)
     with _LOCK:
-        hit = _CACHE.get("snap")
+        hit = _CACHE.get("snap:" + ui_active.current())
         if not force and hit and hit[0] == fp and time.monotonic() - hit[1] < _TTL:
             return hit[2]
     snap = _build(c)
     with _LOCK:
-        _CACHE["snap"] = (fp, time.monotonic(), snap)
+        _CACHE["snap:" + ui_active.current()] = (fp, time.monotonic(), snap)
     return snap
 
 
@@ -339,6 +340,25 @@ def _risky_endpoints(c):
                        f"WHERE p.state='open') WHERE k IS NOT NULL", kprm):
         out[(r["ip"], r["port"])] = dict(r)
     return out
+
+
+def _uni_having():
+    """A unified finding (one per address + finding id) is active when any of its rows is (easm/ui_active.py); the
+    request's mode keeps the active ones, the passive ones (no active row) or all of them."""
+    m = ui_active.current()
+    if m == "all":
+        return ""
+    return f"HAVING MAX(CASE WHEN {ui_active.active_sql('v')} THEN 1 ELSE 0 END)={1 if m == 'active' else 0}"
+
+
+def uni_modes():
+    """{active, passive, all} unified (address + finding id) unresolved findings, whatever the request's mode."""
+    r = db.one(f"""SELECT COUNT(*) total, SUM(a) active FROM (
+                       SELECT MAX(CASE WHEN {ui_active.active_sql('v')} THEN 1 ELSE 0 END) a FROM vulns v
+                       WHERE {_ACTIVE.replace('status', 'v.status')} AND COALESCE(v.vuln_id,'')<>'' AND v.{_NOT_TELCO}
+                       GROUP BY v.ip, v.vuln_id)""") or {}
+    tot, act = int(r.get("total") or 0), int(r.get("active") or 0)
+    return {"active": act, "passive": tot - act, "all": tot}
 
 
 def _build(c):
@@ -362,7 +382,7 @@ def _build(c):
                MAX(v.confidence_why) why, MAX(v.info) info, MIN(v.id) id, h.hostname, h.target_id
         FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
         WHERE {_ACTIVE.replace('status', 'v.status')} AND COALESCE(v.vuln_id,'')<>'' AND v.{_NOT_TELCO}
-        GROUP BY v.ip, v.vuln_id"""):
+        GROUP BY v.ip, v.vuln_id {_uni_having()}"""):
         ports = sorted({int(p) for p in str(r["ports"] or "").split(",") if p.strip().lstrip("-").isdigit()})
         sev = SEV_ORDER[5 - (r["sev"] or 1)]
         exp = next((risky[(r["ip"], p)] for p in ports if (r["ip"], p) in risky), None)
@@ -375,7 +395,7 @@ def _build(c):
                 break
         uni.append({"ip": r["ip"], "hostname": r["hostname"] or "", "target_id": r["target_id"], "vuln_id": r["vuln_id"],
                     "name": r["name"] or r["vuln_id"], "severity": sev, "cvss": r["cvss"], "epss": r["epss"], "kev": int(r["kev"] or 0),
-                    "sources": srcs, "ports": ports, "rows": r["n"], "first_seen": r["first_seen"], "last_seen": r["last_seen"],
+                    "sources": srcs, "fmode": ui_active.classify("+".join(srcs)), "ports": ports, "rows": r["n"], "first_seen": r["first_seen"], "last_seen": r["last_seen"],
                     "status": "in-progress" if r["prog"] else "open", "score": s, "prioritized": s >= cfg["threshold"] / 100.0,
                     "exposed": (ui_risks.SVC_BY_SLUG[exp["k"]][1] if exp else ""), "product": prod,
                     "proof": r["why"] or r["info"] or "", "confidence": r["confidence"] or "", "id": r["id"],
@@ -384,7 +404,7 @@ def _build(c):
     # ---- raw rows per source engine (the funnel's left side)
     raw_by_source = {}
     raw_rows = 0
-    for src, n in c.execute(f"SELECT COALESCE(source,''), COUNT(*) FROM vulns WHERE {_ACTIVE} AND COALESCE(vuln_id,'')<>'' AND {_NOT_TELCO} GROUP BY 1"):
+    for src, n in c.execute(f"SELECT COALESCE(source,''), COUNT(*) FROM vulns WHERE {_ACTIVE} AND COALESCE(vuln_id,'')<>'' AND {_NOT_TELCO} AND {ui_active.pred()} GROUP BY 1"):
         raw_rows += n
         toks = [t.strip().lower() for t in re.split(r"[+,]", src) if t.strip()] or ["unknown"]
         for t in toks:
@@ -583,7 +603,7 @@ def _trend(snap):
                 added += it["score"] * 10
     removed = 0.0
     for r in db.rows(f"""SELECT ip, vuln_id, MAX(severity) severity, MAX(cvss) cvss, MAX(epss) epss, MAX(COALESCE(kev,0)) kev
-                         FROM vulns WHERE status='fixed' AND last_seen>=? AND {_NOT_TELCO} GROUP BY ip, vuln_id""", (cut,)):
+                         FROM vulns WHERE status='fixed' AND last_seen>=? AND {_NOT_TELCO} AND {ui_active.pred()} GROUP BY ip, vuln_id""", (cut,)):
         removed += score(r["cvss"], r["epss"], r["kev"], r["severity"], False, cfg)[0] * 10
     total = sum(o["risk"] for o in snap["solutions"])
     base = max(1.0, total - added + removed)
@@ -688,7 +708,7 @@ def hub(request: Request):
     sols = snap["solutions"]
     return {"rows": [_pub_solution(o) for o in rows[(page - 1) * size: page * size]], "total": len(rows), "all": len(sols),
             "page": page, "size": size, "sort": sort, "dir": d, "kpis": _kpis(snap), "emergent": emergent,
-            "emergent_total": n_emergent, "since": snap["since"],
+            "emergent_total": n_emergent, "since": snap["since"], "modes": uni_modes(), "mode": ui_active.current(),
             "owners": sorted({o["owner"] for o in sols if o["owner"]}),
             "types": {"network": sum(1 for o in sols if o["type"] == "network"), "web": sum(1 for o in sols if o["type"] == "web")},
             "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
@@ -836,6 +856,7 @@ def summary(request: Request):
                        "prioritized": len(pri), "plans": active_plans, "planned": planned},
             "tabs": {"vulnerabilities": snap["raw_rows"], "unified": len(uni), "prioritized": len(pri), "plans": active_plans},
             "threshold": snap["cfg"]["threshold"], "config": snap["cfg"],
+            "modes": uni_modes(), "row_modes": ui_active.counts("status IN ('open','in-progress')"), "mode": ui_active.current(),
             "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
 
@@ -852,7 +873,7 @@ def _uni_out(u, plans, now):
             "cvss": u["cvss"], "epss": u["epss"], "kev": u["kev"], "sources": u["sources"], "ports": u["ports"], "rows": u["rows"],
             "score": int(round(u["score"] * 100)), "prioritized": u["prioritized"], "exposed": u["exposed"], "status": u["status"],
             "first_seen": u["first_seen"], "last_seen": u["last_seen"], "age_days": (now - fs).days if fs else None,
-            "plan_id": pl[0] if pl else None, "plan": pl[1] if pl else "", "id": u["id"], "new": u["new"]}
+            "plan_id": pl[0] if pl else None, "plan": pl[1] if pl else "", "id": u["id"], "new": u["new"], "fmode": u.get("fmode")}
 
 
 @router.get("/api/easm/remed/unified")
@@ -898,7 +919,8 @@ def unified(request: Request):
     srcs = sorted({s for u in snap["uni"] for s in u["sources"]})
     return {"rows": [_uni_out(u, plans, now) for u in rows[(page - 1) * size: page * size]], "total": len(rows), "page": page,
             "size": size, "sort": sort, "dir": d, "sources": [{"source": s, "label": _SOURCE_LABEL.get(s, s)} for s in srcs],
-            "threshold": snap["cfg"]["threshold"], "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+            "threshold": snap["cfg"]["threshold"], "modes": uni_modes(), "mode": ui_active.current(),
+            "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
 
 # ------------------------------------------------------------------ remediation plans

@@ -12,6 +12,7 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
+from easm import ui_active  # noqa: E402
 from easm import db, evidence
 
 _TMP = _ORIG = None
@@ -25,6 +26,11 @@ def _close():
 
 
 def setUpModule():
+    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
+    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
+    global _MODE_PATCH
+    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
+    _MODE_PATCH.start()
     global _TMP, _ORIG
     _TMP = tempfile.mkdtemp(prefix="easm-tables-test-")
     _ORIG = db.DB_PATH
@@ -36,6 +42,7 @@ def setUpModule():
 
 
 def tearDownModule():
+    _MODE_PATCH.stop()
     _close()
     db.DB_PATH = _ORIG
     shutil.rmtree(_TMP, ignore_errors=True)

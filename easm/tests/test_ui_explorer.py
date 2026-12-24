@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest import mock
 
+from easm import ui_active  # noqa: E402
 from easm import db, evidence
 
 _TMP = _ORIG = None
@@ -27,6 +28,11 @@ def _close():
 
 
 def setUpModule():
+    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
+    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
+    global _MODE_PATCH
+    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
+    _MODE_PATCH.start()
     global _TMP, _ORIG
     _TMP = tempfile.mkdtemp(prefix="easm-explorer-test-")
     _ORIG = db.DB_PATH
@@ -45,6 +51,7 @@ def setUpModule():
 
 
 def tearDownModule():
+    _MODE_PATCH.stop()
     _close()
     db.DB_PATH = _ORIG
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -351,7 +358,9 @@ class FindingTests(unittest.TestCase):
         out = self.c.get("/api/easm/explore/findings", params={"format": "csv", "status": "all", "evidence": "passive"})
         rows = list(csv.reader(io.StringIO(out.text.lstrip("\ufeff"))))
         self.assertEqual(rows[0][:3], ["IP", "Port", "Hostname"])
-        passive = sum(1 for r in db.rows("SELECT source FROM vulns") if evidence.classify(r["source"]) == "passive")
+        # ?evidence=passive reads as mode=passive (easm/ui_active.py): every finding without active proof
+        passive = sum(1 for r in db.rows("SELECT source FROM vulns WHERE vuln_id NOT LIKE 'telco-exposure-%'")
+                      if not ui_active.is_active(r["source"]))
         self.assertEqual(len(rows) - 1, passive)
         self.assertGreaterEqual(passive, 1)
 

@@ -10,6 +10,7 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
+from easm import ui_active  # noqa: E402
 from easm import auth, db
 
 PW = "correct-horse-battery"
@@ -18,12 +19,18 @@ _ORIG_DB = None
 
 
 def setUpModule():
+    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
+    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
+    global _MODE_PATCH
+    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
+    _MODE_PATCH.start()
     global _TMP, _ORIG_DB
     _TMP = tempfile.mkdtemp(prefix="easm-overview-test-")
     _ORIG_DB = db.DB_PATH
 
 
 def tearDownModule():
+    _MODE_PATCH.stop()
     _close()
     db.DB_PATH = _ORIG_DB
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -152,10 +159,10 @@ class OverviewInsightsTests(unittest.TestCase):
         ins = {r["key"]: r for r in self.get("/overview/insights")["insights"]}
         # KEV: open, non-telco rows only (the fixed CVE-3 and the telco roll-up are left out)
         self.assertEqual((ins["kev"]["count"], ins["kev"]["assets"]), (2, 1))
-        self.assertEqual(ins["kev"]["href"], "#vulns?kev=1&evidence=all")
+        self.assertEqual(ins["kev"]["href"], "#vulns?kev=1&mode=all")
         self.assertIn("1 CVE on", ins["kev"]["detail"])
         self.assertEqual((ins["critical"]["count"], ins["critical"]["assets"]), (3, 2))
-        self.assertEqual(ins["critical"]["href"], "#vulns?severity=critical&evidence=all")
+        self.assertEqual(ins["critical"]["href"], "#vulns?severity=critical&mode=all")
         # risky services: link names only the ports that are actually open
         self.assertEqual((ins["svc-telnet"]["count"], ins["svc-telnet"]["href"]), (1, "#qservices?port=23"))
         self.assertEqual((ins["svc-remote"]["count"], ins["svc-remote"]["href"]), (1, "#qservices?port=3389"))

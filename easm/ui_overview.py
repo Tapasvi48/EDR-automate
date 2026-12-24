@@ -19,11 +19,16 @@ Certificates page so both count the same rows). It answers in a few tens of mill
 """
 from fastapi import APIRouter
 
-from . import db, ui_certweb, ui_exposure
+from . import db, ui_active, ui_certweb, ui_exposure
 
 router = APIRouter()
 
 _NOT_TELCO = "vuln_id NOT LIKE 'telco-exposure-%'"
+
+
+def _fm(alias=""):
+    """Not a telecom-exposure row, and in the request's findings mode (?mode=active|passive|all, easm/ui_active.py)."""
+    return f"{alias + '.' if alias else ''}{_NOT_TELCO} AND {ui_active.pred(alias)}"
 _SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 # exposed services that should rarely face the internet: (key, severity, title, detail, ports)
@@ -64,14 +69,14 @@ def _insights(c):
 
     # findings: every open one (the Vulnerabilities page with evidence=all counts the same rows)
     k = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip), COUNT(DISTINCT vuln_id) FROM vulns
-                      WHERE status='open' AND kev=1 AND {_NOT_TELCO}""").fetchone()
+                      WHERE status='open' AND kev=1 AND {_fm()}""").fetchone()
     add("kev", "critical", "Known-exploited vulnerabilities",
         f"{_int(k[2])} CVE{'s' if _int(k[2]) != 1 else ''} on the CISA KEV list — remediate first", k[0], k[1],
-        _q("vulns", kev=1, evidence="all"), "finding")
+        _q("vulns", kev=1, mode=ui_active.current()), "finding")
     cr = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip) FROM vulns
-                       WHERE status='open' AND severity='critical' AND {_NOT_TELCO}""").fetchone()
+                       WHERE status='open' AND severity='critical' AND {_fm()}""").fetchone()
     add("critical", "critical", "Critical findings", "Open findings rated critical", cr[0], cr[1],
-        _q("vulns", severity="critical", evidence="all"), "finding")
+        _q("vulns", severity="critical", mode=ui_active.current()), "finding")
 
     # certificates: the Certificates page's own loader, so the counts match its tiles and filters
     certs, _groups, _icpt = ui_certweb._load_certs()
@@ -134,11 +139,11 @@ def _trend(c, limit=12):
         p["hosts"] = c.execute("SELECT COUNT(*) FROM hosts WHERE first_seen<=? AND (up=1 OR last_seen>=?)", (t, t)).fetchone()[0]
         p["ports"] = c.execute("""SELECT COUNT(*) FROM ports WHERE first_seen<=? AND
                                   (state='open' OR (state NOT IN ('claimed','unverified') AND last_seen>=?))""", (t, t)).fetchone()[0]
-        p["findings"] = c.execute(f"""SELECT COUNT(*) FROM vulns WHERE {_NOT_TELCO} AND first_seen<=? AND
+        p["findings"] = c.execute(f"""SELECT COUNT(*) FROM vulns WHERE {_fm()} AND first_seen<=? AND
                                      (status='open' OR last_seen>=?)""", (t, t)).fetchone()[0]
     now = {"hosts": c.execute("SELECT COUNT(*) FROM hosts WHERE up=1").fetchone()[0],
            "ports": c.execute("SELECT COUNT(*) FROM ports WHERE state='open'").fetchone()[0],
-           "findings": c.execute(f"SELECT COUNT(*) FROM vulns WHERE status='open' AND {_NOT_TELCO}").fetchone()[0]}
+           "findings": c.execute(f"SELECT COUNT(*) FROM vulns WHERE status='open' AND {_fm()}").fetchone()[0]}
     return {"points": pts, "now": now}
 
 
@@ -190,7 +195,7 @@ def _seeds(c):
     hc = dict(c.execute("SELECT target_id, COUNT(*) FROM hosts WHERE up=1 GROUP BY target_id").fetchall())
     pc = dict(c.execute("SELECT h.target_id, COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' GROUP BY h.target_id").fetchall())
     vc = {r[0]: r[1:] for r in c.execute(f"""SELECT h.target_id, COUNT(*), SUM(v.severity='critical'), SUM(v.severity='high'), SUM(v.kev=1)
-                                             FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open' AND v.{_NOT_TELCO}
+                                             FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open' AND {_fm('v')}
                                              GROUP BY h.target_id""")}
     for s in seeds:
         tot, crit, high, kev = vc.get(s["id"], (0, 0, 0, 0))
@@ -211,6 +216,8 @@ def build():
         "since": _since(c),
         "inventory": _inventory(c, certs["total"]),
         "seeds": _seeds(c),
+        "finding_modes": ui_active.counts(),
+        "mode": ui_active.current(),
     }
 
 

@@ -21,7 +21,7 @@ import json
 
 from fastapi import APIRouter, HTTPException, Query
 
-from . import db, evidence
+from . import db, evidence, ui_active
 from .ui_assetpage import _supernets
 from .ui_certweb import cert_from
 
@@ -235,8 +235,9 @@ def _load(ip):
                          FROM ports WHERE ip=? ORDER BY port""", (ip,))
     web = db.rows("""SELECT port, scheme, url, status, title, server, tech, missing_headers, tls_grade, cdn, waf, source,
                             first_seen, last_seen FROM web WHERE ip=? ORDER BY port""", (ip,))
-    vulns = db.rows("""SELECT id, port, vuln_id, name, severity, status, source, kev, first_seen, last_seen FROM vulns
-                        WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%'""", (ip,))
+    # the request's findings mode (?mode=active|passive|all, easm/ui_active.py; default active)
+    vulns = db.rows(f"""SELECT id, port, vuln_id, name, severity, status, source, kev, first_seen, last_seen FROM vulns
+                        WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' AND {ui_active.pred()}""", (ip,))
     return h, ports, web, vulns
 
 

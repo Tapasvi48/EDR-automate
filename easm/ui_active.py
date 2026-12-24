@@ -26,6 +26,7 @@ The mode of a request is its `?mode=active|passive|all` query parameter (default
 `ui_exposure.build()` ...) filters the same way without threading a parameter through each call.
 """
 import contextvars
+import functools
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, HTTPException, Request
@@ -112,11 +113,32 @@ def _expr(alias):
             % c)
 
 
-def active_sql(alias=""):
-    """SQL predicate: the finding row (vulns table, optionally aliased) is active. Engine names are this module's own
-    constants, inlined as literals (never user input)."""
+def active_sql_ref(alias=""):
+    """The same predicate as `active_sql` in plain SQL (an instr() per proving engine; engine names are this module's
+    own constants, inlined as literals). Slower — the tests check the fast form against it."""
     e = _expr(alias)
     return "(" + " OR ".join(f"instr({e},'+{t}+')>0" for t in sorted(PROOF)) + ")"
+
+
+@functools.lru_cache(maxsize=8192)
+def _udf(src):
+    return 1 if is_active(src) else 0
+
+
+def _ensure_fn():
+    """Register easm_factive(source) on this thread's connection, once (re-registering while a cursor is open on the
+    connection would fail). The distinct source strings are few, so the cached Python check is far cheaper than ~35
+    instr() calls over a replace() chain on every row."""
+    c = db.get_conn()
+    if getattr(db._local, "_fmode_conn", None) is not c:
+        c.create_function("easm_factive", 1, _udf, deterministic=True)
+        db._local._fmode_conn = c
+
+
+def active_sql(alias=""):
+    """SQL predicate: the finding row (vulns table, optionally aliased) is active (see `is_active`)."""
+    _ensure_fn()
+    return f"(easm_factive({_col(alias)})=1)"
 
 
 def pred(alias="", mode=None):

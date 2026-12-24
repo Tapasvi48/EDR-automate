@@ -32,7 +32,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import Response
 
-from . import db
+from . import db, ui_active
 
 router = APIRouter()
 
@@ -548,7 +548,7 @@ def discoveries_all():
     seed_names = {str(t["value"]).strip().lower() for t in seeds if db.parse_scope(t["value"])[0] == "host"}
     sev_ip = {r["ip"]: r["r"] for r in db.rows(f"""SELECT v.ip, MAX(CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
                      WHEN 'medium' THEN 3 WHEN 'low' THEN 2 WHEN 'info' THEN 1 ELSE 0 END) r FROM vulns v
-                     WHERE v.status='open' AND {NOT_TELCO} GROUP BY v.ip""")}
+                     WHERE v.status='open' AND {NOT_TELCO} AND {ui_active.pred('v')} GROUP BY v.ip""")}
     review = {(r["kind"], r["value"]): r for r in db.rows("SELECT * FROM asset_review")}
     out = {}
 

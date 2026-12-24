@@ -9,6 +9,7 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
+from easm import ui_active  # noqa: E402
 from easm import auth, db
 from easm.tests.test_ui_overview import _ago, _seed
 
@@ -18,12 +19,18 @@ _ORIG_DB = None
 
 
 def setUpModule():
+    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
+    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
+    global _MODE_PATCH
+    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
+    _MODE_PATCH.start()
     global _TMP, _ORIG_DB
     _TMP = tempfile.mkdtemp(prefix="easm-home-test-")
     _ORIG_DB = db.DB_PATH
 
 
 def tearDownModule():
+    _MODE_PATCH.stop()
     _close()
     db.DB_PATH = _ORIG_DB
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -109,7 +116,7 @@ class OverviewHomeTests(unittest.TestCase):
         db.get_conn().commit()
         ft = self.get()["program"]["findings_triaged"]
         self.assertEqual((ft["n"], ft["of"], ft["pct"], ft["untriaged"]), (1, 3, 33, 2))
-        self.assertEqual(ft["href"], "#vulns?status=in-progress|accepted&evidence=all")
+        self.assertEqual(ft["href"], "#vulns?status=in-progress|accepted&mode=all")
 
     def test_emergent_threats(self):
         _seed()
@@ -127,9 +134,9 @@ class OverviewHomeTests(unittest.TestCase):
         self.assertEqual((e["n"], e["findings"], e["hosts"]), (1, 2, 2))
         self.assertEqual(e["items"][0]["vuln_id"], "CVE-2024-0001")
         self.assertEqual(e["items"][0]["severity"], "critical")          # worst severity across its rows
-        self.assertEqual(e["items"][0]["href"], "#vulns?cve_id=CVE-2024-0001&kev=1&evidence=all")
+        self.assertEqual(e["items"][0]["href"], "#vulns?cve_id=CVE-2024-0001&kev=1&mode=all")
         # the earliest latest-scan started two days and an hour ago: the list link covers three days
-        self.assertEqual(e["href"], "#vulns?kev=1&evidence=all&first_days=3")
+        self.assertEqual(e["href"], "#vulns?kev=1&mode=all&first_days=3")
 
     def test_alert_delivery_and_switches(self):
         db.set_settings({"webhook_url": "https://hooks.example.test/x", "teams_webhook_url": "https://teams.example.test/y",

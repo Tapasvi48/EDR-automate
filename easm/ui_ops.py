@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import db
+from . import db, ui_active
 
 router = APIRouter()
 
@@ -117,7 +117,7 @@ def _scan_aggregates(ids):
     out = {i: {"sev": {s: 0 for s in SEV_ORDER}, "commands": 0, "timed_out": 0, "errors": 0, "engine_failures": 0,
                "hosts_down": 0} for i in ids}
     for r in db.rows(f"""SELECT last_scan_id sid, LOWER(COALESCE(severity,'info')) sev, COUNT(*) n FROM vulns
-                         WHERE last_scan_id IN ({m}) AND status='open' AND vuln_id NOT LIKE 'telco-exposure-%'
+                         WHERE last_scan_id IN ({m}) AND status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {ui_active.pred()}
                          GROUP BY 1, 2""", ids):
         sev = r["sev"] if r["sev"] in SEV_ORDER else "info"
         out[r["sid"]]["sev"][sev] += r["n"]
@@ -293,7 +293,7 @@ def scan_issues(sid: int, request: Request):
     """Findings of the scan grouped by check: ?severity=a|b · ?q= · ?ip= · ?limit (groups, ≤100) · ?offset."""
     _scan(sid)
     p = request.query_params
-    w, prm = ["v.last_scan_id=?", "v.status='open'", "v.vuln_id NOT LIKE 'telco-exposure-%'"], [sid]
+    w, prm = ["v.last_scan_id=?", "v.status='open'", "v.vuln_id NOT LIKE 'telco-exposure-%'", ui_active.pred("v")], [sid]
     if p.get("severity"):
         sevs = [s for s in str(p["severity"]).lower().split("|") if s in SEV_ORDER][:5]
         if sevs:
@@ -379,7 +379,7 @@ def scan_targets(sid: int, request: Request):
         ps = {x["t"]: x["n"] for x in db.rows(f"""SELECT h.target_id t, COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip
                                                   WHERE p.last_scan_id=? AND p.state='open' AND h.target_id IN ({m}) GROUP BY 1""", [sid] + tids)}
         vs = {x["t"]: x["n"] for x in db.rows(f"""SELECT h.target_id t, COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip
-                                                  WHERE v.last_scan_id=? AND v.status='open' AND h.target_id IN ({m}) GROUP BY 1""", [sid] + tids)}
+                                                  WHERE v.last_scan_id=? AND v.status='open' AND {ui_active.pred('v')} AND h.target_id IN ({m}) GROUP BY 1""", [sid] + tids)}
         fs = {x["t"]: x["n"] for x in db.rows(f"""SELECT target_id t, COUNT(*) n FROM scan_engine_failures
                                                   WHERE scan_id=? AND status='failed' AND target_id IN ({m}) GROUP BY 1""", [sid] + tids)}
         for t in db.rows(f"SELECT id, label, value, kind FROM targets WHERE id IN ({m}) ORDER BY id", tids):
@@ -411,7 +411,7 @@ def scan_targets(sid: int, request: Request):
     if hosts:
         ips = [h["ip"] for h in hosts]
         vc = {x["ip"]: x for x in db.rows(f"""SELECT ip, COUNT(*) n, SUM(LOWER(severity)='critical') c, SUM(LOWER(severity)='high') hi
-                                              FROM vulns WHERE status='open' AND last_scan_id=? AND ip IN ({_marks(len(ips))}) GROUP BY ip""", [sid] + ips)}
+                                              FROM vulns WHERE status='open' AND {ui_active.pred()} AND last_scan_id=? AND ip IN ({_marks(len(ips))}) GROUP BY ip""", [sid] + ips)}
         for h in hosts:
             v = vc.get(h["ip"]) or {}
             h.update(findings=v.get("n") or 0, critical=v.get("c") or 0, high=v.get("hi") or 0,

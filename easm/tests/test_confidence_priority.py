@@ -210,13 +210,18 @@ class StoredModelTests(unittest.TestCase):
         self.assertEqual(rows["CVE-2023-38408"]["confidence"], "possible")
         self.assertTrue(rows["CVE-2021-41773"]["confidence_why"])
         self.assertGreater(rows["CVE-2021-41773"]["priority"], rows["CVE-2023-38408"]["priority"])
-        # the API's default (evidence=active) view: the exact-version match shows, the distro build does not
+        # A CVE matched by product version only is not active proof (the user's rule, easm/ui_active.py): the default
+        # (active) view lists neither version match; the passive view lists both, the exact-version one still "likely".
         d = api().get("/api/easm/vulns", params={"evidence": "active"}).json()
+        self.assertEqual({r["vuln_id"] for r in d["rows"]}, set())
+        self.assertEqual(api().get("/api/easm/vulns").json()["total"], 0)
+        d = api().get("/api/easm/vulns", params={"mode": "passive"}).json()
         ids = {r["vuln_id"] for r in d["rows"]}
-        self.assertIn("CVE-2021-41773", ids)
-        self.assertNotIn("CVE-2023-38408", ids)
+        self.assertEqual(ids, {"CVE-2021-41773", "CVE-2023-38408"})
+        self.assertEqual(d["modes"], {"active": 0, "passive": 2, "all": 2})
         self.assertEqual(d["confidence"], {"confirmed": 0, "likely": 1, "possible": 1})
         self.assertEqual(d["evidence"]["active"], 1)
+        self.assertTrue(all(r["fmode"] == "passive" and r["fmode_why"] == "version_match" for r in d["rows"]))
         row = d["rows"][0]
         for k in ("confidence", "confidence_why", "priority", "priority_band", "shown_by_default"):
             self.assertIn(k, row)

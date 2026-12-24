@@ -20,11 +20,16 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter
 
-from . import db, notify, remote, ui_certweb, ui_exposure
+from . import db, notify, remote, ui_active, ui_certweb, ui_exposure
 
 router = APIRouter()
 
 _NOT_TELCO = "vuln_id NOT LIKE 'telco-exposure-%'"
+
+
+def _fm(alias=""):
+    """Not a telecom-exposure row, and in the request's findings mode (?mode=active|passive|all, easm/ui_active.py)."""
+    return f"{alias + '.' if alias else ''}{_NOT_TELCO} AND {ui_active.pred(alias)}"
 
 # (key, title, icon, one line, [(tool key, label), ...]) — tool keys are server._policy_tool_status keys
 CATEGORIES = [
@@ -190,7 +195,7 @@ def program(c):
           "('accepted_risk','false_positive'))") if has_wf else ""
     f = c.execute(f"""SELECT COUNT(*), SUM(CASE WHEN status IN ('accepted','in-progress') {wf} THEN 1 ELSE 0 END),
                              SUM(status='open')
-                      FROM vulns WHERE status<>'fixed' AND {_NOT_TELCO}""").fetchone()
+                      FROM vulns WHERE status<>'fixed' AND {_fm()}""").fetchone()
     ftot, ftri = _int(f[0]), _int(f[1])
     return {
         "hosts_verified": {"pct": _pct(active, up), "n": active, "of": up, "rest": up - active,
@@ -204,8 +209,8 @@ def program(c):
                         "title": "HTTPS with a valid certificate",
                         "detail": f"{valid:,} of {len(certs):,} TLS endpoints · {expired:,} expired · {selfs:,} self-signed"},
         "findings_triaged": {"pct": _pct(ftri, ftot), "n": ftri, "of": ftot, "untriaged": ftot - ftri,
-                             "href": _q("vulns", status="in-progress|accepted", evidence="all"),
-                             "rest_href": _q("vulns", status="open", evidence="all"),
+                             "href": _q("vulns", status="in-progress|accepted", mode=ui_active.current()),
+                             "rest_href": _q("vulns", status="open", mode=ui_active.current()),
                              "title": "Findings triaged",
                              "detail": f"{ftri:,} of {ftot:,} unresolved findings are owned, in progress or accepted"},
     }
@@ -228,26 +233,27 @@ def emergent(c):
                    CASE MIN(CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END)
                         WHEN 0 THEN 'critical' WHEN 1 THEN 'high' WHEN 2 THEN 'medium' WHEN 3 THEN 'low' ELSE 'info' END severity, COUNT(*) n, COUNT(DISTINCT ip) hosts,
                    MIN(first_seen) first_seen, MAX(epss) epss
-            FROM vulns WHERE status='open' AND kev=1 AND first_seen>=? AND {_NOT_TELCO}
+            FROM vulns WHERE status='open' AND kev=1 AND first_seen>=? AND {_fm()}
             GROUP BY vuln_id ORDER BY hosts DESC, n DESC, vuln_id LIMIT 50""", (cut,))]
     tot = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip), COUNT(DISTINCT vuln_id) FROM vulns
-                        WHERE status='open' AND kev=1 AND first_seen>=? AND {_NOT_TELCO}""", (cut,)).fetchone()
+                        WHERE status='open' AND kev=1 AND first_seen>=? AND {_fm()}""", (cut,)).fetchone()
     try:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(cut).replace("Z", "+00:00"))).total_seconds()
     except ValueError:
         age = 86400
     days = max(1, math.ceil(age / 86400))
     for r in rows:
-        r["href"] = _q("vulns", cve_id=r["vuln_id"], kev=1, evidence="all") if str(r["vuln_id"]).upper().startswith("CVE-") \
-            else _q("vulns", q=r["vuln_id"], kev=1, evidence="all")
+        r["href"] = _q("vulns", cve_id=r["vuln_id"], kev=1, mode=ui_active.current()) if str(r["vuln_id"]).upper().startswith("CVE-") \
+            else _q("vulns", q=r["vuln_id"], kev=1, mode=ui_active.current())
     out.update(n=_int(tot[2]), findings=_int(tot[0]), hosts=_int(tot[1]), items=rows[:6], since=cut,
-               href=_q("vulns", kev=1, evidence="all", first_days=days))
+               href=_q("vulns", kev=1, mode=ui_active.current(), first_days=days))
     return out
 
 
 def build():
     c = db.get_conn()
-    return {"generated_at": db.iso(), "coverage": coverage(), "program": program(c), "emergent": emergent(c)}
+    return {"generated_at": db.iso(), "coverage": coverage(), "program": program(c), "emergent": emergent(c),
+            "finding_modes": ui_active.counts(), "mode": ui_active.current()}
 
 
 @router.get("/api/easm/overview/home")

@@ -21,7 +21,7 @@ import json
 
 from fastapi import APIRouter, HTTPException
 
-from . import db
+from . import db, ui_active
 from .ui_certweb import cert_from
 
 router = APIRouter()
@@ -274,8 +274,9 @@ def host_detail_extra(ip: str):
     if not h:
         raise HTTPException(404, "Unknown host")
     ports = db.rows("SELECT port, proto, service, product, version, state, tls, risk, first_seen, last_seen, last_scan_id FROM ports WHERE ip=? ORDER BY port", (ip,))
-    vulns = db.rows("""SELECT id, port, vuln_id, name, severity, status, kev, first_seen, last_seen, last_scan_id FROM vulns
-                       WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%'""", (ip,))
+    # the request's findings mode (?mode=active|passive|all, easm/ui_active.py; default active)
+    vulns = db.rows(f"""SELECT id, port, vuln_id, name, severity, status, kev, first_seen, last_seen, last_scan_id FROM vulns
+                       WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' AND {ui_active.pred()}""", (ip,))
     web = db.rows("SELECT port, scheme, title, tls, first_seen, last_seen, last_scan_id FROM web WHERE ip=? ORDER BY port", (ip,))
     certs = _certificates(ip, ports, web)
     related = _related(ip, h, certs)
@@ -297,6 +298,8 @@ def host_detail_extra(ip: str):
         "related": sum(g["count"] for g in related["certificate"]) + related["subnet"]["count"]
                    + related["asn"]["count"] + related["seed"]["count"],
         "commands": commands["total"],
+        "finding_modes": ui_active.counts("ip=? AND status='open'", (ip,)),
+        "mode": ui_active.current(),
     }
     for c in certs:
         c.pop("issuer_raw", None)

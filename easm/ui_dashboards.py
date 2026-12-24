@@ -17,8 +17,8 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import db, evidence
-from .ui_explorer import NOT_TELCO, SEV_RANK, Where, _host_filters, _multi, finding_where, host_where, service_where
+from . import db, evidence, ui_active
+from .ui_explorer import NOT_TELCO, SEV_RANK, nt, Where, _host_filters, _multi, finding_where, host_where, service_where
 
 router = APIRouter()
 
@@ -229,8 +229,8 @@ def tab_summary(sc):
             series[r["s"]][r["w"]] += r["n"]
     top_hosts = db.rows(f"""SELECT h.ip, h.hostname, h.risk, h.asn, h.country,
                               (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open') ports,
-                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND {NOT_TELCO}) findings,
-                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical' AND {NOT_TELCO}) critical
+                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND {nt()}) findings,
+                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical' AND {nt()}) critical
                             FROM hosts h WHERE {hs} ORDER BY h.risk DESC, critical DESC, findings DESC, h.ip_num LIMIT 8""", hp)
     return {
         "kpis": kpis,
@@ -649,6 +649,11 @@ def dashboard_tab(tab: str, request: Request):
     t0 = time.perf_counter()
     sc = scope_params(dict(request.query_params))
     out = _TAB_FN[tab](sc)
+    # Active / Passive / All (easm/ui_active.py): the widgets follow ?mode=; `modes` splits the open findings in scope
+    ms, mp = finding_where(sc)[0].sql(exclude="mode")
+    mc = db.one(f"SELECT COUNT(*) total, {ui_active.split_cols('v')} FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {ms}", mp) or {}
+    out["modes"] = {"active": int(mc.get("active") or 0), "passive": int(mc.get("passive") or 0), "all": int(mc.get("total") or 0)}
+    out["mode"] = ui_active.current()
     out.update({"tab": tab, "scope": sc, "options": _options(), "generated_at": db.iso(),
                 "last_scan": db.one("SELECT id, status, started_at, finished_at FROM scans ORDER BY COALESCE(started_at,'') DESC, id DESC LIMIT 1"),
                 "took_ms": round((time.perf_counter() - t0) * 1000, 1)})

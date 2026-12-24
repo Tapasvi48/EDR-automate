@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
-from . import db, ui_certweb
+from . import db, ui_active, ui_certweb
 from .ui_exposure import _ended
 
 router = APIRouter()
@@ -302,7 +302,7 @@ def _finding_risks(c, thr, tid):
                MIN(v.first_seen) first_seen, MAX(v.last_seen) last_seen, MIN(CASE WHEN {act} THEN v.first_seen END) active_first,
                MAX(NULLIF(TRIM(v.remediation),'')) remediation, MAX(v.category) vcat
         FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip LEFT JOIN thr ON thr.tid=h.target_id
-        WHERE COALESCE(v.vuln_id,'')<>'' AND {_NOT_TELCO}{scope} GROUP BY v.vuln_id""", cprm + sprm).fetchall()
+        WHERE COALESCE(v.vuln_id,'')<>'' AND {_NOT_TELCO} AND {ui_active.pred('v')}{scope} GROUP BY v.vuln_id""", cprm + sprm).fetchall()
     hub = {r[0]: r for r in c.execute("SELECT sig, owner, status FROM remediation")}
     out = []
     for r in rows:
@@ -611,7 +611,7 @@ def _assets_at_risk(rows, tid):
         scope, sprm = " AND ip IN (SELECT ip FROM hosts WHERE target_id=?)", [tid]
     for i in range(0, len(fids), 500):
         part = fids[i:i + 500]
-        seen |= {r[0] for r in c.execute(f"SELECT DISTINCT ip FROM vulns WHERE status IN ('open','in-progress') AND vuln_id IN "
+        seen |= {r[0] for r in c.execute(f"SELECT DISTINCT ip FROM vulns WHERE status IN ('open','in-progress') AND {ui_active.pred()} AND vuln_id IN "
                                          f"({','.join('?' * len(part))}){scope}", part + sprm)}
     slugs = {k[4:] for k in keys if k.startswith("svc:")}
     if slugs:
@@ -698,6 +698,11 @@ def risks(request: Request):
                     "severity": by_sev, "category": by_cat},
         "categories": [{"key": k, "label": l} for k, l in CATEGORIES],
         "targets": targets, "since": since, "took_ms": round((time.perf_counter() - t0) * 1000, 1),
+        # Active / Passive / All applies to finding risks; exposures (services, certificates, web, DNS) are measured
+        # surface facts and stay listed in every mode
+        "finding_modes": ui_active.counts("status IN ('open','in-progress')" + (" AND ip IN (SELECT ip FROM hosts WHERE target_id=?)" if tid is not None else ""),
+                                          [tid] if tid is not None else []),
+        "mode": ui_active.current(),
     }
 
 
@@ -727,7 +732,7 @@ def _finding_assets(vid, p, tid):
     st = str(p.get("status") or "open").lower()
     w, prm = _status_where("v.status", st, {"open": ("open", "in-progress"), "in-progress": ("in-progress",),
                                              "accepted": ("accepted",), "fixed": ("fixed",)})
-    where = [f"v.vuln_id=?", w]
+    where = [f"v.vuln_id=?", w, ui_active.pred("v")]   # the request's findings mode (easm/ui_active.py)
     prm = [vid] + prm
     if tid is not None:
         where.append("h.target_id=?")
@@ -749,7 +754,7 @@ def _finding_assets(vid, p, tid):
     sql = f"""SELECT v.id, v.ip, v.port, v.name, v.severity, v.status, v.cvss, v.epss, COALESCE(v.kev,0) kev, v.source,
                      v.first_seen, v.last_seen, v.remark, h.hostname, h.asn, h.target_id, t.label target {base} ORDER BY {order}"""
     return _rows_out(c, sql, prm, p, total, lambda r: {
-        **r, "asset": r["ip"],
+        **r, "asset": r["ip"], "fmode": ui_active.classify(r.get("source")),
         "detail": " · ".join(x for x in ((f"reported by {r['source']}" if r.get("source") else ""), (r.get("remark") or "")) if x),
         "status": "in_progress" if r["status"] == "in-progress" else (r["status"] or "open")})
 

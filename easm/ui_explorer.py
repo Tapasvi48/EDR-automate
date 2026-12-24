@@ -28,7 +28,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from . import db, evidence
+from . import db, evidence, ui_active
 
 router = APIRouter()
 
@@ -36,6 +36,13 @@ PAGE_MAX = 500          # one page on screen; the CSV export is the way to get e
 CSV_MAX = 100_000
 FACET_LIMIT = 40
 NOT_TELCO = "v.vuln_id NOT LIKE 'telco-exposure-%'"
+
+
+def nt():
+    """NOT_TELCO plus the request's findings mode (?mode=active|passive|all, easm/ui_active.py) for a `v` alias."""
+    return f"{NOT_TELCO} AND {ui_active.pred('v')}"
+
+
 SEV_RANK = "CASE {c} WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END"
 
 
@@ -463,7 +470,7 @@ def _host_facets(w, want):
     if "severity" in want:
         s, prm = hw("severity")
         rows = _rows_kv(f"""SELECT CASE WHEN v.severity IN ('info','unknown') OR v.severity IS NULL THEN 'info' ELSE v.severity END k,
-                               COUNT(DISTINCT v.ip) n FROM vulns v WHERE v.status='open' AND {NOT_TELCO}
+                               COUNT(DISTINCT v.ip) n FROM vulns v WHERE v.status='open' AND {nt()}
                                AND v.ip IN (SELECT h.ip FROM hosts h WHERE {s}) GROUP BY 1""", prm)
         out["severity"] = _sev_sorted(rows)
     if "asn" in want:
@@ -568,7 +575,7 @@ _HOST_SORTS = {"ip": "h.ip_num", "risk": "h.risk", "asn": "h.asn", "org": "COALE
                "country": "h.country", "hostname": "h.hostname", "ports": "h.open_ports", "last_seen": "h.last_seen",
                "first_seen": "h.first_seen", "netname": "h.netname", "os_guess": "h.os_guess", "os": "h.os_guess",
                "attribution": "h.attribution", "seed": "h.target_id",
-               "findings": f"(SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND {NOT_TELCO})"}
+               "findings": None}   # built per request: it counts the findings of the request's mode
 
 
 def host_where(p):
@@ -588,6 +595,8 @@ def _host_rows(ips):
     hosts = {r["ip"]: r for r in db.rows(f"SELECT h.* FROM hosts h WHERE h.ip IN ({qs})", ips)}
     vc = {r["ip"]: r for r in db.rows(f"""SELECT v.ip, COUNT(*) vulns, SUM(v.severity='critical') vulns_critical,
                                            SUM(v.severity='high') vulns_high, SUM(v.kev=1) kev FROM vulns v
+                                           WHERE v.ip IN ({qs}) AND v.status='open' AND {nt()} GROUP BY v.ip""", ips)}
+    vm = {r["ip"]: r for r in db.rows(f"""SELECT v.ip, COUNT(*) vulns_all, {ui_active.split_cols('v', 'vulns_')} FROM vulns v
                                            WHERE v.ip IN ({qs}) AND v.status='open' AND {NOT_TELCO} GROUP BY v.ip""", ips)}
     ports = {}
     for r in db.rows(f"""SELECT ip, port, proto, service, risk, first_seen FROM ports WHERE ip IN ({qs}) AND state='open'
@@ -608,7 +617,9 @@ def _host_rows(ips):
             continue
         h.pop("whois", None)
         c = vc.get(ip) or {}
+        m = vm.get(ip) or {}
         pl = ports.get(ip, [])
+        h.update(vulns_active=m.get("vulns_active") or 0, vulns_all=m.get("vulns_all") or 0)
         h.update(vulns=c.get("vulns") or 0, vulns_critical=c.get("vulns_critical") or 0, vulns_high=c.get("vulns_high") or 0,
                  kev=c.get("kev") or 0, critical_ports=sum(1 for x in pl if (x["risk"] or 0) >= 80),
                  new_ports_7d=sum(1 for x in pl if (x["first_seen"] or "") >= week_ago), last_change_at=chg.get(ip),
@@ -628,7 +639,7 @@ _HOST_CSV = [("IP", "ip"), ("Hostname", "hostname"), ("Seed", "seed"), ("ASN", "
              ("Owner / org", lambda r: r.get("org") or r.get("asn_holder")), ("Country", "country"), ("Network", "netname"),
              ("Operating system", "os_guess"), ("Open ports", lambda r: len(r.get("ports") or [])),
              ("Ports", lambda r: " ".join(f"{x['port']}/{x['proto'] or 'tcp'}" + (f" {x['service']}" if x.get("service") else "") for x in r.get("ports") or [])),
-             ("Open findings", "vulns"), ("Critical", "vulns_critical"), ("High", "vulns_high"), ("KEV", "kev"),
+             ("Open findings", "vulns"), ("Active findings", "vulns_active"), ("All findings", "vulns_all"), ("Critical", "vulns_critical"), ("High", "vulns_high"), ("KEV", "kev"),
              ("Web services", "web_services"), ("Sources", lambda r: " ".join(r.get("sources") or [])), ("Risk", "risk"), ("Attribution", "attribution"), ("Tags", "tags"),
              ("Watched", "watched"), ("First seen", "first_seen"), ("Last seen", "last_seen")]
 
@@ -643,7 +654,7 @@ def _csv_host_rows(ips):
         hosts = {r["ip"]: r for r in db.rows(f"SELECT * FROM hosts WHERE ip IN ({qs})", ch)}
         vc = {r["ip"]: r for r in db.rows(f"""SELECT v.ip, COUNT(*) vulns, SUM(v.severity='critical') vulns_critical,
                                                SUM(v.severity='high') vulns_high, SUM(v.kev=1) kev FROM vulns v
-                                               WHERE v.ip IN ({qs}) AND v.status='open' AND {NOT_TELCO} GROUP BY v.ip""", ch)}
+                                               WHERE v.ip IN ({qs}) AND v.status='open' AND {nt()} GROUP BY v.ip""", ch)}
         ports = {}
         for r in db.rows(f"SELECT ip, port, proto, service FROM ports WHERE ip IN ({qs}) AND state='open' ORDER BY ip, port", ch):
             ports.setdefault(r["ip"], []).append(r)
@@ -665,7 +676,8 @@ def explore_hosts(request: Request):
     p = dict(request.query_params)
     w = host_where(p)
     s, prm = w.sql()
-    col = _HOST_SORTS.get(str(p.get("sort") or ""), "h.risk")
+    col = _HOST_SORTS.get(str(p.get("sort") or ""), "h.risk") \
+        or f"(SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND {nt()})"
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
     order = f"{col} {d}, h.ip_num ASC"
     if p.get("format") == "csv":
@@ -772,7 +784,7 @@ def _svc_facets(w, want):
         s, prm = w.sql(exclude="severity")
         rows = _rows_kv(f"""SELECT CASE WHEN v.severity IN ('info','unknown') OR v.severity IS NULL THEN 'info' ELSE v.severity END k,
                                COUNT(DISTINCT p.ip || ':' || p.port || '/' || COALESCE(p.proto,'tcp')) n
-                               {_SVC_FROM} JOIN vulns v ON v.ip=p.ip AND v.port=p.port AND v.status='open' AND {NOT_TELCO}
+                               {_SVC_FROM} JOIN vulns v ON v.ip=p.ip AND v.port=p.port AND v.status='open' AND {nt()}
                                WHERE {s} GROUP BY 1""", prm)
         out["severity"] = _sev_sorted(rows)
     if "kev" in want:
@@ -815,7 +827,7 @@ def _svc_rows(keys, with_ctx=True):
         fc = {}
         for r in db.rows(f"""SELECT v.ip, v.port, COUNT(*) n, GROUP_CONCAT(DISTINCT v.source) src, SUM(v.kev=1) kev,
                                 MAX({SEV_RANK.format(c='v.severity')}) worst FROM vulns v
-                             WHERE v.ip IN ({iq}) AND v.status='open' AND {NOT_TELCO} GROUP BY v.ip, v.port""", ips):
+                             WHERE v.ip IN ({iq}) AND v.status='open' AND {nt()} GROUP BY v.ip, v.port""", ips):
             fc[(r["ip"], r["port"])] = r
         for k in ch:
             r = rows.get(k)
@@ -888,6 +900,17 @@ def finding_where(p):
     if "in-progress" in sts and "accepted" not in sts:
         sts.append("accepted")
     w = Where(NOT_TELCO)
+    # Active / Passive / All (easm/ui_active.py), default active. ?mode= wins; the older ?evidence= reads as /vulns
+    # reads it (unverified = the passive rows no engine is recorded for).
+    ev = str(p.get("evidence") or "").strip().lower()
+    if p.get("mode") is not None:
+        fm = ui_active.norm(p.get("mode"))
+    elif ev:
+        fm = {"active": "active", "passive": "passive", "unverified": "passive"}.get(ev, "all")
+    else:
+        fm = ui_active.current()
+    w.add("mode", ui_active.pred("v", fm))
+    w.mode = fm
     if sts:
         s, prm = _in("v.status", sts)
         w.add("status", s, prm)
@@ -939,8 +962,8 @@ def finding_where(p):
         if str(p.get(key) or "").isdigit():
             w.add(key, f"{col}>=?", [db.iso(db.now() - timedelta(days=int(p[key])))])
     _host_filters(w, p, "finding")
-    eq, ep = _evidence(p, "v.source", "vulns")
-    if eq:
+    if ev == "unverified" and p.get("mode") is None:
+        eq, ep = _evidence(p, "v.source", "vulns")
         w.add("evidence", eq, ep)
     sevs = _multi(p, "severity")
     if sevs:
@@ -992,7 +1015,8 @@ def _find_facets(w, want):
 
 _FIND_CSV = [("IP", "ip"), ("Port", "port"), ("Hostname", "hostname"), ("ASN", "asn"), ("Country", "country"),
              ("Finding id", "vuln_id"), ("Name", "name"), ("Severity", "severity"), ("CVSS", "cvss"), ("EPSS", "epss"),
-             ("KEV", "kev"), ("Category", "category"), ("Source", "source"), ("Evidence", "evidence"), ("Status", "status"),
+             ("KEV", "kev"), ("Category", "category"), ("Source", "source"), ("Evidence", "evidence"),
+             ("Mode", lambda r: ui_active.classify(r.get("source"))), ("Status", "status"),
              ("Remediation", "remediation"), ("First seen", "first_seen"), ("Last seen", "last_seen")]
 
 
@@ -1022,11 +1046,16 @@ def explore_findings(request: Request):
     out = {"total": total, "page": page, "size": size, "rows": rows, "status": st,
            "query": [{"kind": k, "value": str(v)} for k, v in parse_search(p.get("q"))]}
     # the evidence toggle counts every filter except evidence and severity (as /vulns does), in SQL instead of Python
-    es, ep = w.sql(exclude=("evidence", "severity"))
+    es, ep = w.sql(exclude=("evidence", "severity", "mode"))
     ev = {"active": 0, "passive": 0, "unverified": 0}
     for r in db.rows(f"SELECT v.source s, COUNT(*) n {_FIND_FROM} WHERE {es} GROUP BY v.source", ep):
         ev[evidence.classify(r["s"])] += r["n"]
     out["evidence"] = ev
+    ms, mp = w.sql(exclude="mode")
+    mc = db.one(f"SELECT COUNT(*) total, {ui_active.split_cols('v')} {_FIND_FROM} WHERE {ms}", mp) or {}
+    out["modes"] = {"active": int(mc.get("active") or 0), "passive": int(mc.get("passive") or 0), "all": int(mc.get("total") or 0)}
+    out["mode"] = w.mode
+    ui_active.annotate(rows)
     cs, cp = w.sql(exclude="severity")
     out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(v.severity='critical') critical, SUM(v.severity='high') high,
                               SUM(v.severity='medium') medium, SUM(v.severity='low') low,
