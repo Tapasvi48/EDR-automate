@@ -15,18 +15,19 @@ class NmapModes(unittest.TestCase):
         scripts = c[c.index("--script") + 1]
         self.assertNotIn("default", scripts)
         self.assertIn("vulners", scripts)
-        self.assertEqual(c[c.index("--script-timeout") + 1], "20s")
+        # 20 s killed slow vulnerability scripts before they printed (owner: "nmap finds no vulnerabilities now")
+        self.assertEqual(c[c.index("--script-timeout") + 1], "30s")
 
     def test_standard_is_light_with_one_os_try(self):
         c = self.cmd("standard")
         self.assertIn("--version-light", c)
         self.assertEqual(c[c.index("--max-os-tries") + 1], "1")
-        self.assertEqual(c[c.index("--script-timeout") + 1], "30s")
+        self.assertEqual(c[c.index("--script-timeout") + 1], "45s")
 
     def test_thorough_uses_full_version_probes(self):
         c = self.cmd("thorough")
         self.assertNotIn("--version-light", c)
-        self.assertEqual(c[c.index("--script-timeout") + 1], "60s")
+        self.assertEqual(c[c.index("--script-timeout") + 1], "90s")
 
     def test_settings_override_the_mode(self):
         c = self.cmd("fast", nmap_script_timeout="45", nmap_version_intensity="7")

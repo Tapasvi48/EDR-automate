@@ -409,7 +409,11 @@ DEFAULT_SETTINGS = {
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
     "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
-    "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 20, standard 30, thorough 60)
+    "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 30, standard 45, thorough 90)
+    "nmap_identify_unknown": "1",          # a second nmap (version intensity 5 + banner) on ports the verify pass left unidentified (not in fast mode)
+    "ident_version_intensity": "5",        # that second pass's --version-intensity (0-9)
+    "ident_max_ports": "8",                # at most this many unidentified ports per host get the second pass
+    "ident_host_timeout": "120",           # its nmap --host-timeout (s)
     "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
     "outside_connect_timeout": "5",        # outside lookups (RDAP, InternetDB, CVEDB, KEV, EPSS, NVD, vulners, feeds): connect limit (s)
     "outside_backoff_seconds": "300",      # after a lookup service fails to connect / answer, skip it this long (doubling, max 30 min) for every scan
@@ -605,6 +609,12 @@ def init_db(recover=True):
         c.execute("ALTER TABLE ports ADD COLUMN miss_count INTEGER DEFAULT 0")
     if "extrainfo" not in pcols:  # nmap's version extra-info — where a banner names its own OS ("... Ubuntu 2ubuntu2.13")
         c.execute("ALTER TABLE ports ADD COLUMN extrainfo TEXT")
+    # service_hint: what the port NUMBER usually carries (nmap's nmap-services guess, method="table") for a port whose
+    # service nothing identified — a hint, never shown as the service. check_note: why a port a passive source or
+    # masscan reported is not listed open (nmap probed it and found it closed / filtered).
+    for col in ("service_hint", "check_note"):
+        if col not in pcols:
+            c.execute(f"ALTER TABLE ports ADD COLUMN {col} TEXT")
     wcols = {r[1] for r in c.execute("PRAGMA table_info(web)")}
     if "source" not in wcols:  # same provenance for the fingerprinted web service (httpx | tlsx | nmap | passive)
         c.execute("ALTER TABLE web ADD COLUMN source TEXT")
