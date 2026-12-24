@@ -190,8 +190,8 @@ def _profile_matches(pols):
     return {k: policy.profile_of(pols[k]) for k in policy.CADENCES}
 
 
-def preview(which="all", steps=None):
-    base = db.get_settings()
+def preview(which="all", steps=None, tuning=None):
+    base = {**db.get_settings(), **(tuning or {})}   # tuning: an unsaved profile's own rates / sweep size
     limits = _limits(base)
     pols = policy.get_all()
     current = _profile_matches(pols)
@@ -231,18 +231,19 @@ def preview(which="all", steps=None):
 
 
 @router.get("/api/easm/policies/preview")
-def get_policy_preview(profile: str = "all", steps: str = ""):
+def get_policy_preview(profile: str = "all", steps: str = "", tuning: str = ""):
     """Read-only. profile = all | basic | standard | complete | ondemand | weekly; or steps = a policy as JSON (an
-    unsaved edit) — validated, never stored."""
+    unsaved edit) — validated, never stored — with tuning = a profile's own rates as JSON (optional)."""
     if steps:
         try:
             raw = json.loads(steps)
+            tune = json.loads(tuning) if tuning else {}
         except ValueError:
-            raise HTTPException(400, "steps must be JSON")
+            raise HTTPException(400, "steps and tuning must be JSON")
         clean, errs = policy.validate(raw)
         if errs:
             raise HTTPException(400, errs[0])
-        return preview(steps=clean)
+        return preview(steps=clean, tuning=_clean_tuning(tune))
     if profile not in ("all", *policy.PROFILES, *policy.CADENCES):
         raise HTTPException(400, "profile must be all, " + ", ".join([*policy.PROFILES, *policy.CADENCES]))
     return preview(profile)

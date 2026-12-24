@@ -148,6 +148,15 @@ class Api(unittest.TestCase):
         self.assertNotIn("udp", d["profiles"][0]["commands"])
         self.assertEqual(policy.get("ondemand"), policy.PROFILES["standard"])   # a preview never stores anything
 
+    def test_unsaved_profile_rates_reach_the_preview(self):
+        steps = json.dumps(policy.PROFILES["fast"])
+        d = self.client.get("/api/easm/policies/preview", params={"steps": steps, "tuning": json.dumps({"fast_rate": 120})}).json()
+        cmds = " ".join(c["cmd"] for c in d["profiles"][0]["commands"].get("ports", []))
+        self.assertIn("--rate", cmds)
+        self.assertIn(str(max(120, ui_policies._floor() or 0)), cmds)
+        self.assertEqual(self.client.get("/api/easm/policies/preview", params={"steps": steps, "tuning": "{x"}).status_code, 400)
+        self.assertEqual(self.client.get("/api/easm/policies/preview", params={"steps": steps, "tuning": json.dumps({"fast_rate": 1})}).status_code, 400)
+
     def test_bad_requests(self):
         self.assertEqual(self.client.get("/api/easm/policies/preview?profile=nope").status_code, 400)
         self.assertEqual(self.client.get("/api/easm/policies/preview?steps=%7Bx").status_code, 400)
