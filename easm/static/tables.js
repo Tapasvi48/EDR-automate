@@ -247,6 +247,8 @@
       bulk.style.display = n ? "flex" : "none"; if (n) bulk.querySelector("[data-bsel]").textContent = `${fmt(n)} selected`; };
     const exportCsv = (rows) => { const idx = visIdx(); const out = [idx.map((i) => plainHeads[i]), ...rows.map((b) => idx.map((i) => b.cells[i] || ""))]; qsDownload(title.replace(/\s+/g, "_") + ".csv", qsCsv(out)); toast(`Exported ${rows.length} row${rows.length === 1 ? "" : "s"} to CSV`); };
     const cellText = (b, i) => (b.cells[i] == null ? "" : String(b.cells[i])).replace(/\s+/g, " ").trim();
+    const cv = (x) => String(x == null ? "" : x).replace(/\s+/g, " ").replace(/^[\s·]+|[\s·]+$/g, "");   // a cell's value without the block separators
+    const fvals = (b, i) => qsVals(b.fv && b.fv[i] != null ? b.fv[i] : cellText(b, i)).map(cv).filter(Boolean);
     const reload = () => { st.page = 1; load(); };
     fetch_.reload = () => load();
 
@@ -279,7 +281,7 @@
       const k = colKey(i);
       if (F) { if (k) openField(anchor, k, plainHeads[i]); else toast(`${plainHeads[i]} cannot be filtered on this table — use the search box.`, true); return; }
       const counts = {};
-      allBuilt.forEach((b) => qsVals(b.fv && b.fv[i] != null ? b.fv[i] : cellText(b, i)).forEach((x) => { if (x) counts[x] = (counts[x] || 0) + 1; }));
+      allBuilt.forEach((b) => new Set(fvals(b, i)).forEach((x) => { counts[x] = (counts[x] || 0) + 1; }));
       (st.colFilters[i] || []).forEach((x) => { if (!(x in counts)) counts[x] = 0; });
       const values = Object.keys(counts).sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" })).map((x) => ({ value: x, n: counts[x] }));
       AQ.valuePop(anchor, { title: plainHeads[i], values, selected: st.colFilters[i] || [],
@@ -383,7 +385,7 @@
       if (my !== seq && serverPaged) { /* a newer load is in flight; keep painting only the newest */ }
       bodyEl.style.opacity = "";
       const cf = Object.entries(st.colFilters || {}).filter(([, vals]) => vals && vals.length);
-      if (cf.length && !serverPaged) built = built.filter((b) => cf.every(([i, vals]) => qsVals(b.fv && b.fv[+i] != null ? b.fv[+i] : cellText(b, +i)).some((x) => vals.includes(x))));
+      if (cf.length && !serverPaged) built = built.filter((b) => cf.every(([i, vals]) => fvals(b, +i).some((x) => vals.includes(x))));
       // a server-paged table sorts on the server where it can; a column the server cannot sort sorts this page
       if (st.sort && (!serverPaged || !(fetch_.serverSorts && fetch_.serverSorts[st.sort.i]))) { const { i, dir } = st.sort; const sv = (b) => { const x = (b.svals && b.svals[i] != null) ? b.svals[i] : b.cells[i]; return x == null ? "" : x; }; built.sort((a, b) => qsCmp(sv(a), sv(b)) * dir); }
       if (!serverPaged) allBuilt = built;
