@@ -590,7 +590,7 @@ def _trend(snap):
     return {"added": int(round(added)), "removed": int(round(removed)), "pct": round((added - removed) / base * 100, 1)}
 
 
-def _emergent(snap, limit=3):
+def _emergent(snap, limit=2):
     """Open KEV or critical findings first seen in their seed's latest finished scan."""
     acc = {}
     for u in snap["uni"]:
@@ -772,7 +772,7 @@ def solution(sid: str, request: Request):
     n_other = sum(1 for m in members if not str(m["vuln_id"]).upper().startswith("CVE-"))
     parts = [f"{o['title']} to resolve " + ", ".join(x for x in (
         f"{n_cve} CVE{'s' if n_cve != 1 else ''}" if n_cve else "",
-        f"{n_other} other finding type{'s' if n_other != 1 else ''}" if n_other else "") if x) +
+        f"{n_other} {'other ' if n_cve else ''}finding type{'s' if n_other != 1 else ''}" if n_other else "") if x) +
         f" on {o['assets']} asset{'s' if o['assets'] != 1 else ''} ({o['services']} service{'s' if o['services'] != 1 else ''})."]
     if o["kev"]:
         parts.append(f"{o['kev']} of them {'is' if o['kev'] == 1 else 'are'} on the CISA Known Exploited Vulnerabilities list.")
@@ -783,7 +783,8 @@ def solution(sid: str, request: Request):
         if o["epss"]:
             bits.append(f"highest EPSS {o['epss'] * 100:.1f}%")
         if bits:
-            parts.append(" and ".join(bits).capitalize() + ".")
+            t = " and ".join(bits)
+            parts.append(t[:1].upper() + t[1:] + ".")
     if o["new"]:
         parts.append(f"{o['new']} affected endpoint{'s were' if o['new'] != 1 else ' was'} first seen in the latest scan.")
     if "exposure" in kinds and "finding" not in kinds:

@@ -4699,7 +4699,7 @@ function gauge(id, color, pct) {
 }
 
 // old route ids that no longer have a page of their own — redirected, never "Page not found"
-const ROUTE_ALIASES = { scans: "dashboard", console: "dashboard", remediation: "vulns", modules: "settings" };
+const ROUTE_ALIASES = { scans: "dashboard", console: "dashboard", modules: "settings" };   // #remediation is the Remediation Hub (remed.js)
 
 /* modules this deployment turns off (production edition: EASM_EDITION / EASM_HIDE_MODULES on the server). Their code
    stays; they leave the rail and their links land on the overview. */
