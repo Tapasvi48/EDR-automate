@@ -248,7 +248,8 @@ def fresh_db(tmp):
     db.DB_PATH = os.path.join(tmp, f"bench-{time.time_ns()}.db")
     db._FERNET["checked"] = False
     scanner._TOOL_SEM["sem"] = None
-    scanner._DISC_SEM["sem"] = None
+    if hasattr(scanner, "_DISC_SEM"):   # absent before the scale work: the script also measures older code
+        scanner._DISC_SEM["sem"] = None
     db.init_db()
     db.set_settings({"cve_match_enabled": "0", "first_scan_deep": "0", "deep_scan_biweekly": "0",
                      "deep_recheck_hours": "0", "bbot_enabled": "0", "artifacts_enabled": "1"})
@@ -386,6 +387,12 @@ def scenario_db(n_hosts, tmp):
         ms = (time.perf_counter() - t0) / 50 * 1000
         scan = "SCAN " in plan and "USING" not in plan.split("SCAN ", 1)[1].split("|")[0]
         print(f"  {name:22s} {ms:7.3f} ms  {'FULL SCAN  ' if scan else ''}{plan}")
+    if hasattr(scanner, "_known_tcp_many"):
+        t = db.rows("SELECT * FROM targets")
+        t0 = time.perf_counter()
+        for _ in range(50):
+            scanner._known_tcp_many(t)
+        print(f"  {'known tcp (_known_tcp_many)':22s} {(time.perf_counter() - t0) / 50 * 1000:7.3f} ms  (the scan's query now)")
     jm = c.execute("PRAGMA journal_mode").fetchone()[0]
     bt = c.execute("PRAGMA busy_timeout").fetchone()[0]
     print(f"  journal_mode={jm} busy_timeout={bt}")

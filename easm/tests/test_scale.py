@@ -445,14 +445,14 @@ class ResumeTests(Base):
         live = {"45.33.32.1": [80], "45.33.32.2": [80]}
         self.scan(target_id=tid, live=live)
         self.assertEqual(len(self.events("nuclei")), 2)
-        fp_row = db.one("SELECT deep_fp, deep_at FROM hosts WHERE ip='45.33.32.1'")
-        self.assertTrue(fp_row["deep_fp"])
-        # the next scan is interrupted by a restart after it started; .1 had finished its deep pass in it, .2 not
-        t_start = db.iso(db.now() - timedelta(minutes=10))
-        sid = self.c.execute("INSERT INTO scans(target_id, status, started_at) VALUES (?, 'running', ?)", (tid, t_start)).lastrowid
+        first = db.one("SELECT id FROM scans ORDER BY id DESC LIMIT 1")["id"]
+        row = db.one("SELECT pass_scan_id, pass_fp FROM hosts WHERE ip='45.33.32.1'")
+        self.assertEqual(row["pass_scan_id"], first)   # stamped as the host's deep pass ended
+        # the next scan is interrupted by a restart; .1 had finished its deep pass in it, .2 had not
+        sid = self.c.execute("INSERT INTO scans(target_id, status, started_at) VALUES (?, 'running', ?)",
+                             (tid, db.iso(db.now() - timedelta(minutes=10)))).lastrowid
         self.c.execute("UPDATE targets SET last_attempt_scan_id=? WHERE id=?", (sid, tid))
-        self.c.execute("UPDATE hosts SET deep_at=? WHERE ip='45.33.32.1'", (db.iso(db.now() - timedelta(minutes=5)),))
-        self.c.execute("UPDATE hosts SET deep_at=? WHERE ip='45.33.32.2'", (db.iso(db.now() - timedelta(hours=2)),))
+        self.c.execute("UPDATE hosts SET pass_scan_id=? WHERE ip='45.33.32.1'", (sid,))
         self.c.commit()
         db.recover_interrupted()
         self.c.commit()
@@ -460,10 +460,24 @@ class ResumeTests(Base):
         self.scan(target_id=tid, live=live)
         self.assertEqual([e[1] for e in self.events("nuclei")], ["45.33.32.2"])   # .1 resumed: not run again
         self.assertEqual(sorted({e[1] for e in self.events("nmap")}), ["45.33.32.1", "45.33.32.2"])  # still measured
-        row = db.one("SELECT message FROM scans ORDER BY id DESC LIMIT 1")
-        self.assertIn("interrupted scan", row["message"])
-        # a skipped engine's silence closes nothing; the resumed host keeps its old fingerprint stamp
-        self.assertEqual(db.one("SELECT deep_fp FROM hosts WHERE ip='45.33.32.1'")["deep_fp"], fp_row["deep_fp"])
+        msg = db.one("SELECT message FROM scans ORDER BY id DESC LIMIT 1")["message"]
+        self.assertIn("interrupted scan", msg)
+        # the scan after that resumes nothing: its predecessor finished
+        self.log.clear()
+        self.scan(target_id=tid, live=live)
+        self.assertEqual(len(self.events("nuclei")), 2)
+
+    def test_changed_services_are_not_resumed(self):
+        tid = self.add("45.33.32.0/29")
+        self.c.execute("UPDATE targets SET last_full_sweep_at=? WHERE id=?", (db.iso(), tid))
+        sid = self.c.execute("INSERT INTO scans(target_id, status, started_at, interrupted_at) VALUES (?, 'error', ?, ?)",
+                             (tid, db.iso(), db.iso())).lastrowid
+        self.c.execute("UPDATE targets SET last_attempt_scan_id=? WHERE id=?", (sid, tid))
+        self.c.execute("INSERT INTO hosts(ip, target_id, up, pass_scan_id, pass_fp) VALUES ('45.33.32.1', ?, 1, ?, 'old')",
+                       (tid, sid))
+        self.c.commit()
+        self.scan(target_id=tid, live={"45.33.32.1": [80]})
+        self.assertEqual([e[1] for e in self.events("nuclei")], ["45.33.32.1"])
 
     def test_no_resume_outside_the_window(self):
         tid = self.add("45.33.32.0/29")

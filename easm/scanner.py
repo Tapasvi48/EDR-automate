@@ -2510,8 +2510,8 @@ def _known_hosts_many(targets):
 
 
 def _resume_since(tids, s, now=None):
-    """Start time of the latest INTERRUPTED scan of these seeds when nothing finished them since and it is younger
-    than resume_window_hours — the window in which a host's completed deep pass still counts — else None."""
+    """The latest INTERRUPTED scan of these seeds (its id) when it is the seeds' latest attempt and started within
+    resume_window_hours, else None: the scan that follows may skip the slow engines on hosts that one finished."""
     try:
         hours = float(s.get("resume_window_hours") or 0)
     except (TypeError, ValueError):
@@ -2520,19 +2520,20 @@ def _resume_since(tids, s, now=None):
         return None
     now = now or db.now()
     ph = ",".join("?" * len(tids))
-    row = db.one(f"""SELECT MAX(sc.started_at) st FROM targets t JOIN scans sc ON sc.id=t.last_attempt_scan_id
+    row = db.one(f"""SELECT MAX(sc.id) sid FROM targets t JOIN scans sc ON sc.id=t.last_attempt_scan_id
                      WHERE t.id IN ({ph}) AND sc.interrupted_at IS NOT NULL AND sc.started_at>=?""",
                  list(tids) + [db.iso(now - timedelta(hours=hours))])
-    return (row or {}).get("st") or None
+    return (row or {}).get("sid") or None
 
 
-def _resume_done(ip, fp, since):
-    """True when this host's slow engines already ran, on the same service fingerprint, since `since` (an
-    interrupted scan's start): the resumed scan need not run them again."""
-    if not since or not fp:
+def _resume_done(ip, fp, interrupted_sid):
+    """True when this host's slow engines completed in the interrupted scan `interrupted_sid` on the same service
+    fingerprint (hosts.pass_scan_id / pass_fp, stamped as each host's deep pass ends): the resuming scan need not run
+    them again."""
+    if not interrupted_sid or not fp:
         return False
-    row = db.one("SELECT deep_fp, deep_at FROM hosts WHERE ip=?", (ip,)) or {}
-    return (row.get("deep_fp") or "") == fp and (row.get("deep_at") or "") >= since
+    row = db.one("SELECT pass_scan_id, pass_fp FROM hosts WHERE ip=?", (ip,)) or {}
+    return row.get("pass_scan_id") == interrupted_sid and (row.get("pass_fp") or "") == fp
 
 
 class _PhaseJob(dict):
@@ -3798,6 +3799,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         enrich_dead[t_] = enrich_dead.get(t_, 0) + 1
             apply_ip(ip, partial=True)
             _fp_stamp(ip)
+            if ip not in deep_hard and ip not in unreliable_ips and deep_fp.get(ip):
+                # what a scan that resumes this one (after a restart) needs: this host's slow engines are done
+                db.get_conn().execute("UPDATE hosts SET pass_scan_id=?, pass_fp=? WHERE ip=?", (sid, deep_fp[ip], ip))
             db.get_conn().commit()
             _post_ready(ip)
 

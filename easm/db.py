@@ -642,6 +642,9 @@ def init_db():
         c.execute("ALTER TABLE hosts ADD COLUMN owner TEXT")
     if "lob" not in hcols:
         c.execute("ALTER TABLE hosts ADD COLUMN lob TEXT")
+    for col, decl in (("pass_scan_id", "INTEGER"), ("pass_fp", "TEXT")):
+        if col not in hcols:   # the scan in which the host's slow engines last completed, and on what fingerprint
+            c.execute(f"ALTER TABLE hosts ADD COLUMN {col} {decl}")
     if "full_sweep_at" not in hcols:  # last all-port (1-65,535) sweep that covered this host; a newcomer gets one
         c.execute("ALTER TABLE hosts ADD COLUMN full_sweep_at TEXT")
     if "attribution" not in hcols:  # discovery attribution review: unverified | owned | third-party | out-of-scope
