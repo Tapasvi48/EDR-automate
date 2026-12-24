@@ -401,12 +401,15 @@ DEFAULT_SETTINGS = {
     "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
     "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 20, standard 30, thorough 60)
     "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
+    "outside_connect_timeout": "5",        # outside lookups (RDAP, InternetDB, CVEDB, KEV, EPSS, NVD, vulners, feeds): connect limit (s)
+    "outside_backoff_seconds": "300",      # after a lookup service fails to connect / answer, skip it this long (doubling, max 30 min) for every scan
     "outside_tls_insecure": "1",           # 1 = outside lookups (RDAP, RIPEstat, InternetDB, crt.sh, feeds) skip certificate checks, for a network that re-signs HTTPS (Zscaler); 0 = verify (put the proxy root CA in easm/certs)
     "cve_match_enabled": "1",              # match every open port's version to CVEs (vulners, then NVD), beside nmap's vulners script
     "cve_match_budget": "120",             # seconds of CVE lookups per host at most
     "cve_match_max_per_port": "25",        # CVE findings kept per port (highest CVSS first)
     "verify_workers": "16",                # nmap verification runs at once (one per live host)
-    "identity_workers": "8",               # RDAP / whois owner lookups at once at the end of a scan
+    "identity_workers": "8",               # RDAP / whois owner lookups at once (they start as each host is verified)
+    "identity_wait": "20",                 # at the end of a scan, wait at most this long (s) for owner lookups still running; the rest finish in the background
     "curl_timeout": "8",                   # curl web probe per URL (s)
     "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
     "openssl_timeout": "15",               # openssl s_client certificate read per port (s)

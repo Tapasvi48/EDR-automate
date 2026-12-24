@@ -781,8 +781,11 @@ def _parse_nmap(xml_text):
         hn = host.find("hostnames/hostname")
         # nmap lists several candidate matches; the first is not the best when --osscan-guess is on, so take the
         # highest-reported accuracy and keep it out of os_guess itself (the UI says what kind of proof this is).
-        matches = [(int(m.get("accuracy") or 0), m) for m in host.findall("os/osmatch")]
-        os_el = max(matches)[1] if matches else None
+        # key=: two matches of the same accuracy (common: "Linux 4.15 - 5.8" and "Linux 5.0", both 95) used to make
+        # max() compare the XML elements themselves, raise TypeError and lose the whole host's verification
+        matches = [(int(m.get("accuracy")) if str(m.get("accuracy") or "").isdigit() else 0, m)
+                   for m in host.findall("os/osmatch")]
+        os_el = max(matches, key=lambda m: m[0])[1] if matches else None
         rec = out.setdefault(addr, {"hostname": hn.get("name") if hn is not None else "", "os_guess": os_el.get("name") if os_el is not None else "", "ports": [], "vulns": []})
         if hn is not None and hn.get("type"):
             rec["hostname_type"] = hn.get("type")   # "user" = the name the scan was given; "PTR" = reverse DNS
@@ -3143,6 +3146,44 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             with _apply_lock:
                 _merge_rec(merged.setdefault(ip, {"ports": [], "vulns": [], "web": [], "hostname": "", "os_guess": ""}), rec)
 
+        # ---- identity (ASN + owner: RDAP / routing) runs in the background from the moment a host is verified, so
+        # the lookups overlap the port / web phases instead of queueing at the end of the scan. The end of the scan
+        # waits for them at most identity_wait seconds; a lookup still running then writes its host when it answers.
+        ident = {"pool": None, "futs": {}, "lock": threading.Lock()}
+        ident_errs = []
+        ident_on = s.get("policy_identity", "1") == "1"
+
+        def _ident_job(ip):
+            def _load(ip=ip):
+                got = intel.identities([ip], workers=1).get(ip) or {}
+                if got.get("errors"):
+                    with _apply_lock:
+                        ident_errs.append("; ".join(sorted(set(got["errors"].values())))[:200])
+                    return None   # not cached: the next scan asks again
+                return {ip: got}
+            got = (cached_call("identity-2", ip, 86400, _load) or {}).get(ip)
+            if got:
+                ic = db.get_conn()
+                ic.execute("""UPDATE hosts SET asn=?, asn_holder=?, netname=?, country=?, org=?, identity_at=?, whois=? WHERE ip=?""",
+                           (got.get("asn", ""), got.get("asn_holder", ""), got.get("netname", ""), got.get("country", ""),
+                            got.get("org", ""), db.iso(), json.dumps(got.get("whois") or {}), ip))
+                ic.commit()
+            return got
+
+        def _ident_start(ips):
+            """Queue the owner lookup of these hosts (public addresses only: a private / loopback / reserved
+            address has no registry record to find)."""
+            if not ident_on:
+                return
+            with ident["lock"]:
+                for ip in ips:
+                    if ip in ident["futs"] or not intel.is_public(ip):
+                        continue
+                    if ident["pool"] is None:
+                        ident["pool"] = ThreadPoolExecutor(max_workers=max(1, int(s.get("identity_workers") or 8)),
+                                                           thread_name_prefix=f"easm-ident-{sid}")
+                    ident["futs"][ip] = ident["pool"].submit(_ident_job, ip)
+
         def apply_ip(ip, partial):
             """Write one IP's accumulated record down. partial=True defers close/fix diffing to the final apply.
             Uses the calling thread's own SQLite connection (db.get_conn is thread-local), so it is safe to call
@@ -3729,8 +3770,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 # versions get CVEs even when nmap's own vulners script cannot reach vulners.com
                 from . import cvematch
                 for rip, rec in r1.items():
+                    m_errs = {}   # this host's own lookup errors (verify workers run side by side)
                     try:
-                        got = cvematch.match_ports(rec.get("ports") or [], s)
+                        got = cvematch.match_ports(rec.get("ports") or [], s, errors=m_errs)
                     except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
                         got = []
                         with _apply_lock:
@@ -3778,6 +3820,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     all_tips.setdefault(ip, tgt_of(ip))
                     apply_ip(ip, partial=True)
                     got.append(ip)
+            stale_ips = {r_["ip"] for r_ in db.rows(
+                f"SELECT ip FROM hosts WHERE ip IN ({','.join('?' * len(got))}) AND (COALESCE(identity_at,'')='' OR COALESCE(asn,'')='')",
+                got)} if got else set()
+            _ident_start([ip for ip in got if ip in stale_ips])
             return got
 
         def _plan_deep(ip):
@@ -4530,34 +4576,31 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             rows = c.execute(f"SELECT ip FROM hosts WHERE ({stale}) AND (target_id IN ({ph}) OR last_scan_id=?)", tids + [sid]).fetchall()
         else:
             rows = c.execute(f"SELECT ip FROM hosts WHERE ({stale})").fetchall()
-        need = [r["ip"] for r in rows if db.ip_to_num(r["ip"]) is not None][:600]
-        if need and s.get("policy_identity", "1") == "1":
-            STATUS.update(total=len(need), done=0, phase=f"identity · ASN / whois · {len(need)} hosts")
-            idents = {}
-            # one RDAP / whois lookup per address, several at once: one after another, a /24 with 200 live hosts
-            # waited 200 lookups in a row at the very end of the scan
-            def _ident(ip):
-                def _load(ip=ip):
-                    got = intel.identities([ip], workers=1).get(ip) or {}
-                    if got.get("errors"):
-                        with _apply_lock:
-                            cve_errs.append("owner lookup: " + "; ".join(sorted(set(got["errors"].values())))[:200])
-                        return None   # not cached: the next scan asks again
-                    return {ip: got}
-                return cached_call("identity-2", ip, 86400, _load)
-            with ThreadPoolExecutor(max_workers=max(1, min(int(s.get("identity_workers") or 8), len(need)))) as ix:
-                for n_q, got in enumerate(ix.map(_ident, need), 1):
-                    _checkpoint(job)
-                    idents.update(got or {})
-                    STATUS["done"] = n_q
-            for n_id, (ip, idn) in enumerate(idents.items(), 1):
-                if idn:
-                    c.execute("""UPDATE hosts SET asn=?, asn_holder=?, netname=?, country=?, org=?, identity_at=?, whois=? WHERE ip=?""",
-                              (idn.get("asn", ""), idn.get("asn_holder", ""), idn.get("netname", ""),
-                               idn.get("country", ""), idn.get("org", ""), db.iso(),
-                               json.dumps(idn.get("whois") or {}), ip))
-                STATUS["done"] = n_id
-            c.commit()
+        need = [r["ip"] for r in rows if db.ip_to_num(r["ip"]) is not None and intel.is_public(r["ip"])][:600]
+        _ident_start(need)
+        with ident["lock"]:
+            futs = dict(ident["futs"])
+        if futs:
+            pending = [f for f in futs.values() if not f.done()]
+            budget = max(0.0, float(s.get("identity_wait") or 20))
+            STATUS.update(total=len(futs), done=len(futs) - len(pending),
+                          phase=f"identity · ASN / whois · {len(futs)} hosts")
+            deadline = time.monotonic() + budget
+            while pending and time.monotonic() < deadline:
+                _checkpoint(job)
+                done_, pending = wait(pending, timeout=min(1.0, max(0.0, deadline - time.monotonic())))
+                STATUS["done"] = len(futs) - len(pending)
+            if pending:
+                notes.append(f"owner lookup (RDAP / routing) still running for {len(pending)} host(s) after "
+                             f"{int(budget)} s: their owner and ASN are filled in when it answers")
+            with _apply_lock:
+                why = sorted(set(ident_errs))
+                n_bad = len(ident_errs)
+            if why:
+                notes.append(f"owner lookup failed for {n_bad} host(s): {why[0]}")
+        if ident["pool"] is not None:
+            # a lookup still running finishes in the background and writes its own host; a cancelled scan drops the queue
+            ident["pool"].shutdown(wait=False, cancel_futures=bool(job.get("cancel_requested")))
         # ---------------- hosts in scope this authoritative scan could not reach: offline after N misses ----------------
         # Skip entirely if the scan was cancelled: a half-finished scan never reached most of its scope, so every
         # un-scanned host would be falsely marked offline. Same for an asset-level scan (it measured a handful of IPs)
@@ -5012,8 +5055,7 @@ def command_preview(pol, s=None):
         "tlsx": ["openssl", "s_client", "-connect", f"{host}:443", "-showcerts", "|", "openssl", "x509", "-noout", "-subject",
                  "-issuer", "-enddate", "-ext", "subjectAltName"],
         "sslscan": ["sslscan", "--no-colour", "--no-failed", "--xml=-", f"{host}:443"],
-        "testssl": ["testssl", "--fast", "--quiet", "--warnings", "off", "--connect-timeout", "5", "--openssl-timeout", "5",
-                    "--jsonfile-pretty", "<report.json>", f"{host}:443"],
+        "testssl": ["testssl", *enrich.TESTSSL_ARGS, "--jsonfile", "<report.json>", f"{host}:443"],
         "nikto": ["nikto", "-h", url, "-maxtime", "40s", "-Tuning", "123bde", "-nointeractive", "-ask", "no", "-Format", "json", "-o", "<report.json>"],
         "zap": ["java", "-Xmx512m", "-jar", "/opt/zap/zap-<version>.jar", "-cmd", "-silent", "-dir", "<fresh home>",
                 "-host", "127.0.0.1", "-port", "<free port>", "-config", "start.checkForUpdates=false", "...",

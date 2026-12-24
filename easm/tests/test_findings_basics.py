@@ -407,10 +407,12 @@ class KevEpssTests(unittest.TestCase):
         saved = dict(sources._KEV_CACHE)
         try:
             sources._KEV_CACHE.update(at=0.0, data=None)
-            with mock.patch("requests.get", side_effect=OSError("blocked")) as g:
+            sess = mock.Mock()
+            sess.get.side_effect = OSError("blocked")
+            with mock.patch.object(sources, "_session", return_value=sess):
                 self.assertEqual(sources._kev_feed({}), set())
                 self.assertEqual(sources._kev_feed({}), set())
-            self.assertEqual(g.call_count, 1)
+            self.assertEqual(sess.get.call_count, 1)
         finally:
             sources._KEV_CACHE.update(at=saved["at"], data=saved["data"])
 
