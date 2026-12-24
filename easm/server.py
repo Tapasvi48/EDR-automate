@@ -876,11 +876,18 @@ def del_target(tid: int):
 def _stop_seed_scans(tid, wait_seconds=20):
     """A seed being deleted must not keep scanning: cancel its local scan (and wait for it to reach a checkpoint, so
     it cannot write rows back after the delete) and its queued / running remote jobs. Returns how many were stopped."""
-    # a batch scan that covers this seed is stopped too (its other seeds are scanned again on a later run)
-    jids = [j["job_id"] for j in scanner.jobs_snapshot()
+    # a batch scan that covers this seed is stopped too. Its other seeds were stamped as attempted when it started, so
+    # they would wait a whole repeat interval; the stopped batch is marked interrupted instead, which makes them due
+    # again after resume_interrupted_minutes, and the next run skips the hosts it had already finished.
+    jobs = [j for j in scanner.jobs_snapshot()
             if j.get("running") and (j.get("scope_target_id") == tid or tid in (j.get("scope_target_ids") or ()))]
+    jids = [j["job_id"] for j in jobs]
     for jid in jids:
         scanner.cancel_scan(jid)
+    for j in jobs:
+        if j.get("scope_target_ids") and j.get("scan_id"):
+            db.get_conn().execute("UPDATE scans SET interrupted_at=COALESCE(interrupted_at, ?) WHERE id=?",
+                                  (db.iso(), int(j["scan_id"])))
     rjobs = db.rows("SELECT id FROM remote_jobs WHERE target_id=? AND status IN ('queued','running')", (tid,))
     for r in rjobs:
         remote.cancel(r["id"])

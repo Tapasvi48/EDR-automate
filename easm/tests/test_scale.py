@@ -570,3 +570,23 @@ class SyncBatchTests(Base):
         self.assertEqual([r["local_scan_id"] for r in sync.pending(include_old=True, limit=2)], [new])
         self.assertEqual([r["local_scan_id"] for r in sync.pending(include_old=True, limit=2)], [new])
         self.assertEqual(sync.status()["pushed"], 4)    # the batch-done marks are not counted as pushes
+
+
+class DeleteSeedOfBatchTests(Base):
+    def test_other_seeds_of_a_stopped_batch_are_due_again_soon(self):
+        from easm import server
+        a, b = self.add("203.0.113.1", schedule=1440), self.add("203.0.113.2", schedule=1440)
+        db.set_settings({"resume_interrupted_minutes": "15"})
+        sid = self.c.execute("""INSERT INTO scans(target_id, scope, kind, status, started_at, target_ids)
+                                VALUES (NULL, 'batch', 'full', 'running', ?, ?)""", (db.iso(), f"[{a}, {b}]")).lastrowid
+        self.c.execute("UPDATE targets SET last_attempt_at=?, last_attempt_scan_id=?", (db.iso(), sid))
+        with scanner._JOBS_LOCK:
+            job = scanner._new_job("batch", "full", None)
+            job.update(scope_target_ids=[a, b], scan_id=sid)
+        with mock.patch.object(scanner, "cancel_scan", side_effect=lambda jid: job.update(running=False)):
+            self.assertEqual(server._stop_seed_scans(a, wait_seconds=1), 1)
+        self.c.execute("UPDATE scans SET status='cancelled', finished_at=? WHERE id=?", (db.iso(), sid))
+        self.assertIsNotNone(db.one("SELECT interrupted_at FROM scans WHERE id=?", (sid,))["interrupted_at"])
+        self.assertEqual([t["id"] for t in scanner.due_targets()], [])
+        later = db.now() + timedelta(minutes=16)
+        self.assertEqual([t["id"] for t in scanner.due_targets(later)], [a, b])
