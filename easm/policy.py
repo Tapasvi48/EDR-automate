@@ -118,8 +118,16 @@ NEEDS_VERIFY = ("udp", "katana", "web", "screenshots", "mirror")
 REMOVED_STEPS = tuple(st["key"] for st in STEPS if st.get("removed"))
 
 # Scan profiles: a whole policy in one click (Scan Policies → Profile). Both policies start on Standard.
-PROFILE_LABEL = {"basic": "Basic", "standard": "Standard", "complete": "Complete"}
+# Fastest first. A profile added later (fast, medium) only adds an entry: a stored policy and a seed or scan that
+# names basic / standard / complete reads exactly as before.
+PROFILE_ORDER = ("fast", "basic", "medium", "standard", "complete")
+PROFILE_LABEL = {"fast": "Fast", "basic": "Basic", "medium": "Medium", "standard": "Standard", "complete": "Complete"}
 PROFILE_NOTE = {
+    "fast": "Quickest, a few seconds a host (2,000 addresses well under an hour on one laptop): masscan on the top 100 + "
+            "major ports and the ports InternetDB already knows, nmap fast mode (light versions + the safe vulnerability "
+            "scripts) on what is open, version-to-CVE matching, the web title / technology / headers and the TLS "
+            "certificate, and the owner lookup. Tight per-tool limits and more hosts at once. No sub-domain search, UDP, "
+            "crawl, screenshots, sslscan / testssl, nikto or ZAP.",
     "basic": "Fastest, for 1,000-2,000 addresses a day: top 1,000 + major ports (no full sweep), nmap fast mode (light "
              "versions + the safe vulnerability scripts), version-to-CVE matching, curl + whatweb and the TLS "
              "certificate on web ports, InternetDB and the owner lookup. No UDP, crawl, sslscan / testssl, nikto, "
@@ -130,6 +138,10 @@ PROFILE_NOTE = {
                 "version-to-CVE matching and landing-page screenshots. No nikto, OWASP ZAP, deeper whatweb, wafw00f, site mirror or deep scan.",
     "complete": "Everything: all 65,535 ports on every scan, every web / TLS tool (testssl, nikto, the OWASP ZAP passive baseline, wafw00f), the site "
                 "mirror with page screenshots, and a deep scan when one is due. Several times slower than Standard.",
+    "medium": "Between Fast and Standard: top 1,000 + major ports (no full sweep), nmap standard mode (safe default and "
+              "vulnerability scripts, one OS guess), the top 20 UDP services, nuclei (no OAST / interactsh), sslscan, "
+              "landing-page screenshots, crt.sh + sub-domains + takeover check, and the owner lookup. No crawl, testssl, "
+              "nikto, ZAP, reputation feeds, OSINT archives or deep scan.",
 }
 FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the URL archives take minutes per domain
 STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan", "testssl"]   # testssl: first TLS port per host, within testssl_timeout
@@ -150,6 +162,36 @@ PROFILES = {
                  "katana": True, "nuclei": False, "web": list(DEFAULT_WEB_TOOLS), "screenshots": True, "mirror": True,
                  "identity": True, "bbot": False, "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS),
                  "osint_sources": list(OSINT_SOURCES)},
+    # Fast: a few seconds per host. InternetDB is the only passive source (its ports go to nmap with the sweep's), the
+    # sweep is the top ports (100 by PROFILE_TUNING) + major + known open, nmap fast mode, curl + whatweb and openssl.
+    # TODO(merge): "httpx" / "tlsx" are the web tokens on this branch (they run curl + whatweb / openssl); when the
+    # ProjectDiscovery httpx / tlsx come back the tokens stay the same, so nothing here needs to change.
+    "fast": {"passive": ["internetdb"], "ports": "top", "engines": ["masscan"], "verify": True, "nmap_mode": "fast",
+             "udp": False, "katana": False, "nuclei": False, "web": ["httpx", "tlsx"], "screenshots": False,
+             "mirror": False, "identity": True, "bbot": False, "deep": "off", "reputation_feeds": [], "osint_sources": []},
+    # Medium: Fast plus nmap standard mode, the top 20 UDP ports (PROFILE_TUNING), nuclei, sslscan and screenshots.
+    # nuclei is on only where the step is offered (it is a removed step on a branch without the OAST-free nuclei):
+    # a profile must stay in canonical form, and validate() forces a removed step off.
+    "medium": {"passive": ["internetdb", "crtsh", "subfinder", "dnsx", "takeover"], "ports": "top", "engines": ["masscan"],
+               "verify": True, "nmap_mode": "standard", "udp": True, "katana": False, "nuclei": "nuclei" not in REMOVED_STEPS,
+               "web": ["httpx", "tlsx", "sslscan"], "screenshots": True, "mirror": False, "identity": True, "bbot": False,
+               "deep": "off", "reputation_feeds": [], "osint_sources": []},
+}
+PROFILES = {k: PROFILES[k] for k in PROFILE_ORDER}   # the order the console lists them in
+# The UDP ports Medium probes (when Settings → udp_major_ports is empty): the 20 UDP services most often exposed,
+# telecom GTP and SIP included.
+MEDIUM_UDP_PORTS = (53, 67, 69, 111, 123, 137, 161, 162, 500, 514, 520, 623, 1434, 1900, 2123, 2152, 4500, 5060, 5353, 11211)
+# Settings a profile tightens when a scan runs it (effective_settings). A limit ("*_timeout", warm_top_ports) is only
+# ever lowered and a worker count ("*_workers") only ever raised, so an operator's own tighter limit or larger pool
+# stands; any other key is filled in only where Settings leaves it empty. basic / standard / complete change nothing.
+PROFILE_TUNING = {
+    "fast": {"warm_top_ports": 100, "host_timeout": 90, "nmap_script_timeout": 15, "curl_timeout": 5,
+             "openssl_timeout": 8, "whatweb_timeout": 20, "dig_timeout": 30, "screenshot_timeout": 15,
+             "verify_workers": 32, "identity_workers": 16, "enrich_workers": 8, "passive_workers": 8},
+    "medium": {"host_timeout": 240, "nmap_script_timeout": 25, "sslscan_timeout": 45, "screenshot_timeout": 20,
+               "udp_host_timeout": 90, "nuclei_web_timeout": 180, "nuclei_net_timeout": 90,
+               "verify_workers": 24, "identity_workers": 12, "enrich_workers": 6,
+               "udp_major_ports": ",".join(str(p) for p in MEDIUM_UDP_PORTS)},
 }
 # The policies this version used to ship as the default for both cadences (now the Complete profile). A stored policy
 # that is still exactly this was never customised: it moves to Standard once (see `get_all`).
@@ -168,11 +210,31 @@ DEFAULT_NOTES = {
 
 
 def profile_of(pol):
-    """The profile a policy matches exactly ("standard" / "complete"), or "custom"."""
+    """The profile a policy matches exactly ("fast" … "complete"), or "custom"."""
     for name, prof in PROFILES.items():
         if all(pol.get(k) == v for k, v in prof.items()):
             return name
     return "custom"
+
+
+def check_profile(name):
+    """A profile chosen for one run (Scan now / Run now / re-run): the profile key, or None for "the policy's own
+    steps" (missing, empty, "policy" or "default"). An unknown name raises ValueError with a message for the API."""
+    if name is None:
+        return None
+    key = str(name).strip().lower()
+    if key in ("", "policy", "default", "none"):
+        return None
+    if key not in PROFILES:
+        raise ValueError("profile must be one of: " + ", ".join(PROFILE_ORDER) + " (or leave it out for the policy)")
+    return key
+
+
+def for_run(cadence, profile=None):
+    """The steps one run takes: the chosen profile's when the run names one, else the stored policy of its cadence."""
+    if profile in PROFILES:
+        return _copy(PROFILES[profile])
+    return get(cadence or "ondemand")
 
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
@@ -180,10 +242,17 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
 
 
 def init_schema(c):
-    """Create the policy table and the scans.policy column (which policy a scan ran)."""
+    """Create the policy table, the scans.policy column (which policy a scan ran) and scans.scan_profile (the profile
+    a run was started with — empty when it ran its policy as stored), plus remote_jobs.profile for a queued scan."""
     c.executescript(SCHEMA)
-    if "policy" not in {r[1] for r in c.execute("PRAGMA table_info(scans)")}:
+    cols = {r[1] for r in c.execute("PRAGMA table_info(scans)")}
+    if "policy" not in cols:
         c.execute("ALTER TABLE scans ADD COLUMN policy TEXT")
+    if "scan_profile" not in cols:
+        c.execute("ALTER TABLE scans ADD COLUMN scan_profile TEXT")
+    rcols = {r[1] for r in c.execute("PRAGMA table_info(remote_jobs)")}
+    if rcols and "profile" not in rcols:
+        c.execute("ALTER TABLE remote_jobs ADD COLUMN profile TEXT")
 
 
 def _copy(p):
@@ -336,11 +405,32 @@ def cadence_for(target, s=None, now=None):
 
 
 # ------------------------------------------------------------------ applying a policy to one scan
-def effective_settings(s, pol):
+def _tune(e, profile):
+    """Apply PROFILE_TUNING[profile] to the settings dict e (see PROFILE_TUNING for the rules)."""
+    for key, val in (PROFILE_TUNING.get(profile) or {}).items():
+        cur = str(e.get(key) if e.get(key) is not None else "").strip()
+        if key.endswith("_timeout") or key == "warm_top_ports":
+            try:
+                e[key] = str(min(int(float(cur)), int(val)) if cur else int(val))
+            except ValueError:
+                e[key] = str(val)
+        elif key.endswith("_workers"):
+            try:
+                e[key] = str(max(int(float(cur)), int(val)) if cur else int(val))
+            except ValueError:
+                e[key] = str(val)
+        elif not cur:
+            e[key] = str(val)
+
+
+def effective_settings(s, pol, profile=None):
     """Settings with every tool step set by the policy. The policy is the single authority on WHICH tools run (the
     per-tool switches left Settings): a stale "off" from an older Settings page can no longer block a tool the policy
-    runs. What still gates a tool: it must be installed, and a keyed source still needs its API key."""
+    runs. What still gates a tool: it must be installed, and a keyed source still needs its API key.
+    `profile` (or, when None, the profile the policy matches exactly) also applies that profile's PROFILE_TUNING:
+    Fast and Medium tighten the per-tool limits and raise host parallelism."""
     e = dict(s)
+    _tune(e, profile if profile in PROFILES else profile_of(pol))
 
     def gate(flag, key):
         e[key] = "1" if flag else "0"
@@ -435,6 +525,20 @@ def _commands(pols, s):
     return out
 
 
+def _profile_commands(name, s):
+    """{step: [commands]} a run of this profile would start (same builders as the policies' Command view)."""
+    from . import scanner   # lazy: scanner imports this module
+    try:
+        return scanner.command_preview(PROFILES[name], s)
+    except Exception as e:  # noqa: BLE001 - a preview must never take the policies page down
+        return {"_error": [{"tool": "", "cmd": f"preview unavailable: {e}", "kind": "http", "note": ""}]}
+
+
+def profiles_brief():
+    """[{key, label, note}] in PROFILE_ORDER: what a profile picker (Scan now / re-run) lists."""
+    return [{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k]} for k in PROFILE_ORDER]
+
+
 def overview(s=None):
     """What GET /api/easm/policies returns."""
     s = s or db.get_settings()
@@ -448,7 +552,9 @@ def overview(s=None):
     return {
         "cadences": [{"key": k, "label": CADENCE_LABEL[k], "note": DEFAULT_NOTES[k]} for k in CADENCES],
         "steps": STEPS, "policies": pols, "defaults": {k: _copy(v) for k, v in DEFAULTS.items()},
-        "profiles": [{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k], "steps": _copy(v)} for k, v in PROFILES.items()],
+        "profiles": [{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k], "steps": _copy(v),
+                      "tuning": dict(PROFILE_TUNING.get(k) or {}), "commands": _profile_commands(k, s)}
+                     for k, v in PROFILES.items()],
         "profile_of": {k: profile_of(pols[k]) for k in CADENCES},
         "summaries": {k: summary(k, pols[k], s) for k in CADENCES},
         "meta": meta(), "seeds": seeds, "week_days": WEEK_DAYS,

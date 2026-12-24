@@ -236,7 +236,7 @@ def _bound_node(target_id):
     return db.one("SELECT n.* FROM targets t JOIN scanner_nodes n ON n.id=t.scanner_id WHERE t.id=?", (target_id,))
 
 
-def _run_remote(target_id, trigger, mode, asset_ips, deep, policy):
+def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=None):
     """run_scan on a remote-only console: queue the seed (or every enabled seed) on a scanner. Returns the negative
     remote job id the status view understands, or None (the reason is kept for refusal_reason)."""
     from . import remote   # lazy: remote imports this module
@@ -250,7 +250,7 @@ def _run_remote(target_id, trigger, mode, asset_ips, deep, policy):
         t = db.one("SELECT * FROM targets WHERE id=?", (tid,))
         try:
             rid, _sid = remote.dispatch(node["id"], t, mode=mode, deep=deep, asset_ips=asset_ips,
-                                        policy=policy or "ondemand", trigger=trigger)
+                                        policy=policy or "ondemand", trigger=trigger, profile=scan_profile)
         except ValueError as exc:
             _REMOTE_REFUSED[target_id] = str(exc)
             continue
@@ -3076,7 +3076,7 @@ def parse_cdncheck(text):
 
 
 def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False, policy=None,
-             target_ids=None):
+             target_ids=None, scan_profile=None):
     """Start a scan in its own background thread. Several scans can run at once (up to `max_concurrent_scans`).
     mode: full (passive → fast ports → active), fast (passive → fast ports), passive (internet databases only).
     `policy` (an easm/policy.py name: "ondemand" for a scan started by hand or a new seed, "weekly" for the
@@ -3084,21 +3084,24 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
     Returns the job_id, or None when the concurrency cap is reached (the caller shows 'queue is full').
     On a remote-only console the scan is queued on a scanner instead and the negative remote job id is returned.
     `target_ids` (with target_id None) is a batch: one scan of exactly these seeds — the scheduler packs small due
-    seeds this way, so 2,000 one-address seeds are a handful of scans, not 2,000."""
+    seeds this way, so 2,000 one-address seeds are a handful of scans, not 2,000.
+    `scan_profile` (a policy.PROFILES key: fast / basic / medium / standard / complete) runs that profile's steps
+    instead of the stored policy's, for this run only (Scan now / Run now / re-run with a chosen profile); it is
+    recorded on the scan row (scans.scan_profile). It applies to a full scan, like `policy`."""
     target_ids = sorted({int(x) for x in (target_ids or [])}) if not target_id else []
     if len(target_ids) == 1:
         target_id, target_ids = target_ids[0], []
     if target_ids and trigger != "remote" and (remote_only() or any(_bound_node(t) for t in target_ids)):
         # a batch is a local optimisation; a remote-only console (or a pinned seed) scans seed by seed remotely
-        started = [run_scan(t, profile, trigger, mode, None, deep, policy) for t in target_ids]
+        started = [run_scan(t, profile, trigger, mode, None, deep, policy, scan_profile=scan_profile) for t in target_ids]
         return next((j for j in started if j is not None), None)
     if trigger != "remote" and not target_ids:
         tid_ = int(target_id) if target_id else None
         if remote_only() or (tid_ and _bound_node(tid_)):
-            return _run_remote(tid_, trigger, mode, asset_ips, deep, policy)
+            return _run_remote(tid_, trigger, mode, asset_ips, deep, policy, scan_profile)
         if tid_ is None and db.one("SELECT 1 FROM targets WHERE enabled=1 AND scanner_id IS NOT NULL"):
             # "scan all seeds" with some seeds pinned to scanners: one scan per seed, each where it belongs
-            started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy)
+            started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy, scan_profile=scan_profile)
                        for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")]
             return next((j for j in started if j is not None), None)
     cap = int(db.get_settings().get("max_concurrent_scans") or 3)
@@ -3118,6 +3121,7 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
             job["scope_target_ids"] = list(target_ids)
         job["asset_ips"] = list(asset_ips or [])
         job["policy"] = policy if (policy and mode == "full") else None
+        job["scan_profile"] = scan_profile if (scan_profile and mode == "full") else None
     th = threading.Thread(target=_worker_guarded, args=(job, target_id, profile, trigger, mode, list(asset_ips or []), bool(deep), job["policy"]), daemon=True, name=f"easm-scan-{job['job_id']}")
     try:
         th.start()
@@ -3242,11 +3246,13 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     c = db.get_conn()
     c.execute("PRAGMA busy_timeout=20000")  # several scans may write at once; wait rather than fail on a locked DB
     s = db.get_settings()
-    if policy:
+    scan_profile = job.get("scan_profile") or None
+    if policy or scan_profile:
         # the run's policy names the steps it may take: the toggles are narrowed here, so every rule below (which
-        # engines ran and may close their findings, sweep stamps, deep fingerprints) follows the policy
+        # engines ran and may close their findings, sweep stamps, deep fingerprints) follows the policy. A profile
+        # chosen for this run (Scan now / re-run) replaces the stored policy's steps for this run only.
         from . import policy as _policy
-        s = _policy.effective_settings(s, _policy.get(policy))
+        s = _policy.effective_settings(s, _policy.for_run(policy or "ondemand", scan_profile), scan_profile)
     profile = "standard"   # one full scan every time — there is no profile choice
     # a batch scan (the scheduler packs small due seeds into one run, see scheduler_tick) carries its seeds here
     target_ids = sorted({int(x) for x in (job.get("scope_target_ids") or [])}) if not target_id else []
@@ -3270,8 +3276,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     use_nmap = have("nmap") and s.get("nmap_enabled") == "1"
     sid = c.execute("INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips) VALUES (?,?,?,?, 'running', ?, ?, ?, ?)",
                     (target_id, scope_label, mode, profile, db.iso(), "nmap" if use_nmap else "passive-only", trigger, json.dumps(asset_ips or []))).lastrowid
-    if policy:
-        c.execute("UPDATE scans SET policy=? WHERE id=?", (policy, sid))
+    if policy or scan_profile:
+        c.execute("UPDATE scans SET policy=?, scan_profile=? WHERE id=?", (policy or "ondemand", scan_profile, sid))
     tids_all = [t["id"] for t in targets]
     # read before this scan stamps itself as the seeds' latest attempt: did an interrupted scan just stop on them?
     resume_since = None if (asset_ips or mode != "full") else _resume_since(tids_all, s)
