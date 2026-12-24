@@ -65,7 +65,8 @@ class PipelineTests(unittest.TestCase):
         with self.lock:
             self.ev[(what, ip)] = time.monotonic()
 
-    def run_scan(self, nmap_delay, ports=None, nmap_fail=(), on_nmap=None, enrich_delay=0.05, live=HOSTS, disc=None):
+    def run_scan(self, nmap_delay, ports=None, nmap_fail=(), on_nmap=None, enrich_delay=0.05, live=HOSTS, disc=None,
+                 cached_call=None):
         """Drive scanner._worker over the /28 with mocked discovery / nmap / nuclei / enrich. Returns the job."""
         ports = ports or {}
         disc = disc or {}
@@ -113,7 +114,7 @@ class PipelineTests(unittest.TestCase):
              mock.patch.object(scanner.enrich, "page_snapshot", return_value=None), \
              mock.patch.object(scanner.sources, "passive_many", return_value=[]), \
              mock.patch.object(scanner.sources, "tool_exe", return_value=None), \
-             mock.patch.object(scanner, "cached_call", return_value={}), \
+             mock.patch.object(scanner, "cached_call", **({"side_effect": cached_call} if cached_call else {"return_value": {}})), \
              mock.patch.object(scanner.intel, "_get", return_value=(None, "offline (test)")), \
              mock.patch.object(scanner.notify, "dispatch", return_value={}):
             job = scanner._new_job("t", "full", self.tid)
@@ -261,6 +262,54 @@ class PipelineTests(unittest.TestCase):
         self.assertLessEqual(busy["max"], 4)
         self.assertEqual(len(self.enrich_calls), len(many))
 
+
+    def test_owner_lookups_overlap_the_scan_and_never_hold_its_end(self):
+        """RDAP / routing used to start only after every host's web & TLS pass, one wait per host on the scan's own
+        thread (127 s for one host on a network that drops the connection). They now start as each host is
+        verified, and the end of the scan waits at most identity_wait for the ones still running."""
+        db.set_settings({"identity_wait": "0.3"})
+        started, nmap_done = {}, {}
+        slow = HOSTS[0]
+
+        def identities(ips, workers=1):
+            ip = ips[0]
+            started[ip] = time.monotonic()
+            if ip == slow:
+                time.sleep(2.0)   # an owner lookup that does not answer in time
+            return {ip: {"asn": "AS64500", "asn_holder": "TEST-NET", "org": "Example", "whois": {}}}
+
+        def on_nmap(ip):
+            nmap_done.setdefault("first", time.monotonic())
+        t0 = time.monotonic()
+        with mock.patch.object(scanner.intel, "identities", side_effect=identities):
+            self.run_scan(lambda ip: 0.4 if ip == HOSTS[-1] else 0.05, on_nmap=on_nmap,
+                          cached_call=lambda ns, key, ttl, fn, *a, **kw: fn())
+            took = time.monotonic() - t0
+            last_nmap_end = max(v for (what, _ip), v in self.ev.items() if what == "nmap_end")
+            self.assertEqual(set(started), set(HOSTS))
+            # the hosts verified early were being looked up while the last host was still in nmap
+            self.assertLess(min(started.values()), last_nmap_end)
+            self.assertLess(took, 2.0)   # the scan did not wait out the slow lookup
+            row = self.scan_row()
+            self.assertIn("owner lookup (RDAP / routing) still running for 1 host", row["message"])
+            self.assertEqual(db.one("SELECT asn FROM hosts WHERE ip=?", (HOSTS[1],))["asn"], "AS64500")
+            time.sleep(2.2)   # the slow one finishes in the background and writes its own host
+            self.assertEqual(db.one("SELECT asn FROM hosts WHERE ip=?", (slow,))["asn"], "AS64500")
+
+    def test_private_addresses_are_never_sent_to_outside_lookups(self):
+        from easm import intel, sources
+        with mock.patch.object(intel, "_get") as g, mock.patch.object(sources, "internetdb") as idb:
+            self.assertEqual(intel.host_identity("10.1.2.3"), {})
+            self.assertEqual(intel.host_identity("127.0.77.10"), {})
+            out = sources.passive_lookup("192.168.1.10", {"passive_sources": "internetdb"})
+            prof = intel.passive_profile("100.64.0.9")
+        g.assert_not_called()
+        idb.assert_not_called()
+        self.assertEqual(out["errors"], {})
+        self.assertIn("scope", prof["errors"])
+        self.assertTrue(intel.is_public("8.8.8.8"))
+        self.assertFalse(intel.is_public("::1"))
+        self.assertFalse(intel.is_public("::ffff:10.0.0.1"))
 
 if __name__ == "__main__":
     unittest.main()

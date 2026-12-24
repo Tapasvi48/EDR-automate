@@ -172,12 +172,20 @@ def summary(rows):
     return c
 
 
-def counted_sql(col="source"):
-    """SQL predicate for findings we count as CONFIRMED: at least one active engine measured them. Passive-only
-    claims (InternetDB, OSINT) are shown but kept out of risk scores and severity counts. Engine names are the
-    module's own constants, never user input, so they are inlined as SQL literals."""
+def counted_sql(col="source", with_likely=False):
+    """SQL predicate for findings we count: at least one active engine measured them, or (with_likely=True)
+    the confidence model rates them confirmed / likely — a CVE matched on an exact version by the console's own CVE
+    matcher is a work item even though no packet engine is on its source (easm/confidence.py). Callers that read the
+    vulns table pass with_likely=True; the default (measured only) also serves the ports and web tables. Passive-only claims
+    (InternetDB, OSINT) and possible version matches are shown but kept out of severity counts. Engine names are the
+    module's own constants, never user input, so they are inlined as SQL literals. `col` names a vulns.source column
+    (optionally table-qualified); the confidence column is read from the same table."""
     e = _expr(col)
 
     def any_of(names):
         return "(" + " OR ".join("instr('+'||" + e + "||'+'," + "'+" + n + "+'" + ")>0" for n in sorted(names)) + ")"
-    return f"({any_of(ACTIVE - DISCOVERY)} OR ({any_of(DISCOVERY)} AND {any_of(PASSIVE)}))"
+    measured = f"({any_of(ACTIVE - DISCOVERY)} OR ({any_of(DISCOVERY)} AND {any_of(PASSIVE)}))"
+    if not with_likely or not col.endswith("source"):
+        return measured
+    conf = col[: -len("source")] + "confidence"
+    return f"({measured} OR COALESCE({conf},'') IN ('confirmed','likely'))"

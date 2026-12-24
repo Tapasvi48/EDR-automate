@@ -24,10 +24,10 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import attribution, auth, db, evidence, integrations, intel, ml, notify, policy, remote, scanner, sources, sso
+from . import attribution, auth, confidence, db, evidence, integrations, intel, ml, notify, policy, priority, remote, scanner, sources, sso
 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
-CONF = evidence.counted_sql("source")
+CONF = evidence.counted_sql("source", with_likely=True)
 from .cache import cached_call
 from . import gzipbody, nettrust, sync, ui_certweb
 
@@ -122,7 +122,12 @@ def _startup():
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
     threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings),
-                                     None if scanner.offline() else _quiet(sources.backfill_cves)), daemon=True,
+                                     None if scanner.offline() else _quiet(sources.backfill_cves),
+                                     _quiet(scanner.recompute_host_risks),
+                                     # re-assess what depends on code / settings, not on a scan: confidence of every
+                                     # finding, its priority, and why each asset is attributed to the organisation
+                                     _quiet(confidence.refresh), _quiet(priority.refresh),
+                                     _quiet(lambda: attribution.refresh_hosts(record_changes=False))), daemon=True,
                      name="findings-upkeep").start()
 
 
@@ -224,6 +229,34 @@ def _annotate_evidence(rows):
     for r in rows:
         r["engines"] = evidence.tokens(r.get("source"))
         r["evidence"] = evidence.classify(r.get("source"))
+    return rows
+
+
+def _vuln_evidence_clause(p):
+    """`?evidence=` for the vulns table. `active` is what the default view shows: findings an engine of ours measured
+    plus every finding the confidence model rates confirmed or likely (a CVE matched on an exact version by the
+    console's own CVE matcher used to sit under `unverified`, so the default view showed no vulnerabilities).
+    `passive` / `unverified` keep their meaning minus those."""
+    kind = str(p.get("evidence") or "").strip().lower()
+    if kind not in ("active", "passive", "unverified"):
+        return None, []
+    sql, params = evidence.clause("v.source", kind)
+    shown = confidence.sql_shown("v.confidence")
+    if kind == "active":
+        return f"(({sql}) OR {shown})", params
+    return f"(({sql}) AND NOT {shown})", params
+
+
+def _annotate_confidence(rows):
+    """confidence / confidence_why / priority (+ band) on finding rows; assessed on the fly for a row stored before
+    the confidence columns existed."""
+    for r in rows:
+        if r.get("confidence") not in confidence.LEVELS:
+            r["confidence"], r["confidence_why"] = confidence.assess(r)
+        r["shown_by_default"] = r["confidence"] in confidence.SHOWN_BY_DEFAULT \
+            or evidence.classify(r.get("source")) == "active"
+        r["priority"] = int(r.get("priority") or 0)
+        r["priority_band"] = priority.band(r["priority"])
     return rows
 
 
@@ -446,6 +479,10 @@ _ENDED_SCAN = "COALESCE(s.status,'') NOT IN ('running','queued','pending','inges
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
     running = {j.get("target_id"): j for j in scanner.jobs_snapshot() if j.get("running") and j.get("target_id")}
+    for j in scanner.jobs_snapshot():   # a batch scan runs all of its seeds
+        if j.get("running"):
+            for tid_ in j.get("scope_target_ids") or ():
+                running.setdefault(tid_, j)
     for r in db.rows("SELECT target_id, status, progress FROM remote_jobs WHERE status IN ('queued','running') AND target_id IS NOT NULL"):
         try:
             phase = (json.loads(r.get("progress") or "{}").get("phase") or ("remote scan" if r["status"] == "running" else "waiting for scanner"))
@@ -705,6 +742,10 @@ def _target_fields(data, keys):
             if str(v) not in ("external", "internal"):
                 raise HTTPException(400, "surface must be external or internal")
             out[k] = str(v)
+        elif k == "criticality":   # business criticality: weights the priority of the seed's findings
+            if str(v or "").strip().lower() not in priority.CRITICALITY:
+                raise HTTPException(400, "criticality must be low, normal or high")
+            out[k] = str(v).strip().lower()
         elif k == "scanner_id":   # pin the seed to a remote scanner; empty / 0 = the default (this server or any)
             if v in (None, "", 0, "0"):
                 out[k] = None
@@ -863,6 +904,9 @@ def add_target(request: Request, data: dict = Body(...)):
                                "standard", data.get("note", ""), db.iso(), "internal" if data.get("surface") == "internal" else "external",
                                str(data.get("created_by") or "aether.admin"), pin))
         tid = cur.lastrowid
+        crit = _target_fields({"criticality": data["criticality"]}, ("criticality",)) if data.get("criticality") else {}
+        if crit:
+            db.get_conn().execute("UPDATE targets SET criticality=? WHERE id=?", (crit["criticality"], tid))
         db.get_conn().commit()
     except sqlite3.IntegrityError:
         raise HTTPException(400, "That target is already added")
@@ -878,11 +922,14 @@ def add_target(request: Request, data: dict = Body(...)):
 def edit_target(tid: int, data: dict = Body(...)):
     if not db.one("SELECT 1 FROM targets WHERE id=?", (tid,)):
         raise HTTPException(404, "No such target")
-    fields = _target_fields(data, ("label", "owner", "tags", "lob", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface", "scanner_id"))
+    fields = _target_fields(data, ("label", "owner", "tags", "lob", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface",
+                                   "scanner_id", "criticality"))
     if not fields:
         return {"ok": True}
     sets = ", ".join(f"{k}=?" for k in fields)
     db.get_conn().execute(f"UPDATE targets SET {sets} WHERE id=?", list(fields.values()) + [tid])
+    if "criticality" in fields or "surface" in fields:   # both weight the priority of the seed's findings
+        priority.refresh([r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE target_id=?", (tid,))], commit=False)
     db.get_conn().commit()
     _OV_CACHE["at"] = 0   # the Scan Console reads seeds from /overview: show the change on its next poll
     return {"ok": True}
@@ -926,9 +973,18 @@ def del_target(tid: int):
 def _stop_seed_scans(tid, wait_seconds=20):
     """A seed being deleted must not keep scanning: cancel its local scan (and wait for it to reach a checkpoint, so
     it cannot write rows back after the delete) and its queued / running remote jobs. Returns how many were stopped."""
-    jids = [j["job_id"] for j in scanner.jobs_snapshot() if j.get("running") and j.get("scope_target_id") == tid]
+    # a batch scan that covers this seed is stopped too. Its other seeds were stamped as attempted when it started, so
+    # they would wait a whole repeat interval; the stopped batch is marked interrupted instead, which makes them due
+    # again after resume_interrupted_minutes, and the next run skips the hosts it had already finished.
+    jobs = [j for j in scanner.jobs_snapshot()
+            if j.get("running") and (j.get("scope_target_id") == tid or tid in (j.get("scope_target_ids") or ()))]
+    jids = [j["job_id"] for j in jobs]
     for jid in jids:
         scanner.cancel_scan(jid)
+    for j in jobs:
+        if j.get("scope_target_ids") and j.get("scan_id"):
+            db.get_conn().execute("UPDATE scans SET interrupted_at=COALESCE(interrupted_at, ?) WHERE id=?",
+                                  (db.iso(), int(j["scan_id"])))
     rjobs = db.rows("SELECT id FROM remote_jobs WHERE target_id=? AND status IN ('queued','running')", (tid,))
     for r in rjobs:
         remote.cancel(r["id"])
@@ -1736,9 +1792,16 @@ def vulns(request: Request):
         if str(p.get(key) or "").isdigit():   # seen within the last N days
             w.append(f"{col}>=?")
             prm.append(db.iso(db.now() - timedelta(days=int(p[key]))))
+    confs = [x for x in str(p.get("confidence") or "").lower().split("|") if x in confidence.LEVELS]
+    if confs:   # confirmed | likely | possible, several separated by |
+        w.append(f"COALESCE(v.confidence,'possible') IN ({','.join('?' * len(confs))})")
+        prm += confs
+    if str(p.get("priority_min") or "").isdigit():
+        w.append("COALESCE(v.priority,0)>=?")
+        prm.append(int(p["priority_min"]))
     # counts on the same slice without the evidence filter, so the filter chips show real totals
     base_where, base_prm = list(w), list(prm)
-    eq, ep = _evidence_clause(p, "v.source")
+    eq, ep = _vuln_evidence_clause(p)
     if eq:
         w.append(eq)
         prm += ep
@@ -1747,13 +1810,23 @@ def vulns(request: Request):
     if sevs:
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
+    sev_order = "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC"
+    order = f"COALESCE(v.priority,0) DESC, {sev_order}" if str(p.get("sort") or "") == "priority" else sev_order
     out = _paged(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
-                 "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC")
+                 order)
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
     _annotate_evidence(out["rows"])
-    out["evidence"] = evidence.summary(db.rows(f"SELECT v.source FROM vulns v WHERE {' AND '.join(base_where)}", base_prm))
+    _wf.decorate(out["rows"])   # workflow status (false_positive / accepted_risk ...), assignee, SLA due date
+    _annotate_confidence(out["rows"])
+    # the chips count what each filter shows: `active` = measured, or confirmed / likely by the confidence model
+    ev_rows = db.rows(f"SELECT v.source, v.confidence FROM vulns v WHERE {' AND '.join(base_where)}", base_prm)
+    out["evidence"] = {"active": 0, "passive": 0, "unverified": 0}
+    out["confidence"] = {k: 0 for k in confidence.LEVELS}
+    for r in ev_rows:
+        out["evidence"][confidence.view_class(evidence.classify(r["source"]), r["confidence"])] += 1
+        out["confidence"][r["confidence"] if r["confidence"] in confidence.LEVELS else "possible"] += 1
     out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(v.severity='critical') critical, SUM(v.severity='high') high,
                               SUM(v.severity='medium') medium, SUM(v.severity='low') low,
                               SUM(v.severity IN ('info','unknown')) info, SUM(v.kev=1) kev FROM vulns v
@@ -1769,24 +1842,44 @@ def vulns(request: Request):
 _VULN_STATUSES = ("open", "in-progress", "fixed", "accepted")
 
 
+def _triage_via_workflow(ids, st, actor):
+    """The Vulnerabilities page's status change, made through the finding workflow so its resolution, risk
+    acceptance end date and history follow: a direct UPDATE left a false-positive resolution or an old accept_until
+    behind, so a finding re-opened and later accepted here read as a false positive (left out of the digest) or
+    re-opened by itself on the stale date. 'accepted' on a finding that is already accepted keeps its resolution."""
+    if st == "accepted":
+        ch = [int(i) for i in ids]
+        already = set()
+        for i in range(0, len(ch), 500):
+            part = ch[i:i + 500]
+            already |= {r["id"] for r in db.rows(f"SELECT id FROM vulns WHERE status='accepted' AND id IN ({','.join('?' * len(part))})", part)}
+        ids = [i for i in ch if i not in already]
+    for i in range(0, len(ids), 500):
+        try:
+            _wf.update(ids[i:i + 500], {"status": st}, actor=actor)
+        except LookupError:
+            pass
+
+
 @app.put("/api/easm/vulns/{vid}")
-def vuln_status(vid: int, data: dict = Body(...)):
+def vuln_status(vid: int, request: Request, data: dict = Body(...)):
     """Triage one finding: open | in-progress | accepted (risk accepted — never auto-closed or auto-reopened by a
     scan) | fixed. Unknown values are rejected (they used to be silently ignored with ok=true)."""
     st = str(data.get("status") or "").strip().lower()
     if st not in _VULN_STATUSES:
         raise HTTPException(400, f"status must be one of {', '.join(_VULN_STATUSES)}")
     remark = str(data.get("remark") or "").strip()[:2000]
-    n = db.get_conn().execute("UPDATE vulns SET status=?, miss_count=0, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
-                              (st, remark, remark, vid)).rowcount
-    db.get_conn().commit()
-    if not n:
+    if not db.one("SELECT 1 FROM vulns WHERE id=?", (vid,)):
         raise HTTPException(404, "No such finding")
+    _triage_via_workflow([vid], st, auth.actor_name(request))
+    db.get_conn().execute("UPDATE vulns SET status=?, miss_count=0, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                          (st, remark, remark, vid))
+    db.get_conn().commit()
     return {"ok": True, "status": st}
 
 
 @app.post("/api/easm/vulns/bulk")
-def vuln_bulk(data: dict = Body(...)):
+def vuln_bulk(request: Request, data: dict = Body(...)):
     """Bulk-update the status (and optional remark) of many findings at once."""
     st = str(data.get("status") or "").strip().lower()
     ids = [int(i) for i in (data.get("ids") or []) if str(i).isdigit()][:10000]
@@ -1795,8 +1888,12 @@ def vuln_bulk(data: dict = Body(...)):
     if not ids:
         raise HTTPException(400, "no finding ids given")
     remark = str(data.get("remark") or "").strip()
-    q = f"UPDATE vulns SET status=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id IN ({','.join('?' * len(ids))})"
-    n = db.get_conn().execute(q, [st, remark, remark, *ids]).rowcount
+    _triage_via_workflow(ids, st, auth.actor_name(request))
+    n = 0
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        q = f"UPDATE vulns SET status=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id IN ({','.join('?' * len(part))})"
+        n += db.get_conn().execute(q, [st, remark, remark, *part]).rowcount
     db.get_conn().commit()
     return {"ok": True, "updated": n}
 
@@ -1805,7 +1902,8 @@ def vuln_bulk(data: dict = Body(...)):
 _HOST_SORTS = {"ip": "h.ip_num", "ip_num": "h.ip_num", "risk": "h.risk", "asn": "h.asn",
                "org": "h.org", "last_seen": "h.last_seen", "first_seen": "h.first_seen",
                "hostname": "h.hostname", "country": "h.country", "ports": "h.open_ports",
-               "netname": "h.netname", "os_guess": "h.os_guess", "attribution": "h.attribution"}
+               "netname": "h.netname", "os_guess": "h.os_guess", "attribution": "h.attribution",
+               "attr_score": "h.attr_score", "priority": "priority_max"}
 
 
 def _host_order(p):
@@ -1864,6 +1962,14 @@ def hosts(request: Request):
         vals = [x.strip().lower() for x in p["attribution"].split("|") if x.strip()]
         w.append(f"LOWER(COALESCE(h.attribution,'unverified')) IN ({','.join('?' * len(vals))})")
         prm += vals
+    if p.get("attr_flag"):   # cdn | shared-hosting | cloud | none (organisation infrastructure), several with |
+        vals = [x.strip().lower() for x in p["attr_flag"].split("|") if x.strip()]
+        w.append(f"COALESCE(NULLIF(h.attr_flag,''),'none') IN ({','.join('?' * len(vals))})")
+        prm += vals
+    if p.get("attr_confidence"):   # high | medium | low | none, several with |
+        vals = [x.strip().lower() for x in p["attr_confidence"].split("|") if x.strip()]
+        w.append(f"COALESCE(h.attr_confidence,'none') IN ({','.join('?' * len(vals))})")
+        prm += vals
     if p.get("watched") == "1":
         w.append("h.watched=1")
     if p.get("vt") == "flagged":  # VirusTotal vendors flag the address
@@ -1906,7 +2012,9 @@ def hosts(request: Request):
                         (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='high' AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_high,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.risk>=80) critical_ports,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.first_seen>=?) new_ports_7d,
-                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at
+                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at,
+                        (SELECT MAX(COALESCE(v.priority,0)) FROM vulns v WHERE v.ip=h.ip AND v.status IN ('open','in-progress')
+                           AND v.vuln_id NOT LIKE 'telco-exposure-%' AND COALESCE(v.confidence,'') IN ('confirmed','likely')) priority_max
                      FROM hosts h WHERE {' AND '.join(w)}""",
                  [week_ago] + prm, p, _host_order(p),
                  count=f"SELECT COUNT(*) FROM hosts h WHERE {' AND '.join(w)}", count_params=prm)
@@ -1920,6 +2028,9 @@ def hosts(request: Request):
         r["vt"] = {k: vt.get(k) for k in ("malicious", "suspicious", "harmless", "undetected", "reputation", "fetched_at", "link")} if vt else None
         r["ports"] = db.rows("SELECT port, proto, service, risk FROM ports WHERE ip=? AND state='open' ORDER BY port", (r["ip"],))
         r["nessus_status"] = _nessus_match(nessus, r["ip"], r.get("target_id"))
+        r["priority_max"] = int(r.get("priority_max") or 0)
+        r["priority_band"] = priority.band(r["priority_max"])
+        r["attribution_detail"] = _attr_detail(r)
     return out
 
 
@@ -2077,7 +2188,9 @@ def host_detail(ip: str):
         h["tags"] = []
     # Scan rows retain their actual engine and targeted asset scope. Combine these with
     # per-port/per-finding sources so the host panel can show provenance without guessing.
-    scans = db.rows("SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans WHERE target_id=? ORDER BY id DESC LIMIT 100", (h.get("target_id"),)) if h.get("target_id") else []
+    scans = db.rows(f"""SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans s
+                         WHERE {db.SCAN_COVERS_SEED} ORDER BY id DESC LIMIT 100""",
+                    (h["target_id"], h["target_id"])) if h.get("target_id") else []
     try:
         import json as _json
         scans += [r for r in db.rows("SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans WHERE asset_ips IS NOT NULL AND asset_ips<>'' ORDER BY id DESC LIMIT 100")
@@ -2087,7 +2200,7 @@ def host_detail(ip: str):
     h["scan_history"] = sorted({r["id"]: r for r in scans}.values(), key=lambda r: r["id"], reverse=True)[:20]
     # seed context (owner / LOB / tags / surface) so the asset view never shows blanks for what the operator typed
     if h.get("target_id"):
-        t = db.one("SELECT label, value, owner, lob, tags, surface, profile FROM targets WHERE id=?", (h["target_id"],))
+        t = db.one("SELECT label, value, owner, lob, tags, surface, profile, criticality FROM targets WHERE id=?", (h["target_id"],))
         h["seed"] = t
         for k in ("label", "value", "owner", "lob", "surface", "profile"):
             if t and t.get(k) and not h.get(k):
@@ -2104,7 +2217,12 @@ def host_detail(ip: str):
     h["scan_sources"] = sorted({t.split("-", 1)[0] for t in sources if t}, key=str.casefold)
     _annotate_evidence(h["ports"])
     _annotate_evidence(h["vulns"])
+    _annotate_confidence(h["vulns"])
+    h["vulns"].sort(key=lambda r: (r.get("status") not in ("open", "in-progress"), -(r.get("priority") or 0)))
     _annotate_evidence(h["web"])
+    h["priority"] = priority.host_rollups([ip]).get(ip) or priority.rollup([])
+    h["criticality_effective"] = priority.criticality_of(h.get("criticality"), (h.get("seed") or {}).get("criticality"))
+    h["attribution_detail"] = _attr_detail(h)
     h["evidence"] = {
         "ports": evidence.summary(h["ports"]),
         "vulns": evidence.summary([r for r in h["vulns"] if not str(r.get("vuln_id", "")).startswith("telco-exposure-")]),
@@ -2116,6 +2234,17 @@ def host_detail(ip: str):
     h["nessus_last_scan"] = _nessus_status(ip, h.get("target_id"))
     h["nessus_status"] = h["nessus_last_scan"].get("status", "unknown")
     return h
+
+
+def _attr_detail(h):
+    """{score, confidence, flag, reasons[]} — why the asset belongs to the organisation (attribution.explain_host),
+    from the stored columns."""
+    try:
+        reasons = json.loads(h.get("attr_reasons") or "[]")
+    except (ValueError, TypeError):
+        reasons = []
+    return {"score": h.get("attr_score"), "confidence": h.get("attr_confidence"), "flag": h.get("attr_flag") or "",
+            "reasons": reasons if isinstance(reasons, list) else []}
 
 
 # ------------------------------------------------------------------ tag library (custom tags for seeds and assets)
@@ -2174,6 +2303,66 @@ def host_owner(ip: str, data: dict = Body(...)):
                  (str(data.get("owner") or "").strip()[:120] or None, str(data.get("lob") or "").strip()[:120] or None, ip))
     conn.commit()
     return {"ok": True}
+
+
+@app.put("/api/easm/host/{ip}/criticality")
+def host_criticality(ip: str, data: dict = Body(...)):
+    """Business criticality of one asset: low | normal | high, or empty to inherit the seed's. It weights the
+    priority of every finding on the asset (easm/priority.py), which is recomputed at once."""
+    crit = str(data.get("criticality") or "").strip().lower()
+    if crit and crit not in priority.CRITICALITY:
+        raise HTTPException(400, "criticality must be low, normal, high or empty (inherit the seed's)")
+    conn = db.get_conn()
+    if not conn.execute("UPDATE hosts SET criticality=? WHERE ip=?", (crit or None, ip)).rowcount:
+        raise HTTPException(404, "Unknown host")
+    priority.refresh([ip], commit=False)
+    conn.commit()
+    return {"ok": True, "criticality": crit or None}
+
+
+@app.post("/api/easm/attribution/assets/refresh")
+def attribution_assets_refresh(data: dict = Body(default={})):
+    """Re-explain why inventory assets belong to the organisation (all, or `ips`), e.g. after editing the
+    org_names / org_asns / org_domains settings. Reads the database only."""
+    ips = [str(x) for x in (data.get("ips") or [])][:100000] or None
+    return {"ok": True, **attribution.refresh_hosts(ips)}
+
+
+@app.get("/api/easm/priorities/rollup")
+def priority_rollup(request: Request):
+    """Per-seed (by=seed, default) or per-host (by=host) priority rollups: the worst open finding's 0-100 priority
+    plus a little for each further serious one, and counts per band. possible=1 also counts possible findings."""
+    p = dict(request.query_params)
+    poss = str(p.get("possible") or "") == "1"
+    if str(p.get("by") or "seed") == "host":
+        roll = priority.host_rollups(include_possible=poss)
+        hosts = {h["ip"]: h for h in db.rows("SELECT ip, hostname, target_id, criticality, risk FROM hosts")}
+        rows = [{"ip": ip, "hostname": (hosts.get(ip) or {}).get("hostname"), "target_id": (hosts.get(ip) or {}).get("target_id"),
+                 "criticality": (hosts.get(ip) or {}).get("criticality"), "risk": (hosts.get(ip) or {}).get("risk"), **r}
+                for ip, r in roll.items()]
+        rows.sort(key=lambda x: (-x["priority"], -x["critical"], -x["high"], x["ip"]))
+        limit = _int_param(p.get("size"), 100, 1, 5000)
+        return {"by": "host", "rows": rows[:limit], "total": len(rows)}
+    return {"by": "seed", "rows": priority.seed_rollups(include_possible=poss)}
+
+
+@app.get("/api/easm/vulns/{vid}/priority")
+def vuln_priority(vid: int):
+    """How one finding's priority was computed: every input and factor (the formula is in easm/priority.py)."""
+    r = db.one("""SELECT v.*, h.criticality hc, t.criticality tc, t.surface FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
+                  LEFT JOIN targets t ON t.id=h.target_id WHERE v.id=?""", (vid,))
+    if not r:
+        raise HTTPException(404, "No such finding")
+    exp = None
+    if r["port"]:
+        pr = db.one("SELECT MAX(risk) r FROM ports WHERE ip=? AND port=? AND state='open'", (r["ip"], r["port"]))
+        exp = pr["r"] if pr and pr["r"] is not None else scanner.port_risk(r["port"])
+    if r.get("confidence") not in confidence.LEVELS:
+        r["confidence"], r["confidence_why"] = confidence.assess(r)
+    sc, parts = priority.score(r, exp, priority.criticality_of(r["hc"], r["tc"]), r["surface"] or "external",
+                               db.get_settings(), explain=True)
+    return {"id": vid, "priority": sc, "band": priority.band(sc), "confidence": r["confidence"],
+            "confidence_why": r["confidence_why"], "parts": parts}
 
 
 @app.put("/api/easm/host/{ip}/tags")
@@ -3620,6 +3809,15 @@ _NUM_SETTINGS = {
     "deep_recheck_hours": (0, 720),        # 0 = run the slow engines on every scan
     "artifact_max_kb": (0, 1024),          # 0 = the live feed still shows commands, nothing is written to the database
     "artifact_max_rows": (0, 20000), "artifact_max_mb": (0, 1024), "artifact_retention_days": (1, 3650),
+    "verify_workers": (1, 64), "identity_workers": (1, 32),
+    # scale settings (batch scans, streamed discovery, resume). scan_batch_seeds stays within 4,096: the laptop sync
+    # gives each seed of a batch the push id BATCH_BASE + scan id * 4,096 + its index (easm/sync.py)
+    "scan_batch_ips": (0, 65536), "scan_batch_seeds": (1, 4096), "daily_spread": (0, 1),
+    "discovery_batch_ips": (0, 65536), "discovery_stream_ips": (0, 16777216), "discovery_parallel": (1, 16),
+    "discovery_stream_hosts": (0, 4096), "udp_batch_hosts": (1, 1024), "udp_workers": (1, 16),
+    "silent_verify_batch": (1, 4096), "post_workers": (1, 32), "resume_interrupted_minutes": (0, 10080),
+    "resume_window_hours": (0, 720), "full_sweep_batch_one_stage": (0, 1),
+    "web_exposure_checks": (0, 1), "nmap_exposure_scripts": (0, 1), "tls_legacy_probe": (0, 1),
 }
 _ENUM_SETTINGS = {
     "sso_provider": ("entra", "adfs", "okta", "keycloak", "oidc"),
@@ -3709,7 +3907,11 @@ def put_settings(data: dict = Body(...)):
     kept = {k: v for k, v in data.items() if k in allowed and not (k in db.SECRET_SETTINGS and str(v) == db.SECRET_MASK)}
     # validate everything first, then write: one bad field must not leave the others half-applied
     clean = {k: _validate_setting(k, v) for k, v in kept.items()}
+    before = db.get_settings()
     db.set_settings(clean)
+    if any(k.startswith("prio_") and str(before.get(k)) != str(v) for k, v in clean.items()):
+        # the weights changed: every stored priority is re-scored (in the background on a large inventory)
+        threading.Thread(target=lambda: _quiet(priority.refresh), daemon=True, name="priority-refresh").start()
     return get_settings()
 
 
@@ -4034,6 +4236,14 @@ def _event_type(kind):
         return "Certificate"
     if "new_port" in k or "port" in k:
         return "New Exposure"
+    if k.startswith("vuln_"):
+        return "Network Vulnerability"
+    if k == "service_change":
+        return "Service Change"
+    if k == "new_tech":
+        return "New Technology"
+    if k == "attribution_changed":
+        return "Attribution Change"
     return "Configuration Change"
 
 
@@ -4511,6 +4721,22 @@ def ai_query(q: str = ""):
         return {"filters": f, **ml.apply_query(f)}
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"filters": {}, "count": 0, "rows": [], "error": str(e)})
+
+
+# ------------------------------------------------------------------ operator reports, finding workflow, bulk seeds
+# change digest, executive summary, filtered exports, certificate inventory + expiry alerts, finding SLA workflow,
+# bulk seed import and the scan budget (easm/opsapi.py over reports.py, workflow.py, seedimport.py)
+from . import opsapi, reports as _reports, workflow as _wf  # noqa: E402
+
+app.include_router(opsapi.router)
+_NUM_SETTINGS.update(opsapi.NUM_SETTINGS)
+_NUM_SETTINGS.update(priority.NUM_SETTINGS)
+
+
+@app.on_event("startup")
+def _ops_startup():
+    _reports.ensure()
+    _reports.start_scheduler()
 
 
 # ------------------------------------------------------------------ static SPA

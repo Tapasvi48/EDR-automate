@@ -19,7 +19,7 @@ import secrets
 import threading
 from datetime import datetime, timezone
 
-from . import db, evidence, policy, scanner
+from . import db, evidence, findings, policy, scanner
 
 NODE_ONLINE_SECONDS = 120
 JOB_STALE_SECONDS = int(os.environ.get("EASM_NODE_STALE_SECONDS") or 900)
@@ -152,7 +152,7 @@ def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="o
     if db.one("SELECT 1 FROM remote_jobs WHERE target_id=? AND status IN ('queued','running','ingesting')", (tid,)):
         raise ValueError("That seed is already queued or running on a remote scanner")
     for j in scanner.jobs_snapshot():
-        if j.get("running") and j.get("scope_target_id") in (None, tid):
+        if j.get("running") and (scanner._job_scope(j) is None or tid in scanner._job_scope(j)):
             raise ValueError("That seed is already being scanned on this server")
     asset_ips = sorted({str(x).strip() for x in (asset_ips or []) if str(x).strip()})
     label = target.get("label") or target.get("value") or f"target {tid}"
@@ -480,6 +480,12 @@ def ingest(job, payload, cancelled=False):
             applied += 1
         except Exception as exc:  # noqa: BLE001 - one bad host must not lose the rest of the run
             errors.append(f"{ip}: {exc}")
+    if not partial and recs:
+        try:   # why each measured host belongs to the organisation, as a local scan's tail does
+            from . import attribution
+            attribution.refresh_hosts(sorted(recs), scan_id=sid, s=settings)
+        except Exception as exc:  # noqa: BLE001 - attribution is context; it must not fail the ingest
+            errors.append(f"attribution: {str(exc)[:120]}")
     offline = 0
     if (not partial and not first_baseline and not payload.get("asset_ips") and close_ports
             and (job.get("mode") or "full") in ("full", "fast")):
@@ -517,6 +523,7 @@ def ingest(job, payload, cancelled=False):
                 db.get_conn().execute("UPDATE vulns SET status='fixed', miss_count=? WHERE ip=? AND status IN ('open','in-progress')",
                                       (need, ip))
                 db.get_conn().execute("UPDATE hosts SET open_ports=0 WHERE ip=?", (ip,))
+                findings.rescore_hosts([ip])   # nothing open is left to score: its old risk no longer applies
                 offline += 1
             db.get_conn().commit()
 
@@ -562,7 +569,7 @@ def ingest(job, payload, cancelled=False):
 
     total_up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND up=1", (sid,))["n"]
     total_ports = db.one("SELECT COUNT(*) n FROM ports WHERE last_scan_id=? AND state='open'", (sid,))["n"]
-    total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source')}", (sid,))["n"]
+    total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source', with_likely=True)}", (sid,))["n"]
     total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
     state = "cancelled" if cancelled else ("error" if scan_status == "error" else "ok")
     summary = "Baseline captured" if first_baseline else f"{total_changes} change(s)"

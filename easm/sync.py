@@ -16,7 +16,9 @@ Events and alerts, and the usual rules on what may close a finding. It is not a 
   * nothing on the VM is overwritten wholesale, and nothing travels back to the laptop;
   * each laptop scan is applied once (a retried push is answered as a duplicate), in order; the VM refuses a scan older
     than one it already applied for the same seed;
-  * a scan that could not be pushed (VPN down, VM restarting) stays pending and is retried on the next round.
+  * a scan that could not be pushed (VPN down, VM restarting) stays pending and is retried on the next round;
+  * a batch scan (the scheduler packs small seeds into one run) goes up as one push per seed, each with only that
+    seed's hosts and its own push id (batch_push_id), so the VM applies each seed as its own scan.
 
 Command line:
     python -m easm.sync --check      connection and token test
@@ -110,11 +112,20 @@ def ensure():
     c.commit()
 
 
+BATCH_BASE = 1 << 40   # push ids of a batch scan's seeds start here: never a real scan id
+
+
+def batch_push_id(scan_id, index):
+    """The push id (and sync_state key) of seed number `index` (in target id order) of local batch scan `scan_id`."""
+    return BATCH_BASE + int(scan_id) * (1 << 12) + int(index)
+
+
 def pending(include_old=False, limit=50):
     """Local scans that finished and still have to go up, oldest first. A scan this console ran for a remote console
-    (trigger "remote") and a deep-only run are never pushed."""
+    (trigger "remote") and a deep-only run are never pushed. A batch scan (no target_id, its seeds in target_ids) is
+    one row per seed: `id` is that seed's push id, `local_scan_id` the scan."""
     since = "" if include_old else (db.get_settings().get("sync_since") or "")
-    return db.rows("""SELECT s.id, s.target_id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
+    rows = db.rows("""SELECT s.id, s.target_id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
                              t.value, t.label, t.max_ips, COALESCE(st.attempts, 0) attempts
                       FROM scans s JOIN targets t ON t.id = s.target_id
                       LEFT JOIN sync_state st ON st.scan_id = s.id
@@ -123,6 +134,56 @@ def pending(include_old=False, limit=50):
                         AND COALESCE(st.status, '') NOT IN ('pushed', 'refused')
                         AND COALESCE(s.finished_at, '') >= ?
                       ORDER BY s.id LIMIT ?""", (since, int(limit)))
+    # A batch whose seeds have all gone up (or were refused / deleted) is marked 'batch-done' under its own scan id
+    # (never a push id: those are a seed scan's id or >= BATCH_BASE). Without that mark every finished batch stayed a
+    # candidate, so once `limit` old batches existed one page of them was all the query returned and no newer batch
+    # ever synced. Pages are read until `limit` seed rows are found or the batches run out.
+    batch_rows, after = [], 0
+    while len(batch_rows) < int(limit):
+        page = db.rows("""SELECT s.id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
+                                 s.target_ids
+                          FROM scans s LEFT JOIN sync_state bd ON bd.scan_id = s.id
+                          WHERE s.target_id IS NULL AND COALESCE(s.target_ids, '') NOT IN ('', '[]')
+                            AND s.status IN ('ok', 'cancelled') AND s.finished_at IS NOT NULL
+                            AND COALESCE(s.trigger, '') NOT IN ('remote', 'engine-retry') AND s.kind IN ('full', 'fast', 'passive')
+                            AND COALESCE(s.finished_at, '') >= ? AND COALESCE(bd.status, '') <> 'batch-done' AND s.id > ?
+                          ORDER BY s.id LIMIT ?""", (since, after, int(limit)))
+        if not page:
+            break
+        after = page[-1]["id"]
+        batch_rows += _batch_seed_rows(page)
+    rows += batch_rows
+    rows.sort(key=lambda r: (int(r.get("local_scan_id") or r["id"]), int(r["id"])))
+    return rows[:int(limit)]
+
+
+def _batch_seed_rows(batches):
+    """The pending per-seed rows of these batch scans; a batch with none left is marked batch-done."""
+    rows = []
+    for b in batches:
+        try:
+            tids = sorted({int(x) for x in json.loads(b["target_ids"] or "[]")})
+        except (TypeError, ValueError):
+            continue
+        open_seeds = 0
+        for idx, tid in enumerate(tids):
+            pid = batch_push_id(b["id"], idx)
+            st = db.one("SELECT status, attempts FROM sync_state WHERE scan_id=?", (pid,)) or {}
+            if st.get("status") in ("pushed", "refused"):
+                continue
+            t = db.one("SELECT value, label, max_ips FROM targets WHERE id=?", (tid,))
+            if not t:
+                continue   # the seed was deleted since
+            open_seeds += 1
+            rows.append({**{k: b[k] for k in ("kind", "status", "started_at", "finished_at", "message", "policy",
+                                              "asset_ips")},
+                         **t, "id": pid, "local_scan_id": b["id"], "target_id": tid,
+                         "attempts": int(st.get("attempts") or 0)})
+        if not open_seeds:
+            db.get_conn().execute("""INSERT INTO sync_state(scan_id, status, attempts, message, updated_at)
+                                     VALUES (?, 'batch-done', 0, 'every seed of this batch scan went up', ?)
+                                     ON CONFLICT(scan_id) DO UPDATE SET status='batch-done'""", (int(b["id"]), db.iso()))
+    return rows
 
 
 def _settings_for(row):
@@ -137,8 +198,17 @@ def _settings_for(row):
 def build(row):
     """The push body for one local scan: the same payload a remote scanner uploads, plus the seed and the scan id."""
     agent = _agent()
-    sid, tid, mode = int(row["id"]), int(row["target_id"]), row.get("kind") or "full"
-    payload = agent._collect(tid, sid)
+    sid, tid, mode = int(row.get("local_scan_id") or row["id"]), int(row["target_id"]), row.get("kind") or "full"
+    if row.get("local_scan_id"):
+        # one seed of a batch scan: only its own hosts go up under it
+        payload = agent._collect(tid, sid, with_media=False)
+        mine = {r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE target_id=?", (tid,))}
+        for key, val in list(payload.items()):
+            if isinstance(val, list) and val and isinstance(val[0], dict) and "ip" in val[0]:
+                payload[key] = [r for r in val if r.get("ip") in mine]
+        payload["media"] = agent._media(payload["web"], payload["page_shots"])
+    else:
+        payload = agent._collect(tid, sid)
     s = _settings_for(row)
     ran = agent._ran_engines(s, mode)
     phases = {"passive"} if mode == "passive" else ({"passive", "fast"} if mode == "fast" else {"passive", "fast", "active"})
@@ -154,7 +224,7 @@ def build(row):
         "udp_probed": bool(s.get("udp_enabled") == "1" and "nmap" in ran and "active" in phases),
     })
     meta = agent._meta()
-    return {"source_scan_id": sid, "started_at": row.get("started_at") or "", "mode": mode, "policy": row.get("policy") or "",
+    return {"source_scan_id": int(row["id"]), "started_at": row.get("started_at") or "", "mode": mode, "policy": row.get("policy") or "",
             "cancelled": row.get("status") == "cancelled", "message": row.get("message") or "",
             "target": {"value": row["value"], "label": row.get("label") or row["value"], "max_ips": row.get("max_ips") or 1024},
             "payload": payload, "version": meta.get("version"), "hostname": socket.gethostname(), "tools": meta.get("tools")}
@@ -222,7 +292,8 @@ def status():
     return {"configured": configured(cfg), "source": cfg["source"], "url": cfg["url"], "since": db.get_settings().get("sync_since"),
             "pending": len(pending()), "pushed": counts.get("pushed", 0), "refused": counts.get("refused", 0),
             "failed_attempts": counts.get("failed", 0), "last_round": _STATE["last"], "last_error": _STATE["last_error"],
-            "recent": db.rows("SELECT scan_id, status, remote_scan_id, message, updated_at FROM sync_state ORDER BY updated_at DESC LIMIT 20")}
+            "recent": db.rows("""SELECT scan_id, status, remote_scan_id, message, updated_at FROM sync_state
+                                WHERE status <> 'batch-done' ORDER BY updated_at DESC LIMIT 20""")}
 
 
 def start():
@@ -281,7 +352,7 @@ def check():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    db.init_db()
+    db.init_db(recover=False)   # run beside the live console (docker exec ... easm.sync): its running scans are not ours
     if "--check" in argv:
         return check()
     if "--status" in argv:

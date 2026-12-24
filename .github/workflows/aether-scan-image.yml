@@ -20,6 +20,7 @@ on:
   push:
     branches:
       - easm-laptop-scanner-fast
+      - easm-overhaul          # published as :overhaul and :overhaul-<version>, never :latest
       - main
     tags:
       - "aether-scan-*"
@@ -57,7 +58,13 @@ jobs:
         run: |
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then ref="${GITHUB_REF_NAME#aether-scan-}"
           else ref="$(tr -cd 'A-Za-z0-9._-' < easm/IMAGE_VERSION)"; [ -n "$ref" ] || ref="$(echo "$GITHUB_SHA" | cut -c1-7)"; fi
-          echo "tags=$U/aether-scan:latest,$U/aether-scan:$ref" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_NAME" = "easm-overhaul" ]; then
+            echo "tags=$U/aether-scan:overhaul,$U/aether-scan:overhaul-$ref" >> "$GITHUB_OUTPUT"
+            echo "smoke=$U/aether-scan:overhaul" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=$U/aether-scan:latest,$U/aether-scan:$ref" >> "$GITHUB_OUTPUT"
+            echo "smoke=$U/aether-scan:latest" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: docker/setup-buildx-action@v3
 
@@ -80,7 +87,7 @@ jobs:
         env:
           U: ${{ env.HUB_USER }}
         run: |
-          docker run --rm --entrypoint sh "$U/aether-scan:latest" -c '
+          docker run --rm --entrypoint sh "${{ steps.meta.outputs.smoke }}" -c '
             set -e
             for t in nmap masscan curl whatweb openssl sslscan testssl nikto dig assetfinder hakrawler gospider gau chromium dnsmasq; do
               command -v "$t" >/dev/null && echo "ok   $t" || { echo "MISSING $t"; exit 1; }

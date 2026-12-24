@@ -615,3 +615,227 @@ def _router():
 
 
 router = _router()
+
+
+# ------------------------------------------------------------------ why an inventory asset belongs to the organisation
+# Attribution v1 above proposes NEW assets. This part explains the ones already in the inventory, the way Rapid7 /
+# Censys show "why is this mine": each discovered host gets the reasons it is attributed to the organisation, a 0-100
+# score (the same noisy-OR) and a flag when it is most likely someone else's shared infrastructure.
+ASSET_WEIGHTS = {
+    "seed_ip": 0.9, "seed_domain": 0.8, "seed_domain_cdn": 0.3, "cert_san": 0.7, "cert_org": 0.6, "rdap_org": 0.7,
+    "rdns": 0.6, "asn_owned": 0.75,
+}
+ASSET_LABEL = {
+    "seed_ip": "Inside a seed range", "seed_domain": "Named by a seed domain", "seed_domain_cdn": "Seed domain on a CDN edge",
+    "cert_san": "Certificate names an owned domain", "cert_org": "Certificate issued to the organisation",
+    "rdap_org": "RDAP network owner is the organisation", "rdns": "Reverse DNS under an owned domain",
+    "asn_owned": "Announced by an owned ASN",
+}
+FLAGS = ("cdn", "shared-hosting", "cloud")
+# hosting / cloud networks: an address there is rented. It can be the organisation's own instance (a seed or an owned
+# name says so), but a network owner of "Amazon" says nothing about who rents it.
+_CLOUD_ORGS = ("amazon", "aws", "google", "microsoft", "azure", "digitalocean", "digital ocean", "ovh", "hetzner",
+               "linode", "akamai", "oracle", "alibaba", "tencent", "vultr", "choopa", "contabo", "godaddy", "hostinger",
+               "ionos", "1&1", "scaleway", "online s.a.s", "leaseweb", "rackspace", "softlayer", "ibm cloud",
+               "cloudflare", "fastly", "hostgator", "bluehost", "namecheap", "a2 hosting", "dreamhost", "liquid web",
+               "kamatera", "upcloud", "huawei cloud", "yandex cloud", "netlify", "vercel", "heroku", "github")
+_SHARED_SAN_DOMAINS = 5   # a certificate naming this many foreign registrable domains serves many tenants
+
+
+def _split_setting(v):
+    return [x.strip() for x in re.split(r"[,\n;]+", str(v or "")) if x.strip()]
+
+
+def org_context(s=None):
+    """What the organisation owns, from the seeds and the org_* settings: owned registrable domains, ASNs, org names
+    (normalised), seed networks / IPs. Read from the database only."""
+    s = s or db.get_settings()
+    ctx = {"domains": set(), "asns": set(), "orgs": {}, "nets": [], "ranges": [], "ips": {}, "seed_hosts": {}}
+    for t in db.rows("SELECT id, label, value, note, kind FROM targets"):
+        kind, data, _ = db.parse_scope(t["value"])
+        label = f"{t['label'] or t['value']}"
+        if kind == "cidr":
+            ctx["nets"].append((data, t["id"], t["value"]))
+        elif kind == "range":
+            ctx["ranges"].append((int(data[0]), int(data[1]), t["id"], t["value"]))
+        elif kind == "ip":
+            ctx["ips"][data[0]] = (t["id"], t["value"])
+        elif kind == "host":
+            ctx["seed_hosts"][data[0].lower()] = t["id"]
+            d = registrable(data[0])
+            if d:
+                ctx["domains"].add(d)
+        m = re.search(r"\bAS(\d{1,10})\b", f"{label} {t['note'] or ''}")
+        if m and ("expanded from" in str(t["note"] or "").lower() or str(t["label"] or "").upper().startswith("AS")):
+            ctx["asns"].add(m.group(1))
+    for d in _split_setting(s.get("org_domains")):
+        r = registrable(d)
+        if r:
+            ctx["domains"].add(r)
+    for a in _split_setting(s.get("org_asns")):
+        m = re.fullmatch(r"(?i)(?:as)?\s*(\d{1,10})", a)
+        if m:
+            ctx["asns"].add(m.group(1))
+    for o in _split_setting(s.get("org_names")):
+        n = norm_org(o)
+        if n and len(n) >= 3:
+            ctx["orgs"][n] = o
+    for d in sorted(ctx["domains"]):   # the seed domains' RDAP registrant, when a lookup already cached it
+        reg = _rdap_registrant(d, lookup=False)
+        n = norm_org((reg or {}).get("org"))
+        if n and not _generic_org(n):
+            ctx["orgs"].setdefault(n, (reg or {}).get("org"))
+    return ctx
+
+
+def _org_match(text, orgs):
+    """The configured organisation name that `text` (an RDAP org / netname / certificate O=) names, or ""."""
+    n = norm_org(text)
+    if not n or not orgs:
+        return ""
+    for key, orig in orgs.items():
+        if key == n or re.search(r"(^|\s)" + re.escape(key) + r"(\s|$)", n):
+            return orig
+    return ""
+
+
+def _owned(name, domains):
+    d = registrable(name)
+    return d if d and d in domains else ""
+
+
+def _in_seed(ip, ctx):
+    if ip in ctx["ips"]:
+        return ctx["ips"][ip][1]
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ""
+    for net, _tid, val in ctx["nets"]:
+        if net.version == a.version and a in net:
+            return val
+    for lo, hi, _tid, val in ctx["ranges"]:
+        if lo <= int(a) <= hi:
+            return val
+    return ""
+
+
+def explain_host(host, ctx, certs=(), names=(), cdn=""):
+    """Why one inventory host belongs to the organisation.
+
+    host: hosts row (ip, hostname, asn, asn_holder, netname, org, cdn); ctx: org_context(); certs: the port tls
+    records ({subject, sans, org}) seen on the host; names: DNS names of seed domains that resolve to it.
+    -> {score, confidence, flag, reasons: [{pivot, label, weight, detail}]}."""
+    ip = host.get("ip") or ""
+    reasons = []
+
+    def add(pivot, detail):
+        if not any(r["pivot"] == pivot and r["detail"] == detail for r in reasons) and \
+                sum(1 for r in reasons if r["pivot"] == pivot) < 4:
+            reasons.append({"pivot": pivot, "label": ASSET_LABEL[pivot], "weight": ASSET_WEIGHTS[pivot], "detail": detail[:300]})
+
+    cdn = str(cdn or host.get("cdn") or "").strip()
+    seed = _in_seed(ip, ctx)
+    if seed:
+        add("seed_ip", f"{ip} is inside seed {seed}")
+    for n in names or ():
+        d = _owned(n, ctx["domains"])
+        if d:
+            if cdn:
+                add("seed_domain_cdn", f"{n} resolves here, but {ip} is a {cdn} edge shared with other customers")
+            else:
+                add("seed_domain", f"{n} (under the owned domain {d}) resolves to {ip}")
+    foreign = set()
+    for c in certs or ():
+        sans = [clean_host(x) for x in list(c.get("sans") or []) + [c.get("subject") or ""]]
+        owned = sorted({x for x in sans if x and _owned(x, ctx["domains"])})
+        for x in owned[:2]:
+            add("cert_san", f"The certificate on port {c.get('port')} names {x}")
+        foreign |= {registrable(x) for x in sans if x and registrable(x) and not _owned(x, ctx["domains"])}
+        o = _org_match(c.get("org"), ctx["orgs"])
+        if o:
+            add("cert_org", f"The certificate on port {c.get('port')} is issued to “{c.get('org')}” ({o})")
+    hn = clean_host(host.get("hostname"))
+    if hn and hn in ctx["seed_hosts"]:
+        if cdn:
+            add("seed_domain_cdn", f"Seed {hn} resolves here, but {ip} is a {cdn} edge shared with other customers")
+        else:
+            add("seed_domain", f"Scanned as the seed host {hn}")
+    elif hn and _owned(hn, ctx["domains"]):
+        add("rdns", f"{ip} has the host name {hn} (reverse DNS), under the owned domain {registrable(hn)}")
+    for field in ("org", "netname", "asn_holder"):
+        o = _org_match(host.get(field), ctx["orgs"])
+        if o:
+            add("rdap_org", f"RDAP / routing {field.replace('_', ' ')} is “{host.get(field)}” ({o})")
+            break
+    asn = re.sub(r"(?i)^as", "", str(host.get("asn") or "").strip())
+    if asn and asn in ctx["asns"]:
+        add("asn_owned", f"Announced by AS{asn}, an ASN of the organisation")
+    # third-party infrastructure
+    holder = " ".join(str(host.get(k) or "") for k in ("asn_holder", "org", "netname")).lower()
+    own_net = any(r["pivot"] in ("rdap_org", "asn_owned") for r in reasons)
+    flag = ""
+    if cdn:
+        flag = "cdn"
+    elif len(foreign) >= _SHARED_SAN_DOMAINS or (hn and is_provider(hn) and not _owned(hn, ctx["domains"])):
+        flag = "shared-hosting"
+    elif not own_net and any(x in holder for x in _CLOUD_ORGS):
+        flag = "cloud"
+    reasons.sort(key=lambda r: -r["weight"])
+    sc = score(reasons)
+    return {"score": sc, "confidence": confidence(sc) if reasons else "none", "flag": flag, "reasons": reasons}
+
+
+FLAG_TEXT = {"cdn": "a CDN edge (shared with other customers)", "shared-hosting": "shared hosting (many tenants)",
+             "cloud": "a cloud / hosting provider network (rented)", "": "organisation infrastructure"}
+
+
+def refresh_hosts(ips=None, scan_id=None, s=None, record_changes=True):
+    """Re-explain the attribution of `ips` (or every host) and store hosts.attr_*; an asset whose attribution level
+    or third-party flag changed gets one `attribution_changed` change row (not on its first assessment).
+    -> {"assessed": n, "changed": n}."""
+    from . import cdnranges
+    ctx = org_context(s)
+    c = db.get_conn()
+    if ips is not None:
+        ips = sorted({str(x) for x in ips if x})
+        if not ips:
+            return {"assessed": 0, "changed": 0}
+    names = {}
+    for r in db.rows("SELECT host, value FROM dns_records WHERE type IN ('A','AAAA')"):
+        names.setdefault(str(r["value"]), set()).add(str(r["host"]))
+    for r in db.rows("SELECT host, ips FROM subdomains"):
+        for ip in split_ips(r["ips"]):
+            names.setdefault(ip, set()).add(str(r["host"]))
+    assessed = changed = 0
+    chunks = [ips[i:i + 500] for i in range(0, len(ips), 500)] if ips is not None else [None]
+    for ch in chunks:
+        in_ch = f" AND ip IN ({','.join('?' * len(ch))})" if ch is not None else ""
+        prm = list(ch or [])
+        certs = {}
+        for p in db.rows(f"SELECT ip, port, tls FROM ports WHERE state='open' AND tls IS NOT NULL AND tls<>''{in_ch}", prm):
+            t = _json(p["tls"], {}) or {}
+            if isinstance(t, dict):
+                certs.setdefault(p["ip"], []).append({"port": p["port"], "subject": t.get("subject") or "",
+                                                      "sans": t.get("sans") or [], "org": t.get("org") or ""})
+        where = f" WHERE 1=1{in_ch}"
+        for h in db.rows(f"SELECT ip, hostname, asn, asn_holder, netname, org, cdn, attr_confidence, attr_flag FROM hosts{where}", prm):
+            try:
+                prov = h["cdn"] or cdnranges.provider_of(h["ip"]) or ""
+            except Exception:  # noqa: BLE001 - a broken range file must not stop attribution
+                prov = h["cdn"] or ""
+            ex = explain_host(h, ctx, certs.get(h["ip"], ()), sorted(names.get(h["ip"], ())), prov)
+            assessed += 1
+            prev = (h["attr_confidence"], h["attr_flag"] or "")
+            c.execute("UPDATE hosts SET attr_score=?, attr_confidence=?, attr_reasons=?, attr_flag=? WHERE ip=?",
+                      (ex["score"], ex["confidence"], json.dumps(ex["reasons"]), ex["flag"], h["ip"]))
+            if record_changes and prev[0] is not None and prev != (ex["confidence"], ex["flag"]):
+                changed += 1
+                why = ex["reasons"][0]["detail"] if ex["reasons"] else "no ownership evidence left"
+                detail = (f"Attribution {prev[0]} -> {ex['confidence']}" if prev[0] != ex["confidence"] else "Attribution") + \
+                         (f"; now {FLAG_TEXT[ex['flag']]}" if prev[1] != ex["flag"] else "") + f" ({why})"
+                c.execute("INSERT INTO changes(at, ip, port, kind, severity, detail, scan_id) VALUES (?,?,?,?,?,?,?)",
+                          (db.iso(), h["ip"], None, "attribution_changed",
+                           "medium" if ex["flag"] or ex["confidence"] in ("low", "none") else "info", detail[:500], scan_id))
+    c.commit()
+    return {"assessed": assessed, "changed": changed}

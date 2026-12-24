@@ -1,0 +1,75 @@
+Can't use SSL_get_servername
+depth=0 CN = weak.example.test
+verify error:num=66:EE certificate key too weak
+verify return:1
+depth=0 CN = weak.example.test
+verify error:num=66:EE certificate key too weak
+verify return:1
+depth=0 CN = weak.example.test
+verify return:1
+CONNECTED(00000003)
+---
+Certificate chain
+ 0 s:CN = weak.example.test
+   i:CN = weak.example.test
+   a:PKEY: rsaEncryption, 1024 (bit); sigalg: RSA-SHA1
+   v:NotBefore: Dec 24 08:28:25 2026 GMT; NotAfter: Dec 25 08:28:25 2026 GMT
+-----BEGIN CERTIFICATE-----
+MIICFDCCAX2gAwIBAgIUVMUzlL8pyXx2ze5cSeg50HS/6x0wDQYJKoZIhvcNAQEF
+BQAwHDEaMBgGA1UEAwwRd2Vhay5leGFtcGxlLnRlc3QwHhcNMjYxMjI0MDgyODI1
+WhcNMjYxMjI1MDgyODI1WjAcMRowGAYDVQQDDBF3ZWFrLmV4YW1wbGUudGVzdDCB
+nzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAxOWrS4/ZdsRYYgDPxZG1qScK15AX
+yPGud1xzhC0hcHF3+hx36oksd5AtJx4Dw6Fj8lWOoqz1NBjTvUQ126SWCREXater
+LxxlB1yDTslZay13IXqOetnSbLdxM4cncXlptkbjwtPDaJPPsehJ+yzIENfKDXJ0
+mIeMQdXg/drcPWUCAwEAAaNTMFEwHQYDVR0OBBYEFDr4lXBpdgWMXKIlmN7enCV6
+uYidMB8GA1UdIwQYMBaAFDr4lXBpdgWMXKIlmN7enCV6uYidMA8GA1UdEwEB/wQF
+MAMBAf8wDQYJKoZIhvcNAQEFBQADgYEAM3E71qaw3Ty8GOm+P+iGiJ8O0RRbJEGd
+HXrOtD5HWTECIv3JFOGsq/YZ4b5CGiJid5jB919A889G9Jj9DekRukm04Fm2Q+cy
+AfWJ+GWopvpLZzfIoqCcOAfTosPtz+PqHI5103d1xjTTZvfinPCOpusY9YLlfqUS
+aQAUlFf/SBY=
+-----END CERTIFICATE-----
+---
+Server certificate
+subject=CN = weak.example.test
+issuer=CN = weak.example.test
+---
+No client certificate CA names sent
+---
+SSL handshake has read 896 bytes and written 511 bytes
+Verification error: EE certificate key too weak
+---
+New, SSLv3, Cipher is AES128-SHA
+Server public key is 1024 bit
+Secure Renegotiation IS supported
+Compression: NONE
+Expansion: NONE
+No ALPN negotiated
+SSL-Session:
+    Protocol  : TLSv1.2
+    Cipher    : AES128-SHA
+    Session-ID: 66EC154DDBD59181A245175BF00FAA15C8BD34A7C1265CCAC5C1298CCF7CE525
+    Session-ID-ctx: 
+    Master-Key: 8C46FCD1572EAADC7B8DA0FDFA600411D0644E38BDD93A9ED30ECF3180EE0385D6F79B43A99086C5B2C3252128F9A9DA
+    PSK identity: None
+    PSK identity hint: None
+    SRP username: None
+    TLS session ticket lifetime hint: 7200 (seconds)
+    TLS session ticket:
+    0000 - 42 4d ed 2e 0e 74 1f f6-7b 2b 4d a0 32 97 a0 ab   BM...t..{+M.2...
+    0010 - 15 4b 2b 18 e9 2c f5 0b-5f 98 ea c9 cb 6d eb 36   .K+..,.._....m.6
+    0020 - 82 fb 24 1a 82 2d 34 03-1b 02 b3 30 cf c4 81 0b   ..$..-4....0....
+    0030 - 2b 91 71 d2 e1 b7 25 1a-ff 1b cf 32 ca 71 d2 d2   +.q...%....2.q..
+    0040 - e1 9f 49 f9 65 17 a3 0f-f9 68 9f 6f de dd 6a 44   ..I.e....h.o..jD
+    0050 - 28 1d 6a 32 5f 68 03 d5-d1 9d 5e 48 fd e9 25 f0   (.j2_h....^H..%.
+    0060 - de fa 8b f8 30 3c 04 b0-77 61 71 a0 48 d9 9e b8   ....0<..waq.H...
+    0070 - b7 3a 8e 79 d0 cb ef 12-16 6b 23 9d 27 1d 33 c0   .:.y.....k#.'.3.
+    0080 - 13 ff b0 83 09 2a ae 1c-1c b5 63 7d e0 20 9d ef   .....*....c}. ..
+    0090 - fb a9 e6 8b 5c 95 f4 28-77 54 f6 c4 b9 45 60 e5   ....\..(wT...E`.
+    00a0 - 4a 92 01 32 65 22 7e 2e-de 0c 4d e7 02 82 0a 61   J..2e"~...M....a
+
+    Start Time: 1798101217
+    Timeout   : 7200 (sec)
+    Verify return code: 66 (EE certificate key too weak)
+    Extended master secret: yes
+---
+DONE

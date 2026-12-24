@@ -33,24 +33,24 @@ REPUTATION_LABEL = {"virustotal": "VirusTotal", "alienvault": "AlienVault OTX", 
                     "urlhaus": "URLhaus"}
 # which keyless / keyed sub-domain sources "OSINT sources" runs, and the setting (switch or API key) each one reads
 OSINT_SOURCES = ("hackertarget", "wayback", "certspotter", "anubis", "rapiddns", "alienvault", "gau", "findomain", "urlscan",
-                 "securitytrails", "chaos")
+                 "securitytrails")
 # sources added after policies were first stored: a stored list that is exactly one of the lists a profile shipped
 # before (never edited) gains them, so a saved Standard / Complete policy still reads as that profile
 NEW_OSINT_SOURCES = ("findomain",)
 OSINT_LABEL = {"hackertarget": "HackerTarget", "wayback": "Wayback Machine", "certspotter": "Cert Spotter", "anubis": "Anubis",
                "rapiddns": "RapidDNS", "alienvault": "OTX passive DNS", "gau": "gau URL archives", "findomain": "findomain",
                "urlscan": "urlscan.io",
-               "securitytrails": "SecurityTrails", "chaos": "Chaos"}
+               "securitytrails": "SecurityTrails"}
 OSINT_SWITCH = {"hackertarget": "osint_hackertarget", "wayback": "osint_wayback", "certspotter": "osint_certspotter",
                 "anubis": "osint_anubis", "rapiddns": "osint_rapiddns", "alienvault": "osint_alienvault", "gau": "gau_enabled",
                 "findomain": "findomain_enabled"}
-OSINT_KEYED = {"urlscan": "urlscan_key", "securitytrails": "securitytrails_key", "chaos": "chaos_key"}
+OSINT_KEYED = {"urlscan": "urlscan_key", "securitytrails": "securitytrails_key"}
 # naabu (ProjectDiscovery) was swapped for the standard tools: masscan sweeps, nmap verifies (and sweeps when masscan
 # is missing). A stored or posted policy that still names naabu has it dropped quietly.
 ENGINES = ("masscan", "nmap")   # nmap: fast SYN sweep by nmap itself (no masscan needed, slower on large ranges)
 NMAP_MODES = ("fast", "standard", "thorough")
 NMAP_MODE_LABEL = {"fast": "Fast", "standard": "Standard", "thorough": "Thorough"}
-REMOVED_TOKENS = {"naabu"}
+REMOVED_TOKENS = {"naabu", "chaos"}   # chaos: ProjectDiscovery's dataset (no ProjectDiscovery, Dec 23 rule)
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "zap", "whatweb", "wafw00f")
 # "httpx" and "tlsx" stay as tokens (stored policies) and now run curl + whatweb and openssl (egress.py)
 WEB_LABEL = {"httpx": "curl + whatweb", "tlsx": "openssl", "sslscan": "sslscan", "testssl": "testssl", "nikto": "nikto",
@@ -442,7 +442,8 @@ def overview(s=None):
     seeds = [{"id": t["id"], "value": t["value"], "label": t["label"], "schedule_minutes": t["schedule_minutes"],
               "last_scan_at": t["last_scan_at"], "last_attempt": t["last_attempt"]}
              for t in db.rows("""SELECT id, value, label, schedule_minutes, last_scan_at,
-                                        (SELECT MAX(started_at) FROM scans s WHERE s.target_id=t.id) last_attempt
+                                        NULLIF(MAX(COALESCE((SELECT MAX(started_at) FROM scans s WHERE s.target_id=t.id), ''),
+                                                   COALESCE(t.last_attempt_at, '')), '') last_attempt
                                  FROM targets t WHERE enabled=1 ORDER BY id LIMIT 200""")]
     return {
         "cadences": [{"key": k, "label": CADENCE_LABEL[k], "note": DEFAULT_NOTES[k]} for k in CADENCES],

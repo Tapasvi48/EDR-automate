@@ -584,6 +584,7 @@ class SchedulerTests(DBTestCase):
         self.assertEqual(scanner.due_targets(), [])
 
     def test_busy_target_does_not_stop_the_pass(self):
+        db.set_settings({"scan_batch_ips": "0"})   # one scan per seed (batching has its own tests: test_scale.py)
         a = self.add_target("45.33.32.1")
         b = self.add_target("45.33.32.2")
         calls = []
@@ -883,6 +884,7 @@ class WorkerIntegrationTests(DBTestCase):
         self.assertEqual(db.one("SELECT up FROM hosts")["up"], 0)
         self.assertEqual(self.changes("host_down"), 1)
         self.assertEqual(self.state(self.IP, 80), "closed")
+        self.assertEqual(db.one("SELECT risk FROM hosts")["risk"], 0, "an offline host keeps no exposure score")
 
     def test_new_seed_on_populated_db_is_silent_baseline(self):
         other = self.add_target("45.33.32.1")

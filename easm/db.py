@@ -162,6 +162,8 @@ CREATE INDEX IF NOT EXISTS ix_changes_ip ON changes(ip);
 CREATE INDEX IF NOT EXISTS ix_changes_ip_at ON changes(ip, at);
 CREATE INDEX IF NOT EXISTS ix_changes_scan ON changes(scan_id);
 CREATE INDEX IF NOT EXISTS ix_scans_target ON scans(target_id, id);
+-- start-up recovery and the scheduler look scans up by status ('running' rows left by a restart, interrupted runs)
+CREATE INDEX IF NOT EXISTS ix_scans_status ON scans(status, id);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, severity TEXT, ip TEXT, port INTEGER, title TEXT, detail TEXT,
@@ -254,6 +256,15 @@ CREATE INDEX IF NOT EXISTS ix_remote_jobs_target ON remote_jobs(target_id, statu
 """
 
 DEFAULT_SETTINGS = {
+    # ---- prioritisation (easm/priority.py): weights and factors in percent ----
+    "prio_w_cvss": "55", "prio_w_threat": "30", "prio_w_exposure": "15",
+    "prio_conf_confirmed": "100", "prio_conf_likely": "85", "prio_conf_possible": "50",
+    "prio_crit_high": "125", "prio_crit_normal": "100", "prio_crit_low": "70",
+    "prio_internal_factor": "80", "prio_kev_floor": "70",
+    # ---- asset attribution (easm/attribution.py explain_host): the organisation's own names, ASNs and domains ----
+    "org_names": "",                       # comma-separated legal / brand names RDAP and certificates may carry
+    "org_asns": "",                        # comma-separated ASNs the organisation announces (AS9498, 45609)
+    "org_domains": "",                     # comma-separated owned registrable domains beyond the domain seeds
     # ---- pipeline ----
     "passive_enabled": "1",                # phase 1: passive lookup from internet databases (no packets to the target)
     "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
@@ -261,6 +272,9 @@ DEFAULT_SETTINGS = {
     "full_sweep_days": "30",               # every seed/host gets a full 1-65535 TCP sweep this often; other scans sweep the top ports
     "full_sweep_one_stage_max": "256",     # a range up to this many addresses gets ONE masscan pass of all 65,535 ports on every address
     "full_sweep_live_only": "1",           # on a range, give the 65,535-port sweep only to hosts that answer a top port or are already known (0 = every address)
+    "full_sweep_batch_one_stage": "0",     # small seeds swept together (a batch) are judged as one range: top ports
+                                           # first, all 65,535 only on hosts that answer or are known. 1 = every
+                                           # seed keeps its own one-stage rule above (~22 s per address at 3,000 pps)
     "weekly_scan_enabled": "0",            # the Weekly scan policy: re-scan every enabled seed 7 days after its last scan
     "nuclei_template_update": "1",         # refresh nuclei's detection templates on a schedule (they are baked into the image at build)
     "nuclei_template_days": "7",           # how often the nuclei templates are refreshed
@@ -325,6 +339,8 @@ DEFAULT_SETTINGS = {
     # ---- engines & tools ----
     "enrich_enabled": "1",                 # web & TLS enrichment after the active scan (httpx, tlsx, sslscan)
     "httpx_enabled": "1",                  # web probe: status, title, server, technologies, CDN, security headers
+    "web_exposure_checks": "1",            # web probe also GETs a few leak paths per web port (content-checked, no redirects)
+    "web_exposure_paths": "/.git/HEAD,/.env,/.DS_Store,/server-status,/phpinfo.php",   # which of the known leak paths
     "tlsx_enabled": "1",                   # certificate facts for TLS ports
     "sslscan_enabled": "1",                # protocol / cipher audit, Heartbleed
     "testssl_enabled": "1",                # fast protocol and cipher checks on the first TLS port per host
@@ -367,6 +383,7 @@ DEFAULT_SETTINGS = {
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
     "nmap_vuln_scripts": "1",              # nmap verify also runs vulners / ssl-heartbleed / smb-protocols (safe NSE)
+    "nmap_exposure_scripts": "1",          # nmap verify also asks redis / mongodb / memcached / vnc / ftp ... whether they need auth (safe NSE)
     "vulners_min_cvss": "4.0",             # vulners lists CVEs at or above this CVSS for a detected version
     "vt_key": "",                          # optional free VirusTotal API v3 key; the on/off switch is passive_sources
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key
@@ -394,15 +411,19 @@ DEFAULT_SETTINGS = {
     "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
     "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 20, standard 30, thorough 60)
     "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
+    "outside_connect_timeout": "5",        # outside lookups (RDAP, InternetDB, CVEDB, KEV, EPSS, NVD, vulners, feeds): connect limit (s)
+    "outside_backoff_seconds": "300",      # after a lookup service fails to connect / answer, skip it this long (doubling, max 30 min) for every scan
     "outside_tls_insecure": "1",           # 1 = outside lookups (RDAP, RIPEstat, InternetDB, crt.sh, feeds) skip certificate checks, for a network that re-signs HTTPS (Zscaler); 0 = verify (put the proxy root CA in easm/certs)
     "cve_match_enabled": "1",              # match every open port's version to CVEs (vulners, then NVD), beside nmap's vulners script
     "cve_match_budget": "120",             # seconds of CVE lookups per host at most
     "cve_match_max_per_port": "25",        # CVE findings kept per port (highest CVSS first)
     "verify_workers": "16",                # nmap verification runs at once (one per live host)
-    "identity_workers": "8",               # RDAP / whois owner lookups at once at the end of a scan
+    "identity_workers": "8",               # RDAP / whois owner lookups at once (they start as each host is verified)
+    "identity_wait": "20",                 # at the end of a scan, wait at most this long (s) for owner lookups still running; the rest finish in the background
     "curl_timeout": "8",                   # curl web probe per URL (s)
     "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
     "openssl_timeout": "15",               # openssl s_client certificate read per port (s)
+    "tls_legacy_probe": "1",               # without sslscan (Basic): 3 short openssl handshakes per TLS port for TLS 1.0 / 1.1 and weak suites
     "sslscan_timeout": "90",               # sslscan per TLS port (s)
     "nikto_timeout": "40",                 # nikto -maxtime per web port (s)
     "zap_timeout": "180",                  # one ZAP passive baseline run per web port, JVM start to report (s)
@@ -457,6 +478,33 @@ DEFAULT_SETTINGS = {
     "page_shots_per_host": "8",            # extra screenshots of crawled pages per web host (0 = service landing page only)
     "mirror_pages_per_host": "100",        # pages the site mirror keeps per web host (the mirror stores each page's HTML)
     "max_concurrent_scans": "3",           # how many scans may run at the same time
+    # ---- daily capacity (1,000-2,000 addresses a day from one scanner; easm/scanner.py scheduler + pipeline) ----
+    "scan_batch_ips": "512",               # the scheduler packs due seeds of up to this many addresses each into one
+                                           # batch scan of at most this many addresses (one masscan, one shared
+                                           # nmap / deep pool) instead of one scan per seed; 0 = one scan per seed
+    "scan_batch_seeds": "256",             # most seeds in one batch scan
+    "daily_spread": "0",                   # 1 = spread the seeds due today over the day: each scheduler tick starts at
+                                           # most its share (due seeds / ticks left until midnight), within
+                                           # max_concurrent_scans; 0 = start every due seed as soon as a slot is free
+    "discovery_batch_ips": "1024",         # in one scan, small seeds are swept together, this many addresses per
+                                           # masscan run (one run's 10 s wait and start-up instead of one per seed)
+    "discovery_stream_ips": "4096",        # a large range is swept in blocks of this many addresses, one after another,
+                                           # and each block's live hosts go on to nmap while the next block is swept
+                                           # (0 = sweep the whole range before nmap starts)
+    "discovery_parallel": "1",             # discovery sweeps (masscan / naabu runs) at once across ALL scans; each
+                                           # sends fast_rate / this, so the wire rate is fast_rate whatever runs
+    "discovery_stream_hosts": "16",        # a 65,535-port sweep of many hosts runs in groups of this many, and each
+                                           # group's hosts go on to nmap as soon as it is done (0 = one run)
+    "udp_batch_hosts": "32",               # hosts per nmap UDP run (nmap probes them in parallel)
+    "udp_workers": "2",                    # nmap UDP runs at once in one scan
+    "silent_verify_batch": "64",           # small seeds whose sweep found nothing are still nmap-checked on the major
+                                           # ports, this many addresses per nmap run (one run per seed before)
+    "post_workers": "4",                   # page snapshots / site mirror / page screenshots at once, across the scan
+    "resume_interrupted_minutes": "15",    # a seed whose last scan was interrupted (service restart) is due again
+                                           # this many minutes later, not after its whole repeat interval; 0 = off
+    "resume_window_hours": "24",           # the scan that resumes an interrupted one skips the slow engines (crawl /
+                                           # nuclei / web & TLS) on hosts the interrupted scan already finished, when
+                                           # their services are unchanged and it started within this window; 0 = off
     # ---- passive internet databases ----
     "nvd_max_lookups": "10",               # CVEs per scan scored by a NIST NVD CVSS lookup (its limit: 5 req/30s keyless, 50 with a key); answers cache for a day, so later scans pick up the rest
     "nvd_api_key": "",                     # optional NIST NVD API key (higher rate limits, otherwise 5 req / 30s)
@@ -514,7 +562,11 @@ SECRET_SETTINGS = frozenset({
 SECRET_MASK = "********"
 
 
-def init_db():
+def init_db(recover=True):
+    """Create / migrate the schema. `recover` marks scans left 'running' as interrupted (recover_interrupted): right
+    for the process that runs the scans, at its start. A CLI run next to a live console on the same database
+    (python -m easm.sync --check inside the console container) passes False, or it would mark the console's scans
+    in progress as interrupted errors."""
     c = get_conn()
     c.executescript(SCHEMA)
     # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
@@ -536,7 +588,10 @@ def init_db():
             c.execute("UPDATE settings SET value=? WHERE key='passive_sources'", (normalized,))
     # lightweight migrations for columns added after a DB was first created
     cols = {r[1] for r in c.execute("PRAGMA table_info(vulns)")}
-    for col, decl in [("category", "TEXT"), ("kev", "INTEGER DEFAULT 0"), ("epss", "REAL DEFAULT 0"), ("remediation", "TEXT"), ("remark", "TEXT")]:
+    # confidence (confirmed | likely | possible) + its plain-English reason, and the 0-100 priority (easm/confidence.py,
+    # easm/priority.py): computed from stored rows, so they are filled by the scan and back-filled below
+    for col, decl in [("category", "TEXT"), ("kev", "INTEGER DEFAULT 0"), ("epss", "REAL DEFAULT 0"), ("remediation", "TEXT"), ("remark", "TEXT"),
+                      ("confidence", "TEXT"), ("confidence_why", "TEXT"), ("priority", "INTEGER")]:
         if col not in cols:
             c.execute(f"ALTER TABLE vulns ADD COLUMN {col} {decl}")
     # NOTE: 'accepted' (risk accepted) and 'in-progress' are distinct triage states the API and UI both offer. An older
@@ -564,11 +619,21 @@ def init_db():
         c.execute("ALTER TABLE targets ADD COLUMN lob TEXT DEFAULT ''")
     if "created_by" not in tcols:  # who added the seed (distinct from `owner`, which is the asset's business owner)
         c.execute("ALTER TABLE targets ADD COLUMN created_by TEXT DEFAULT 'aether.admin'")
+    if "criticality" not in tcols:  # business criticality of the seed's assets (low | normal | high), weights priority
+        c.execute("ALTER TABLE targets ADD COLUMN criticality TEXT DEFAULT 'normal'")
     if "scanner_id" not in tcols:  # the remote scanner every scan of this seed runs on (NULL = the default choice)
         c.execute("ALTER TABLE targets ADD COLUMN scanner_id INTEGER")
     scols = {r[1] for r in c.execute("PRAGMA table_info(scans)")}
     if "asset_ips" not in scols:
         c.execute("ALTER TABLE scans ADD COLUMN asset_ips TEXT")
+    if "target_ids" not in scols:   # a batch scan's seeds (JSON list); target_id is NULL on a batch, as on all-seeds
+        c.execute("ALTER TABLE scans ADD COLUMN target_ids TEXT")
+    if "interrupted_at" not in scols:   # set when a restart found the scan still 'running' (it stays status 'error')
+        c.execute("ALTER TABLE scans ADD COLUMN interrupted_at TEXT")
+    if "last_attempt_at" not in tcols:   # when a scan that covers this seed last STARTED (batch scans included)
+        c.execute("ALTER TABLE targets ADD COLUMN last_attempt_at TEXT")
+    if "last_attempt_scan_id" not in tcols:
+        c.execute("ALTER TABLE targets ADD COLUMN last_attempt_scan_id INTEGER")
     from . import policy   # scan policies: their table and scans.policy (lazy import: policy imports db)
     policy.init_schema(c)
     hcols = {r[1] for r in c.execute("PRAGMA table_info(hosts)")}
@@ -603,6 +668,9 @@ def init_db():
         c.execute("ALTER TABLE hosts ADD COLUMN owner TEXT")
     if "lob" not in hcols:
         c.execute("ALTER TABLE hosts ADD COLUMN lob TEXT")
+    for col, decl in (("pass_scan_id", "INTEGER"), ("pass_fp", "TEXT")):
+        if col not in hcols:   # the scan in which the host's slow engines last completed, and on what fingerprint
+            c.execute(f"ALTER TABLE hosts ADD COLUMN {col} {decl}")
     if "full_sweep_at" not in hcols:  # last all-port (1-65,535) sweep that covered this host; a newcomer gets one
         c.execute("ALTER TABLE hosts ADD COLUMN full_sweep_at TEXT")
     if "attribution" not in hcols:  # discovery attribution review: unverified | owned | third-party | out-of-scope
@@ -615,6 +683,11 @@ def init_db():
         c.execute("ALTER TABLE hosts ADD COLUMN miss_count INTEGER DEFAULT 0")
     if "cdn" not in hcols:  # CDN / shared-edge provider (cdncheck) — such IPs are not given full-port sweeps
         c.execute("ALTER TABLE hosts ADD COLUMN cdn TEXT")
+    if "criticality" not in hcols:  # per-asset criticality override (low | normal | high); NULL = the seed's
+        c.execute("ALTER TABLE hosts ADD COLUMN criticality TEXT")
+    for col, decl in (("attr_score", "INTEGER"), ("attr_confidence", "TEXT"), ("attr_reasons", "TEXT"), ("attr_flag", "TEXT")):
+        if col not in hcols:  # why the asset belongs to the organisation (easm/attribution.py explain_host)
+            c.execute(f"ALTER TABLE hosts ADD COLUMN {col} {decl}")
     if "tags" not in hcols:  # user-assigned custom tags (comma separated), shown as an optional table column
         c.execute("ALTER TABLE hosts ADD COLUMN tags TEXT DEFAULT ''")
     sdcols = {r[1] for r in c.execute("PRAGMA table_info(subdomains)")}
@@ -644,8 +717,8 @@ def init_db():
         c.execute("DELETE FROM subdomains WHERE host=?", (h,))
     for k, v in DEFAULT_SETTINGS.items():
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?,?)", (k, v))
-    # Jobs are process-local; a running row after restart has no worker left to finish it.
-    c.execute("UPDATE scans SET status='error', message=COALESCE(NULLIF(message,''), 'Interrupted when the scan service restarted') WHERE lower(status)='running'")
+    if recover:
+        recover_interrupted(c)
     # Older builds appended the engine to a row's `source` on every scan without de-duplicating, so a port can read
     # "internetdb+internetdb+masscan+naabu+internetdb+masscan+naabu+nessus". The token list is a set, so rewrite any
     # stored string that still repeats (or malforms) a token — the writers are fixed, the rows are not.
@@ -658,6 +731,13 @@ def init_db():
             if fixed and fixed != val and len(fixed.split("+")) < len(parts):
                 c.execute(f"UPDATE {table} SET source=? WHERE rowid=?", (fixed, rid))
     backfill_os()
+    # findings stored before the confidence model (or by an older build): assess them once, so the default view and
+    # the priority order are right before the next scan
+    from . import confidence, priority   # lazy: both import db
+    todo = [r[0] for r in c.execute("SELECT DISTINCT ip FROM vulns WHERE confidence IS NULL OR priority IS NULL").fetchall()]
+    if todo:
+        confidence.refresh(todo, commit=False)
+        priority.refresh(todo, commit=False)
     c.commit()
     try:
         from . import auth   # users / sessions / audit_log live with the auth module (imported late: auth imports db)
@@ -742,6 +822,36 @@ def _seal_existing(c):
         if r["value"] and not str(r["value"]).startswith("enc:"):
             c.execute("UPDATE settings SET value=? WHERE key=?", (_seal(r["value"]), r["key"]))
     c.commit()
+
+
+def recover_interrupted(c=None):
+    """Jobs are process-local: a scan row still 'running' when the service starts has no worker left to finish it.
+    Mark it as an interrupted error (never left 'running', which blocked the seed's history and read as live in the
+    console) and stamp interrupted_at, which lets the scheduler run its seeds again soon and lets the next run skip
+    the slow engines on hosts the interrupted run had already finished. Returns the scan ids marked."""
+    c = c or get_conn()
+    ids = [r[0] for r in c.execute("SELECT id FROM scans WHERE lower(status)='running'").fetchall()]
+    t = iso()
+    for sid in ids:
+        c.execute("""UPDATE scans SET status='error', finished_at=COALESCE(finished_at, ?), interrupted_at=?,
+                     message=CASE WHEN COALESCE(message,'')='' THEN 'Interrupted when the scan service restarted'
+                                  ELSE 'Interrupted when the scan service restarted · ' || message END
+                     WHERE id=?""", (t, t, sid))
+    return ids
+
+
+# A scan covers a seed when it is that seed's own scan or a batch scan that lists it (scans.target_ids; target_id is
+# NULL on a batch). Code that looked scans up by target_id alone did not see a batch-scanned seed's scans at all.
+# Use with the scans table aliased `s` and the seed id passed twice.
+SCAN_COVERS_SEED = ("(s.target_id=? OR (s.target_id IS NULL AND COALESCE(s.target_ids,'') NOT IN ('','[]')"
+                    " AND EXISTS (SELECT 1 FROM json_each(s.target_ids) j WHERE j.value=?)))")
+# One row per (scan, seed it covers): a seed scan, each seed of a batch, and an all-seeds scan (seed NULL).
+# Use as a CTE body with a WHERE over `s` spliced in at {where}.
+SCAN_SEEDS_SQL = """SELECT s.id AS id, s.target_id AS tid FROM scans s
+                    WHERE ({where}) AND (s.target_id IS NOT NULL OR COALESCE(s.target_ids,'') IN ('','[]'))
+                    UNION ALL
+                    SELECT s.id, CAST(j.value AS INTEGER) FROM scans s, json_each(s.target_ids) j
+                    WHERE ({where}) AND s.target_id IS NULL AND COALESCE(s.target_ids,'') NOT IN ('','[]')"""
 
 
 def get_settings():

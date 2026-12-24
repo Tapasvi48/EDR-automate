@@ -227,9 +227,10 @@ def host_url(url):
 
 
 def _session():
+    """This thread's session for outside lookups: short connect limit and a per-service back-off (easm/outside.py)."""
     if getattr(_tls, "s", None) is None:
-        import requests
-        _tls.s = requests.Session()
+        from . import outside
+        _tls.s = outside.Session()
         _tls.s.headers["User-Agent"] = "EASM-attack-surface"
     return _tls.s
 
@@ -272,9 +273,10 @@ def _get(url, timeout=12, headers=None, auth=None, retries=3):
             r = _session().get(url, timeout=timeout, headers=headers or {}, auth=auth)
         except Exception as e:  # noqa: BLE001
             last = net_reason(e)
-            # a connection that timed out or that a proxy refused does the same again: one retry, not three full
-            # timeouts per source per address
-            if attempt >= 1:
+            # a connection that failed or timed out (or a service backing off after one, outside.py) does the same
+            # again: no retry, the service is closed for a while for every caller
+            from . import outside
+            if outside.is_network_failure(e) or attempt >= 1:
                 break
             time.sleep(0.8)
             continue
@@ -306,7 +308,10 @@ def _post(url, data=None, timeout=12, headers=None, retries=3):
         try:
             r = _session().post(url, data=data or {}, timeout=timeout, headers=headers or {})
         except Exception as e:  # noqa: BLE001
-            last = str(e)[:200]
+            last = net_reason(e)
+            from . import outside
+            if outside.is_network_failure(e):
+                break   # see _get: a failed connection is not retried
             time.sleep(0.8 * (attempt + 1))
             continue
         if r.status_code == 404:
@@ -430,6 +435,9 @@ def passive_lookup(ip, s, sources=None):
     want = {str(x).strip().lower() for x in sources} if sources is not None else \
            {x.strip().lower() for x in (s.get("passive_sources") or "internetdb").split(",") if x.strip()}
     out = {"ports": [], "vulns": [], "hostnames": [], "source": "passive", "errors": {}}
+    from . import intel
+    if intel.is_ip(ip) and not intel.is_public(ip):
+        return out   # a private / loopback / reserved address has no internet-database record: nothing is asked
     seen_ports, seen_cves = set(), set()
 
     def add_ports(plist, via):
@@ -607,8 +615,7 @@ def _kev_feed(s):
         if _KEV_CACHE["data"] is not None and now - _KEV_CACHE["at"] < 86400:
             return _KEV_CACHE["data"]
         try:
-            import requests
-            r = requests.get(_KV_URL, timeout=30)
+            r = _session().get(_KV_URL, timeout=30)
             if r.status_code == 200:
                 vulns = (r.json() or {}).get("vulnerabilities", [])
                 cves = {str(v.get("cveID", "")).upper() for v in vulns if v.get("cveID")}
@@ -616,14 +623,16 @@ def _kev_feed(s):
                 return cves
         except Exception:  # noqa: BLE001
             pass
-        return _KEV_CACHE["data"] or set()
+        # no answer: keep what we had and do not ask again for 10 minutes — without this every host of a scan on a
+        # network that cannot reach cisa.gov waited out the 30 s timeout again
+        _KEV_CACHE.update(at=now - 86400 + 600, data=_KEV_CACHE["data"] or set())
+        return _KEV_CACHE["data"]
 
 
 def _epss_lookup(cve):
     """First.org EPSS probability for one CVE. Returns (score, source) or (None, None)."""
     try:
-        import requests
-        r = requests.get("https://api.first.org/data/v1/epss", params={"cve": cve}, timeout=15)
+        r = _session().get("https://api.first.org/data/v1/epss", params={"cve": cve}, timeout=15)
         if r.status_code == 200:
             recs = (r.json() or {}).get("data", [])
             if recs:
@@ -638,8 +647,7 @@ def _nvd_lookup(cve, s):
     key = s.get("nvd_api_key") or ""
     hdrs = {"apiKey": key} if key else {}
     try:
-        import requests
-        r = requests.get("https://services.nvd.nist.gov/rest/json/cves/2.0",
+        r = _session().get("https://services.nvd.nist.gov/rest/json/cves/2.0",
                          params={"cveId": cve}, headers=hdrs, timeout=20)
         if r.status_code == 200:
             recs = (r.json() or {}).get("vulnerabilities", [])
@@ -676,8 +684,7 @@ def _cvedb_lookup(cve):
     """Shodan CVEDB (free, no key, the database behind InternetDB): (cvss, severity, summary, action, kev, epss) or None.
     Unlike NVD (5 requests / 30 s without a key) it answers every CVE of a scan in seconds."""
     try:
-        import requests
-        r = requests.get(f"https://cvedb.shodan.io/cve/{cve}", timeout=12)
+        r = _session().get(f"https://cvedb.shodan.io/cve/{cve}", timeout=12)
         if r.status_code != 200:
             return None
         d = r.json() or {}
@@ -688,20 +695,67 @@ def _cvedb_lookup(cve):
         return None
 
 
+_EPSS_DOWN = {"until": 0.0}
+
+
 def _epss_batch(cves):
-    """EPSS for many CVEs in one request per 100 (FIRST's API takes a comma list). Returns {cve: score}."""
+    """EPSS for many CVEs in one request per 100 (FIRST's API takes a comma list). Returns {cve: score}; a CVE FIRST
+    answered for without a record scores 0 (and is cached like the others, instead of asked again on every host).
+
+    No answer (blocked, timed out, an error status) stops the batch and pauses EPSS requests for 10 minutes, as the KEV
+    download does: cvematch calls this once per host on every verify thread, and on a network that drops first.org
+    each host waited out the 20 s timeout again (2,000 hosts / 16 threads: ~40 minutes of a scan)."""
     import requests
     got = {}
+    if time.time() < _EPSS_DOWN["until"]:
+        return got
     for i in range(0, len(cves), 100):
         chunk = cves[i:i + 100]
         try:
             r = requests.get("https://api.first.org/data/v1/epss", params={"cve": ",".join(chunk)}, timeout=20)
-            if r.status_code == 200:
-                for rec in (r.json() or {}).get("data", []):
-                    got[str(rec.get("cve", "")).upper()] = float(rec.get("epss") or 0)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            for rec in (r.json() or {}).get("data", []):
+                got[str(rec.get("cve", "")).upper()] = float(rec.get("epss") or 0)
         except Exception:  # noqa: BLE001
-            pass
+            _EPSS_DOWN["until"] = time.time() + 600
+            break
+        for cve in chunk:
+            got.setdefault(cve, 0.0)
     return got
+
+
+def kev_epss(cves, s=None):
+    """{cve: {"kev": 0|1, "epss": float}} from the CISA KEV catalogue (one download a day) and FIRST EPSS (one request
+    per 100 CVEs, answers cached a day). The cheap pair every CVE finding gets, whatever engine found it."""
+    cves = sorted({str(c).upper() for c in cves or () if re.fullmatch(r"(?i)CVE-\d{4}-\d{4,7}", str(c))})
+    if not cves:
+        return {}
+    kev_set = _kev_feed(s or {})
+    missing = [c for c in cves if peek("epss", c) is None]
+    fetched = _epss_batch(missing) if missing else {}
+    out = {}
+    for cve in cves:
+        if cve in fetched:
+            cached_call("epss", cve, 86400, lambda cve=cve: fetched[cve])
+        out[cve] = {"kev": 1 if cve in kev_set else 0, "epss": float(peek("epss", cve) or 0)}
+    return out
+
+
+def backfill_kev_epss(s=None, limit=2000):
+    """KEV flag and EPSS for stored CVE findings that have neither (version-matched CVEs used to be stored with kev 0 /
+    epss 0). -> rows updated."""
+    s = s or db.get_settings()
+    c = db.get_conn()
+    cves = [r[0] for r in c.execute("""SELECT DISTINCT vuln_id FROM vulns WHERE vuln_id LIKE 'CVE-%' AND COALESCE(kev,0)=0
+                                        AND COALESCE(epss,0)=0 AND status<>'fixed' LIMIT ?""", (limit,))]
+    n = 0
+    for cve, e in kev_epss(cves, s).items():
+        if e["kev"] or e["epss"]:
+            n += c.execute("UPDATE vulns SET kev=MAX(COALESCE(kev,0),?), epss=MAX(COALESCE(epss,0),?) WHERE vuln_id=?",
+                           (e["kev"], e["epss"], cve)).rowcount
+    c.commit()
+    return n
 
 
 def _kev_epss_nvd(cves, s, nvd=True):
@@ -774,6 +828,10 @@ def backfill_cves(s=None, limit=3000):
     fixed = c.execute("""UPDATE vulns SET severity=CASE WHEN cvss>=9 THEN 'critical' WHEN cvss>=7 THEN 'high' WHEN cvss>=4 THEN 'medium'
                          ELSE 'low' END WHERE COALESCE(severity,'') IN ('','unknown') AND COALESCE(cvss,0)>0""").rowcount
     c.commit()
+    try:   # KEV / EPSS for scored CVEs that never got them (version matches); cheap: one feed + one call per 100
+        fixed += backfill_kev_epss(s)
+    except Exception:  # noqa: BLE001 - a bonus; the CVSS backfill below stands without it
+        pass
     cves = [r[0] for r in c.execute("""SELECT DISTINCT vuln_id FROM vulns WHERE vuln_id LIKE 'CVE-%' AND COALESCE(cvss,0)=0
                                         LIMIT ?""", (limit,))]
     if not cves:
