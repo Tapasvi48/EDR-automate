@@ -394,6 +394,181 @@
     panel.querySelector("[data-next]")?.focus();
   }
 
+
+  // ================================================================== Activity Logbook
+  const ACT = { added: ["Added", "border-accent", "text-accent"], removed: ["Removed", "border-muted", "text-muted"], changed: ["Changed", "border-warn", "text-warn"] };
+  const TYPE_ICON = { general: "info", certificate: "certificate", vulnerability: "bug", host_cert: "link-simple", host: "desktop-tower", host_risk: "warning-diamond", port: "plugs-connected", protocol: "globe", software: "package", domain: "globe-hemisphere-west" };
+
+  async function logbookView(v) {
+    const q = Q();
+    if (q.domain) return domainView(v, q.domain);
+    const f = { types: q.types || "", actions: q.actions || "", q: q.q || "", ip: q.ip || "" };
+    const open = new Set((q.open || "").split(",").filter(Boolean));
+    let offset = 0, rows = [], total = 0, types = [];
+    const exp = new Set();
+    v.innerHTML = `<div class="space-y-3 anim">
+      <div id="lb-active" class="flex flex-wrap items-center gap-2 min-h-[32px]"></div>
+      <div class="grid xl:grid-cols-[300px_minmax(0,1fr)] gap-4 items-start">
+        <div class="space-y-4 min-w-0">
+          <div class="card overflow-hidden"><div class="px-4 py-3 border-b border-border flex items-center gap-2 text-[13.5px] font-semibold text-fg">${ph("funnel-simple", "text-[16px]")}Filter
+            <button id="lb-reset" class="ml-auto text-[12px] font-normal text-accent hover:underline hidden">Clear</button></div><div id="lb-tree"></div></div>
+          <div id="lb-card"></div></div>
+        <div class="card min-w-0">
+          <div class="px-5 py-3 border-b border-border flex flex-wrap items-center gap-2">
+            <span class="text-[13.5px] font-semibold text-fg">Activity</span><span id="lb-total" class="text-[12px] text-muted"></span>
+            <label class="relative ml-auto"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span>
+              <input id="lb-q" value="${esc(f.q)}" placeholder="Address, name, CVE or text" class="${inp} pl-8 w-[260px]"/></label></div>
+          <div id="lb-list" class="px-3 sm:px-5 py-3">${loading()}</div></div></div></div>`;
+    const url = () => { const o = { types: f.types, actions: f.actions, q: f.q, ip: f.ip }; history.replaceState(null, "", "#logbook" + (qs(o) ? "?" + qs(o) : "")); state.routeQuery = Object.fromEntries(new URLSearchParams(qs(o))); };
+    const sel = () => new Set(f.types.split(",").filter(Boolean));
+    const acts = () => new Set(f.actions.split(",").filter(Boolean));
+    const paintActive = () => {
+      const chips = [];
+      if (f.types) chips.push(["types", `Included log types: <b>${f.types.split(",").map((t) => esc((types.find((x) => x.key === t) || {}).label || t)).join(", ")}</b>`]);
+      if (f.actions) chips.push(["actions", `Change types: <b>${f.actions.split(",").map((a) => esc((ACT[a] || [a])[0])).join(", ")}</b>`]);
+      if (f.ip) chips.push(["ip", `Asset: <b class="font-mono">${esc(f.ip)}</b>`]);
+      if (f.q) chips.push(["q", `Text: <b>${esc(f.q)}</b>`]);
+      $("#lb-active", v).innerHTML = chips.length ? chips.map(([k, h]) => `<span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1 text-[12px] text-fg2">${h}<button data-lb-x="${k}" class="text-muted hover:text-crit" aria-label="Remove filter">${ph("x", "text-[12px]")}</button></span>`).join("")
+        : `<span class="text-[13px] text-muted">No active filters</span>`;
+      v.querySelectorAll("[data-lb-x]").forEach((b) => b.onclick = () => { f[b.dataset.lbX] = ""; if (b.dataset.lbX === "q") $("#lb-q", v).value = ""; reload(); });
+      $("#lb-reset", v).classList.toggle("hidden", !chips.length);
+    };
+    const paintTree = () => {
+      const S = sel(), A = acts();
+      $("#lb-tree", v).innerHTML = types.map((t) => {
+        const on = open.has(t.key), inc = S.has(t.key), dim = S.size && !inc;
+        return `<div class="border-b border-border/60 last:border-0">
+          <button data-lb-t="${t.key}" class="w-full flex items-center gap-2.5 px-4 py-2.5 text-left hover:bg-surface2/60 ${dim ? "opacity-55" : ""}">
+            <span class="text-muted">${ph(on ? "caret-down" : "caret-right", "text-[12px]")}</span>
+            <span class="text-muted">${ph(TYPE_ICON[t.key] || "dot", "text-[15px]")}</span>
+            <span class="text-[13px] ${inc ? "font-semibold text-accent" : "text-fg"} flex-1">${esc(t.label)}</span>
+            <span class="text-[11.5px] tnum text-muted">${fmt(t.total)}</span></button>
+          ${on ? `<div class="px-4 pb-3 pl-11 space-y-2">
+            <button data-lb-only="${t.key}" class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium ${S.size === 1 && inc ? "bg-surface2 text-fg2" : "bg-accent text-white hover:bg-accent/90"}">${S.size === 1 && inc ? "Show all log types" : "Exclude other log types"}</button>
+            <button data-lb-inc="${t.key}" class="ml-1 text-[12px] text-accent hover:underline">${inc ? "Remove from filter" : "Add to filter"}</button>
+            <div class="text-[11.5px] font-medium text-fg2 pt-1">${esc(t.label)} change types</div>
+            ${["added", "removed", "changed"].filter((a) => t[a]).map((a) => `<label class="flex items-center gap-2 text-[12.5px] text-fg2 cursor-pointer"><input type="checkbox" data-lb-act="${a}" ${!A.size || A.has(a) ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>${ACT[a][0]} <span class="ml-auto tnum text-muted text-[11.5px]">${fmt(t[a])}</span></label>`).join("") || `<div class="text-[12px] text-muted">Nothing recorded yet.</div>`}</div>` : ""}</div>`; }).join("");
+      v.querySelectorAll("[data-lb-t]").forEach((b) => b.onclick = () => { const k = b.dataset.lbT; open.has(k) ? open.delete(k) : open.add(k); paintTree(); });
+      v.querySelectorAll("[data-lb-only]").forEach((b) => b.onclick = () => { const k = b.dataset.lbOnly; f.types = (S.size === 1 && S.has(k)) ? "" : k; reload(); });
+      v.querySelectorAll("[data-lb-inc]").forEach((b) => b.onclick = () => { const k = b.dataset.lbInc, s2 = sel(); s2.has(k) ? s2.delete(k) : s2.add(k); f.types = [...s2].join(","); reload(); });
+      v.querySelectorAll("[data-lb-act]").forEach((c) => c.onchange = () => {
+        const all = ["added", "removed", "changed"], cur = acts().size ? acts() : new Set(all);
+        c.checked ? cur.add(c.dataset.lbAct) : cur.delete(c.dataset.lbAct);
+        f.actions = cur.size === all.length || !cur.size ? "" : all.filter((a) => cur.has(a)).join(","); reload(); });
+    };
+    const evRow = (e) => {
+      const a = ACT[e.act] || ACT.changed, isOpen = exp.has(e.id);
+      const links = [e.link.host && `<a href="#" data-host="${esc(e.link.host)}" class="btn btn-ghost h-8 px-3 text-[12px] inline-flex items-center">View host</a>`,
+        e.link.cert && `<a href="#certificates?q=${encodeURIComponent(e.subject)}" class="btn btn-ghost h-8 px-3 text-[12px] inline-flex items-center">View certificate</a>`,
+        e.link.domain && `<a href="#logbook?domain=${encodeURIComponent(e.link.domain)}" class="btn btn-ghost h-8 px-3 text-[12px] inline-flex items-center">View domain activity</a>`,
+        e.link.scan && `<a href="#scans?id=${encodeURIComponent(e.link.scan)}" class="btn btn-ghost h-8 px-3 text-[12px] inline-flex items-center">View scan</a>`,
+        e.subject && !e.link.scan && `<button data-lb-ip="${esc(e.subject)}" class="btn btn-ghost h-8 px-3 text-[12px]">Only this asset</button>`].filter(Boolean).join("");
+      return `<div class="relative pl-7">
+        <span class="absolute left-[5px] top-[13px] size-[11px] rounded-full border-2 ${a[1]} bg-surface z-[1]"></span>
+        <button data-lb-e="${esc(e.id)}" class="w-full flex items-center gap-3 py-2 text-left group">
+          <span class="flex-1 min-w-0 text-[13px] text-fg truncate group-hover:text-accent">${esc(e.text)}</span>
+          <span class="hidden sm:inline-flex shrink-0 rounded px-1.5 py-px text-[10.5px] font-medium bg-surface2 text-muted">${esc(e.type)}</span>
+          <span class="shrink-0 text-[12px] text-muted tnum whitespace-nowrap">${esc(dfull(e.at))}</span>
+          <span class="shrink-0 text-muted">${ph(isOpen ? "caret-up" : "caret-down", "text-[13px]")}</span></button>
+        ${isOpen ? `<div class="mb-3 mt-0.5 rounded-xl border border-border overflow-hidden shadow-sm">
+          <table class="w-full text-[12.5px]"><thead><tr class="bg-surface2/70 text-muted text-left"><th class="px-3 py-2 w-[110px] font-medium"></th><th class="px-3 py-2 w-[190px] font-medium">Date</th><th class="px-3 py-2 font-medium">${esc(e.type)}</th></tr></thead>
+          <tbody><tr class="border-t border-border"><td class="px-3 py-2.5 text-fg2">New value</td><td class="px-3 py-2.5 text-fg2 tnum">${esc(dfull(e.at))}</td>
+            <td class="px-3 py-2"><span class="inline-block rounded-md px-2 py-1 ${e.diff.new ? "bg-good/15 text-fg" : "bg-crit/10 text-crit"} break-all">${esc(e.diff.new || "--")}</span></td></tr>
+            <tr class="border-t border-border"><td class="px-3 py-2.5 text-fg2">Old value</td><td class="px-3 py-2.5 text-fg2 tnum">${e.diff.old ? esc(dfull(e.at)) : "—"}</td>
+            <td class="px-3 py-2"><span class="inline-block rounded-md px-2 py-1 ${e.diff.old ? "bg-surface2 text-fg2" : "bg-crit/10 text-crit"} break-all">${esc(e.diff.old || "--")}</span></td></tr></tbody></table>
+          ${links ? `<div class="flex flex-wrap gap-2 px-3 py-2.5 border-t border-border bg-surface">${links}</div>` : ""}</div>` : ""}</div>`;
+    };
+    const paintList = () => {
+      const list = $("#lb-list", v);
+      $("#lb-total", v).textContent = `${fmt(total)} event${total === 1 ? "" : "s"}`;
+      list.innerHTML = rows.length ? `<div class="relative"><span class="absolute left-[10px] top-2 bottom-2 w-px bg-border"></span>${rows.map(evRow).join("")}</div>
+        ${rows.length < total ? `<div class="pt-2 pb-1 text-center"><button id="lb-more" class="btn btn-ghost h-9 px-4">Load more <span class="text-muted tnum">· ${fmt(total - rows.length)} left</span></button></div>` : ""}`
+        : empty("Nothing recorded for these filters.", "notebook");
+      list.querySelectorAll("[data-lb-e]").forEach((b) => b.onclick = () => { const id = b.dataset.lbE; exp.has(id) ? exp.delete(id) : exp.add(id); paintList(); });
+      list.querySelectorAll("[data-lb-ip]").forEach((b) => b.onclick = () => { f.ip = b.dataset.lbIp; reload(); });
+      const more = $("#lb-more", list); if (more) more.onclick = async () => { more.disabled = true; offset += 50; const d = await api(`/ops/logbook?${qs({ ...f, offset, limit: 50 })}`).catch(() => null); if (d) { rows = rows.concat(d.rows); total = d.total; } paintList(); };
+    };
+    const reload = async () => {
+      url(); offset = 0; exp.clear();
+      $("#lb-list", v).innerHTML = loading();
+      let d;
+      try { d = await api(`/ops/logbook?${qs({ ...f, limit: 50 })}`); }
+      catch (e) { $("#lb-list", v).innerHTML = `<div class="p-4 text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }
+      if (viewStale(v)) return;
+      rows = d.rows; total = d.total; types = d.types;
+      if (rows[0] && !exp.size && !f.q) exp.add(rows[0].id);
+      paintActive(); paintTree(); paintList();
+    };
+    $("#lb-reset", v).onclick = () => { f.types = f.actions = f.q = f.ip = ""; $("#lb-q", v).value = ""; reload(); };
+    const qi = $("#lb-q", v); qi.oninput = debounce(() => { f.q = qi.value.trim(); reload(); }, 400);
+    reload();
+    changesCard($("#lb-card", v));
+  }
+
+  /* Changes overview card (p-136): Latest 50 · Techs · IPs · Ports */
+  async function changesCard(box) {
+    if (!box) return;
+    let d;
+    try { d = await api("/ops/changes-card?days=7"); } catch { box.innerHTML = ""; return; }
+    if (!box.isConnected) return;
+    let tab = "latest";
+    const T = [["latest", "Latest 50", null], ["techs", "Techs", d.techs.length], ["ips", "IPs", d.ips.length], ["ports", "Ports", d.ports.length]];
+    const paint = () => {
+      const list = d[tab] || [];
+      box.innerHTML = `<div class="card overflow-hidden"><div class="px-4 pt-3.5 flex items-center gap-1.5"><span class="text-[15px] font-semibold text-fg">Changes</span><span class="text-muted" title="What changed most recently; Techs, IPs and Ports cover the last ${d.days} days">${ph("info", "text-[15px]")}</span></div>
+        <div class="px-4 mt-2 flex gap-3.5 border-b border-border overflow-x-auto">${T.map(([k, l, n]) => `<button data-cc="${k}" ${n === 0 ? "disabled" : ""} class="relative pb-2 pt-1 text-[12.5px] font-medium whitespace-nowrap ${tab === k ? "text-fg" : n === 0 ? "text-muted/60" : "text-fg2 hover:text-fg"}">${l}${n != null ? ` (${n})` : ""}${tab === k ? `<span class="absolute left-0 right-0 -bottom-px h-[3px] rounded-t bg-accent"></span>` : ""}</button>`).join("")}</div>
+        <div class="max-h-[420px] overflow-y-auto">${list.length ? list.map((x) => `<a href="${x.port && tab !== "latest" ? `#qservices?port=${x.port}` : x.ip ? "#" : "#technologies"}" ${x.ip ? `data-host="${esc(x.ip)}"` : ""} class="flex items-start gap-3 px-4 py-2.5 border-b border-border/60 last:border-0 hover:bg-surface2/50">
+            <span class="min-w-0 flex-1"><span class="block text-[13.5px] text-fg truncate ${x.badge === "IP" ? "font-mono text-[12.5px]" : ""}">${esc(x.title)}</span><span class="block text-[12px] text-muted truncate">${esc(x.sub)}</span></span>
+            <span class="text-right shrink-0"><span class="inline-flex rounded-md bg-surface2 px-2 py-0.5 text-[11px] font-semibold text-fg2">${esc(x.badge)}</span><span class="block text-[11.5px] text-muted mt-1">${esc(rel(x.at))}</span></span></a>`).join("")
+          : empty(`Nothing new in the last ${d.days} days.`)}</div></div>`;
+      box.querySelectorAll("[data-cc]").forEach((b) => b.onclick = () => { tab = b.dataset.cc; paint(); });
+    };
+    paint();
+  }
+
+  /* one domain (p-125 / p-126): recent activity, discovery path with the association reason, overview */
+  async function domainView(v, domain) {
+    v.innerHTML = loading();
+    let d;
+    try { d = await api(`/ops/domain-activity?domain=${encodeURIComponent(domain)}`); }
+    catch (e) { v.innerHTML = `<div class="card p-8 text-center"><div class="text-[15px] font-semibold">${esc(domain)}</div><p class="text-[12.5px] text-muted mt-1">${esc(e.message)}</p><a href="#logbook" class="btn btn-ghost inline-flex h-9 px-3 items-center mt-4">Back to the logbook</a></div>`; return; }
+    if (viewStale(v)) return;
+    const o = d.overview;
+    const ov = (k, val) => `<div class="py-3 border-b border-border/60 last:border-0"><div class="text-[12px] text-muted">${k}</div><div class="text-[13.5px] font-semibold text-fg mt-1 break-words">${val || `<span class="font-normal text-muted">Not recorded</span>`}</div></div>`;
+    const recent = (d.events || []).slice(0, 40);
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="min-w-0"><div class="flex items-center gap-2.5"><h1 class="text-[24px] font-semibold text-fg break-all">${esc(d.domain)}</h1>${d.seed ? pill("Seed", "bg-accent/10 text-accent", "plant") : pill("Discovered", "bg-surface2 text-fg2", "binoculars")}</div>
+          <div class="flex items-center gap-1.5 text-[12.5px] mt-1"><a href="#logbook" class="text-fg2 underline underline-offset-2 hover:text-accent">Logbook</a>${ph("caret-right", "text-[11px] text-muted")}<span class="text-fg">Domain activity</span></div></div>
+        <div class="ml-auto flex flex-wrap gap-2">
+          <a href="#domains?tab=security&q=${encodeURIComponent(d.domain)}" class="btn btn-ghost h-9 px-3 inline-flex items-center gap-1.5">${ph("shield-check", "text-[14px]")}Domain security</a>
+          <a href="#logbook?${qs({ q: d.domain })}" class="btn btn-accent h-9 px-3.5 inline-flex items-center gap-1.5">Go to logbook${ph("arrow-right", "text-[14px]")}</a></div></div>
+      <div class="grid xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)_300px] gap-4 items-start">
+        <div class="card min-w-0"><div class="px-5 py-3.5 border-b border-border flex items-center"><span class="text-[14px] font-semibold text-fg">Recent domain activity</span><span class="ml-auto text-[11.5px] text-muted">${fmt((d.events || []).length)} event${(d.events || []).length === 1 ? "" : "s"}</span></div>
+          <div class="px-4 py-3 max-h-[560px] overflow-y-auto">${recent.length ? `<div class="relative"><span class="absolute left-[10px] top-2 bottom-2 w-px bg-border"></span>${recent.map((e) => `<div class="relative pl-7 py-2"><span class="absolute left-[5px] top-[13px] size-[11px] rounded-full border-2 ${(ACT[e.act] || ACT.changed)[1]} bg-surface"></span>
+              <div class="flex items-start gap-3"><span class="flex-1 min-w-0 text-[13px] text-fg break-words">${esc(e.text)}</span><span class="text-[11.5px] text-muted whitespace-nowrap tnum">${esc(dfull(e.at))}</span></div>
+              ${e.diff.new ? `<div class="text-[11.5px] text-muted mt-0.5 break-all">${esc(e.diff.new)}</div>` : ""}</div>`).join("")}</div>` : empty("No activity recorded for this domain yet.", "notebook")}</div></div>
+        <div class="card min-w-0 overflow-hidden"><div class="grid sm:grid-cols-2">
+          <div class="sm:border-r border-border"><div class="px-5 py-3.5 border-b border-border text-[14px] font-semibold text-fg">Discovery path</div>
+            <div class="p-4">${(d.discovery.path || []).map((n, i, a) => `<div class="flex items-start gap-3"><div class="flex flex-col items-center"><span class="size-9 rounded-full grid place-items-center ${i === 0 ? "bg-accent/10 text-accent" : "bg-surface2 text-fg2"}">${ph(n.kind === "CIDR" ? "tree-structure" : i === 0 ? "map-pin" : "globe", "text-[16px]")}</span>${i < a.length - 1 ? `<span class="w-px h-8 border-l-2 border-dotted border-border my-1"></span>` : ""}</div>
+                <div class="min-w-0 pt-1"><div class="text-[13px] font-semibold text-fg break-all">${esc(n.name)}</div><div class="text-[11.5px] text-muted">${esc(n.kind)}</div>${n.tag ? `<span class="inline-flex mt-1 rounded border border-border px-1.5 py-px text-[11px] text-fg2">${esc(n.tag)}</span>` : ""}</div></div>`).join("") || `<div class="text-[12.5px] text-muted">No path recorded.</div>`}</div></div>
+          <div><div class="px-5 py-3.5 border-b border-border text-[14px] font-semibold text-fg">Domain details</div>
+            <div class="p-4 space-y-4"><div><div class="text-[11px] font-semibold tracking-wider text-muted uppercase">Association reason</div>
+              <div class="mt-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2.5 text-[12.5px] text-fg leading-relaxed">${esc(d.discovery.reason || "No reason recorded.")}</div></div>
+              <div><div class="text-[11px] font-semibold tracking-wider text-muted uppercase">Discovery stats</div>
+                <div class="mt-2 flex items-start gap-2.5">${ph("calendar-blank", "text-[18px] text-muted")}<div><div class="text-[12.5px] text-fg">Added date</div><div class="text-[12px] text-muted">${esc(dform(d.discovery.added))}</div></div></div>
+                <div class="mt-2 flex items-start gap-2.5">${ph("tree-structure", "text-[18px] text-muted")}<div><div class="text-[12.5px] text-fg">Sub-domains</div><div class="text-[12px] text-muted tnum">${fmt(d.subdomains)}</div></div></div></div></div></div></div>
+          ${(d.records || []).length ? `<div class="border-t border-border"><div class="px-5 py-3 text-[13px] font-semibold text-fg">DNS records</div><div class="overflow-x-auto"><table class="w-full text-[12px]"><tbody>${d.records.map((r) => `<tr class="border-t border-border/60"><td class="pl-5 pr-2 py-2 font-semibold text-fg2 w-[70px]">${esc(r.type)}</td><td class="px-2 py-2 font-mono text-fg break-all">${esc(r.value)}</td><td class="pl-2 pr-5 py-2 text-muted whitespace-nowrap text-right">since ${esc(dshort(r.first_seen))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}</div>
+        <div class="card px-5 py-2"><div class="py-2.5 text-[14px] font-semibold text-fg border-b border-border">Overview</div>
+          ${ov("Seed", d.seed ? esc(d.seed.label || d.seed.value) : "")}${ov("Registrar", esc(o.registrar))}${ov("Expiration date", o.expiry ? esc(dfull(o.expiry)) : "")}
+          ${ov("Name servers", (o.name_servers || []).map((x) => `<div class="font-mono text-[12.5px]">${esc(x)}</div>`).join(""))}
+          ${ov("Mail servers", (o.mail_servers || []).map((x) => `<div class="font-mono text-[12.5px]">${esc(x)}</div>`).join(""))}
+          ${ov("Addresses", (d.addresses || []).map((x) => `<a href="#" data-host="${esc(x)}" class="block font-mono text-[12.5px] text-accent hover:underline">${esc(x)}</a>`).join(""))}
+          ${ov("First seen", o.first_seen ? esc(dfull(o.first_seen)) : "")}</div></div></div>`;
+  }
+
+  VIEWS.logbook = logbookView;
+
   VIEWS.scans = scansView;
   window.OPS = { openShots };
 })();
