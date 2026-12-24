@@ -402,6 +402,7 @@ DEFAULT_SETTINGS = {
     "curl_timeout": "8",                   # curl web probe per URL (s)
     "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
     "openssl_timeout": "15",               # openssl s_client certificate read per port (s)
+    "tls_legacy_probe": "1",               # without sslscan (Basic): 3 short openssl handshakes per TLS port for TLS 1.0 / 1.1 and weak suites
     "sslscan_timeout": "90",               # sslscan per TLS port (s)
     "nikto_timeout": "40",                 # nikto -maxtime per web port (s)
     "zap_timeout": "180",                  # one ZAP passive baseline run per web port, JVM start to report (s)

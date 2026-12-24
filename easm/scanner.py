@@ -756,6 +756,8 @@ def _parse_nmap(xml_text):
         matches = [(int(m.get("accuracy") or 0), m) for m in host.findall("os/osmatch")]
         os_el = max(matches)[1] if matches else None
         rec = out.setdefault(addr, {"hostname": hn.get("name") if hn is not None else "", "os_guess": os_el.get("name") if os_el is not None else "", "ports": [], "vulns": []})
+        if hn is not None and hn.get("type"):
+            rec["hostname_type"] = hn.get("type")   # "user" = the name the scan was given; "PTR" = reverse DNS
         if host.get("timedout") == "true":
             # --host-timeout fired: whatever is listed is a partial result, and a port NOT listed was simply never
             # probed. The caller must not read this host's silence as "closed".
@@ -1771,6 +1773,8 @@ def _merge_rec(dst, rec):
             seen_web.add(w.get("port"))
     if rec.get("hostname") and not dst.get("hostname"):
         dst["hostname"] = rec["hostname"]
+        if rec.get("hostname_type"):
+            dst["hostname_type"] = rec["hostname_type"]
     if rec.get("os_guess") and not dst.get("os_guess"):
         dst["os_guess"] = rec["os_guess"]
         if rec.get("os_source"):

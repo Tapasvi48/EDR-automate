@@ -55,16 +55,37 @@ META = {
     "ssl-proto-tls10": ("Deprecated TLS 1.0/1.1 enabled", "medium", 5.0, "Weak cryptography", "Disable TLS 1.0/1.1; require TLS 1.2+."),
     "ssl-weak-cipher": ("Weak TLS cipher suites supported", "medium", 5.3, "Weak cryptography", "Disable RC4, 3DES, NULL, EXPORT and anonymous ciphers; keep AEAD suites only."),
     "CVE-2014-0160": ("OpenSSL Heartbleed information disclosure", "high", 7.5, "Weak cryptography", "Upgrade OpenSSL to 1.0.1g+ and reissue certificates and keys."),
+    "tls-cert-expiring": ("TLS certificate expires soon", "low", 3.7, "Misconfiguration", "Renew the certificate before it expires and automate renewal."),
+    "tls-hostname-mismatch": ("TLS certificate does not match the host name", "medium", 5.3, "Misconfiguration",
+                              "Serve a certificate whose subject alternative names include this host name."),
+    "tls-weak-signature": ("TLS certificate signed with a weak hash (SHA-1 / MD5)", "medium", 5.3, "Weak cryptography",
+                           "Re-issue the certificate with a SHA-256 (or stronger) signature."),
+    "tls-weak-key": ("TLS certificate key is too short", "medium", 5.9, "Weak cryptography",
+                     "Re-issue the certificate with an RSA key of 2048 bits or more, or an EC key of 256 bits."),
+    "tls-no-forward-secrecy": ("TLS without forward secrecy (no ECDHE / DHE key exchange)", "low", 3.7, "Weak cryptography",
+                               "Enable ECDHE cipher suites (and TLS 1.3) and prefer them over static RSA key exchange."),
 }
 WEAK_CIPHER = re.compile(r"RC4|3DES|DES-CBC|NULL|EXPORT|ANON|aNULL|eNULL|MD5|IDEA|SEED", re.I)
+# weak cipher classes, worst first: no encryption / export-grade / no authentication, then broken ciphers (RC4, DES,
+# 3DES = SWEET32), then the merely old ones (IDEA, SEED, < 112-bit)
+_CIPHER_HIGH = re.compile(r"NULL|EXPORT|EXP-|EXP1024|ANON|ADH|AECDH", re.I)
+_CIPHER_MEDIUM = re.compile(r"RC4|RC2|3DES|DES-CBC|DES_CBC|\bDES\b|MD5", re.I)
+# forward secrecy: an ephemeral (EC)DH key exchange, or any TLS 1.3 suite (always ephemeral)
+_FS_CIPHER = re.compile(r"ECDHE|DHE|EDH|^TLS_(AES|CHACHA20)|TLS13", re.I)
 WEB_PORTS = {80: "http", 8080: "http", 8000: "http", 8888: "http", 8081: "http", 8008: "http", 3000: "http", 5000: "http", 9000: "http",
              443: "https", 8443: "https", 9443: "https", 4443: "https"}
 TLS_SERVICES = ("https", "ssl", "imaps", "pop3s", "smtps", "ldaps", "ftps", "https-alt")
 
 
+_SEV_CVSS = {"critical": 9.1, "high": 7.5, "medium": 5.3, "low": 3.1, "info": 0.0}
+
+
 def _rec(vid, port, source, name=None, severity=None, info=None, kev=0, epss=0.0):
     m = META.get(vid, (vid, "low", 0, "", ""))
-    return {"port": port, "vuln_id": vid, "name": name or m[0], "severity": severity or m[1], "cvss": m[2], "source": source,
+    cvss = m[2]
+    if severity and severity != m[1] and not vid.startswith("CVE-"):
+        cvss = _SEV_CVSS.get(severity, cvss)   # a graded check (weak key 1024 vs 512 bit): the score follows the grade
+    return {"port": port, "vuln_id": vid, "name": name or m[0], "severity": severity or m[1], "cvss": cvss, "source": source,
             "category": m[3], "kev": kev, "epss": epss, "remediation": m[4], "info": info or {}}
 
 
@@ -445,8 +466,10 @@ def tlsx_probe(ip, port, hostname=None):
     m = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", out, re.S)
     if not m:
         return None
+    # -text adds the signature algorithm and the public key (type, size): the weak-hash and short-key checks need them
+    # when sslscan is not in the policy (Basic). Same process, so no extra time.
     info = _run([exe, "x509", "-noout", "-subject", "-issuer", "-startdate", "-enddate", "-ext", "subjectAltName",
-                 "-nameopt", "RFC2253"], stdin=m.group(0), timeout=10, engine="openssl")
+                 "-nameopt", "RFC2253", "-text"], stdin=m.group(0), timeout=10, engine="openssl")
     subj = (re.search(r"(?m)^subject=\s*(.*)$", info) or [None, ""])[1].strip()
     iss = (re.search(r"(?m)^issuer=\s*(.*)$", info) or [None, ""])[1].strip()
     na_raw = (re.search(r"(?m)^notAfter=(.*)$", info) or [None, ""])[1].strip()
@@ -459,7 +482,13 @@ def tlsx_probe(ip, port, hostname=None):
         except ValueError:
             return ""
     na = _iso(na_raw)
-    sans = [x.strip()[4:].lower() for x in re.findall(r"DNS:[^,\n]+", info)][:100]
+    sans = list(dict.fromkeys(x.strip()[4:].lower() for x in re.findall(r"DNS:[^,\n]+", info)))[:100]
+    ips = list(dict.fromkeys(x.strip() for x in re.findall(r"IP Address:([0-9A-Fa-f:.]+)", info)))[:20]
+    sig = (re.search(r"(?m)^\s*Signature Algorithm:\s*(\S+)", info) or [None, ""])[1]
+    kalgo = (re.search(r"(?m)^\s*Public Key Algorithm:\s*(\S+)", info) or [None, ""])[1]
+    kbits = int((re.search(r"Public-Key:\s*\((\d+) bit\)", info) or [None, 0])[1] or 0)
+    ktype = "RSA" if "rsa" in kalgo.lower() else "EC" if ("ec" in kalgo.lower() or "ecPublicKey" in kalgo) else \
+        "DSA" if "dsa" in kalgo.lower() else ("ED25519" if "25519" in kalgo else kalgo.upper())
     proto = (re.search(r"(?m)^\s*Protocol\s*:\s*(\S+)", out) or re.search(r"New, (TLSv[\d.]+|SSLv3)", out) or [None, ""])[1]
     cipher = (re.search(r"Cipher is (\S+)", out) or re.search(r"(?m)^\s*Cipher\s*:\s*(\S+)", out) or [None, ""])[1]
     expired = False
@@ -469,7 +498,8 @@ def tlsx_probe(ip, port, hostname=None):
             "self_signed": bool(subj) and subj == iss, "subject_dn": subj, "subject_cn": (_dn_part(subj, "CN") or [""])[0],
             "subject_org": _dn_part(subj, "O"), "subject_an": sans, "issuer_dn": iss,
             "issuer_cn": (_dn_part(iss, "CN") or [""])[0], "issuer_org": _dn_part(iss, "O"),
-            "tls_version": _OPENSSL_VER.get(proto, proto.lower()), "cipher": cipher if cipher not in ("(NONE)", "0000") else ""}
+            "tls_version": _OPENSSL_VER.get(proto, proto.lower()), "cipher": cipher if cipher not in ("(NONE)", "0000") else "",
+            "sig_algo": sig, "key_type": ktype if kbits else "", "key_bits": kbits, "ip_sans": ips}
 
 
 def sslscan_probe(ip, port):
@@ -484,13 +514,16 @@ def sslscan_probe(ip, port):
         root = ET.fromstring(out[i:])
     except ET.ParseError:
         return None
-    res = {"protocols": {}, "weak": [], "heartbleed": False}
+    res = {"protocols": {}, "weak": [], "heartbleed": False, "ciphers": []}
     for p in root.iter("protocol"):
         res["protocols"][f"{p.get('type')} {p.get('version')}"] = p.get("enabled") == "1"
     for c in root.iter("cipher"):
         name, bits = c.get("cipher") or "", int(c.get("bits") or 0)
-        if c.get("strength") == "weak" or WEAK_CIPHER.search(name) or 0 < bits < 112:
+        if name:
+            res["ciphers"].append(name)
+        if c.get("strength") in ("weak", "null", "anonymous") or WEAK_CIPHER.search(name) or 0 < bits < 112:
             res["weak"].append(f"{name} ({c.get('sslversion')})")
+    res["ciphers"] = list(dict.fromkeys(res["ciphers"]))[:80]
     res["heartbleed"] = any(h.get("vulnerable") == "1" for h in root.iter("heartbleed"))
     # the served certificate: sslscan reports key, signature algorithm and identity as child elements, so the
     # inventory can show measured values (and still name the issuer when tlsx did not run).
@@ -502,6 +535,7 @@ def sslscan_probe(ip, port):
             curve = (pk.get("curve_name") or "").strip()
             if ctype and bits:
                 res["key"] = f"{bits} bit {ctype}" + (f" ({curve})" if curve else "")
+                res["key_type"], res["key_bits"] = ctype.upper(), bits
         res["sig_algo"] = (short.findtext("signature-algorithm") or "").strip()
         res["subject"] = (short.findtext("subject") or "").strip()
         res["issuer"] = (short.findtext("issuer") or "").strip()
@@ -612,9 +646,138 @@ def _which_openssl():
     return _sh.which("openssl")
 
 
-def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, testssl_timeout=None, hostname=None):
+def _cert_name_matches(name, sans, cn="", ip_sans=()):
+    """True when `name` is covered by the certificate: an exact SAN, a one-label wildcard SAN, an IP SAN, or (only when
+    the certificate has no DNS SAN at all) the subject CN, as browsers check it."""
+    name = str(name or "").strip().lower().rstrip(".")
+    if not name:
+        return True
+    if re.fullmatch(r"[0-9.]+|[0-9a-f:]+", name):
+        return name in {str(x).lower() for x in ip_sans or ()}
+    pats = [str(x).strip().lower().rstrip(".") for x in (sans or []) if x] or ([str(cn).strip().lower()] if cn else [])
+    for pat in pats:
+        if pat == name:
+            return True
+        if pat.startswith("*.") and "*" not in pat[2:] and name.endswith(pat[1:]) and "." not in name[:-len(pat) + 1]:
+            return True
+    return False
+
+
+def legacy_tls_probe(ip, port, hostname=None, timeout=None):
+    """Three short openssl handshakes for the facts sslscan would give, for policies without sslscan (Basic): does the
+    port still accept TLS 1.0 / TLS 1.1, and does it accept a weak cipher suite (NULL / EXPORT / anonymous / RC4 / DES /
+    3DES)? Each is one ClientHello to this port; a refusal costs a round trip. -> {"tls10", "tls11", "weak_cipher"}."""
+    exe = _which_openssl()
+    if not exe:
+        return {}
+    timeout = timeout or min(6, _tset("openssl_timeout", 15))
+    base = [exe, "s_client", "-connect", f"{ip}:{port}"]
+    if hostname and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", hostname):
+        base += ["-servername", hostname]
+
+    def _cipher(extra):
+        out = _run(base + extra, stdin="", timeout=timeout, engine="openssl")
+        m = re.search(r"Cipher is (\S+)", out or "") or re.search(r"(?m)^\s*Cipher\s*:\s*(\S+)", out or "")
+        c = m.group(1) if m else ""
+        return "" if c in ("", "(NONE)", "0000") else c
+    res = {"tls10": bool(_cipher(["-tls1", "-cipher", "ALL:@SECLEVEL=0"])),
+           "tls11": bool(_cipher(["-tls1_1", "-cipher", "ALL:@SECLEVEL=0"]))}
+    res["weak_cipher"] = _cipher(["-no_tls1_3", "-cipher", "NULL:EXPORT:aNULL:eNULL:RC4:3DES:DES:@SECLEVEL=0"])
+    return res
+
+
+def _sig_weakness(sig_algo):
+    a = str(sig_algo or "").lower().replace("-", "")
+    if re.search(r"md5|md2|md4", a):
+        return "high"
+    if re.search(r"sha1(?!\d)|sha1with|withsha1", a) or a in ("sha1", "dsawithsha1", "ecdsawithsha1"):
+        return "medium"
+    return None
+
+
+def tls_findings(port, t, ss, legacy=None, verify_name=None, warn_days=30, now=None):
+    """Every TLS finding one port earns from what openssl / sslscan (and the legacy handshakes) measured. Pure: the
+    unit tests drive it with recorded tool output. -> ([findings], facts) where facts feeds the port's tls record."""
+    t, ss, legacy = t or {}, ss or {}, legacy or {}
+    now = now or datetime.now(timezone.utc)
+    vulns, days = [], None
+    na = t.get("not_after")
+    if na:
+        try:
+            days = (datetime.fromisoformat(str(na).replace("Z", "+00:00")) - now).days
+        except ValueError:
+            days = None
+    expired = bool(t.get("expired")) or (days is not None and days < 0)
+    self_signed = bool(t.get("self_signed")) or bool(ss.get("self_signed"))
+    protos = ss.get("protocols") or {}
+    ssl23 = any(v for k, v in protos.items() if k in ("ssl 2", "ssl 3"))
+    old_tls = [k.upper().replace("TLS ", "TLS ") for k, v in protos.items() if k in ("tls 1.0", "tls 1.1") and v]
+    if legacy.get("tls10"):
+        old_tls.append("TLS 1.0")
+    if legacy.get("tls11"):
+        old_tls.append("TLS 1.1")
+    old_tls = sorted(set(old_tls))
+    weak = list(ss.get("weak") or [])
+    if legacy.get("weak_cipher"):
+        weak.append(legacy["weak_cipher"])
+    heart = bool(ss.get("heartbleed"))
+    if expired:
+        vulns.append(_rec("tls-expired-cert", port, "openssl", info={"not_after": na, "days_left": days}))
+    elif days is not None and days <= int(warn_days or 30):
+        vulns.append(_rec("tls-cert-expiring", port, "openssl", severity="medium" if days <= 7 else "low",
+                          name=f"TLS certificate expires in {days} day(s)", info={"not_after": na, "days_left": days}))
+    if self_signed:
+        vulns.append(_rec("tls-self-signed", port, "openssl" if t.get("self_signed") else "sslscan",
+                          info={"subject": t.get("subject_cn") or ss.get("subject") or ""}))
+    if verify_name and (t.get("subject_an") or t.get("subject_cn")) and not _cert_name_matches(
+            verify_name, t.get("subject_an"), t.get("subject_cn"), t.get("ip_sans")):
+        vulns.append(_rec("tls-hostname-mismatch", port, "openssl",
+                          info={"host": verify_name, "subject": t.get("subject_cn") or "", "sans": (t.get("subject_an") or [])[:10]}))
+    sig = ss.get("sig_algo") or t.get("sig_algo") or ""
+    sig_sev = _sig_weakness(sig)
+    if sig_sev and not self_signed or sig_sev == "high":
+        # a self-signed certificate is already a finding, and nobody validates its signature: only MD5 adds to it
+        vulns.append(_rec("tls-weak-signature", port, "sslscan" if ss.get("sig_algo") else "openssl", severity=sig_sev,
+                          info={"signature_algorithm": sig}))
+    ktype = str(ss.get("key_type") or t.get("key_type") or "").upper()
+    kbits = int(ss.get("key_bits") or t.get("key_bits") or 0)
+    if kbits and ((ktype in ("RSA", "DSA", "DH") and kbits < 2048) or (ktype in ("EC", "ECDSA") and kbits < 224)):
+        vulns.append(_rec("tls-weak-key", port, "sslscan" if ss.get("key_bits") else "openssl",
+                          severity="high" if ktype in ("RSA", "DSA", "DH") and kbits < 1024 else "medium",
+                          name=f"TLS certificate key is too short ({kbits}-bit {ktype})", info={"key_type": ktype, "key_bits": kbits}))
+    if ssl23:
+        vulns.append(_rec("ssl-proto-ssl", port, "sslscan", info={"protocols": [k.upper() for k, v in protos.items() if v and k.startswith("ssl")]}))
+    if old_tls:
+        vulns.append(_rec("ssl-proto-tls10", port, "sslscan" if protos else "openssl", name=f"Deprecated {' and '.join(old_tls)} enabled",
+                          info={"protocols": old_tls}))
+    if weak:
+        sev = "high" if any(_CIPHER_HIGH.search(w) for w in weak) else "medium" if any(_CIPHER_MEDIUM.search(w) for w in weak) else "low"
+        vulns.append(_rec("ssl-weak-cipher", port, "sslscan" if ss.get("weak") else "openssl", severity=sev,
+                          info={"ciphers": list(dict.fromkeys(weak))[:8]}))
+    ciphers = list(ss.get("ciphers") or [])
+    tls13 = bool(protos.get("tls 1.3")) or str(t.get("tls_version") or "") == "tls13"
+    if not tls13:
+        if ciphers:
+            no_fs = not any(_FS_CIPHER.search(c) for c in ciphers)
+        else:   # openssl only: the suite the server chose while the client offered ECDHE first
+            neg = str(t.get("cipher") or "")
+            no_fs = bool(neg) and not _FS_CIPHER.search(neg)
+        if no_fs:
+            vulns.append(_rec("tls-no-forward-secrecy", port, "sslscan" if ciphers else "openssl",
+                              info={"ciphers": ciphers[:6] or [t.get("cipher")]}))
+    if heart:
+        vulns.append(_rec("CVE-2014-0160", port, "sslscan", severity="critical", kev=1, epss=0.94))
+    facts = {"days": days, "expired": expired, "self_signed": self_signed, "ssl23": ssl23, "tls10": bool(old_tls),
+             "weak": weak, "heartbleed": heart, "na": na, "weak_key": any(v["vuln_id"] == "tls-weak-key" for v in vulns),
+             "weak_sig": bool(sig_sev), "sig": sig, "key": f"{kbits} bit {ktype}" if kbits else ""}
+    return vulns, facts
+
+
+def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, testssl_timeout=None, hostname=None,
+              verify_name=None, legacy_probe=False, warn_days=30):
     """Combine openssl (certificate) + sslscan for one TLS port. Returns (tls dict for the port, [findings]) or
-    (None, [])."""
+    (None, []). `legacy_probe` adds the three openssl handshakes of legacy_tls_probe (for policies without sslscan);
+    `verify_name` is a name the scan was given for this host, checked against the certificate."""
     t = tlsx_probe(ip, port, hostname=hostname) if use_tlsx else None
     if use_tlsx and t is None and _which_openssl():
         _silent(ip, port, "openssl: no TLS certificate")
@@ -635,41 +798,30 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, 
     testssl_vulns = testssl_probe(ip, port, timeout=testssl_timeout) if include_testssl else []
     if not t and not ss and not testssl_vulns:
         return None, []
-    vulns, days, expired, self_signed = [], None, False, False
-    na = (t or {}).get("not_after")
-    if na:
-        try:
-            days = (datetime.fromisoformat(str(na).replace("Z", "+00:00")) - datetime.now(timezone.utc)).days
-        except ValueError:
-            days = None
-    expired = bool((t or {}).get("expired")) or (days is not None and days < 0)
-    self_signed = bool((t or {}).get("self_signed"))
+    legacy = legacy_tls_probe(ip, port, hostname=hostname) if (legacy_probe and t and not ss) else None
+    vulns, f = tls_findings(port, t, ss, legacy, verify_name=verify_name, warn_days=warn_days)
+    days, expired, self_signed, na = f["days"], f["expired"], f["self_signed"], f["na"]
+    ssl23, tls10, weak, heart = f["ssl23"], f["tls10"], f["weak"], f["heartbleed"]
     protos = (ss or {}).get("protocols", {})
-    ssl23 = any(v for k, v in protos.items() if k in ("ssl 2", "ssl 3"))
-    tls10 = any(v for k, v in protos.items() if k in ("tls 1.0", "tls 1.1"))
-    weak = (ss or {}).get("weak", [])
-    heart = bool((ss or {}).get("heartbleed"))
-    if expired:
-        vulns.append(_rec("tls-expired-cert", port, "openssl", info={"not_after": na}))
-    if self_signed:
-        vulns.append(_rec("tls-self-signed", port, "openssl"))
-    if ssl23:
-        vulns.append(_rec("ssl-proto-ssl", port, "sslscan"))
-    if tls10:
-        vulns.append(_rec("ssl-proto-tls10", port, "sslscan"))
-    if weak:
-        vulns.append(_rec("ssl-weak-cipher", port, "sslscan", info={"ciphers": weak[:8]}))
-    if heart:
-        vulns.append(_rec("CVE-2014-0160", port, "sslscan", severity="critical", kev=1, epss=0.94))
+    if legacy:
+        protos = dict(protos)
+        neg = {"tls13": "tls 1.3", "tls12": "tls 1.2", "tls11": "tls 1.1", "tls10": "tls 1.0"}.get(str((t or {}).get("tls_version")))
+        if neg:
+            protos[neg] = True
+        if legacy.get("tls10"):
+            protos["tls 1.0"] = True
+        if legacy.get("tls11"):
+            protos["tls 1.1"] = True
     vulns += testssl_vulns
     enabled = [k.upper().replace("SSL ", "SSLv").replace("TLS ", "TLS ") for k, v in protos.items() if v]
     ss = ss or {}
     tls = {"subject": (t or {}).get("subject_cn") or ss.get("subject") or "",
            "issuer": (t or {}).get("issuer_cn") or ss.get("issuer") or "",
            "expires": na, "days_left": days,
-           "grade": _grade(expired, self_signed, ssl23, heart, tls10, weak), "protocols": enabled or ([str((t or {}).get("tls_version"))] if t else []),
+           "grade": _grade(expired, self_signed, ssl23, heart, tls10, weak or f["weak_key"] or f["weak_sig"]),
+           "protocols": enabled or ([str((t or {}).get("tls_version"))] if t else []),
            "cipher": (t or {}).get("cipher") or "", "self_signed": self_signed or bool(ss.get("self_signed")),
-           "key": ss.get("key") or "", "sig_algo": ss.get("sig_algo") or ""}
+           "key": ss.get("key") or f["key"], "sig_algo": ss.get("sig_algo") or f["sig"]}
     # certificate identity for attribution pivots (easm/attribution.py): the SAN list and the subject organisation
     sans = (t or {}).get("subject_an") or []
     if isinstance(sans, list) and sans:
@@ -1007,12 +1159,19 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
     tl = tls_ports(ports, web_t)
     tls_on = tl and (s.get("tlsx_enabled", "1") == "1" or s.get("sslscan_enabled", "1") == "1" or s.get("testssl_enabled", "1") == "1")
 
+    # a name the scan was given for this host (a domain seed, nmap's "user" hostname) is checked against the
+    # certificate; a reverse-DNS name is not: providers' PTR names rarely appear on a tenant's certificate
+    verify_name = name if name and rec.get("hostname_type") == "user" else None
+    sslscan_on = s.get("sslscan_enabled", "1") == "1"
+
     def _one_tls(idx, port):
         return port, tls_probe(ip, port, use_tlsx=s.get("tlsx_enabled", "1") == "1",
-                               use_sslscan=s.get("sslscan_enabled", "1") == "1",
+                               use_sslscan=sslscan_on,
                                include_testssl=(idx == 0 and s.get("testssl_enabled", "1") == "1"),
                                testssl_timeout=_int(s.get("testssl_timeout"), TESTSSL_TIMEOUT),
-                               hostname=name or None)
+                               hostname=name or None, verify_name=verify_name,
+                               legacy_probe=not sslscan_on and s.get("tls_legacy_probe", "1") == "1",
+                               warn_days=_int(s.get("alert_cert_days"), 30))
 
     jobs = []
 

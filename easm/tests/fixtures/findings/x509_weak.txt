@@ -1,0 +1,40 @@
+No extensions in certificate
+subject=CN=weak.example.test
+issuer=CN=weak.example.test
+notBefore=Dec 24 08:28:25 2026 GMT
+notAfter=Dec 25 08:28:25 2026 GMT
+Certificate:
+    Data:
+        Version: 3 (0x2)
+        Serial Number:
+            54:c5:33:94:bf:29:c9:7c:76:cd:ee:5c:49:e8:39:d0:74:bf:eb:1d
+        Signature Algorithm: sha1WithRSAEncryption
+        Issuer: CN=weak.example.test
+        Validity
+            Not Before: Dec 24 08:28:25 2026 GMT
+            Not After : Dec 25 08:28:25 2026 GMT
+        Subject: CN=weak.example.test
+        Subject Public Key Info:
+            Public Key Algorithm: rsaEncryption
+                Public-Key: (1024 bit)
+                Modulus:
+                    00:c4:e5:ab:4b:8f:d9:76:c4:58:62:00:cf:c5:91:
+                    b5:a9:27:0a:d7:90:17:c8:f1:ae:77:5c:73:84:2d:
+                    21:70:71:77:fa:1c:77:ea:89:2c:77:90:2d:27:1e:
+                    03:c3:a1:63:f2:55:8e:a2:ac:f5:34:18:d3:bd:44:
+                    35:db:a4:96:09:11:17:6a:d7:ab:2f:1c:65:07:5c:
+                    83:4e:c9:59:6b:2d:77:21:7a:8e:7a:d9:d2:6c:b7:
+                    71:33:87:27:71:79:69:b6:46:e3:c2:d3:c3:68:93:
+                    cf:b1:e8:49:fb:2c:c8:10:d7:ca:0d:72:74:98:87:
+                    8c:41:d5:e0:fd:da:dc:3d:65
+                Exponent: 65537 (0x10001)
+    Signature Algorithm: sha1WithRSAEncryption
+    Signature Value:
+        33:71:3b:d6:a6:b0:dd:3c:bc:18:e9:be:3f:e8:86:88:9f:0e:
+        d1:14:5b:24:41:9d:1d:7a:ce:b4:3e:47:59:31:02:22:fd:c9:
+        14:e1:ac:ab:f6:19:e1:be:42:1a:22:62:77:98:c1:f7:5f:40:
+        f3:cf:46:f4:98:fd:0d:e9:11:ba:49:b4:e0:59:b6:43:e7:32:
+        01:f5:89:f8:65:a8:a6:fa:4b:67:37:c8:a2:a0:9c:38:07:d3:
+        a2:c3:ed:cf:e3:ea:1c:8e:75:d3:77:75:c6:34:d3:66:f7:e2:
+        9c:f0:8e:a6:eb:18:f5:82:e5:7e:a5:12:69:00:14:94:57:ff:
+        48:16
