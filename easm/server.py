@@ -83,6 +83,7 @@ app.include_router(auth.router)
 app.include_router(sso.router)
 app.include_router(ui_certweb.router)   # certificates + web exposure views (read-only)
 from . import ui_scanlive as _ui_scanlive; app.include_router(_ui_scanlive.router)   # scan timing per stage / tool / host
+from . import ui_dashboards as _ui_dashboards; app.include_router(_ui_dashboards.router)   # Dashboards page tabs (read-only aggregates)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -3822,20 +3823,16 @@ def dashboards():
     """All EASM insight tiles in one call: Summary, Vulnerability, Risky Service and Application insights."""
     conn = db.get_conn()
     n = lambda sql, p=(): (conn.execute(sql, p).fetchone()[0] or 0)
-    # Certs mirror the Certificates page source: TLS-bearing rows from BOTH ports (open) and web,
-    # de-duplicated by ip:port (r7certList keys on ip+":"+port). Counting only `web` under-reported to 0.
-    certs = n("""SELECT COUNT(*) FROM (
-        SELECT ip||':'||port AS k FROM ports  WHERE state='open' AND tls IS NOT NULL AND tls NOT IN ('','{}','null')
-        UNION
-        SELECT ip||':'||port AS k FROM web    WHERE tls IS NOT NULL AND tls NOT IN ('','{}','null'))""")
+    # Certificates and domains come from the same model as the Certificates page and the Dashboards tabs: counting
+    # only kind='domain' seeds reported 0 domains while host names and certificate names were right there.
+    from .ui_dashboards import RISKY_MIN, summary_counts
+    sc = summary_counts()
     summary = {
         "external_ips": n("SELECT COUNT(*) FROM hosts WHERE up=1"),
         "network_services": n("SELECT COUNT(*) FROM ports WHERE state='open'"),
-        "certs": certs,
-        # Seeds added as a hostname are stored with kind='host' (e.g. scanme.nmap.org), so counting kind='domain'
-        # alone reported 0 domains while the Domains page listed the seed. Count both hostname seed kinds.
-        "domains": n("SELECT COUNT(DISTINCT value) FROM targets WHERE kind IN ('domain','host')"),
-        "subdomains": n("SELECT COUNT(*) FROM subdomains"),
+        "certs": sc["certs"],
+        "domains": sc["domains"],
+        "subdomains": sc["subdomains"],
         "trend_network_services": _daily_series("ports.first_seen"),
     }
     # Count every open CVE, not only the ones whose port row still exists — a finding without a live port is
@@ -3850,13 +3847,15 @@ def dashboards():
                               for r in db.rows(f"SELECT ip, port, vuln_id, MAX(cvss) cvss FROM vulns WHERE status='open' AND severity='critical' AND {CONF} GROUP BY ip, port, vuln_id ORDER BY cvss DESC LIMIT 10")],
         "trend_cves": _daily_series("vulns.first_seen"),
     }
-    risky_by_port = [{"port": r["port"], "n": r["n"]} for r in db.rows("SELECT port, COUNT(*) n FROM ports WHERE state='open' AND risk>=75 GROUP BY port ORDER BY n DESC LIMIT 12")]
+    # "risky" is risk >= RISKY_MIN (80) everywhere: the Network Services list's risky filter uses the same line
+    risky_by_port = [{"port": r["port"], "n": r["n"]} for r in db.rows("SELECT port, COUNT(*) n FROM ports WHERE state='open' AND risk>=? GROUP BY port ORDER BY n DESC LIMIT 12", (RISKY_MIN,))]
     risky = {
-        "total": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=75"),
-        "non_ssh": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=75 AND port!=22"),
+        "total": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=?", (RISKY_MIN,)),
+        "non_ssh": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=? AND port!=22", (RISKY_MIN,)),
         "by_port": risky_by_port,
         "database": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service IN ('mysql','mssql','postgresql','oracle','redis','mongodb','memcached') OR port IN (3306,1433,5432,1521,6379,27017,11211))"),
-        "rdp": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service='rdp' OR port IN (3389,6000,5900))"),
+        # 5900 is VNC and 6000 is X11, not RDP
+        "rdp": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service IN ('rdp','ms-wbt-server') OR port=3389)"),
         "trend": _daily_series("ports.first_seen"),
     }
     app_counts = {"nginx": 0, "apache": 0, "iis": 0}

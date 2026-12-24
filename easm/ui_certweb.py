@@ -231,6 +231,12 @@ def certificates(request: Request):
     `grade` (| for several), `q` (address, host name, CN, SAN, issuer, serial). Sort: `sort` + `dir`."""
     p = dict(request.query_params)
     ips = [x.strip() for x in str(p.get("ips") or "").split(",") if x.strip()][:5000]
+    from .ui_dashboards import _scope_ips, scope_params   # seed / ASN / country scope, as a Dashboards link carries it
+    sc = scope_params(p)
+    if sc:
+        scoped = set(_scope_ips(sc) or [])
+        ips = [x for x in ips if x in scoped] if ips else sorted(scoped)
+        ips = ips or ["-"]          # a scope with no hosts has no certificates (never "no scope = everything")
     certs, groups, intercepted = _load_certs(ips or None)
     summary = _summary(certs, groups, intercepted)
     rows = certs
@@ -379,9 +385,15 @@ def web_exposure(request: Request):
     """The web services behind a number on the Web exposure page. Filters (all optional, combined with AND):
     `status` (200|403 or 2xx|4xx), `header` (a missing header, lower case), `grade` (A|F, or `none` for HTTPS without a
     grade), `title` (exact), `tech` (technology name, version ignored), `server`, `panel=1` (login / admin titles),
-    `cleartext=1` (plain-HTTP 2xx), `scheme`, `q`. Paged: page, size."""
+    `cleartext=1` (plain-HTTP 2xx), `scheme`, `q`, scope `target` / `asn` / `country` (| for several). Paged: page, size."""
     p = dict(request.query_params)
     w, prm = ["1=1"], []
+    from .ui_dashboards import _ip_scope, scope_params   # seed / ASN / country scope, as a Dashboards link carries it
+    sc = scope_params(p)
+    if sc:
+        s_, p_ = _ip_scope(sc, "web.ip")
+        w.append(s_)
+        prm += p_
     if p.get("status"):
         parts, cl = [], []
         for s in str(p["status"]).split("|"):

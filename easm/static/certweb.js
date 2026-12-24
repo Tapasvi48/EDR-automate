@@ -127,6 +127,7 @@
   async function certificatesView(v) {
     const rq = state.routeQuery || {};
     const scope = rq.ips ? { ips: rq.ips, domain: rq.domain || "" } : null;
+    const dscope = Object.fromEntries(["target", "asn", "country"].filter((k) => rq[k]).map((k) => [k, rq[k]]));   // from a Dashboards link
     state.qcertsFilter = scope;
     const F = state.certF = { bucket: rq.bucket || "", issuer: rq.issuer || "", grade: rq.grade || "", serial: rq.serial || "" };
     CERT_FLAGS.forEach(([k]) => { F[k] = rq[k] === "1"; });
@@ -136,12 +137,13 @@
     if (!state.qcerts) state.qcerts = { sort: { i: 5, dir: 1 } };
     v.innerHTML = `<div class="space-y-3 anim">
       ${scope ? `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px]"><span class="text-muted">Certificates on</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(scope.domain || "selected addresses")}</span><span class="text-muted">· ${plural(scope.ips.split(",").length, "address", "addresses")}</span><a href="#certificates" class="ml-auto text-accent font-medium hover:underline">Show all certificates</a></div>` : ""}
+      ${Object.keys(dscope).length ? `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px]"><span class="text-muted">Scoped to</span>${Object.entries(dscope).map(([k, x]) => `<span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(webFilterLabel(k, x))}</span>`).join("")}<a href="#certificates" class="ml-auto text-accent font-medium hover:underline">Show all certificates</a></div>` : ""}
       <div id="cw-sum" class="space-y-3"><div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">${Array.from({ length: 6 }, () => `<div class="card h-[88px] animate-pulse bg-surface2/60"></div>`).join("")}</div></div>
       <div id="cw-filters"></div>
       <div id="cw-table"></div></div>`;
     const sumEl = $("#cw-sum", v), filtEl = $("#cw-filters", v), tableEl = $("#cw-table", v);
     let lastSummary = null;
-    const syncHash = () => setHash("certificates", { ...(scope || {}), bucket: F.bucket, issuer: F.issuer, grade: F.grade, serial: F.serial,
+    const syncHash = () => setHash("certificates", { ...(scope || {}), ...dscope, bucket: F.bucket, issuer: F.issuer, grade: F.grade, serial: F.serial,
       ...Object.fromEntries(CERT_FLAGS.map(([k]) => [k, F[k] ? "1" : ""])) });
     const reload = () => { syncHash(); paint(); const st = state.qcerts; if (st) st.page = 1; tableEl.querySelector("#q-ref")?.click(); };
     const toggle = (k, val) => { F[k] = F[k] === val ? (typeof val === "boolean" ? false : "") : val; reload(); };
@@ -168,6 +170,7 @@
       const q = new URLSearchParams({ page: st.page, size: st.size });
       if (st.q) q.set("q", st.q);
       if (scope) q.set("ips", scope.ips);
+      Object.entries(dscope).forEach(([k, x]) => q.set(k, x));
       if (F.bucket) q.set("bucket", F.bucket === "soon" ? "d7|d30" : F.bucket);
       const iss = [F.issuer, (st.serverFilters || {}).issuer].filter(Boolean).join("|");
       if (iss) q.set("issuer", iss);
@@ -196,11 +199,12 @@
   /* ------------------------------------------------------------------ Web exposure */
   const STATUS_TONE = { "2xx": "bg-good", "3xx": "bg-info", "4xx": "bg-warn", "5xx": "bg-crit", none: "bg-borderStrong" };
   const STATUS_LABEL = { "2xx": "2xx success", "3xx": "3xx redirect", "4xx": "4xx client error", "5xx": "5xx server error", none: "No status" };
-  const WEB_KEYS = ["status", "header", "grade", "title", "tech", "server", "panel", "cleartext", "scheme", "q"];
+  const WEB_KEYS = ["status", "header", "grade", "title", "tech", "server", "panel", "cleartext", "scheme", "q", "target", "asn", "country"];
 
   function webFilterLabel(k, val) {
     return ({ status: `Status ${val}`, header: `Missing ${val}`, grade: val === "none" ? "HTTPS without a grade" : `TLS grade ${val}`, title: `Title “${val}”`,
-      tech: `Technology: ${val}`, server: `Server: ${val}`, panel: "Login / admin panels", cleartext: "Cleartext HTTP (2xx on http://)", scheme: val.toUpperCase(), q: `“${val}”` })[k] || `${k}: ${val}`;
+      tech: `Technology: ${val}`, server: `Server: ${val}`, panel: "Login / admin panels", cleartext: "Cleartext HTTP (2xx on http://)", scheme: val.toUpperCase(), q: `“${val}”`,
+      target: `Seed ${String(val).split("|").map((x) => (window.__seedLabels || {})[x] || x).join(", ")}`, asn: `ASN ${String(val).replace(/\|/g, ", ")}`, country: `Country ${String(val).replace(/\|/g, ", ")}` })[k] || `${k}: ${val}`;
   }
 
   async function webExposureView(v) {
