@@ -183,8 +183,7 @@
       e.preventDefault();
       const prof = d.form.querySelector("[data-prof]").value, body = { mode: "full", target_id: t.id };
       if (prof) body.profile = prof;
-      if (t.scanner_id) body.node_id = t.scanner_id;
-      try { const r = await api("/scan", { method: "POST", body }); d.close(); toast(r.ok === false ? (r.message || "Scan not started") : `Discovery started on ${t.value}${prof && typeof profileLabel === "function" ? ` (${profileLabel(prof)} profile)` : ""} — follow it in Scan Console`, r.ok === false);
+      try { const r = await api("/scan", { method: "POST", body }); d.close(); toast(r.ok === false ? (r.message || "Scan not started") : r.message ? `${t.value}: ${r.message}` : `Discovery started on ${t.value}${prof && typeof profileLabel === "function" ? ` (${profileLabel(prof)} profile)` : ""} — follow it in Scan Console`, r.ok === false);
         if (typeof pollStatus === "function") pollStatus(); }
       catch (err) { const p = d.form.querySelector("[data-err]"); p.textContent = err.message; p.classList.remove("hidden"); }
     };
