@@ -136,16 +136,16 @@
               <span class="text-fg2">${done ? `Scan ${d.result === "failed" ? "failed" : d.result === "cancelled" ? "cancelled" : "completed"} ${esc(dfull(d.finished_at || d.started_at))}` : `Running since ${esc(dfull(d.started_at))}`}</span>
               <span class="text-muted">· ${esc(d.seed)}${d.scope && d.scope !== d.seed ? ` <span class="font-mono text-[11.5px]">${esc(d.scope)}</span>` : ""}</span></div>
           </div>
-          <div class="flex items-center gap-2 relative">
+          <div class="flex flex-wrap items-center gap-2 relative w-full sm:w-auto">
             ${d.screenshots ? `<button id="sd-shots" class="btn btn-ghost h-10 px-3.5 inline-flex items-center gap-1.5">${ph("images", "text-[15px]")}Screenshots <span class="tnum text-muted">${fmt(d.screenshots)}</span></button>` : ""}
             <a href="#artifacts?scan=${d.id}" class="btn btn-ghost h-10 px-3.5 inline-flex items-center gap-1.5">${ph("scroll", "text-[15px]")}Commands</a>
             <button id="sd-rep" class="btn btn-accent h-10 px-4 inline-flex items-center gap-2">${ph("download-simple", "text-[15px]")}Download report${ph("caret-down", "text-[12px]")}</button>
-            <div id="sd-rep-menu" class="hidden absolute right-0 top-12 z-30 w-[290px] card p-1.5 shadow-xl">${reports.map(([t, s, href, ic]) => `<a href="${href}" class="flex items-start gap-2.5 rounded-lg px-3 py-2 hover:bg-surface2" download>${ph(ic, "text-[16px] text-accent mt-0.5")}<span><span class="block text-[12.5px] font-medium text-fg">${esc(t)}</span><span class="block text-[11.5px] text-muted">${esc(s)}${d.target_id ? "" : " · all seeds"}</span></span></a>`).join("")}</div>
+            <div id="sd-rep-menu" class="hidden absolute right-0 top-full mt-2 z-30 w-[290px] max-w-[92vw] card p-1.5 shadow-xl">${reports.map(([t, s, href, ic]) => `<a href="${href}" class="flex items-start gap-2.5 rounded-lg px-3 py-2 hover:bg-surface2" download>${ph(ic, "text-[16px] text-accent mt-0.5")}<span><span class="block text-[12.5px] font-medium text-fg">${esc(t)}</span><span class="block text-[11.5px] text-muted">${esc(s)}${d.target_id ? "" : " · all seeds"}</span></span></a>`).join("")}</div>
           </div>
         </div>
         ${cov.length && done ? `<div class="mt-4 rounded-xl border-2 border-dashed border-warn/60 bg-warn/5 px-4 py-3">
           <div class="flex items-start gap-2.5">${ph("warning", "text-warn text-[18px] mt-px")}<div class="min-w-0"><div class="text-[13px] font-semibold text-fg">This scan may not have provided full coverage</div>
-            <ul class="mt-1 space-y-0.5 text-[12.5px] text-fg2">${cov.slice(0, 6).map((c) => `<li class="flex items-center gap-1.5"><span class="size-1 rounded-full bg-warn shrink-0"></span>${esc(c.text)}${c.kind === "hosts_down" ? ` <button data-sd-go="targets:down" class="text-accent hover:underline">Show hosts</button>` : c.kind === "engine" ? ` <button data-sd-go="targets:failed" class="text-accent hover:underline">Show addresses</button>` : c.kind === "timeout" ? ` <button data-sd-go="evidence:timeout:${esc(c.tool)}" class="text-accent hover:underline">Show commands</button>` : c.kind === "error" ? ` <button data-sd-go="evidence:error:${esc(c.tool)}" class="text-accent hover:underline">Show commands</button>` : ""}</li>`).join("")}${cov.length > 6 ? `<li class="text-muted">and ${cov.length - 6} more</li>` : ""}</ul></div></div></div>` : ""}
+            <ul class="mt-1 space-y-0.5 text-[12.5px] text-fg2">${cov.slice(0, 6).map((c) => `<li class="flex items-start gap-1.5"><span class="size-1 rounded-full bg-warn shrink-0 mt-[8px]"></span><span>${esc(c.text)}${c.kind === "hosts_down" ? ` <button data-sd-go="targets:down" class="text-accent hover:underline">Show hosts</button>` : c.kind === "engine" ? ` <button data-sd-go="targets:failed" class="text-accent hover:underline">Show addresses</button>` : c.kind === "timeout" ? ` <button data-sd-go="evidence:timeout:${esc(c.tool)}" class="text-accent hover:underline">Show commands</button>` : c.kind === "error" ? ` <button data-sd-go="evidence:error:${esc(c.tool)}" class="text-accent hover:underline">Show commands</button>` : ""}</span></li>`).join("")}${cov.length > 6 ? `<li class="text-muted">and ${cov.length - 6} more</li>` : ""}</ul></div></div></div>` : ""}
         <div class="mt-5 flex flex-wrap lg:flex-nowrap items-stretch gap-3">
           <div class="pr-4 lg:border-r border-border shrink-0"><div class="text-[13px] font-semibold text-fg">Issues</div><div class="text-[26px] font-semibold tnum text-fg leading-tight mt-0.5">${fmt(d.issues)}</div></div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 flex-1 min-w-[260px]">${box("Critical", d.severity.critical, "critical")}${box("High", d.severity.high, "high")}${box("Medium", d.severity.medium, "medium")}${box("Low", d.severity.low, "low")}</div>
@@ -748,6 +748,113 @@
   }
 
   VIEWS.rules = rulesView;
+
+
+  // ================================================================== Domain security (a tab on Domains)
+  const DS_CHECKS = [["SPF"], ["DMARC"], ["MX"], ["CAA"], ["DNSSEC"]];
+  const DS_ST = { fail: ["Fail", "text-crit"], warn: ["Warning", "text-warn"], pass: ["Pass", "text-good"], unknown: ["Not checked", "text-muted"] };
+
+  async function domainSecurity(v) {
+    const q = Q();
+    const f = { q: q.q || "", check: q.check || "", status: q.status || "findings", severity: q.severity || "" };
+    let d, openId = q.open || "";
+    const url = () => { const o = { tab: "security", q: f.q, check: f.check, status: f.status === "findings" ? "" : f.status, severity: f.severity }; history.replaceState(null, "", "#domains?" + qs(o)); state.routeQuery = Object.fromEntries(new URLSearchParams(qs(o))); };
+    v.innerHTML = `<div class="grid lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-start anim">
+      <div class="space-y-3"><div id="ds-big"></div><div id="ds-quick" class="card overflow-hidden"></div></div>
+      <div class="space-y-3 min-w-0">
+        <div class="card px-3 py-2 flex items-center gap-2"><span class="text-muted pl-1">${ph("magnifying-glass", "text-[16px]")}</span>
+          <input id="ds-q" value="${esc(f.q)}" placeholder="Search for domains…" class="flex-1 h-9 bg-transparent outline-none text-[13px] text-fg"/></div>
+        <div class="card overflow-hidden"><div class="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2" id="ds-head"></div><div id="ds-body">${loading()}</div></div>
+        <div id="ds-note" class="text-[11.5px] text-muted px-1"></div></div></div>`;
+    const load = async () => {
+      url();
+      try { d = await api(`/ops/domain-security?${qs({ q: f.q, check: f.check, status: f.status, severity: f.severity, limit: 200 })}`); }
+      catch (e) { $("#ds-body", v).innerHTML = `<div class="p-4 text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }
+      if (!v.isConnected) return;
+      const sm = d.summary;
+      $("#ds-big", v).innerHTML = `<div class="card p-5 text-center bg-accent/5 border-accent/20"><div class="text-[34px] font-semibold tnum text-fg leading-none">${fmt(sm.findings)}</div><div class="text-[13px] text-fg2 mt-2">Total findings</div><div class="text-[11.5px] text-muted mt-1">${fmt(sm.checks)} checks on ${fmt(sm.names)} names in ${fmt(sm.domains.length)} domain${sm.domains.length === 1 ? "" : "s"}</div></div>`;
+      const qrow = (attr, val, label, n, on) => `<button data-${attr}="${esc(val)}" class="w-full flex items-center justify-between px-4 py-1.5 text-[12.5px] ${on ? "bg-accent/10 text-accent font-medium" : "text-fg2 hover:bg-surface2/60"}"><span>${esc(label)}</span><span class="tnum">${fmt(n)}</span></button>`;
+      $("#ds-quick", v).innerHTML = `<div class="px-4 pt-3.5 pb-1 text-[12px] font-semibold tracking-wider text-fg uppercase">Quick filters</div>
+        <div class="px-4 pt-2 pb-1 text-[11.5px] font-semibold text-muted uppercase tracking-wide">Finding type</div>
+        ${DS_CHECKS.map(([k]) => { const c = sm.by_check[k] || {}; return qrow("dsc", k, k, (c.fail || 0) + (c.warn || 0), f.check === k); }).join("")}
+        <div class="px-4 pt-3 pb-1 text-[11.5px] font-semibold text-muted uppercase tracking-wide border-t border-border mt-2">Result</div>
+        ${[["findings", "Findings", sm.findings], ["fail", "Fail", sm.by_status.fail], ["warn", "Warning", sm.by_status.warn], ["pass", "Pass", sm.by_status.pass], ["unknown", "Not checked", sm.by_status.unknown], ["", "Every check", sm.checks]].map(([k, l, n]) => qrow("dss", k, l, n, f.status === k)).join("")}
+        <div class="px-4 pt-3 pb-1 text-[11.5px] font-semibold text-muted uppercase tracking-wide border-t border-border mt-2">Severity</div>
+        ${["high", "medium", "low"].map((k) => qrow("dsv", k, k[0].toUpperCase() + k.slice(1), sm.by_severity[k] || 0, f.severity === k)).join("")}<div class="h-2"></div>`;
+      $("#ds-head", v).innerHTML = `<span class="text-[13.5px] font-semibold text-fg">Domain security</span><span class="text-[12px] text-muted">SPF, DMARC, MX, CAA and DNSSEC from the DNS records the scans stored</span>
+        <span class="ml-auto text-[12px] text-muted tnum">${d.total ? `1 – ${fmt(Math.min(d.total, 200))} of ${fmt(d.total)}` : "0"}</span>`;
+      $("#ds-body", v).innerHTML = d.rows.length ? `<div class="overflow-x-auto"><table class="w-full min-w-[820px] text-[12.5px]"><thead><tr class="text-left text-[11.5px] uppercase tracking-wide text-muted border-b border-border bg-surface2/50">
+          <th class="pl-4 pr-2 py-2.5 font-medium">Finding type</th><th class="px-2 py-2.5 font-medium">Detection</th><th class="px-2 py-2.5 font-medium">Identifier</th><th class="px-2 py-2.5 font-medium">Severity</th>
+          <th class="px-2 py-2.5 font-medium">First detected</th><th class="px-2 py-2.5 font-medium">Last detected</th><th class="pl-2 pr-4 py-2.5 font-medium">Domain</th></tr></thead>
+        <tbody>${d.rows.map((r, i) => `<tr data-ds="${i}" class="border-b border-border/60 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
+          <td class="pl-4 pr-2 py-3 font-semibold text-fg">${esc(r.check)}</td>
+          <td class="px-2 py-3"><span class="block text-accent hover:underline max-w-[260px] truncate">${esc(r.title)}</span><span class="block text-[11.5px] font-medium ${(DS_ST[r.status] || DS_ST.unknown)[1]}">${(DS_ST[r.status] || DS_ST.unknown)[0]}</span></td>
+          <td class="px-2 py-3 font-mono text-[11.5px] text-fg2 max-w-[170px] truncate" title="${esc(r.identifier)}">${esc(r.identifier)}</td>
+          <td class="px-2 py-3">${r.severity && r.status !== "unknown" ? sevPill(r.severity) : `<span class="text-muted">—</span>`}</td>
+          <td class="px-2 py-3 text-fg2 whitespace-nowrap" title="${esc(dfull(r.first_seen))}">${esc(dform(r.first_seen))}</td><td class="px-2 py-3 text-fg2 whitespace-nowrap" title="${esc(dfull(r.last_seen))}">${esc(dform(r.last_seen))}</td>
+          <td class="pl-2 pr-4 py-3"><a href="#logbook?domain=${encodeURIComponent(r.name)}" class="text-fg hover:text-accent">${esc(r.name)}</a>${r.apex ? "" : `<span class="block text-[11px] text-muted">under ${esc(r.domain)}</span>`}</td></tr>`).join("")}</tbody></table></div>`
+        : empty(sm.domains.length ? "No detections match these filters." : "No domain seeds yet — add a registered domain as a discovery seed.", "shield-check");
+      $("#ds-note", v).textContent = `Judged only from stored records (no live lookups). Record types the scans stored: ${(d.collected_types || []).join(", ") || "none"}. A check whose records the scan does not collect shows as “Not checked”.`;
+      v.querySelectorAll("[data-dsc]").forEach((b) => b.onclick = () => { f.check = f.check === b.dataset.dsc ? "" : b.dataset.dsc; load(); });
+      v.querySelectorAll("[data-dss]").forEach((b) => b.onclick = () => { f.status = b.dataset.dss; load(); });
+      v.querySelectorAll("[data-dsv]").forEach((b) => b.onclick = () => { f.severity = f.severity === b.dataset.dsv ? "" : b.dataset.dsv; load(); });
+      v.querySelectorAll("[data-ds]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("a")) return; openDetection(d.rows[+tr.dataset.ds]); });
+      if (openId) { const r = d.rows.find((x) => x.id === openId) || d.rows[0]; openId = ""; if (r) openDetection(r); }
+    };
+    const qi = $("#ds-q", v); qi.oninput = debounce(() => { f.q = qi.value.trim(); load(); }, 350);
+    load();
+  }
+
+  /* detection summary (p-146): title, domain / identifier / severity, description, result with the recorded DNS evidence */
+  function openDetection(r) {
+    const prev = document.activeElement;
+    const st = DS_ST[r.status] || DS_ST.unknown;
+    const back = el(`<div class="easm-drawer fixed inset-0 z-[96]" style="background:rgba(15,18,24,.5)"></div>`);
+    const panel = el(`<div role="dialog" aria-modal="true" aria-label="Detection summary" class="easm-drawer fixed z-[97] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(880px,96vw)] max-h-[92vh] overflow-y-auto card p-0 shadow-2xl">
+      <div class="px-6 pt-5 pb-3 text-[22px] font-semibold text-fg">Detection summary</div>
+      <div class="px-6 space-y-4 pb-5">
+        <div class="rounded-xl border border-border flex overflow-hidden"><div class="w-[88px] shrink-0 grid place-items-center bg-surface2 ${st[1]}">${ph(r.status === "pass" ? "shield-check" : r.status === "unknown" ? "shield" : "shield-warning", "text-[40px]")}</div>
+          <div class="p-4 min-w-0"><div class="text-[19px] font-semibold text-fg">${esc(r.title)}</div>
+            <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]"><span class="text-muted">Domain:</span><span class="text-fg">${esc(r.name)}</span><span class="text-border">|</span>
+              <span class="text-muted">Identifier:</span><span class="font-mono text-fg">${esc(r.identifier)}</span><span class="text-border">|</span><span class="text-muted">Check:</span><span class="text-fg">${esc(r.check)}</span><span class="text-border">|</span>
+              <span class="text-muted">Result:</span><span class="font-semibold ${st[1]}">${st[0]}</span>${r.severity && r.status !== "unknown" ? `<span class="ml-1">${sevPill(r.severity)}</span>` : ""}</div></div></div>
+        <div class="rounded-xl border border-border p-5"><div class="text-[16px] font-medium text-fg">Detection description</div>
+          <div class="text-[12.5px] text-accent mt-3">Description</div><div class="text-[14px] text-fg mt-0.5 leading-relaxed">${esc(r.description)}</div>
+          ${r.recommendation ? `<div class="text-[12.5px] text-accent mt-3">Recommendation</div><div class="text-[14px] text-fg mt-0.5">${esc(r.recommendation)}</div>` : ""}</div>
+        <div class="rounded-xl border border-border p-5"><div class="text-[16px] font-medium text-fg">Detection result</div>
+          <div class="text-[12.5px] text-accent mt-3">Result</div>
+          <div class="mt-1 space-y-1">${(r.result || []).length ? r.result.map((x) => `<div class="font-mono text-[13px] text-fg break-all">${esc(x)}</div>`).join("") : `<div class="text-[13px] text-muted">No record published${r.status === "unknown" ? " or recorded" : ""}</div>`}</div>
+          <div class="text-[12.5px] text-accent mt-3">DNS source</div><div class="text-[14px] text-fg mt-0.5">Recorded by the scan's DNS step (dig / dnsx)${r.last_seen ? ` · last seen ${esc(dfull(r.last_seen))}` : ""}</div>
+          ${(r.evidence || []).length ? `<div class="mt-3 rounded-lg border border-border overflow-x-auto"><table class="w-full text-[12px]"><thead><tr class="text-left text-muted bg-surface2/60"><th class="px-3 py-1.5 font-medium">Name</th><th class="px-3 py-1.5 font-medium">Type</th><th class="px-3 py-1.5 font-medium">Value</th><th class="px-3 py-1.5 font-medium">First seen</th></tr></thead>
+            <tbody>${r.evidence.map((x) => `<tr class="border-t border-border/60"><td class="px-3 py-1.5 font-mono">${esc(x.host)}</td><td class="px-3 py-1.5">${esc(x.type)}</td><td class="px-3 py-1.5 font-mono break-all">${esc(x.value)}</td><td class="px-3 py-1.5 text-muted whitespace-nowrap">${esc(dshort(x.first_seen))}</td></tr>`).join("")}</tbody></table></div>` : ""}</div></div>
+      <div class="px-6 py-4 border-t border-border flex items-center gap-2"><button data-x class="btn btn-accent h-10 px-6">Close</button>
+        <a href="#logbook?domain=${encodeURIComponent(r.name)}" class="btn btn-ghost h-10 px-4 inline-flex items-center gap-1.5">${ph("notebook", "text-[14px]")}Domain activity</a></div></div>`);
+    const close = () => { back.remove(); panel.remove(); if (prev && prev.isConnected) prev.focus(); };
+    document.body.append(back, panel);
+    back.onclick = close; escClose(panel, close);
+    panel.querySelector("[data-x]").onclick = close;
+    panel.querySelector("a").addEventListener("click", close);
+    panel.querySelector("[data-x]").focus();
+  }
+
+  /* Domains gets a "Domain security" tab. The Domains view is registered by r7views.js (and may be replaced by a later
+     file), so the tab bar wraps whatever view is assigned: VIEWS.domains reads back this wrapper, a later assignment
+     replaces the inner view only. */
+  (function wrapDomains() {
+    let inner = VIEWS.domains;
+    const wrapped = async (v) => {
+      const sec = Q().tab === "security";
+      v.innerHTML = `<div class="mb-4">${tabs([["list", "Domains"], ["security", "Domain security"]], sec ? "security" : "list", "dmt")}</div><div id="dm-inner"></div>`;
+      v.querySelectorAll("[data-dmt]").forEach((b) => b.onclick = () => go("domains", b.dataset.dmt === "security" ? { tab: "security" } : {}));
+      const box = $("#dm-inner", v);
+      if (sec) return domainSecurity(box);
+      if (typeof inner === "function") return inner(box);
+      box.innerHTML = empty("The domains list is not available.");
+    };
+    try {
+      Object.defineProperty(VIEWS, "domains", { configurable: true, enumerable: true, get: () => wrapped, set: (fn) => { if (fn !== wrapped) inner = fn; } });
+    } catch { VIEWS.domains = wrapped; }
+  })();
 
   VIEWS.scans = scansView;
   window.OPS = { openShots };
