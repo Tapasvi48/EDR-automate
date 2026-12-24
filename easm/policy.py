@@ -118,8 +118,12 @@ NEEDS_VERIFY = ("udp", "katana", "web", "screenshots", "mirror")
 REMOVED_STEPS = tuple(st["key"] for st in STEPS if st.get("removed"))
 
 # Scan profiles: a whole policy in one click (Scan Policies → Profile). Both policies start on Standard.
-PROFILE_LABEL = {"standard": "Standard", "complete": "Complete"}
+PROFILE_LABEL = {"basic": "Basic", "standard": "Standard", "complete": "Complete"}
 PROFILE_NOTE = {
+    "basic": "Fastest, for 1,000-2,000 addresses a day: top 1,000 + major ports (no full sweep), nmap fast mode (light "
+             "versions + the safe vulnerability scripts), version-to-CVE matching, curl + whatweb and the TLS "
+             "certificate on web ports, InternetDB and the owner lookup. No UDP, crawl, sslscan / testssl, nikto, "
+             "screenshots, reputation feeds or OSINT archives.",
     "standard": "Fast and enough for a normal external scan: every passive source except the slow URL archives, the top "
                 "1,000 ports plus the major ports and every port seen open before (a full 65,535 sweep for new hosts and "
                 "every full_sweep_days), nmap verification, UDP, a short crawl, curl + whatweb / openssl / sslscan, testssl on each host's first TLS port, "
@@ -130,6 +134,14 @@ PROFILE_NOTE = {
 FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the URL archives take minutes per domain
 STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan", "testssl"]   # testssl: first TLS port per host, within testssl_timeout
 PROFILES = {
+    # Basic: for 1,000-2,000 addresses a day. Top + major ports only (no full sweep), nmap in fast mode (light
+    # versions, the safe vulnerability scripts, no OS guess), CVE match by version, curl + whatweb and openssl on web
+    # / TLS ports, InternetDB + owner lookup, sub-domains + DNS for domain seeds. No UDP, crawl, sslscan / testssl,
+    # screenshots, reputation feeds or slow OSINT archives.
+    "basic": {"passive": ["internetdb", "subfinder", "dnsx"], "ports": "top", "engines": ["masscan"], "verify": True,
+              "nmap_mode": "fast", "udp": False, "katana": False, "nuclei": False, "web": ["httpx", "tlsx"],
+              "screenshots": False, "mirror": False, "identity": True, "bbot": False, "deep": "off",
+              "reputation_feeds": [], "osint_sources": []},
     "standard": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "nmap_mode": "standard", "udp": True,
                  "katana": True, "nuclei": False, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,
                  "identity": True, "bbot": False, "deep": "off", "reputation_feeds": list(REPUTATION_TOKENS),

@@ -96,3 +96,21 @@ class OutsideTls(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BasicProfile(unittest.TestCase):
+    def test_basic_is_valid_and_light(self):
+        b = policy.PROFILES["basic"]
+        out, errs = policy.validate(b)
+        self.assertEqual(errs, [])
+        self.assertEqual(out, b)
+        self.assertEqual(policy.profile_of(b), "basic")
+        self.assertEqual((b["ports"], b["nmap_mode"]), ("top", "fast"))
+        self.assertFalse(b["udp"] or b["katana"] or b["screenshots"] or b["mirror"])
+        self.assertNotIn("testssl", b["web"])
+        e = policy.effective_settings({}, b)
+        self.assertEqual(e["nmap_mode"], "fast")
+
+    def test_fast_mode_has_no_banner_script(self):
+        c = scanner._nmap_detail_cmd("198.51.100.7", [80], "standard", {"nmap_mode": "fast"})
+        self.assertNotIn("banner", c[c.index("--script") + 1].split(","))

@@ -1578,7 +1578,8 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     # "default" without its "external" scripts: http-open-proxy and socks-open-proxy make the target fetch an outside
     # site through itself, and nothing in a scan may make a target contact an outside host (egress.py)
     scripts = ["(default and not external)"] if "-sC" in prof["scripts"] and mode != "fast" else []
-    scripts += ["ssl-cert", "http-title", "http-headers"] if mode != "fast" else ["ssl-cert", "http-title", "banner"]
+    # fast mode: no "banner" (it waits out a timeout on every silent port: 33 s against 13 s on two ports, measured)
+    scripts += ["ssl-cert", "http-title", "http-headers"] if mode != "fast" else ["ssl-cert", "http-title"]
     if s.get("nmap_vuln_scripts", "1") == "1":
         scripts += ["vulners", "ssl-heartbleed", "smb-protocols", *NSE_VULN_SCRIPTS]
     cmd += ["--script", ",".join(dict.fromkeys(scripts))]
