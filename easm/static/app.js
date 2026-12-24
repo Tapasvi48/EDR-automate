@@ -3855,19 +3855,20 @@ const VIEWS = {
 
   async qips(v) {
     const rq = state.routeQuery || {};
-    const QIP_HEADS = ["IP Address", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "VirusTotal", "Public?", "Cloud Provider", "Attribution", "Tags"];
+    const QIP_HEADS = ["IP Address", "Sources", "IP Version", "Network", "ASN", "Owner / Organization", "Operating System", "VirusTotal", "Public?", "Cloud Provider", "Attribution", "Tags"];
     // Server mode over /explore/hosts: search, column filters, facets, sort, paging and CSV run in SQLite over every
     // host (explorer.js keeps them in the URL). The seed-scope deep links (ips / domain / target / cidr / new30) pass through.
     const ipsFetch = EX.qfetch({ v, route: "qips", key: "qips", path: "/explore/hosts", heads: QIP_HEADS, noun: "IP addresses",
-      colParams: { "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" },
-      sortMap: { 0: "ip", 2: "netname", 3: "asn", 4: "org", 5: "os_guess", 9: "attribution" },
-      facets: ["severity", "kev", "port", "service", "asn", "country", "target", "web", "cert"], extraFacets: ["os", "netname", "attribution", "tag"],
+      colParams: { "Sources": "source", "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" },
+      sortMap: { 0: "ip", 3: "netname", 4: "asn", 5: "org", 6: "os_guess", 10: "attribution" },
+      facets: ["severity", "kev", "port", "service", "asn", "country", "target", "web", "cert"], extraFacets: ["source", "os", "netname", "attribution", "tag"],
       scope: ["ips", "domain", "cidr", "new30", "watched", "vt", "critical"] });
     v = ipsFetch.host;
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS", QIP_HEADS, "IP Address",
       ipsFetch,
       (r) => { const cp = cloudOf(r.org || r.asn_holder); const pub = isPublicIp(r.ip); const attr = r.attribution || "unverified"; const own = r.org || r.asn_holder || "—"; return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
         <td class="pl-5 pr-2 py-3.5"><a href="#" data-qrow="${esc(r.ip)}" class="text-fg hover:text-accent transition-colors">${esc(r.ip)}</a></td>
+        <td class="px-2 py-3.5">${typeof AQ !== "undefined" && AQ.srcCell ? AQ.srcCell(r.sources) : esc((r.sources || []).join(", ") || "—")}</td>
         <td class="px-2 py-3.5 text-fg2">${r.ip.includes(":") ? "V6" : "V4"}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || '')}">${esc(r.netname || "—")}</span></td>
         <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
@@ -3888,11 +3889,11 @@ const VIEWS = {
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     // Server mode over /explore/services: every open service on the surface, filtered, faceted, sorted, paged and
     // exported in SQLite (explorer.js keeps the filters in the URL, so #qservices?port=3389 links straight to RDP).
-    const SVC_HEADS = ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Response", "Risk", "First Seen", "Last Seen"];
+    const SVC_HEADS = ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Sources", "Response", "Risk", "First Seen", "Last Seen"];
     const svcFetch = EX.qfetch({ v, route: "qservices", key: "qsvc", path: "/explore/services", heads: SVC_HEADS, noun: "services",
-      colParams: { "Port Number": "port", "Protocol": "proto", "ASN": "asn", "Service Name": "service", "Product / Version": "product" },
-      sortMap: { 0: "ip", 1: "asn", 2: "port", 3: "proto", 4: "hostname", 5: "service", 6: "product", 8: "risk", 9: "first_seen", 10: "last_seen" },
-      facets: ["severity", "kev", "port", "service", "product", "asn", "country", "target", "web", "cert"], extraFacets: ["proto"],
+      colParams: { "Port Number": "port", "Protocol": "proto", "ASN": "asn", "Service Name": "service", "Product / Version": "product", "Sources": "source" },
+      sortMap: { 0: "ip", 1: "asn", 2: "port", 3: "proto", 4: "hostname", 5: "service", 6: "product", 9: "risk", 10: "first_seen", 11: "last_seen" },
+      facets: ["severity", "kev", "port", "service", "product", "asn", "country", "target", "web", "cert"], extraFacets: ["proto", "source"],
       scope: ["state", "ip", "risky", "new", "evidence"] });
     const host_ = svcFetch.host;
     await qpage(host_, "qsvc", "All Network Services", "NETWORKSERVICE", SVC_HEADS, "Port Number",
@@ -3905,6 +3906,7 @@ const VIEWS = {
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[240px]" title="${esc(r.hostname || '')}">${esc(r.hostname || "—")}</span></td>
         <td class="px-2 py-3.5 text-fg2"><a href="#" data-qkind="service" data-qrow="${esc(sk)}" class="inline-flex items-center gap-1.5 max-w-[170px] align-bottom hover:text-accent hover:underline">${svcGlyph(r.service, r.port)}<span class="truncate">${esc(r.service || SVCNAME[r.port] || "Unknown")}</span></a></td>
         <td class="px-2 py-3.5 text-fg2"><span class="inline-flex items-center gap-1.5 max-w-[220px]" title="${esc([r.product, r.version].filter(Boolean).join(' '))}">${r.product ? brandIcon(r.product, 14) : ""}<span class="truncate">${esc([r.product, r.version].filter(Boolean).join(" ") || "—")}</span></span></td>
+        <td class="px-2 py-3.5">${typeof AQ !== "undefined" && AQ.srcCell ? AQ.srcCell(AQ.tokens(r.source)) : esc(r.source || "—")}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[260px]" title="${esc(r.http || r.banner || '')}">${esc(r.http || r.banner || "—")}</span></td>
         <td class="px-2 py-3.5">${riskPill(r.risk || 0)}</td>
         <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${dshort(r.first_seen)}</td><td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${dshort(r.last_seen)}</td>

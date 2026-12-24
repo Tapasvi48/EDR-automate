@@ -126,7 +126,7 @@
     const pop = el(`<div class="aq-pop" role="dialog" aria-label="${esc(o.title)}">
       <div class="flex items-center gap-2 px-3 pt-3 pb-2">
         <div class="text-[13.5px] font-semibold flex-1 truncate">${o.gap ? `<span data-gt>${not ? "Coverage gap by source" : esc(o.title)}</span>` : esc(o.title)}</div>
-        ${o.gap ? `<div class="aq-tog" role="group" aria-label="Match mode"><button type="button" data-gm="in" class="${not ? "" : "on"}" title="Show assets seen by the selected sources">${ph("check", "text-[12px]")}Seen</button><button type="button" data-gm="not" class="${not ? "on" : ""}" title="Coverage gap: show assets NOT seen by the selected sources">${ph("prohibit", "text-[12px]")}Gap</button></div>` : ""}
+        ${o.gap ? `<div class="aq-tog" role="group" aria-label="Match mode"><button type="button" data-gm="not" class="${not ? "on" : ""}" title="Coverage gap: show assets NOT seen by the selected sources" aria-label="Coverage gap">${ph("prohibit", "text-[13px]")}</button><button type="button" data-gm="in" class="${not ? "" : "on"}" title="Show assets seen by any of the selected sources" aria-label="Seen by">${ph("faders-horizontal", "text-[13px]")}</button></div>` : ""}
         <button type="button" data-px class="aq-ico" style="width:26px;height:26px" aria-label="Close">${ph("x", "text-[14px]")}</button></div>
       <div class="px-3 pb-2"><div class="relative">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input data-pq placeholder="Search" class="aq-search" style="width:100%"/></div></div>
       ${o.gap ? `<div data-gn class="px-3 pb-1.5 text-[12px] text-fg2">${not ? "Show assets <b>NOT</b> covered by the selected sources." : "Show assets seen by any of the selected sources."}</div>` : ""}
@@ -169,6 +169,11 @@
     return pop;
   };
 
+  /* engine chips for a Sources cell: two chips and "+N more" (the full list in the tooltip) */
+  AQ.tokens = (src) => [...new Set(String(src || "").split(/[+,]/).map((x) => x.trim().toLowerCase().replace(/-(udp|tcp)$/, "")).filter(Boolean))];
+  AQ.srcCell = (list) => { const lab = (t) => (window.EX && EX.srcLabel ? EX.srcLabel(t) : t); const a = (list || []).map(lab); if (!a.length) return `<span class="text-muted">—</span>`;
+    return `<span class="inline-flex items-center gap-1 max-w-[240px] overflow-hidden" title="${esc(a.join(", "))}">${a.slice(0, 2).map((x) => `<span class="aq-chip">${esc(x)}</span>`).join("")}${a.length > 2 ? `<span class="text-[11.5px] text-accent font-medium whitespace-nowrap">+${a.length - 2} more</span>` : ""}</span>`; };
+
   /* a small menu of buttons (views menu, + Filter field list, row actions) */
   AQ.menu = (anchor, html, width) => { const pop = qsMenu(anchor, html); if (width) pop.style.width = width + "px"; return pop; };
 
@@ -196,7 +201,7 @@
     const canFilter = (i) => F ? !!colKey(i) : true;
     const colFiltered = (i) => { const k = colKey(i); return F && k ? F.get(k).length > 0 : !!(st.colFilters[i] && st.colFilters[i].length); };
     const qh = (label, i) => { const active = st.sort && st.sort.i === i;
-      return `<th data-sort="${i}" class="qth select-none cursor-pointer" title="Sort by ${esc(plainHeads[i])}"><span class="aq-th">${label}<span class="srt ${active ? "on" : ""}">${ph(active ? (st.sort.dir > 0 ? "arrow-up" : "arrow-down") : "arrow-up", "text-[12px]")}</span>${canFilter(i) ? `<button type="button" data-qfilter="${i}" class="aq-fbtn ${colFiltered(i) ? "on" : ""}" title="Filter ${esc(plainHeads[i])}" aria-label="Filter ${esc(plainHeads[i])}">${ph(colFiltered(i) ? "funnel-simple-fill" : "funnel-simple", "text-[13px]")}</button>` : ""}</span></th>`; };
+      return `<th data-sort="${i}" class="qth select-none cursor-pointer" title="Sort by ${esc(plainHeads[i])}"><span class="aq-th">${label}<span class="srt ${active ? "on" : ""}">${ph(active ? (st.sort.dir > 0 ? "arrow-up" : "arrow-down") : "arrow-up", "text-[12px]")}</span>${canFilter(i) ? `<button type="button" data-qfilter="${i}" class="aq-fbtn ${colFiltered(i) ? "on" : ""}" title="Filter ${esc(plainHeads[i])}" aria-label="Filter ${esc(plainHeads[i])}">${ph(colFiltered(i) ? "funnel-fill" : "funnel", "text-[13px]")}</button>` : ""}</span></th>`; };
     const headRow = () => `<tr><th class="aq-chk" style="width:36px"><input id="q-all" type="checkbox" class="size-4 accent-[#2f6bed] align-middle" aria-label="Select all rows on this page"/></th>${heads.map(qh).join("")}<th class="aq-colmgr"><button id="q-cols" type="button" class="aq-ico" style="width:26px;height:26px" title="Manage columns" aria-label="Manage columns">${ph("columns", "text-[15px]")}</button></th></tr>`;
     const ico = (id, icon, label, extra) => `<button id="${id}" type="button" class="aq-ico ${extra || ""}" title="${label}" aria-label="${label}">${ph(icon, "text-[16px]")}</button>`;
     v.innerHTML = `<div class="anim" data-aq-wrap><div class="aq-card">
@@ -220,7 +225,7 @@
         <span class="ml-auto flex items-center gap-2 max-sm:w-full max-sm:mt-1">
           <span id="q-count" class="text-[12px] text-muted tnum whitespace-nowrap aq-hide-sm"></span>
           <span id="q-wrap" class="relative max-sm:flex-1">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}
-            <input id="q-q" value="${esc(st.q)}" placeholder="Search ${esc(String(wfType || "").toLowerCase().replace(/address$/, " address").replace("networkservice", "service"))}…" class="aq-search" autocomplete="off"/>
+            <input id="q-q" value="${esc(st.q)}" placeholder="${esc(fetch_.searchPh || `Search ${({ IPADDRESS: "IP addresses", NETWORKSERVICE: "services", CERTIFICATE: "certificates", DOMAIN: "domains", IDENTITY: "identities", ASSET: "assets" })[wfType] || String(wfType || "").toLowerCase()}…`)}" class="aq-search" autocomplete="off"/>
             <button id="q-clear" type="button" class="${st.q ? "" : "hidden"} absolute right-1.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg grid place-items-center size-5" title="Clear search">${ph("x", "text-[12px]")}</button></span></span></div>
       <style id="${tid}-hide"></style>
       <div class="aq-scroll" data-aq-scroll><table id="${tid}" data-native-filters="1" class="aqt min-w-[980px]"><thead>${headRow()}</thead>
@@ -378,7 +383,8 @@
       bodyEl.style.opacity = "";
       const cf = Object.entries(st.colFilters || {}).filter(([, vals]) => vals && vals.length);
       if (cf.length && !serverPaged) built = built.filter((b) => cf.every(([i, vals]) => qsVals(b.fv && b.fv[+i] != null ? b.fv[+i] : cellText(b, +i)).some((x) => vals.includes(x))));
-      if (st.sort && !serverPaged) { const { i, dir } = st.sort; const sv = (b) => { const x = (b.svals && b.svals[i] != null) ? b.svals[i] : b.cells[i]; return x == null ? "" : x; }; built.sort((a, b) => qsCmp(sv(a), sv(b)) * dir); }
+      // a server-paged table sorts on the server where it can; a column the server cannot sort sorts this page
+      if (st.sort && (!serverPaged || !(fetch_.serverSorts && fetch_.serverSorts[st.sort.i]))) { const { i, dir } = st.sort; const sv = (b) => { const x = (b.svals && b.svals[i] != null) ? b.svals[i] : b.cells[i]; return x == null ? "" : x; }; built.sort((a, b) => qsCmp(sv(a), sv(b)) * dir); }
       if (!serverPaged) allBuilt = built;
       tableServerPaged = serverPaged; dispTotal = serverPaged ? dispTotal : built.length;
       const size = st.size, pages = Math.max(1, Math.ceil(dispTotal / size)); st.page = Math.min(Math.max(1, st.page), pages);

@@ -268,43 +268,64 @@
       </div>`}
       <section class="card overflow-hidden" id="wx-list"></section></div>`;
     const listEl = $("#wx-list", v);
+    listEl.className = "";   // the table card (tables.js) brings its own frame
     const syncHash = () => setHash("webexposure", F);
-    const loadList = async () => {
-      const q = new URLSearchParams({ page, size: 25 });
+    // the inventory table design (tables.js): the panels above and the pills / + Filter / column funnels drive the
+    // same filters (F), and every list row opens the service's side panel
+    const WX_HEADS = ["Service", "Status", "Title", "Server", "Technologies", "TLS", "Missing Headers", "Last Seen"];
+    const MULTI = { status: true, grade: true };
+    const FIELDS = [["status", "Status", "list-numbers"], ["header", "Missing header", "shield-slash"], ["grade", "TLS grade", "lock-simple"], ["tech", "Technology", "stack"],
+      ["server", "Server", "hard-drives"], ["title", "Page title", "text-aa"], ["scheme", "Scheme", "globe"], ["panel", "Login / admin panels", "sign-in"], ["cleartext", "Cleartext HTTP", "lock-open"]];
+    const valuesOf = (k) => ({
+      status: [...Object.entries(S.status_classes || {}).map(([c, n]) => ({ value: c, label: STATUS_LABEL[c] || c, n })), ...(S.status_codes || []).map((c) => ({ value: String(c.status), label: String(c.status), n: c.n }))],
+      header: hdrs.map((h) => ({ value: h.key, label: h.header, n: h.n })),
+      grade: [...(S.tls_grades || []).map((g) => ({ value: g.grade, label: `Grade ${g.grade}`, n: g.n })), ...(S.https_ungraded ? [{ value: "none", label: "HTTPS without a grade", n: S.https_ungraded }] : [])],
+      tech: (S.top_tech || []).map((t) => ({ value: t.name, n: t.n })), server: (S.top_servers || []).map((t) => ({ value: t.name, n: t.n })),
+      title: (S.top_titles || []).map((t) => ({ value: t.title, n: t.n })), scheme: [{ value: "https", label: "HTTPS", n: S.https || 0 }, { value: "http", label: "HTTP", n: Math.max(0, tot - (S.https || 0)) }],
+      panel: [{ value: "1", label: "Login / admin panels", n: S.panels || 0 }], cleartext: [{ value: "1", label: "Cleartext HTTP (2xx on http://)", n: S.http_cleartext || 0 }],
+    })[k] || [];
+    const wxFetch = async (st) => {
+      const q = new URLSearchParams({ page: st.page, size: st.size });
+      F.q = st.q || "";
       WEB_KEYS.forEach((k) => { if (F[k]) q.set(k, F[k]); });
-      listEl.innerHTML = `<div class="px-5 py-10 text-center text-muted text-[13px] animate-pulse">Loading…</div>`;
-      let d;
-      try { d = await api(`/web/exposure?${q}`); } catch (e) { if (listEl.isConnected) listEl.innerHTML = `<div class="px-5 py-8 text-center text-crit text-[13px]">${esc(e.message)}</div>`; return; }
-      if (!listEl.isConnected) return;
-      const active = WEB_KEYS.filter((k) => F[k]);
-      const pages = Math.max(1, Math.ceil(d.total / d.size)), from = d.total ? (d.page - 1) * d.size + 1 : 0, to = Math.min(d.total, d.page * d.size);
-      const webLink = F.title ? `#web?q=${encodeURIComponent(F.title)}` : F.tech ? `#web?q=${encodeURIComponent(F.tech)}` : F.server ? `#web?q=${encodeURIComponent(F.server)}` : "#web";
-      listEl.innerHTML = `<div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center gap-2">
-          <h3 class="text-[14px] font-semibold mr-1">${active.length ? "Matching web services" : "All web services"}</h3><span class="text-[12px] text-muted tnum">${fmt(d.total)}</span>
-          ${active.map((k) => fchip(webFilterLabel(k, F[k]), k)).join("")}
-          ${active.length ? `<button type="button" data-wxclearall class="text-[12px] text-accent font-medium hover:underline">Clear</button>` : ""}
-          <div class="ml-auto flex items-center gap-2"><div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="wx-q" value="${esc(F.q)}" placeholder="Search address, title, server…" class="h-8 w-[220px] rounded-[14px] border border-border bg-surface pl-8 pr-3 text-[12.5px] outline-none focus:border-borderStrong"/></div>
-          <a href="${webLink}" class="btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5">${ph("arrow-square-out", "text-[13px]")}Web apps</a></div></div>
-        <div class="overflow-x-auto"><table data-native-filters="1" class="text-[13px] w-full min-w-[920px]"><thead><tr class="border-b border-border text-left text-[12px] text-fg2">
-          <th class="pl-5 pr-2 py-2.5 font-medium">Service</th><th class="px-2 py-2.5 font-medium">Status · title</th><th class="px-2 py-2.5 font-medium">Server</th><th class="px-2 py-2.5 font-medium">Technologies</th><th class="px-2 py-2.5 font-medium">TLS</th><th class="px-2 py-2.5 font-medium">Missing headers</th><th class="pl-2 pr-5 py-2.5 font-medium">Last seen</th></tr></thead>
-          <tbody>${(d.rows || []).map((r) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 align-top">
-            <td class="pl-5 pr-2 py-2.5 whitespace-nowrap">${ipLink(r.ip)}<span class="text-muted">:${esc(r.port)}</span><div class="text-[11.5px] text-muted max-w-[220px]" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><span class="uppercase">${esc(r.scheme || "")}</span>${r.hostname ? ` · ${esc(r.hostname)}` : ""}</div></td>
-            <td class="px-2 py-2.5"><span class="tnum font-medium ${r.status >= 500 ? "text-crit" : r.status >= 400 ? "text-warn" : r.status >= 300 ? "text-info" : "text-good"}">${esc(r.status == null ? "—" : r.status)}</span> <span class="text-fg2">${esc(r.title || "")}</span>${r.panel ? ` <span class="inline-flex rounded px-1.5 py-px text-[10.5px] font-semibold bg-crit/10 text-crit">PANEL</span>` : ""}</td>
-            <td class="px-2 py-2.5">${r.server ? techChip(r.server) : `<span class="text-muted">—</span>`}</td>
-            <td class="px-2 py-2.5"><div class="flex flex-wrap gap-1 max-w-[280px]">${(r.tech || []).slice(0, 4).map((t) => techChip(String(t))).join("") || `<span class="text-muted">—</span>`}</div></td>
-            <td class="px-2 py-2.5">${r.tls_grade ? gradePill(String(r.tls_grade).toUpperCase()) : `<span class="text-muted">—</span>`}</td>
-            <td class="px-2 py-2.5">${(r.missing_headers || []).length ? `<div class="flex flex-wrap gap-1">${r.missing_headers.map((h) => `<span class="inline-flex rounded px-1.5 py-px text-[11px] bg-warn/10 text-warn">${esc(String(h).toLowerCase().replace("strict-transport-security", "HSTS").replace("content-security-policy", "CSP").replace("x-frame-options", "X-Frame-Options"))}</span>`).join("")}</div>` : `<span class="text-good text-[12px]">none</span>`}</td>
-            <td class="pl-2 pr-5 py-2.5 text-fg2 whitespace-nowrap">${dform(r.last_seen)}</td></tr>`).join("") || `<tr><td colspan="7" class="px-5 py-10 text-center text-muted">No web service matches these filters.</td></tr>`}</tbody></table></div>
-        <div class="px-5 py-3 border-t border-border flex items-center justify-between gap-3 text-[12.5px] text-muted"><span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span>
-          <span class="flex items-center gap-2"><button data-wxpg="-1" ${d.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum">Page ${d.page} of ${pages}</span><button data-wxpg="1" ${d.page >= pages ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></span></div>`;
-      listEl.querySelectorAll("[data-cwx]").forEach((b) => b.onclick = () => { F[b.dataset.cwx] = ""; apply(); });
-      const ca = listEl.querySelector("[data-wxclearall]"); if (ca) ca.onclick = () => { WEB_KEYS.forEach((k) => { F[k] = ""; }); apply(); };
-      listEl.querySelectorAll("[data-wxpg]").forEach((b) => b.onclick = () => { page = Math.min(pages, Math.max(1, page + +b.dataset.wxpg)); loadList(); });
-      let tm; const qi = $("#wx-q", listEl);
-      qi.oninput = () => { clearTimeout(tm); tm = setTimeout(() => { F.q = qi.value.trim(); page = 1; syncHash(); loadList().then(() => { const n = $("#wx-q", listEl); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }); }, 280); };
+      const d = await api(`/web/exposure?${q}`);
+      d.total_all = tot;
+      return d;
+    };
+    wxFetch.route = "webexposure";
+    wxFetch.searchPh = "Search address, title, server…";
+    wxFetch.colParams = { "Status": "status", "Server": "server", "Technologies": "tech", "TLS": "grade", "Missing Headers": "header", "Title": "title" };
+    wxFetch.filters = {
+      fields: () => FIELDS.map(([k, l, i]) => ({ key: k, label: l, icon: i, on: !!F[k] })),
+      field: (k) => { const f = FIELDS.find((x) => x[0] === k); return { label: f ? f[1] : k, single: !MULTI[k] }; },
+      values: valuesOf,
+      get: (k) => (F[k] ? String(F[k]).split("|") : []),
+      isNot: () => false,
+      set: (k, vals) => { F[k] = (vals || []).join("|"); apply(); },
+      chips: () => WEB_KEYS.filter((k) => F[k] && k !== "q").map((k) => ({ key: k, k: (FIELDS.find((x) => x[0] === k) || [k, k])[1], v: webFilterLabel(k, F[k]).replace(/^(Status|Missing|TLS grade|Technology:|Server:|Title) ?/, "") || F[k], clear: () => { F[k] = ""; apply(); } })),
+      clearAll: () => { WEB_KEYS.forEach((k) => { F[k] = ""; }); apply(); },
+      qs: () => new URLSearchParams(Object.entries(F).filter(([, x]) => x)).toString(),
+      apply: (qs) => { const o = Object.fromEntries(new URLSearchParams(qs || "")); WEB_KEYS.forEach((k) => { F[k] = o[k] || ""; }); apply(); },
+    };
+    wxFetch.views = [["All web services", ""], ["Login / admin panels", "panel=1"], ["Cleartext HTTP", "cleartext=1"], ["Missing CSP", "header=content-security-policy"], ["TLS grade F", "grade=F"], ["Server errors (5xx)", "status=5xx"]];
+    const wxRow = (r) => { const sk = qreg("service", `${r.ip}:${r.port}/tcp`, { ip: r.ip, port: r.port, proto: "tcp" });
+      return `<tr>
+        <td><a href="#" data-qkind="service" data-qrow="${esc(sk)}" class="text-accent hover:underline font-medium tnum">${esc(r.ip)}<span class="text-muted font-normal">:${esc(r.port)}</span></a><span class="ml-1.5 text-[11px] uppercase text-muted">${esc(r.scheme || "")}</span>${r.hostname ? `<span class="ml-1.5 text-[11.5px] text-muted">${esc(r.hostname)}</span>` : ""}</td>
+        <td><span class="tnum font-medium ${r.status >= 500 ? "text-crit" : r.status >= 400 ? "text-warn" : r.status >= 300 ? "text-info" : "text-good"}">${esc(r.status == null ? "—" : r.status)}</span></td>
+        <td><span class="inline-flex items-center gap-1.5 max-w-[300px]"><span class="truncate text-fg2" title="${esc(r.title || "")}">${esc(r.title || "—")}</span>${r.panel ? `<span class="inline-flex rounded px-1.5 py-px text-[10.5px] font-semibold bg-crit/10 text-crit">PANEL</span>` : ""}</span></td>
+        <td>${r.server ? techChip(r.server) : `<span class="text-muted">—</span>`}</td>
+        <td><span class="inline-flex gap-1 max-w-[260px] overflow-hidden">${(r.tech || []).slice(0, 3).map((t) => techChip(String(t))).join("") || `<span class="text-muted">—</span>`}${(r.tech || []).length > 3 ? `<span class="text-[11.5px] text-accent font-medium">+${r.tech.length - 3} more</span>` : ""}</span></td>
+        <td>${r.tls_grade ? gradePill(String(r.tls_grade).toUpperCase()) : `<span class="text-muted">—</span>`}</td>
+        <td><span class="inline-flex gap-1 max-w-[280px] overflow-hidden">${(r.missing_headers || []).slice(0, 3).map((h) => `<span class="inline-flex rounded px-1.5 py-px text-[11px] bg-warn/10 text-warn">${esc(String(h).toLowerCase().replace("strict-transport-security", "HSTS").replace("content-security-policy", "CSP").replace("x-frame-options", "X-Frame-Options").replace("x-content-type-options", "X-Content-Type").replace("referrer-policy", "Referrer").replace("permissions-policy", "Permissions"))}</span>`).join("") || `<span class="text-muted">—</span>`}${(r.missing_headers || []).length > 3 ? `<span class="text-[11.5px] text-muted">+${r.missing_headers.length - 3}</span>` : ""}</span></td>
+        <td class="text-fg2 tnum">${dform(r.last_seen)}</td>
+        <td class="relative"><button data-qm-open class="aq-ico" style="width:28px;height:28px" aria-label="Actions">${ph("dots-three-vertical", "text-[16px]")}</button>${wfMenu("NETWORKSERVICE", r.ip)}</td></tr>`; };
+    const loadList = async () => {
+      if (wxFetch.reload && listEl.querySelector(".aqt")) return wxFetch.reload();
+      state.qwebx = Object.assign(state.qwebx || {}, { q: F.q || "", page: 1 });
+      await qpage(listEl, "qwebx", "All web services", "WEBSERVICE", WX_HEADS, "Service", wxFetch, wxRow, "No web service matches these filters.");
     };
     // a filter change repaints the panels' selection and reloads the list only (the summary does not change)
-    const apply = () => { page = 1; syncHash(); paintSel(); loadList(); };
+    const apply = () => { if (state.qwebx) state.qwebx.page = 1; syncHash(); paintSel(); loadList(); };
     const paintSel = () => {
       v.querySelectorAll("[data-wx]").forEach((b) => {
         const sel = on(b.dataset.wx, b.dataset.val);
@@ -316,6 +337,8 @@
       const all = v.querySelector("[data-wxclear]"); if (all) { const none = !WEB_KEYS.some((k) => F[k]); all.classList.toggle("ring-2", none); all.classList.toggle("ring-accent/40", none); all.classList.toggle("border-accent/50", none); }
     };
     v.querySelectorAll("[data-wx]").forEach((b) => b.onclick = () => { const k = b.dataset.wx, val = b.dataset.val; F[k] = on(k, val) ? "" : val; apply(); if (k !== "q") listEl.scrollIntoView({ behavior: "smooth", block: "start" }); });
+    // the summary panels and the table share F: keep the panels' pressed state in step with the pills
+    wxFetch.afterRender = () => { paintSel(); syncHash(); };
     const clearAll = v.querySelector("[data-wxclear]"); if (clearAll) clearAll.onclick = () => { WEB_KEYS.forEach((k) => { F[k] = ""; }); apply(); };
     await loadList();
   }

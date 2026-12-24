@@ -218,6 +218,7 @@
       return d;
     };
     fetch_.route = o.route;
+    fetch_.serverSorts = o.sortMap || {};
     fetch_.colParams = o.colParams;
     fetch_.filters = filters;
     fetch_.views = o.views;
@@ -252,7 +253,7 @@
     const HL = [["", "off"], ["day", "day"], ["week", "week"], ["month", "month"]];
     v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex flex-wrap items-center justify-end gap-x-4 gap-y-2 -mt-1">
-        <button id="as-hl" type="button" class="inline-flex items-center gap-2 text-[13px] text-fg2 hover:text-fg">${ph("calendar-dots", "text-[18px] text-muted")}<span>Highlighting items that are new within the last</span><span class="font-semibold text-accent inline-flex items-center gap-0.5" data-hlv></span></button>
+        <button id="as-hl" type="button" class="inline-flex items-center gap-2 text-[13px] text-fg2 hover:text-fg">${ph("calendar-dots", "text-[18px] text-muted")}<span class="max-sm:hidden">Highlighting items that are new within the last</span><span class="sm:hidden">New within the last</span><span class="font-semibold text-accent inline-flex items-center gap-0.5" data-hlv></span></button>
         <a href="#assets?tab=seeds" id="as-seeds" class="inline-flex items-center gap-1.5 text-[13px] text-fg2 hover:text-accent">${ph("plant", "text-[15px]")}Discovery seeds</a>
         <button id="as-scan" type="button" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("play", "text-[12px]")}Scan surface</button></div>
       <div class="aq-tabs" role="tablist" id="as-tabs"></div>
@@ -274,8 +275,7 @@
     };
     $("#as-scan", v).onclick = async () => { try { const r = await api("/scan", { method: "POST", body: { mode: "full" } }); toast(r.ok ? "Surface scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); } catch (e) { toast(e.message, true); } };
 
-    const srcCell = (list) => { const a = (list || []).map(EX.srcLabel); if (!a.length) return `<span class="text-muted">—</span>`;
-      return `<span class="inline-flex items-center gap-1 max-w-[240px] overflow-hidden" title="${esc(a.join(", "))}">${a.slice(0, 2).map((x) => `<span class="aq-chip">${esc(x)}</span>`).join("")}${a.length > 2 ? `<span class="text-[11.5px] text-accent font-medium whitespace-nowrap">+${a.length - 2} more</span>` : ""}</span>`; };
+    const srcCell = AQ.srcCell;
     const newDot = (r) => AQ.isNew(r) ? `<span class="aq-dot mr-1.5" title="First seen ${esc(dform(r.first_seen))}"></span>` : "";
     const ROWEND = (type, ip, noHost) => `<td class="relative"><button data-qm-open class="aq-ico" style="width:28px;height:28px" aria-label="Actions">${ph("dots-three-vertical", "text-[16px]")}</button>${wfMenu(type, ip, noHost)}</td>`;
     const keepTab = () => ({ tab });
