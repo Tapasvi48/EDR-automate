@@ -3241,7 +3241,7 @@ def _connector_test(name: str, request: Request):
 # connector is installable, not that a scan will call it — the switch decides that.
 ENGINE_SWITCH = {
     "nmap": "nmap_enabled", "naabu": "fast_enabled", "masscan": "fast_enabled", "nuclei": "nuclei_enabled",
-    "nikto": "nikto_enabled", "httpx": "httpx_enabled", "tlsx": "tlsx_enabled", "sslscan": "sslscan_enabled",
+    "nikto": "nikto_enabled", "zap": "zap_enabled", "httpx": "httpx_enabled", "tlsx": "tlsx_enabled", "sslscan": "sslscan_enabled",
     "testssl": "testssl_enabled", "katana": "katana_enabled", "whatweb": "whatweb_enabled",
     "wafw00f": "wafw00f_enabled", "cdncheck": "cdncheck_enabled", "subfinder": "subfinder_enabled",
     "amass": "amass_enabled", "dnsx": "dnsx_enabled", "theharvester": "theharvester_enabled",
@@ -3517,6 +3517,7 @@ _NUM_SETTINGS = {
     "findomain_timeout": (5, 1800), "gospider_timeout": (5, 1800), "xnlinkfinder_timeout": (5, 1800),
     "xnlinkfinder_pages": (1, 500), "cdn_ranges_refresh_days": (0, 365), "cdn_ranges_timeout": (3, 300),
     "findomain_enabled": (0, 1), "gospider_enabled": (0, 1), "xnlinkfinder_enabled": (0, 1),
+    "zap_timeout": (60, 1800), "zap_include_info": (0, 1), "zap_parallel": (1, 8),   # ZAP: a JVM start alone takes ~20 s
     "deep_recheck_hours": (0, 720),        # 0 = run the slow engines on every scan
     "artifact_max_kb": (0, 1024),          # 0 = the live feed still shows commands, nothing is written to the database
     "artifact_max_rows": (0, 20000), "artifact_max_mb": (0, 1024), "artifact_retention_days": (1, 3650),

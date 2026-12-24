@@ -10,7 +10,7 @@ Tools (used automatically when present on PATH; a missing engine is logged as sk
   nmap     port scan + -sV service/version + safe default scripts (-sC) + ssl-cert; parsed from -oX.
   nuclei   non-intrusive templates against discovered services, web and bare ip:port (severity-tagged JSON).
   masscan / naabu / mapcidr  fast stateless port discovery, with CIDR sharding for very large seeds.
-  httpx / tlsx / sslscan / testssl.sh / nikto / whatweb / wafw00f / cdncheck / katana  web, TLS and tech detail.
+  httpx / tlsx / sslscan / testssl.sh / nikto / ZAP / whatweb / wafw00f / cdncheck / katana  web, TLS and tech detail.
 
 Each scan diffs against the stored baseline and writes changes + alerts (new open port, new/again-seen vulnerability,
 certificate nearing expiry). Runs in a background thread with live progress.
@@ -307,7 +307,7 @@ def _sandbox_cmd(cmd):
     return ["docker", "run", *flags, img, *cmd]
 
 
-_ENRICH_ENGINES = {"curl", "openssl", "httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f", "screenshot"}
+_ENRICH_ENGINES = {"curl", "openssl", "httpx", "tlsx", "sslscan", "testssl", "nikto", "zap", "whatweb", "wafw00f", "screenshot"}
 _HEAVY_TOOLS = {"nmap", "masscan", "naabu", "nuclei"}
 _TOOL_SEM = {"sem": None}
 _TOOL_SEM_LOCK = threading.Lock()
@@ -349,13 +349,20 @@ def _artifact_tool(cmd):
                 continue
             # first non-flag after docker is the image; the next token is the tool
             return os.path.basename(parts[i + 1]) if i + 1 < len(parts) else "docker"
+    # OWASP ZAP runs as `java -Xmx512m -jar /opt/zap/zap-<v>.jar ...` (or zap.sh): recorded as zap, not java
+    if parts and os.path.basename(parts[0]) in ("java", "zap.sh") and (
+            parts[0].endswith("zap.sh") or any(os.path.basename(x).startswith("zap-") and x.endswith(".jar") for x in parts)):
+        return "zap"
     return os.path.basename(parts[0]) if parts else ""
 
 
 def _artifact_ip(cmd):
-    """Best-effort destination of a command: the last argument that is an IP or CIDR."""
-    for tok in reversed([str(x) for x in cmd]):
-        if tok.startswith("-"):
+    """Best-effort destination of a command: the last argument that is an IP or CIDR (not a tool's own listen
+    address, e.g. ZAP's `-host 127.0.0.1`)."""
+    toks = [str(x) for x in cmd]
+    for i in range(len(toks) - 1, -1, -1):
+        tok = toks[i]
+        if tok.startswith("-") or (i > 0 and toks[i - 1] == "-host"):
             continue
         base = tok.split("/")[0].strip("[]")
         try:
@@ -1684,7 +1691,7 @@ def _nmap_udp(value, s, phase, cancel_event=None, errors=None):
 
 _CONFIRMERS = {"nmap", "nessus", "openvas", "greenbone", "osp", "httpx", "tlsx", "sslscan", "testssl", "nuclei",
                "curl", "openssl", "hakrawler",
-               "whatweb", "wafw00f", "katana", "nikto", "cdncheck", "telecom"}
+               "whatweb", "wafw00f", "katana", "nikto", "zap", "cdncheck", "telecom"}
 _DISCOVERY_ONLY = {"masscan", "naabu", "bbot_portscan"}
 
 
@@ -3807,6 +3814,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 for eng in ("sslscan", "testssl", "whatweb", "wafw00f", "nikto"):
                     if s.get(f"{eng}_enabled", "1") == "1" and sources.tool_exe(eng):
                         ran.add(eng)
+                if s.get("zap_enabled", "0") == "1" and sources.tool_exe("zap"):   # Complete profile only
+                    ran.add("zap")
                 # the standard tools that replaced httpx / tlsx / katana (egress.py). The old names are credited too, so
                 # a header or certificate finding an older scan stored under httpx / tlsx can still close.
                 for old, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler")):
@@ -4279,13 +4288,17 @@ def command_preview(pol, s=None):
         "testssl": ["testssl", "--fast", "--quiet", "--warnings", "off", "--connect-timeout", "5", "--openssl-timeout", "5",
                     "--jsonfile-pretty", "<report.json>", f"{host}:443"],
         "nikto": ["nikto", "-h", url, "-maxtime", "40s", "-Tuning", "123bde", "-nointeractive", "-ask", "no", "-Format", "json", "-o", "<report.json>"],
+        "zap": ["java", "-Xmx512m", "-jar", "/opt/zap/zap-<version>.jar", "-cmd", "-silent", "-dir", "<fresh home>",
+                "-host", "127.0.0.1", "-port", "<free port>", "-config", "start.checkForUpdates=false", "...",
+                "-autorun", "<plan.yaml: spider 1 min, passiveScan-wait, report traditional-json>"],
         "whatweb": ["whatweb", "--log-json=-", "--no-errors", "-a", "1", url],
         "wafw00f": ["wafw00f", "-a", "-o", "-", url],
     }
     for t in pol.get("web") or []:
         if t in web:
             add("web", {"httpx": "curl + whatweb", "tlsx": "openssl"}.get(t, t), web[t],
-                {"httpx": "each web port", "nikto": "first two web ports of each host"}.get(t, ""))
+                {"httpx": "each web port", "nikto": "first two web ports of each host",
+                 "zap": f"passive baseline (no active scan) on the first two web ports of each host, {s.get('zap_timeout') or 180} s each"}.get(t, ""))
     if pol.get("screenshots", pol.get("mirror")):
         add("screenshots", "chromium", ["chromium", "--headless=new", "--disable-background-networking", "--disable-component-update",
                                         "--host-resolver-rules=MAP * ~NOTFOUND", "--window-size=1280,800", "--screenshot=<file>", url + "/"],

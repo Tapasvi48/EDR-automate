@@ -31,8 +31,13 @@ OAST_SERVERS = (
     "oast.pro", "oast.live", "oast.site", "oast.online", "oast.fun", "oast.me", "interactsh.com",
     "oastify.com", "burpcollaborator.net", "dnslog.cn", "ceye.io", "pipedream.net", "requestbin.org", "mockbin.org",
     "webhook.site", "beeceptor.com", "ptsv2.com", "dpaste.com", "canarytokens.com",
+    "odiss.eu",   # the default BOAST server of ZAP's OAST add-on (the add-on itself is deleted from the image)
 )
-DOMAINS = tuple(dict.fromkeys(USER_LIST + OAST_SERVERS))
+# Hosts a scan tool calls home to on its own (not callback services, but nothing a scan needs): OWASP ZAP's update
+# checks, news and telemetry (cfu. / news. / telemetry. zaproxy.org). ZAP runs with -silent and its call-home add-on is
+# deleted from the image; this is the third line.
+TOOL_CALLHOME = ("zaproxy.org",)
+DOMAINS = tuple(dict.fromkeys(USER_LIST + OAST_SERVERS + TOOL_CALLHOME))
 
 
 def domains(s=None):

@@ -1425,6 +1425,8 @@
       fields: [r7f("nuclei_web_timeout", "Web pass limit per host (seconds)"), r7f("nuclei_net_timeout", "Network pass limit per host (seconds)"),
                r7f("nuclei_parallel", "nuclei runs at once"), r7f("nuclei_crawled_urls", "Also test crawled pages (0 / 1, slow)")] },
     nikto: { sw: "nikto_enabled", i: "shield-warning", cat: "Vulnerability Scanning", note: "Bounded, safe web-server checks on up to two web ports per host.", fields: [r7f("nikto_timeout", "Time limit per web port (seconds)")] },
+    zap: { sw: "zap_enabled", i: "bug", cat: "Vulnerability Scanning", note: "OWASP ZAP passive baseline on up to two web ports per host (Complete profile): a one-minute same-site spider, no forms posted, then ZAP's passive rules. No active scan; the OAST and call-home add-ons are removed and ZAP runs with -silent.",
+      fields: [r7f("zap_timeout", "Time limit per web port (seconds, JVM start to report)"), r7f("zap_include_info", "Keep informational alerts (0 / 1)"), r7f("zap_parallel", "ZAP runs at once (512 MB each)")] },
     httpx: { sw: "httpx_enabled", i: "globe-hemisphere-west", cat: "Web & TLS Fingerprinting" },
     tlsx: { sw: "tlsx_enabled", i: "certificate", cat: "Web & TLS Fingerprinting" },
     sslscan: { sw: "sslscan_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting", fields: [r7f("sslscan_timeout", "Time limit per TLS port (seconds)")] },
@@ -1452,7 +1454,7 @@
     gau: { sw: "gau_enabled", i: "link", cat: "Domain Reconnaissance", note: "Harvests archived URLs from OTX and urlscan, then keeps the hostnames inside them.", fields: [r7f("gau_timeout", "Time limit per domain (seconds)")] },
     mapcidr: { sw: "mapcidr_enabled", i: "map", cat: "Port & Service Discovery", note: "Slices a large range seed into shards so masscan/naabu sweep them in parallel. Used only for range seeds bigger than the discovery_shard_ips setting." },
   };
-  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "curl", "tlsx", "openssl", "sslscan", "testssl", "katana", "hakrawler", "gospider", "xnlinkfinder", "whatweb", "wafw00f", "chromium", "cdncheck", "subfinder", "assetfinder", "amass", "bbot", "dnsx", "dig", "gau", "findomain", "theharvester", "asnmap"];
+  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "zap", "httpx", "curl", "tlsx", "openssl", "sslscan", "testssl", "katana", "hakrawler", "gospider", "xnlinkfinder", "whatweb", "wafw00f", "chromium", "cdncheck", "subfinder", "assetfinder", "amass", "bbot", "dnsx", "dig", "gau", "findomain", "theharvester", "asnmap"];
 
   // passive internet databases — switched by membership of the passive_sources list, never by packets to the target
   const R7_PSRC = [
@@ -1484,7 +1486,7 @@
   /* who builds each engine — shown under the name instead of a generic "Open-source engine" */
   const R7_VENDOR = { nmap: "Nmap Project", naabu: "ProjectDiscovery", nuclei: "ProjectDiscovery", httpx: "ProjectDiscovery",
     tlsx: "ProjectDiscovery", katana: "ProjectDiscovery", cdncheck: "ProjectDiscovery", subfinder: "ProjectDiscovery",
-    dnsx: "ProjectDiscovery", asnmap: "ProjectDiscovery", masscan: "Robert Graham · open source", nikto: "CIRT.net",
+    dnsx: "ProjectDiscovery", asnmap: "ProjectDiscovery", masscan: "Robert Graham · open source", nikto: "CIRT.net", zap: "ZAP project · open source",
     sslscan: "rbsec · open source", testssl: "testssl.sh project", whatweb: "MorningStar Security", wafw00f: "EnableSecurity",
     amass: "OWASP", theharvester: "Christian Martorella · open source",
     gau: "Luca Carettoni · open source", mapcidr: "ProjectDiscovery", findomain: "Findomain · open source",

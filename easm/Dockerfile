@@ -7,6 +7,7 @@
 #   naabu → masscan + nmap · httpx → curl + whatweb (+ Chromium screenshots) · tlsx → openssl + sslscan
 #   dnsx → dig · subfinder → assetfinder · katana → hakrawler · cdncheck → easm/cdnranges.py (published IP range lists)
 # Added Dec 2026, all optional (best effort): findomain (passive sub-domains), gospider (crawler), xnLinkFinder (endpoints)
+# OWASP ZAP (passive baseline only) is added with its OAST and call-home add-ons deleted.
 
 # ---- 1. Go build stage: assetfinder (sub-domains), hakrawler + gospider (crawlers) and gau (known-URL archives) ----
 # Compiled from the Go module proxy (proxy.golang.org, a fast CDN) rather than GitHub's throttled release CDN.
@@ -110,6 +111,40 @@ RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
     && ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
     && chmod +x /opt/nikto/program/nikto.pl \
     && echo "nikto installed" || echo "WARN: nikto install failed (optional tool)"
+# OWASP ZAP (the `zap` web tool, Complete profile only): passive baseline = a one-minute same-site spider + ZAP's
+# passive rules, run with -cmd -silent -autorun (easm/enrich.py zap_probe). Needs a Java 17+ runtime and ZAP's
+# cross-platform release tarball from GitHub. Best-effort: when the JRE or the download fails the build goes on and the
+# scan skips ZAP. Everything in ZAP that can call out is deleted after the install: the OAST add-on (interactsh / BOAST
+# callbacks), the call-home add-on (update checks, news, telemetry), and the active-scan rule add-ons (attack payloads;
+# the plan never runs an active scan, this makes sure). The mkdir works around the JRE's postinst on slim images.
+ARG ZAP_VERSIONS="2.16.1 2.16.0"
+RUN mkdir -p /usr/share/man/man1 \
+    && apt-get update \
+    && { apt-get install -y --no-install-recommends \
+           -o APT::Acquire::Retries=3 -o Acquire::Retries-Sleep=5 -o Acquire::http::Timeout=300 openjdk-21-jre-headless \
+         || apt-get install -y --no-install-recommends \
+           -o APT::Acquire::Retries=3 -o Acquire::Retries-Sleep=5 -o Acquire::http::Timeout=300 openjdk-17-jre-headless \
+         || echo "WARN: Java runtime install failed (ZAP disabled)"; } ; \
+    rm -rf /var/lib/apt/lists/*; \
+    if command -v java >/dev/null 2>&1; then \
+      for v in $ZAP_VERSIONS; do \
+        rm -rf /opt/zap && mkdir -p /opt/zap \
+        && curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 -o /tmp/zap.tgz \
+             "https://github.com/zaproxy/zaproxy/releases/download/v${v}/ZAP_${v}_Linux.tar.gz" \
+        && tar -xzf /tmp/zap.tgz -C /opt/zap --strip-components=1 \
+        && [ -f /opt/zap/zap.sh ] && break \
+        || echo "WARN: ZAP ${v} download or unpack failed"; \
+      done; \
+      rm -f /tmp/zap.tgz; \
+    fi; \
+    if [ -f /opt/zap/zap.sh ] && ls /opt/zap/zap-*.jar >/dev/null 2>&1; then \
+      rm -fv /opt/zap/plugin/oast-*.zap /opt/zap/plugin/callhome-*.zap \
+             /opt/zap/plugin/ascanrules-*.zap /opt/zap/plugin/ascanrulesBeta-*.zap /opt/zap/plugin/ascanrulesAlpha-*.zap; \
+      chmod +x /opt/zap/zap.sh && ln -sf /opt/zap/zap.sh /usr/local/bin/zap.sh \
+      && echo "ZAP installed: $(ls /opt/zap/zap-*.jar)"; \
+    else \
+      rm -rf /opt/zap; echo "WARN: ZAP install failed (optional tool: the zap web step is skipped)"; \
+    fi
 COPY --from=gotools /gotools/ /usr/local/bin/
 # The container's DNS filter (extra layer, easm/egress.py): the entrypoint starts dnsmasq on 127.0.0.1, answers 0.0.0.0
 # for every webhook / OAST / paste domain and their sub-domains, and points the container's resolver at it.

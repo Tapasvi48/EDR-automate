@@ -33,6 +33,7 @@ const ENGINE = {
   discovery: ["Port discovery", "PD", "#5b6b7f", "active"], active: ["Active scan", "AC", "#2b4bf2", "active"],
   httpx: ["httpx", "HX", "#1f8f5f", "active"], tlsx: ["tlsx", "TX", "#178a66", "active"], sslscan: ["sslscan", "SL", "#0f8fa8", "active"],
   testssl: ["testssl.sh", "TS", "#0b7fa0", "active"], nuclei: ["Nuclei", "NU", "#8b3ff0", "active"], nikto: ["Nikto", "NK", "#d1495b", "active"],
+  zap: ["OWASP ZAP", "ZP", "#00549e", "active"],
   nessus: ["Tenable Nessus", "TN", "#1f7a3f", "active"], openvas: ["OpenVAS", "OV", "#2f8f5b", "active"], greenbone: ["Greenbone", "GB", "#2f8f5b", "active"],
   osp: ["OpenVAS", "OV", "#2f8f5b", "active"], sn1per: ["Sn1per", "S1", "#9b4fd8", "active"], katana: ["Katana", "KA", "#3aa15d", "active"],
   gau: ["gau (URL archives)", "GA", "#4b9e6b", "passive"], whatweb: ["WhatWeb", "WW", "#12a09a", "active"], wafw00f: ["wafw00f", "W0", "#d1477e", "active"],
@@ -1190,7 +1191,7 @@ function eventTitle(r) {
    ("CVE-x confirmed by internetdb+nmap-vulners (was a passive claim): <NVD prose> (critical)"); this reads it back
    as "nmap verified it · before: InternetDB claim". */
 const ENG_NAME = { internetdb: "InternetDB", "nmap-vulners": "nmap", "nmap-nse": "nmap", "nmap-udp": "nmap", nmap: "nmap", nuclei: "nuclei",
-  nessus: "Nessus", openvas: "OpenVAS", nikto: "nikto", httpx: "httpx", testssl: "testssl", sslscan: "sslscan", virustotal: "VirusTotal", masscan: "masscan" };
+  nessus: "Nessus", openvas: "OpenVAS", nikto: "nikto", zap: "ZAP", httpx: "httpx", testssl: "testssl", sslscan: "sslscan", virustotal: "VirusTotal", masscan: "masscan" };
 const engNames = (txt) => [...new Set(String(txt || "").split("+").map((t) => ENG_NAME[t.trim().toLowerCase()] || t.trim()).filter(Boolean))];
 function eventLine(r) {
   const k = String(r.kind || "").toLowerCase(), d = String(r.detail || "");
@@ -2958,7 +2959,7 @@ const VIEWS = {
       if (t === "nmap") return / -sn /.test(c) ? "hosts" : / -sU /.test(c) ? "udp" : "verify";
       if (t === "masscan" || t === "naabu") return "ports";
       if (t === "httpx" && / -ss /.test(c)) return "shots";
-      if (["httpx", "tlsx", "sslscan", "testssl", "testssl.sh", "nikto", "whatweb", "wafw00f", "cdncheck", "katana"].includes(t)) return "web";
+      if (["httpx", "tlsx", "sslscan", "testssl", "testssl.sh", "nikto", "zap", "whatweb", "wafw00f", "cdncheck", "katana"].includes(t)) return "web";
       if (t === "nuclei") return "vuln";
       if (["subfinder", "dnsx", "gau", "amass", "bbot", "recon-ng"].includes(t)) return "recon";
       if (["nessus", "openvas", "gvm"].includes(t)) return "deep";
@@ -2992,6 +2993,7 @@ const VIEWS = {
         const n = Object.values(sev).reduce((a, b) => a + b, 0); return { text: n ? `${plural(n, "finding")}: ${Object.entries(sev).map(([k, x]) => `${x} ${k}`).join(", ")}` : "no findings", n }; }
       if (t === "httpx") { const sc = lines.map((l) => (/"status_code":(\d+)/.exec(l) || [])[1]).filter(Boolean); return { text: sc.length ? `${plural(sc.length, "web service")} (${[...new Set(sc)].join(", ")})` : "no web service answered", n: sc.length }; }
       if (t === "nikto") { const n = (out.match(/"id":/g) || []).length; return { text: n ? plural(n, "nikto item") : "no issues reported", n }; }
+      if (t === "zap") { const m = /Job spider found (\d+) URLs/i.exec(out); return { text: m ? `${plural(+m[1], "URL")} spidered · passive rules run (no active scan)` : "passive baseline run", n: m ? +m[1] : 0 }; }
       if (t === "katana") return { text: plural(lines.length, "URL") + " crawled", n: lines.length };
       if (t === "subfinder") return { text: plural(lines.length, "sub-domain"), n: lines.length };
       if (t === "dnsx") return { text: plural(lines.length, "name") + " resolved", n: lines.length };

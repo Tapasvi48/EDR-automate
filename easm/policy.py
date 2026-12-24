@@ -51,12 +51,14 @@ ENGINES = ("masscan", "nmap")   # nmap: fast SYN sweep by nmap itself (no massca
 NMAP_MODES = ("fast", "standard", "thorough")
 NMAP_MODE_LABEL = {"fast": "Fast", "standard": "Standard", "thorough": "Thorough"}
 REMOVED_TOKENS = {"naabu"}
-WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f")
+WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "zap", "whatweb", "wafw00f")
 # "httpx" and "tlsx" stay as tokens (stored policies) and now run curl + whatweb and openssl (egress.py)
 WEB_LABEL = {"httpx": "curl + whatweb", "tlsx": "openssl", "sslscan": "sslscan", "testssl": "testssl", "nikto": "nikto",
-             "whatweb": "whatweb (deeper)", "wafw00f": "wafw00f"}
+             "zap": "OWASP ZAP baseline", "whatweb": "whatweb (deeper)", "wafw00f": "wafw00f"}
 # whatweb is off by default: httpx -td already identifies the technology stack (Wappalyzer fingerprints) from the same
 # response, and whatweb added up to 40 s per host for the same answer. It stays selectable per policy.
+# zap (OWASP ZAP passive baseline: a one-minute spider + passive rules per web service, up to zap_timeout each) is in
+# the Complete profile only: it is a JVM per web service and the slowest web tool.
 DEFAULT_WEB_TOOLS = [t for t in WEB_TOOLS if t != "whatweb"]
 PORT_CHOICES = ("off", "top", "auto", "full")
 DEEP_CHOICES = ("off", "due", "on")
@@ -94,7 +96,8 @@ STEPS = [
     {"key": "nuclei", "label": "Nuclei (removed)", "type": "bool", "removed": True,
      "what": "Not used: nuclei carries an interactsh (OAST) client and templates that send interact.sh / oast.* payloads."},
     {"key": "web", "label": "Web / TLS", "type": "tools", "tools": list(WEB_TOOLS), "tool_labels": WEB_LABEL,
-     "what": "curl + whatweb fingerprint, TLS audit (openssl, sslscan, testssl), nikto safe checks, wafw00f."},
+     "what": "curl + whatweb fingerprint, TLS audit (openssl, sslscan, testssl), nikto safe checks, OWASP ZAP passive "
+             "baseline (spider + passive rules, no active scan; Complete profile), wafw00f."},
     {"key": "screenshots", "label": "Landing-page screenshots", "type": "bool",
      "what": "One screenshot and one HTML snapshot of each web service's home page."},
     {"key": "mirror", "label": "Site mirror & page screenshots", "type": "bool",
@@ -120,8 +123,8 @@ PROFILE_NOTE = {
     "standard": "Fast and enough for a normal external scan: every passive source except the slow URL archives, the top "
                 "1,000 ports plus the major ports and every port seen open before (a full 65,535 sweep for new hosts and "
                 "every full_sweep_days), nmap verification, UDP, a short crawl, curl + whatweb / openssl / sslscan, testssl on each host's first TLS port, "
-                "version-to-CVE matching and landing-page screenshots. No nikto, deeper whatweb, wafw00f, site mirror or deep scan.",
-    "complete": "Everything: all 65,535 ports on every scan, every web / TLS tool (testssl, nikto, wafw00f), the site "
+                "version-to-CVE matching and landing-page screenshots. No nikto, OWASP ZAP, deeper whatweb, wafw00f, site mirror or deep scan.",
+    "complete": "Everything: all 65,535 ports on every scan, every web / TLS tool (testssl, nikto, the OWASP ZAP passive baseline, wafw00f), the site "
                 "mirror with page screenshots, and a deep scan when one is due. Several times slower than Standard.",
 }
 FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the URL archives take minutes per domain
@@ -139,7 +142,11 @@ PROFILES = {
 # The policies this version used to ship as the default for both cadences (now the Complete profile). A stored policy
 # that is still exactly this was never customised: it moves to Standard once (see `get_all`).
 _OLD_DEFAULT = {**{k: v for k, v in PROFILES["complete"].items() if k not in ("screenshots", "nmap_mode")}, "nuclei": True,
-                "osint_sources": [t for t in OSINT_SOURCES if t not in NEW_OSINT_SOURCES]}   # as shipped then
+                "osint_sources": [t for t in OSINT_SOURCES if t not in NEW_OSINT_SOURCES],
+                "web": [t for t in DEFAULT_WEB_TOOLS if t != "zap"]}   # as shipped then (before findomain / ZAP)
+# The Complete profile as it was before ZAP joined it: a policy saved as exactly that reads as today's Complete, so
+# choosing "Complete" keeps meaning every web tool.
+_COMPLETE_BEFORE_ZAP = {**PROFILES["complete"], "web": [t for t in PROFILES["complete"]["web"] if t != "zap"]}
 
 DEFAULTS = {"ondemand": json.loads(json.dumps(PROFILES["standard"])), "weekly": json.loads(json.dumps(PROFILES["standard"]))}
 DEFAULT_NOTES = {
@@ -260,6 +267,8 @@ def get_all():
         if all(stored.get(k) == v for k, v in _OLD_DEFAULT.items()) and "screenshots" not in stored:
             continue   # the old all-tools default, saved untouched: it reads as today's default (Standard)
         merged, errs = validate({**out[r["cadence"]], **_migrate(stored)})
+        if not errs and all(merged.get(k) == v for k, v in _COMPLETE_BEFORE_ZAP.items()):
+            merged = _copy(PROFILES["complete"])
         if not errs:
             out[r["cadence"]] = merged
     return out

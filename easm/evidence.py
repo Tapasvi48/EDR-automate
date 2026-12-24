@@ -8,7 +8,7 @@ import re
 # Engines that send packets to the target and observe the answer themselves.
 ACTIVE = {
     "nmap", "masscan", "naabu", "discovery", "active", "httpx", "tlsx", "sslscan", "testssl",
-    "nuclei", "nikto", "nessus", "openvas", "greenbone", "osp", "sn1per", "katana", "snapshot",
+    "nuclei", "nikto", "zap", "nessus", "openvas", "greenbone", "osp", "sn1per", "katana", "snapshot",
     "whatweb", "wafw00f", "cdncheck", "telecom",
     # the standard tools that replaced httpx / tlsx / katana (egress.py)
     "curl", "openssl", "hakrawler",

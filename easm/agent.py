@@ -240,8 +240,8 @@ def _live(sid):
 
 
 def _installed(tool):
-    if tool == "testssl":
-        return bool(sources.tool_exe("testssl"))
+    if tool in ("testssl", "zap"):   # installed as testssl.sh / zap.sh
+        return bool(sources.tool_exe(tool))
     return bool(scanner.have(tool))
 
 
@@ -281,6 +281,8 @@ def _ran_engines(settings, mode):
             for tool in ("sslscan", "testssl", "whatweb", "wafw00f", "nikto"):
                 if s.get(f"{tool}_enabled", "1") == "1" and _installed(tool):
                     ran.add(tool)
+            if s.get("zap_enabled", "0") == "1" and _installed("zap"):   # Complete profile only: off unless the policy runs it
+                ran.add("zap")
             # the standard tools that replaced httpx / tlsx / katana (egress.py); the old names are credited too
             for old, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler")):
                 if s.get(f"{old}_enabled", "1") == "1" and _installed(tool):

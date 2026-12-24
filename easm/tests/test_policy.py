@@ -80,7 +80,7 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(std["engines"], ["masscan"])
         self.assertEqual(std["passive"], list(policy.PASSIVE_TOOLS))
         self.assertEqual(std["web"], ["httpx", "tlsx", "sslscan", "testssl"])
-        for slow in ("nikto", "whatweb", "wafw00f"):
+        for slow in ("nikto", "zap", "whatweb", "wafw00f"):
             self.assertNotIn(slow, std["web"])
         self.assertNotIn("wayback", std["osint_sources"])
         self.assertNotIn("gau", std["osint_sources"])
@@ -91,6 +91,7 @@ class ValidationTests(unittest.TestCase):
         full = policy.PROFILES["complete"]
         self.assertEqual(full["ports"], "full")
         self.assertEqual(full["web"], list(policy.DEFAULT_WEB_TOOLS))   # whatweb is opt-in (httpx -td covers it)
+        self.assertIn("zap", full["web"])                                # OWASP ZAP baseline: Complete only
         self.assertTrue(all(full[k] for k in policy.BOOL_STEPS if k not in policy.REMOVED_STEPS))
         self.assertFalse(any(full[k] or std[k] for k in policy.REMOVED_STEPS))   # nuclei, BBOT: removed (egress.py)
         self.assertEqual(full["deep"], "due")
@@ -241,7 +242,7 @@ class EffectiveSettingsTests(unittest.TestCase):
                   "snapshot_enabled", "katana_enabled", "udp_enabled"):
             self.assertEqual(e[k], "1", k)
         self.assertEqual(e["nuclei_enabled"], "0")   # removed (egress.py)
-        for k in ("nikto_enabled", "whatweb_enabled", "wafw00f_enabled", "mirror_enabled",
+        for k in ("nikto_enabled", "zap_enabled", "whatweb_enabled", "wafw00f_enabled", "mirror_enabled",
                   "osint_wayback", "gau_enabled"):
             self.assertEqual(e.get(k, "0"), "0", k)
         self.assertEqual(e["page_shots_per_host"], "0")   # crawled-page screenshots belong to the mirror

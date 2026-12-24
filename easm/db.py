@@ -328,6 +328,8 @@ DEFAULT_SETTINGS = {
     "sslscan_enabled": "1",                # protocol / cipher audit, Heartbleed
     "testssl_enabled": "1",                # fast protocol and cipher checks on the first TLS port per host
     "nikto_enabled": "1",                  # bounded safe web checks on up to two web ports per discovered host (installed in image)
+    "zap_enabled": "0",                    # OWASP ZAP passive baseline (spider + passive rules, no active scan); set by the
+                                           # scan policy: on in the Complete profile only
     "screenshot_enabled": "1",             # capture a page screenshot of each web service (httpx + local Chrome)
     "subfinder_enabled": "1",              # passive sub-domain discovery for domain targets
     "amass_enabled": "0",                  # OWASP Amass passive sub-domain enumeration for domain targets
@@ -402,6 +404,9 @@ DEFAULT_SETTINGS = {
     "openssl_timeout": "15",               # openssl s_client certificate read per port (s)
     "sslscan_timeout": "90",               # sslscan per TLS port (s)
     "nikto_timeout": "40",                 # nikto -maxtime per web port (s)
+    "zap_timeout": "180",                  # one ZAP passive baseline run per web port, JVM start to report (s)
+    "zap_include_info": "0",               # 1 = keep ZAP's informational alerts as findings too
+    "zap_parallel": "2",                   # ZAP runs (one JVM, -Xmx512m, each) at once in this scanner
     "wafw00f_timeout": "40",               # wafw00f per URL (s)
     "assetfinder_timeout": "120",          # assetfinder per domain (s)
     "gau_timeout": "60",                   # gau per domain (s)
