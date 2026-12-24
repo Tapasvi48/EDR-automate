@@ -114,8 +114,8 @@ class CommandTests(unittest.TestCase):
                 cmd, cwd, env = enrich.zap_command(sh, "/tmp/plan.yaml", "/tmp/home", port=40123)
         self.assertEqual(cmd[:4], ["/usr/bin/java", "-Xmx512m", "-jar", os.path.join(d, "zap-2.16.1.jar")])
         self.assertEqual(cwd, d)
-        self.assertIsNone(env)
-        for flag in ("-cmd", "-silent", "-autorun"):
+        self.assertEqual(env["ZAP_SILENT"], "1")
+        for flag in ("-cmd", "-silent", "-notel", "-autorun"):
             self.assertIn(flag, cmd)
         self.assertNotIn("-addonupdate", cmd)   # that flag downloads add-on updates
         self.assertEqual(cmd[cmd.index("-dir") + 1], "/tmp/home")
@@ -125,6 +125,7 @@ class CommandTests(unittest.TestCase):
         configs = [cmd[i + 1] for i, c in enumerate(cmd) if c == "-config"]
         self.assertIn("start.checkForUpdates=false", configs)
         self.assertIn("start.checkAddonUpdates=false", configs)
+        self.assertIn("callhome.tel.enabled=false", configs)   # the call-home add-on stays (mandatory), its telemetry off
         self.assertFalse(egress.banned(cmd[0]))
 
     def test_wrapper_only_install_keeps_the_heap_limit_in_the_environment(self):

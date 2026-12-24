@@ -843,7 +843,9 @@ def _run_nmap(value, profile, phase, cancel_event=None, errors=None):
 # oast / interactsh: templates that make the target call an out-of-band callback server (interact.sh or any other OAST
 # service). -ni already turns nuclei's interactsh client off; excluding the tags keeps those templates from loading at
 # all, so no payload that names a callback host is ever sent.
-NUCLEI_EXCLUDE_TAGS = "dos,fuzz,intrusive,default-login,brute,bruteforce,oast,interactsh"
+# token-spray / creds-stuffing: self-contained templates that send requests to third-party APIs, not the target (they are
+# also deleted from the image, egress.py).
+NUCLEI_EXCLUDE_TAGS = "dos,fuzz,intrusive,default-login,brute,bruteforce,oast,interactsh,token-spray,creds-stuffing"
 
 
 def _url_host(u):
@@ -940,6 +942,11 @@ def nuclei_cmd(urlfile, outfile, kind="web", s=None):
            "-rate-limit", "150", "-c", "25", "-bs", "25", "-retries", "1",
            "-timeout", "5", "-list", urlfile, "-o", outfile]
     cmd += ["-pt", NUCLEI_PROTOCOLS.get(kind, NUCLEI_PROTOCOLS["web"])]
+    # the template tree is named explicitly: it is the one checked for callback templates (egress.ensure_clean_templates),
+    # whatever nuclei's own config file points at
+    tdir = sources.nuclei_templates()
+    if tdir:
+        cmd += ["-t", tdir]
     if str(s.get("nuclei_system_resolvers", "1")) == "1":
         res = system_resolvers_file()
         if res:
@@ -1045,8 +1052,13 @@ def _run_nuclei(ip, ports, phase, cancel_event=None, extra_urls=None, status=Non
     if not sources.nuclei_templates():
         # nuclei without its template content runs nothing and exits rc=1; say so in the live phase log instead of
         # letting "0 vulnerabilities" read as a clean host.
-        phase("nuclei skipped · no templates on this scanner (run: nuclei -update-templates)")
+        phase("nuclei skipped · no templates on this scanner (the image ships them; rebuild or pull it)")
         return []
+    # no template that names interactsh, an OAST host or another blocked domain may exist when nuclei loads the tree
+    # (egress.py): checked once per change of the tree, deleted when found (a template refresh brings them back)
+    gone = egress.ensure_clean_templates(sources.nuclei_templates(), s)
+    if gone:
+        phase(f"nuclei · deleted {gone} templates that call out (interactsh / OAST) before the run")
     mine = [p for p in ports if not (p.get("source") and _port_state(p.get("source")) == "claimed")]   # claims: not ours to probe
     web = enrich.web_targets(mine)
     web_ports = {n for n, _ in web}
@@ -3574,8 +3586,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
 
         # ---------------- recon: sub-domains of domain targets (intelligence only — never scanned automatically) ----------------
         passive_sources = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",")}
-        # assetfinder took subfinder's place (the setting kept its name); amass is not used (egress.py)
-        recon_on = (s.get("subfinder_enabled", "1") == "1" and sources.tool_exe("assetfinder")) or "crtsh" in passive_sources
+        # subfinder (assetfinder beside it, or alone when subfinder is missing); amass is not used (egress.py)
+        recon_on = (s.get("subfinder_enabled", "1") == "1"
+                    and (sources.tool_exe("subfinder") or sources.tool_exe("assetfinder"))) or "crtsh" in passive_sources
 
         def _recon_pass(report):
             """Name/DNS/takeover recon of the domain seeds. `report(msg)` names the current phase for the timeline."""
@@ -3591,8 +3604,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     notes.append(f"{len(found)} sub-domains of {t['value']}")
                 if n_id:
                     notes.append(f"{n_id} e-mail identities from OSINT")
-                if s.get("dnsx_enabled", "1") == "1" and sources.tool_exe("dig"):
-                    _store_dns(tid, recs)   # every name's records, from the one dig pass in enrich.subdomains
+                if s.get("dnsx_enabled", "1") == "1" and (sources.tool_exe("dnsx") or sources.tool_exe("dig")):
+                    _store_dns(tid, recs)   # every name's records, from the one dnsx (or dig) pass in enrich.subdomains
                     if recs:
                         notes.append(f"{len(recs)} DNS records")
                     # subdomain-takeover check on the CNAMEs we just resolved (dangling → claimable service)
@@ -4798,10 +4811,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         ran.add(eng)
                 if s.get("zap_enabled", "0") == "1" and sources.tool_exe("zap"):   # Complete profile only
                     ran.add("zap")
-                # the standard tools that replaced httpx / tlsx / katana (egress.py). The old names are credited too, so
-                # a header or certificate finding an older scan stored under httpx / tlsx can still close.
+                # httpx / tlsx / katana, or the standard tool each falls back to when it is missing. Both names are
+                # credited, so a header or certificate finding stored under either can close.
                 for old, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler")):
-                    if s.get(f"{old}_enabled", "1") == "1" and sources.tool_exe(tool):
+                    if s.get(f"{old}_enabled", "1") == "1" and (sources.tool_exe(old) or sources.tool_exe(tool)):
                         ran.update({old, tool})
                 if s.get("screenshot_enabled", "1") == "1":
                     ran.add("screenshot")
@@ -5246,12 +5259,15 @@ def start_scheduler():
     def refresh_nuclei_templates():
         """nuclei's detection content is baked into the image at build time and goes stale: new CVE templates land
         every week. Refresh it once at start-up (after a delay) and then every `nuclei_template_days` (default 7)."""
-        if not have("nuclei") or offline() or db.get_settings().get("nuclei_template_update", "1") != "1":
-            return
+        if not have("nuclei") or offline() or db.get_settings().get("nuclei_template_update", "0") != "1":
+            return   # off by default: the image ships a pinned, stripped template set (egress.py)
         try:
             p = subprocess.run(["nuclei", "-update-templates", "-silent"], capture_output=True, text=True, timeout=900,
-                               stdin=subprocess.DEVNULL)
-            logging.getLogger("easm.scheduler").info("nuclei templates refreshed rc=%s", p.returncode)
+                               stdin=subprocess.DEVNULL, env=egress.tool_env())
+            # a refresh brings back the templates that call out (interactsh / OAST): delete them again at once
+            gone = egress.ensure_clean_templates(sources.nuclei_templates())
+            logging.getLogger("easm.scheduler").info("nuclei templates refreshed rc=%s, %s that call out deleted",
+                                                     p.returncode, gone)
         except Exception:  # noqa: BLE001 - offline scanners keep the templates they have
             logging.getLogger("easm.scheduler").exception("nuclei template refresh failed")
 
@@ -5309,9 +5325,10 @@ def command_preview(pol, s=None):
         add("passive", "reputation", f"GET {' / '.join(feeds) or 'no feed chosen'} for {host}",
             "only the chosen feeds that have a key or keyless access", "http")
     if "subfinder" in passive:
-        add("passive", "assetfinder", ["assetfinder", "--subs-only", "example.com"], "domain seeds only")
+        add("passive", "subfinder", enrich.subfinder_cmd("subfinder", "example.com", s), "domain seeds only; passive sources")
+        add("passive", "assetfinder", ["assetfinder", "--subs-only", "example.com"], "beside subfinder, at the same time")
     if "dnsx" in passive:
-        add("passive", "dig", ["dig", "-f", "<names × A AAAA CNAME MX NS TXT>"], "a few batches in parallel, this machine's resolver")
+        add("passive", "dnsx", enrich.dnsx_cmd("dnsx", s), "names on stdin, this machine's resolver (dig -f when dnsx is missing)")
     if "takeover" in passive:
         add("passive", "takeover", "resolve each sub-domain's CNAME and match it against known takeover fingerprints", "", "http")
     if "osint" in passive:
@@ -5342,13 +5359,16 @@ def command_preview(pol, s=None):
     if pol.get("udp"):
         add("udp", "nmap", _nmap_udp_cmd(host, s)[0], "major UDP services")
     if pol.get("katana"):
-        kt = max(10, int(s.get("katana_timeout") or 90) - 15)
-        add("katana", "hakrawler", ["hakrawler", "-d", "2", "-t", "8", "-insecure", "-u", "-timeout", f"{kt}"], "web URLs on stdin, same site only")
+        add("katana", "katana", enrich.katana_cmd("katana", "<web-urls.txt>", int(s.get("katana_timeout") or 90)),
+            "same host only (hakrawler when katana is missing)")
+    if pol.get("nuclei"):
+        add("nuclei", "nuclei", nuclei_cmd("<web-urls.txt>", "<findings.jsonl>", "web", s),
+            "web pass · non-intrusive templates; no interactsh (-ni), no update (-duc), OAST templates deleted from the image")
+        add("nuclei", "nuclei", nuclei_cmd("<ip:port of the other services.txt>", "<findings.jsonl>", "network", s),
+            "network pass · SSH / FTP / SMTP / TLS templates only")
     web = {
-        "httpx": ["curl", "-sk", "-L", "--max-redirs", "3", "--max-time", "8", "-D", "<headers>", "-o", "<body>", url + "/",
-                  "&&", "whatweb", "--log-json=-", "--no-errors", "-a", "1", url],
-        "tlsx": ["openssl", "s_client", "-connect", f"{host}:443", "-showcerts", "|", "openssl", "x509", "-noout", "-subject",
-                 "-issuer", "-enddate", "-ext", "subjectAltName"],
+        "httpx": enrich.httpx_cmd("httpx", s),
+        "tlsx": enrich.tlsx_cmd("tlsx", host, 443),
         "sslscan": ["sslscan", "--no-colour", "--no-failed", "--xml=-", f"{host}:443"],
         "testssl": ["testssl", *enrich.TESTSSL_ARGS, "--jsonfile", "<report.json>", f"{host}:443"],
         "nikto": ["nikto", "-h", url, "-maxtime", "40s", "-Tuning", "123bde", "-nointeractive", "-ask", "no", "-Format", "json", "-o", "<report.json>"],
@@ -5360,8 +5380,9 @@ def command_preview(pol, s=None):
     }
     for t in pol.get("web") or []:
         if t in web:
-            add("web", {"httpx": "curl + whatweb", "tlsx": "openssl"}.get(t, t), web[t],
-                {"httpx": "each web port", "nikto": "first two web ports of each host",
+            add("web", t, web[t],
+                {"httpx": "each host's web URLs on stdin, one run (curl + whatweb when httpx is missing)",
+                 "tlsx": "each TLS port (openssl s_client when tlsx is missing)", "nikto": "first two web ports of each host",
                  "zap": f"passive baseline (no active scan) on the first two web ports of each host, {s.get('zap_timeout') or 180} s each"}.get(t, ""))
     if pol.get("screenshots", pol.get("mirror")):
         add("screenshots", "chromium", ["chromium", "--headless=new", "--disable-background-networking", "--disable-component-update",

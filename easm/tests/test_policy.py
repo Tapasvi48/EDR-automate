@@ -141,9 +141,10 @@ class ValidationTests(unittest.TestCase):
     def test_summary_reads_plainly(self):
         s = policy.summary("ondemand", dict(policy.DEFAULTS["ondemand"], ports="top", passive=["internetdb", "crtsh", "subfinder", "dnsx", "takeover"],
                                             web=["httpx", "tlsx"], udp=False), {"warm_top_ports": "1000"})
-        self.assertTrue(s.startswith("Scan now: passive recon (InternetDB, crt.sh, assetfinder, dig, Takeover check), "
+        self.assertTrue(s.startswith("Scan now: passive recon (InternetDB, crt.sh, subfinder + assetfinder, dnsx, Takeover check), "
                                      "a top-1000 port sweep with masscan"), s)
-        self.assertIn("web / TLS (curl + whatweb, openssl)", s)
+        self.assertIn("web / TLS (httpx, tlsx)", s)
+        self.assertIn("nuclei templates", s)
         self.assertNotIn("UDP", s)
         self.assertIn("full 65,535-port sweep of the live hosts", policy.summary("ondemand", policy.PROFILES["complete"]))
         self.assertIn("full 65,535-port sweep when this seed is due", policy.summary("ondemand", policy.DEFAULTS["ondemand"]))
@@ -241,7 +242,7 @@ class EffectiveSettingsTests(unittest.TestCase):
         for k in ("httpx_enabled", "tlsx_enabled", "sslscan_enabled", "testssl_enabled", "screenshot_enabled",
                   "snapshot_enabled", "katana_enabled", "udp_enabled"):
             self.assertEqual(e[k], "1", k)
-        self.assertEqual(e["nuclei_enabled"], "0")   # removed (egress.py)
+        self.assertEqual(e["nuclei_enabled"], "1")   # back on Standard (Dec 24 rule), callbacks impossible (egress.py)
         for k in ("nikto_enabled", "zap_enabled", "whatweb_enabled", "wafw00f_enabled", "mirror_enabled",
                   "osint_wayback", "gau_enabled"):
             self.assertEqual(e.get(k, "0"), "0", k)
@@ -256,7 +257,8 @@ class EffectiveSettingsTests(unittest.TestCase):
             self.assertEqual(e[k], "1", k)
         self.assertEqual(e["whatweb_enabled"], "0")   # opt-in: httpx -td identifies the stack already
         self.assertEqual(e["bbot_enabled"], "0")
-        self.assertEqual(e["nuclei_enabled"], "0")   # removed (egress.py)
+        self.assertEqual(e["nuclei_enabled"], "1")
+        self.assertEqual(policy.effective_settings(self.S, policy.PROFILES["basic"])["nuclei_enabled"], "0")
         self.assertEqual((e["policy_sweep"], e["policy_deep"], e["policy_identity"]), ("full", "due", "1"))
         # a narrowed on-demand policy still narrows: the keyless OSINT sources follow the "osint" passive tool
         narrow = policy.effective_settings(self.S, dict(policy.PROFILES["complete"], passive=["internetdb"]))

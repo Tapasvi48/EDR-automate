@@ -24,10 +24,9 @@ CADENCE_LEAD = {"ondemand": "Scan now", "weekly": "Every week"}
 WEEK_DAYS = 7
 
 PASSIVE_TOOLS = ("internetdb", "crtsh", "reputation", "subfinder", "dnsx", "takeover", "osint")
-# The tokens "subfinder" and "dnsx" stay (stored policies); they now run assetfinder and dig, which replaced the
-# ProjectDiscovery tools (egress.py).
-PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "Reputation feeds", "subfinder": "assetfinder",
-                 "dnsx": "dig", "takeover": "Takeover check", "osint": "OSINT sources"}
+# "subfinder" runs ProjectDiscovery subfinder with assetfinder beside it; "dnsx" runs dnsx (dig when dnsx is missing).
+PASSIVE_LABEL = {"internetdb": "InternetDB", "crtsh": "crt.sh", "reputation": "Reputation feeds", "subfinder": "subfinder + assetfinder",
+                 "dnsx": "dnsx", "takeover": "Takeover check", "osint": "OSINT sources"}
 REPUTATION_TOKENS = ("alienvault", "virustotal", "abuseipdb", "leakix", "urlhaus")
 REPUTATION_LABEL = {"virustotal": "VirusTotal", "alienvault": "AlienVault OTX", "abuseipdb": "AbuseIPDB", "leakix": "LeakIX",
                     "urlhaus": "URLhaus"}
@@ -50,10 +49,11 @@ OSINT_KEYED = {"urlscan": "urlscan_key", "securitytrails": "securitytrails_key"}
 ENGINES = ("masscan", "nmap")   # nmap: fast SYN sweep by nmap itself (no masscan needed, slower on large ranges)
 NMAP_MODES = ("fast", "standard", "thorough")
 NMAP_MODE_LABEL = {"fast": "Fast", "standard": "Standard", "thorough": "Thorough"}
-REMOVED_TOKENS = {"naabu", "chaos"}   # chaos: ProjectDiscovery's dataset (no ProjectDiscovery, Dec 23 rule)
+REMOVED_TOKENS = {"naabu", "chaos"}   # naabu: masscan + nmap are the port engines · chaos: ProjectDiscovery's cloud dataset
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "zap", "whatweb", "wafw00f")
-# "httpx" and "tlsx" stay as tokens (stored policies) and now run curl + whatweb and openssl (egress.py)
-WEB_LABEL = {"httpx": "curl + whatweb", "tlsx": "openssl", "sslscan": "sslscan", "testssl": "testssl", "nikto": "nikto",
+# httpx and tlsx are ProjectDiscovery's (Dec 24 rule: the fast stack is back); curl + whatweb and openssl stand in for a
+# missing binary
+WEB_LABEL = {"httpx": "httpx", "tlsx": "tlsx", "sslscan": "sslscan", "testssl": "testssl", "nikto": "nikto",
              "zap": "OWASP ZAP baseline", "whatweb": "whatweb (deeper)", "wafw00f": "wafw00f"}
 # whatweb is off by default: httpx -td already identifies the technology stack (Wappalyzer fingerprints) from the same
 # response, and whatweb added up to 40 s per host for the same answer. It stays selectable per policy.
@@ -74,7 +74,7 @@ STEPS = [
      "what": "Top ports (plus every port already known open), an automatic choice (top ports, with a full 65,535 sweep "
              "when the seed is due for one), or all 65,535 — one pass over every address of a range up to 256 addresses; on a larger range only on hosts that answer a top port or that an earlier scan or Shodan already knows."},
     {"key": "passive", "label": "Passive recon", "type": "tools", "tools": list(PASSIVE_TOOLS), "tool_labels": PASSIVE_LABEL,
-     "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, assetfinder + dig sub-domains, "
+     "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, subfinder + assetfinder sub-domains, dnsx records, "
              "takeover check and the keyless OSINT sources."},
     {"key": "reputation_feeds", "label": "Reputation feeds", "type": "tools", "tools": list(REPUTATION_TOKENS),
      "tool_labels": REPUTATION_LABEL, "sub_of": "passive",
@@ -92,11 +92,13 @@ STEPS = [
              "guess (quickest). Standard: light version probes, safe default scripts, vulnerability scripts and one OS "
              "guess. Thorough: full version probes and longer script time (slowest, most detail)."},
     {"key": "udp", "label": "UDP", "type": "bool", "what": "nmap UDP probe of the major UDP services (DNS, SNMP, IKE, SIP, …)."},
-    {"key": "katana", "label": "hakrawler crawl", "type": "bool", "what": "Crawls each web service for extra same-site pages (hakrawler)."},
-    {"key": "nuclei", "label": "Nuclei (removed)", "type": "bool", "removed": True,
-     "what": "Not used: nuclei carries an interactsh (OAST) client and templates that send interact.sh / oast.* payloads."},
+    {"key": "katana", "label": "katana crawl", "type": "bool", "what": "Crawls each web service for extra same-site pages (katana; hakrawler when katana is missing)."},
+    {"key": "nuclei", "label": "Nuclei", "type": "bool",
+     "what": "Non-intrusive nuclei templates on every web and network service the scan verified. No callbacks: -ni (no "
+             "interactsh), -duc, the oast / interactsh tags excluded, and every template that names interactsh or an OAST "
+             "host deleted from the image."},
     {"key": "web", "label": "Web / TLS", "type": "tools", "tools": list(WEB_TOOLS), "tool_labels": WEB_LABEL,
-     "what": "curl + whatweb fingerprint, TLS audit (openssl, sslscan, testssl), nikto safe checks, OWASP ZAP passive "
+     "what": "httpx fingerprint (curl + whatweb when httpx is missing), TLS audit (tlsx, sslscan, testssl), nikto safe checks, OWASP ZAP passive "
              "baseline (spider + passive rules, no active scan; Complete profile), wafw00f."},
     {"key": "screenshots", "label": "Landing-page screenshots", "type": "bool",
      "what": "One screenshot and one HTML snapshot of each web service's home page."},
@@ -121,33 +123,33 @@ REMOVED_STEPS = tuple(st["key"] for st in STEPS if st.get("removed"))
 PROFILE_LABEL = {"basic": "Basic", "standard": "Standard", "complete": "Complete"}
 PROFILE_NOTE = {
     "basic": "Fastest, for 1,000-2,000 addresses a day: top 1,000 + major ports (no full sweep), nmap fast mode (light "
-             "versions + the safe vulnerability scripts), version-to-CVE matching, curl + whatweb and the TLS "
+             "versions + the safe vulnerability scripts), version-to-CVE matching, httpx and the tlsx TLS "
              "certificate on web ports, InternetDB and the owner lookup. No UDP, crawl, sslscan / testssl, nikto, "
              "screenshots, reputation feeds or OSINT archives.",
     "standard": "Fast and enough for a normal external scan: every passive source except the slow URL archives, the top "
                 "1,000 ports plus the major ports and every port seen open before (a full 65,535 sweep for new hosts and "
-                "every full_sweep_days), nmap verification, UDP, a short crawl, curl + whatweb / openssl / sslscan, testssl on each host's first TLS port, "
+                "every full_sweep_days), nmap verification, UDP, a short katana crawl, nuclei templates, httpx / tlsx / sslscan, testssl on each host's first TLS port, "
                 "version-to-CVE matching and landing-page screenshots. No nikto, OWASP ZAP, deeper whatweb, wafw00f, site mirror or deep scan.",
-    "complete": "Everything: all 65,535 ports on every scan, every web / TLS tool (testssl, nikto, the OWASP ZAP passive baseline, wafw00f), the site "
+    "complete": "Everything: all 65,535 ports on every scan, nuclei templates, every web / TLS tool (testssl, nikto, the OWASP ZAP passive baseline, wafw00f), the site "
                 "mirror with page screenshots, and a deep scan when one is due. Several times slower than Standard.",
 }
 FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the URL archives take minutes per domain
 STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan", "testssl"]   # testssl: first TLS port per host, within testssl_timeout
 PROFILES = {
     # Basic: for 1,000-2,000 addresses a day. Top + major ports only (no full sweep), nmap in fast mode (light
-    # versions, the safe vulnerability scripts, no OS guess), CVE match by version, curl + whatweb and openssl on web
-    # / TLS ports, InternetDB + owner lookup, sub-domains + DNS for domain seeds. No UDP, crawl, sslscan / testssl,
+    # versions, the safe vulnerability scripts, no OS guess), CVE match by version, httpx and tlsx on web
+    # / TLS ports (no nuclei: the slowest step per host), InternetDB + owner lookup, sub-domains + DNS for domain seeds. No UDP, crawl, sslscan / testssl,
     # screenshots, reputation feeds or slow OSINT archives.
     "basic": {"passive": ["internetdb", "subfinder", "dnsx"], "ports": "top", "engines": ["masscan"], "verify": True,
               "nmap_mode": "fast", "udp": False, "katana": False, "nuclei": False, "web": ["httpx", "tlsx"],
               "screenshots": False, "mirror": False, "identity": True, "bbot": False, "deep": "off",
               "reputation_feeds": [], "osint_sources": []},
     "standard": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "nmap_mode": "standard", "udp": True,
-                 "katana": True, "nuclei": False, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,
+                 "katana": True, "nuclei": True, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,
                  "identity": True, "bbot": False, "deep": "off", "reputation_feeds": list(REPUTATION_TOKENS),
                  "osint_sources": list(FAST_OSINT)},
     "complete": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "nmap_mode": "thorough", "udp": True,
-                 "katana": True, "nuclei": False, "web": list(DEFAULT_WEB_TOOLS), "screenshots": True, "mirror": True,
+                 "katana": True, "nuclei": True, "web": list(DEFAULT_WEB_TOOLS), "screenshots": True, "mirror": True,
                  "identity": True, "bbot": False, "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS),
                  "osint_sources": list(OSINT_SOURCES)},
 }
@@ -159,6 +161,10 @@ _OLD_DEFAULT = {**{k: v for k, v in PROFILES["complete"].items() if k not in ("s
 # The Complete profile as it was before ZAP joined it: a policy saved as exactly that reads as today's Complete, so
 # choosing "Complete" keeps meaning every web tool.
 _COMPLETE_BEFORE_ZAP = {**PROFILES["complete"], "web": [t for t in PROFILES["complete"]["web"] if t != "zap"]}
+
+# Standard / Complete as saved while nuclei was removed (Dec 23-24: the step was forced off): such a policy reads as
+# today's profile, nuclei included. A custom policy keeps what it says.
+_PROFILES_NO_NUCLEI = {name: {**PROFILES[name], "nuclei": False} for name in ("standard", "complete")}
 
 DEFAULTS = {"ondemand": json.loads(json.dumps(PROFILES["standard"])), "weekly": json.loads(json.dumps(PROFILES["standard"]))}
 DEFAULT_NOTES = {
@@ -282,6 +288,11 @@ def get_all():
         if not errs and all(merged.get(k) == v for k, v in _COMPLETE_BEFORE_ZAP.items()):
             merged = _copy(PROFILES["complete"])
         if not errs:
+            for name, prof in _PROFILES_NO_NUCLEI.items():
+                if all(merged.get(k) == v for k, v in prof.items()):
+                    merged = _copy(PROFILES[name])
+                    break
+        if not errs:
             out[r["cadence"]] = merged
     return out
 
@@ -370,7 +381,7 @@ def effective_settings(s, pol):
     gate(pol["verify"], "active_enabled")
     gate(pol["udp"], "udp_enabled")
     gate(pol["katana"], "katana_enabled")
-    e["nuclei_enabled"] = "0"   # removed: can call OAST services (egress.BANNED_TOOLS)
+    gate(pol["nuclei"], "nuclei_enabled")   # always -ni / -duc, callback templates deleted (egress.py)
     web = set(pol["web"])
     gate(bool(web), "enrich_enabled")
     for t in WEB_TOOLS:
@@ -404,7 +415,7 @@ def summary(cadence, pol, s=None):
         parts.append(f"a full 65,535-port sweep of the live hosts with {eng}")
     if pol["verify"]:
         parts.append("nmap verification")
-    for k, name in (("udp", "UDP"), ("katana", "hakrawler crawl")):
+    for k, name in (("udp", "UDP"), ("katana", "katana crawl"), ("nuclei", "nuclei templates")):
         if pol[k]:
             parts.append(name)
     if pol["web"]:

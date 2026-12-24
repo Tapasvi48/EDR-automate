@@ -40,7 +40,7 @@ TOOLS = [
     {"key": "nmap", "label": "nmap", "bins": ["nmap"], "cat": "discovery", "what": "Port scan, service/version, safe scripts", "wired": "Active phase"},
     {"key": "naabu", "label": "naabu", "bins": ["naabu"], "cat": "discovery", "what": "Very fast port discovery (ProjectDiscovery)", "wired": "Fast phase"},
     {"key": "masscan", "label": "masscan", "bins": ["masscan"], "cat": "discovery", "what": "Large-range fast port scan (needs root)", "wired": "Fast phase"},
-    {"key": "nuclei", "label": "nuclei", "bins": ["nuclei"], "cat": "active", "what": "Template web-vuln scan (non-intrusive only)", "wired": "Active phase"},
+    {"key": "nuclei", "label": "nuclei", "bins": ["nuclei"], "cat": "active", "what": "Template vulnerability scan (non-intrusive only; -ni, no OAST templates)", "wired": "Active phase"},
     {"key": "httpx", "label": "httpx", "bins": ["httpx"], "cat": "web", "what": "Web probe, tech and header fingerprinting", "must_match": "current version", "wired": "Web apps"},
     {"key": "amass", "label": "OWASP Amass", "bins": ["amass"], "cat": "recon", "what": "Passive subdomain enumeration (OWASP)", "wired": "Domain targets"},
     {"key": "bbot", "label": "BBOT", "bins": ["bbot"], "cat": "recon", "what": "Recursive OSINT/recon engine (blacklanternsecurity); passive modules unless active modules are enabled", "wired": "Passive / recon phase"},
@@ -61,12 +61,12 @@ TOOLS = [
     {"key": "cdncheck", "label": "cdncheck", "bins": ["cdncheck"], "cat": "recon", "what": "CDN / WAF / cloud classification", "wired": "Web enrich (if installed)"},
     {"key": "gau", "label": "gau", "bins": ["gau"], "cat": "recon", "what": "Known-URL archive lookup (Wayback, CommonCrawl, OTX, urlscan)", "wired": "Domain targets"},
     {"key": "mapcidr", "label": "mapcidr", "bins": ["mapcidr"], "cat": "discovery", "what": "Slice a large CIDR/range into shards so discovery parallelises", "wired": "Fast phase (large ranges)"},
-    # the established tools that replaced the ProjectDiscovery ones (egress.py): none of them can call back
-    {"key": "curl", "label": "curl", "bins": ["curl"], "cat": "web", "what": "Web probe: status, title, server and response headers (replaced httpx)", "wired": "Web apps"},
-    {"key": "openssl", "label": "OpenSSL", "bins": ["openssl"], "cat": "web", "what": "Certificate, TLS version and cipher of each TLS port (replaced tlsx)", "wired": "TLS grade"},
-    {"key": "dig", "label": "dig", "bins": ["dig"], "cat": "recon", "what": "DNS records of each name, system resolver (replaced dnsx)", "wired": "Domain targets"},
-    {"key": "assetfinder", "label": "assetfinder", "bins": ["assetfinder"], "cat": "recon", "what": "Passive sub-domain discovery (replaced subfinder)", "wired": "Domain targets"},
-    {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (replaced katana)", "wired": "Crawl phase"},
+    # the standard tools each ProjectDiscovery step falls back to when its tool is missing (none can call back)
+    {"key": "curl", "label": "curl", "bins": ["curl"], "cat": "web", "what": "Web probe: status, title, server and response headers (fallback for httpx)", "wired": "Web apps"},
+    {"key": "openssl", "label": "OpenSSL", "bins": ["openssl"], "cat": "web", "what": "Certificate, TLS version and cipher of each TLS port (fallback for tlsx)", "wired": "TLS grade"},
+    {"key": "dig", "label": "dig", "bins": ["dig"], "cat": "recon", "what": "DNS records of each name, system resolver (fallback for dnsx)", "wired": "Domain targets"},
+    {"key": "assetfinder", "label": "assetfinder", "bins": ["assetfinder"], "cat": "recon", "what": "Passive sub-domain discovery (runs beside subfinder)", "wired": "Domain targets"},
+    {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (fallback for katana)", "wired": "Crawl phase"},
     # added Dec 2026: established tools with no callback code, each switchable and time-limited (Connectors page)
     {"key": "findomain", "label": "Findomain", "bins": ["findomain"], "cat": "recon", "what": "Passive sub-domain finder: certificate-transparency logs and passive DNS APIs (no monitoring webhooks)", "wired": "Domain targets (OSINT sources)"},
     {"key": "gospider", "label": "gospider", "bins": ["gospider"], "cat": "web", "what": "Web spider: links, forms, JS files and robots.txt, same site only (no archive sources)", "wired": "Crawl phase (gospider_enabled)"},
@@ -100,7 +100,10 @@ def _version_banner(path):
             # stdin=DEVNULL: several scanners (naabu -v, httpx, dnsx) read targets from stdin when given no target, so an
             # inherited stdin made the probe sit until its timeout — five flags x 8s per tool, under the global tool lock,
             # which is what left Settings blank for minutes after a restart while a scan was running.
-            p = subprocess.run([path, flag], capture_output=True, text=True, timeout=4, stdin=subprocess.DEVNULL)
+            # a ProjectDiscovery tool asks its update server at start-up unless -duc; never let a version probe do it
+            argv = [path, flag] + (["-duc"] if os.path.basename(path).lower() in egress.PD_TOOLS else [])
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=4, stdin=subprocess.DEVNULL,
+                               env=egress.tool_env())
         except subprocess.TimeoutExpired:
             continue
         except (OSError, subprocess.SubprocessError):
@@ -142,7 +145,8 @@ def _candidates(bins):
 
 def _resolve(t):
     """(path, version) of the first candidate that really is this tool, else ('', ''). A tool that can call OAST /
-    webhook / paste services (egress.BANNED_TOOLS: nuclei, BBOT, amass ...) is never resolved, even when installed."""
+    webhook / paste services or is not used (egress.BANNED_TOOLS: interactsh, BBOT, amass, naabu ...) is never resolved,
+    even when installed."""
     from . import egress
     if egress.banned(t["key"]) or any(egress.banned(b) for b in t["bins"]):
         return "", ""
@@ -169,7 +173,7 @@ def tool_status(force=False):
             out[t["key"]] = {"label": t["label"], "cat": t["cat"], "what": t["what"], "wired": t.get("wired", ""),
                              "found": bool(path), "path": path, "version": ver}
             if egress.banned(t["key"]):
-                out[t["key"]].update(removed=True, wired=egress.BANNED_REASON)
+                out[t["key"]].update(removed=True, wired=egress.banned_reason(t["key"]) or egress.BANNED_REASON)
         _TOOL_CACHE.update(at=time.time(), data=out)
         return out
 

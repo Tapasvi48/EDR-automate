@@ -262,7 +262,7 @@ def _ran_engines(settings, mode):
         ran.add("passive")
         ran |= {x.strip().lower() for x in str(s.get("passive_sources") or "").split(",") if x.strip()}
         for key, tool in (("subfinder", "assetfinder"), ("dnsx", "dig"), ("takeover", "takeover")):
-            if s.get(f"{key}_enabled") == "1" and _installed(tool):
+            if s.get(f"{key}_enabled") == "1" and (_installed(key) or _installed(tool)):
                 ran.update({key, tool})
     if "fast" in phases and s.get("fast_enabled") == "1":
         choice = str(s.get("tcp_discovery_engine") or "masscan").lower()
@@ -283,9 +283,9 @@ def _ran_engines(settings, mode):
                     ran.add(tool)
             if s.get("zap_enabled", "0") == "1" and _installed("zap"):   # Complete profile only: off unless the policy runs it
                 ran.add("zap")
-            # the standard tools that replaced httpx / tlsx / katana (egress.py); the old names are credited too
+            # httpx / tlsx / katana, or the standard tool each falls back to; both names are credited
             for old, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler")):
-                if s.get(f"{old}_enabled", "1") == "1" and _installed(tool):
+                if s.get(f"{old}_enabled", "1") == "1" and (_installed(old) or _installed(tool)):
                     ran.update({old, tool})
             if s.get("screenshot_enabled", "1") == "1":
                 ran.add("screenshot")

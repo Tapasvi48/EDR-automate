@@ -275,7 +275,8 @@ DEFAULT_SETTINGS = {
                                            # first, all 65,535 only on hosts that answer or are known. 1 = every
                                            # seed keeps its own one-stage rule above (~22 s per address at 3,000 pps)
     "weekly_scan_enabled": "0",            # the Weekly scan policy: re-scan every enabled seed 7 days after its last scan
-    "nuclei_template_update": "1",         # refresh nuclei's detection templates on a schedule (they are baked into the image at build)
+    "nuclei_template_update": "0",         # 1 = refresh nuclei's templates on a schedule (off: the image ships a pinned set with the
+                                           # interactsh / OAST templates deleted; a refresh re-deletes them, egress.py)
     "nuclei_template_days": "7",           # how often the nuclei templates are refreshed
     "deep_recheck_hours": "12",            # a host whose measured service set is unchanged gets its slow engines
                                            # (nuclei / web+TLS / crawl / screenshots) this often, not every scan; 0 = every scan

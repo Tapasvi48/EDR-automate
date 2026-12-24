@@ -3598,9 +3598,13 @@ def _connector_probe(name: str):
                 return {"ok": False, "detail": "nuclei is not installed on this scan host"}
             tdir = sources.nuclei_templates()
             if not tdir:
-                return {"ok": False, "detail": f"nuclei {sources.tool_status()['nuclei']['version'] or 'installed'} has no template content — run `nuclei -update-templates` on the scanner, otherwise every web scan finds nothing"}
+                return {"ok": False, "detail": f"nuclei {sources.tool_status()['nuclei']['version'] or 'installed'} has no template content — the image ships them; rebuild or pull it, otherwise every web scan finds nothing"}
+            from . import egress
+            egress.ensure_clean_templates(tdir)
+            gone = egress.stripped_count(tdir)
             n = sum(1 for _ in glob.iglob(os.path.join(tdir, "**", "*.yaml"), recursive=True))
-            return {"ok": True, "detail": f"nuclei installed · {n:,} templates in {tdir}", "quota": None}
+            return {"ok": True, "detail": f"nuclei installed · {n:,} templates in {tdir} · {gone:,} that call out "
+                                          "(interactsh / OAST) deleted · runs with -ni -duc", "quota": None}
         if name == "nikto":
             p = shutil.which("nikto") or (sources.tool_exe("nikto"))
             if not p:
@@ -3868,7 +3872,7 @@ def _policy_tool_status(s):
     from . import egress
     for k, v in _scan_tool_status().items():
         if egress.banned(k):
-            put(k, "warn", "Removed", egress.BANNED_REASON)
+            put(k, "warn", "Removed", egress.banned_reason(k) or egress.BANNED_REASON)
         elif v.get("found"):
             put(k, "ok", "Ready", "", v.get("path") or runner)
         elif v.get("offline_on"):
@@ -3880,11 +3884,11 @@ def _policy_tool_status(s):
                                                      if never and len(never) == len(nodes) else offline_note))
         else:
             put(k, "fail", "Not installed", "missing on the online scanners" if remote_only else "not installed on this server")
-    # the policy steps kept the old tool names; each now runs the standard tool that replaced it (egress.py)
+    # a policy step whose ProjectDiscovery tool is missing runs the standard tool it falls back to: show that one's state
     for token, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler"), ("subfinder", "assetfinder"),
                         ("dnsx", "dig")):
-        if tool in out:
-            out[token] = dict(out[tool])
+        if tool in out and (out.get(token) or {}).get("state") != "ok":
+            out[token] = dict(out[tool], note=f"{token} missing: {tool} runs instead")
     chrome_on = any(("chromium" in (n.get("tools") or []) or "google-chrome" in (n.get("tools") or [])) for n in nodes if n["online"]) \
         if remote_only else bool(shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
     put("chromium", "ok" if chrome_on else ("warn" if no_runner else "fail"), "Ready" if chrome_on else ("Scanner offline" if no_runner else "Chromium missing"),
