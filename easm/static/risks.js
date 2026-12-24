@@ -94,7 +94,7 @@
           <span id="rk-took" class="hidden sm:inline text-[11.5px] text-muted tnum"></span>
           <button id="rk-csv" type="button" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]" title="Download every risk that matches the filters">${ph("download-simple", "text-[14px]")}Export CSV</button></span></div></div>
       <div id="rk-chips" class="flex flex-wrap items-center gap-1.5 empty:hidden"></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="w-full table-fixed !min-w-0 text-[13px]" id="rk-table">
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full table-fixed !min-w-0 text-[13px]" id="rk-table">
         <thead id="rk-head"></thead><tbody id="rk-body"><tr><td class="p-4"><div class="skel h-64"></div></td></tr></tbody></table></div>
         <div id="rk-foot" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
 
@@ -200,11 +200,11 @@
       return `<tr data-rkrow="${esc(r.key)}" aria-expanded="${ex}" tabindex="0" class="rk-row cursor-pointer border-b border-border/60 transition-colors ${ex ? "bg-accent/5" : "hover:bg-surface2/50"}">
         <td class="pl-3 pr-0 py-3 text-muted">${ph(ex ? "caret-down" : "caret-right", "text-[13px]")}</td>
         <td class="pl-1 pr-2 py-3 hidden sm:table-cell">${badge(r.severity)}</td>
-        <td class="px-2 py-3 min-w-0 whitespace-normal"><div class="flex items-center gap-1.5 flex-wrap"><span class="sm:hidden">${badge(r.severity)}</span><span class="font-medium text-fg break-words">${esc(r.name)}</span>${tags}</div>
+        <td class="px-2 py-3 min-w-0 whitespace-normal" data-fv="${esc(r.name)}"><div class="flex items-center gap-1.5 flex-wrap"><span class="sm:hidden">${badge(r.severity)}</span><span class="font-medium text-fg break-words">${esc(r.name)}</span>${tags}</div>
           <div class="flex items-center gap-2 mt-0.5 flex-wrap">${sub.join(`<span class="text-muted" aria-hidden="true">·</span>`)}</div></td>
         <td class="px-2 py-3 hidden lg:table-cell"><span class="inline-flex items-center gap-1.5 text-fg2 whitespace-nowrap">${ph(CAT_ICON[r.category] || "circle", "text-[14px] text-muted")}${esc(r.category_label)}</span></td>
-        <td class="px-2 py-3 text-right"><span class="tnum font-semibold text-fg">${fmt(r.affected)}</span>${r.endpoints > r.affected ? `<div class="text-[11px] text-muted tnum whitespace-nowrap">${fmt(r.endpoints)} items</div>` : ""}</td>
-        <td class="px-2 py-3 text-right hidden md:table-cell">${num(r.open + r.in_progress, "text-fg")}${r.in_progress ? `<div class="text-[11px] text-info tnum whitespace-nowrap">${fmt(r.in_progress)} in progress</div>` : ""}</td>
+        <td class="px-2 py-3 text-right" data-fv="${esc(fmt(r.affected))}"><span class="tnum font-semibold text-fg">${fmt(r.affected)}</span>${r.endpoints > r.affected ? `<div class="text-[11px] text-muted tnum whitespace-nowrap">${fmt(r.endpoints)} items</div>` : ""}</td>
+        <td class="px-2 py-3 text-right hidden md:table-cell" data-fv="${esc(fmt(r.open + r.in_progress))}">${num(r.open + r.in_progress, "text-fg")}${r.in_progress ? `<div class="text-[11px] text-info tnum whitespace-nowrap">${fmt(r.in_progress)} in progress</div>` : ""}</td>
         <td class="px-2 py-3 text-right hidden xl:table-cell">${noAcc ? na : num(r.accepted, "text-fg2")}</td>
         <td class="px-2 py-3 text-right hidden xl:table-cell">${noFix ? na : num(r.fixed, "text-good")}</td>
         <td class="px-2 py-3 text-right hidden lg:table-cell tnum ${n0(r.epss) >= 0.5 ? "text-serious font-medium" : "text-fg2"}">${epssTxt(r.epss)}</td>

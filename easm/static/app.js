@@ -2632,7 +2632,9 @@ const _cfRowOk = (tr, fs, skip) => {
 };
 function _cfApply(table) {
   const key = table.dataset.columnFilterKey, fs = _tableColFilters.get(key) || {};
-  table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length > 1 || Object.keys(fs).length) tr.hidden = !_cfRowOk(tr, fs); });
+  // a detail row (one cell spanning the table, e.g. an expanded risk) follows the row above it
+  let last = false;
+  table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length > 1) { last = !_cfRowOk(tr, fs); tr.hidden = last; } else tr.hidden = Object.keys(fs).length ? last : false; });
   table.querySelectorAll("[data-col-filter]").forEach((b) => { const on = !!fs[b.dataset.colFilter]; b.classList.toggle("text-accent", on); b.classList.toggle("bg-accent/10", on); b.classList.toggle("text-muted", !on); const ic = `<i class="${on ? "ph-fill" : "ph"} ph-funnel-simple text-[13px]"></i>`; if (b.dataset.ic !== ic) { b.innerHTML = ic; b.dataset.ic = ic; } });
   // the active filters as removable pills right above the table
   const wrap = table.closest(".overflow-x-auto") || table;
@@ -2655,8 +2657,9 @@ function installTableColumnFilters(root = document) {
     const tableKey = table.id || (table.closest(".card,.r7card")?.querySelector("h1,h2,h3,[data-table-title]")?.textContent || "table") + ":" + [...table.querySelectorAll("thead th")].map((x) => x.textContent.trim()).join("|");
     table.dataset.columnFilterKey = tableKey;
     table.querySelectorAll("thead th").forEach((th, i) => {
-      const label = (th.textContent || "").replace(/\s+/g, " ").trim();
-      if (!label || th.querySelector("[data-col-filter]")) return;
+      const c = th.cloneNode(true); c.querySelectorAll(".sr-only,[data-col-filter]").forEach((n) => n.remove());
+      const label = (c.textContent || "").replace(/\s+/g, " ").trim();   // a header with no visible name (expand, actions) gets none
+      if (!label || th.querySelector("[data-col-filter]") || th.querySelector("input[type=checkbox]")) return;
       const b = document.createElement("button"); b.type = "button"; b.dataset.colFilter = String(i); b.title = `Filter ${label}`; b.setAttribute("aria-label", `Filter ${label}`);
       b.className = "ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle text-muted hover:bg-surface2";
       b.innerHTML = '<i class="ph ph-funnel-simple text-[13px]"></i>'; th.appendChild(b);
