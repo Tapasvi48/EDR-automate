@@ -82,6 +82,7 @@
       .aq-fbtn { width: 20px; height: 20px; display: inline-grid; place-items: center; border-radius: 4px; color: rgb(var(--c-muted)); opacity: 0; transition: opacity .12s; }
       th:hover .aq-fbtn, .aq-fbtn:focus-visible { opacity: .85; } .aq-fbtn:hover { background: rgb(var(--c-border)); color: rgb(var(--c-fg)); }
       .aq-fbtn.on { opacity: 1; color: rgb(var(--c-accent)); }
+      @media (hover: none) { .aq-fbtn { opacity: .7; } }
       .aq-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; min-height: 48px; border-top: 1px solid rgb(var(--c-border)); font-size: 12.5px; color: rgb(var(--c-fg2)); }
       .aq-pg { width: 30px; height: 30px; display: inline-grid; place-items: center; border-radius: 6px; color: rgb(var(--c-fg2)); }
       .aq-pg:hover:not(:disabled) { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); } .aq-pg:disabled { opacity: .3; cursor: default; }
@@ -398,7 +399,7 @@
         <div class="grid sm:grid-cols-2 gap-x-2 max-h-[min(460px,70vh)] overflow-y-auto pb-1">${groups.map((g) => `<div data-mg><div class="sec">${esc(g.title)}</div>${g.fields.map((f) =>
           `<button type="button" data-mf="${esc(f.key)}" data-ml="${esc(f.label.toLowerCase())}" class="fld"><span class="text-muted">${ph(f.icon || "funnel-simple", "text-[14px]")}</span><span class="truncate">${esc(f.label)}</span>${f.toggle ? `<span class="aq-sw ${f.on ? "on" : ""}"></span>` : `<span class="sum">${esc(sum(f))}</span>${ph("caret-right", "text-[11px] text-muted " + (sum(f) ? "" : "ml-auto"))}`}</button>`).join("")}</div>`).join("")}</div>
         ${pills().length ? `<div class="border-t border-border mt-1 pt-1.5 px-2.5 pb-0.5 flex items-center justify-between"><span class="text-[12px] text-muted">${fmt(pills().length)} active</span><button type="button" data-mclear class="text-[12.5px] font-medium text-accent hover:underline">Clear all filters</button></div>` : ""}</div>`;
-      const pop = AQ.menu(anchor, html, 576);
+      const pop = AQ.menu(anchor, html, Math.min(576, window.innerWidth - 16));
       const mq = pop.querySelector("[data-mq]"); setTimeout(() => mq.focus(), 0);
       mq.oninput = () => { const t = mq.value.trim().toLowerCase(); pop.querySelectorAll("[data-mf]").forEach((b) => { b.style.display = !t || b.dataset.ml.includes(t) ? "" : "none"; });
         pop.querySelectorAll("[data-mg]").forEach((g) => { g.style.display = [...g.querySelectorAll("[data-mf]")].some((b) => b.style.display !== "none") ? "" : "none"; }); };
