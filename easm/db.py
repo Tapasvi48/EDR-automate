@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS scan_artifacts (
 CREATE INDEX IF NOT EXISTS ix_artifacts_scan ON scan_artifacts(scan_id, id);
 CREATE INDEX IF NOT EXISTS ix_artifacts_job ON scan_artifacts(job_id, id);
 CREATE INDEX IF NOT EXISTS ix_artifacts_tool ON scan_artifacts(tool, created_at);
+CREATE INDEX IF NOT EXISTS ix_artifacts_ip ON scan_artifacts(ip, id);
 
 CREATE TABLE IF NOT EXISTS hosts (
   ip TEXT PRIMARY KEY, ip_num INTEGER, target_id INTEGER, hostname TEXT, os_guess TEXT, up INTEGER DEFAULT 1,

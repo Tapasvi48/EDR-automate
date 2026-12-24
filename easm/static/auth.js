@@ -598,7 +598,7 @@ async function ssoView(v) {
 async function auditView(v) {
   /* which door the action came through — a password, the directory, or the machine API token */
   const DOOR = { token: "API token", sso: "single sign-on", password: "password" };
-  const when = (iso) => { const d = new Date(iso); return isNaN(d) ? "—" : `<span title="${esc(iso)}" class="tnum">${d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })} ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`; };
+  const when = (iso) => { const d = typeof tsDate === "function" ? tsDate(iso) : new Date(iso); return isNaN(d) ? "—" : `<span title="${esc(iso)}" class="tnum">${d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })} ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`; };
   const methodPill = (m) => { const c = { POST: "#2f6bed", PUT: "#c77700", PATCH: "#c77700", DELETE: "#dc2626" }[m] || "#77828f";
     return m ? `<span class="inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-semibold font-mono mr-1.5" style="background:${c}1a;color:${c}">${esc(m)}</span>` : ""; };
   const result = (s) => s == null ? "—" : `<span class="inline-flex items-center gap-1.5 text-[12.5px] ${s < 400 ? "text-good" : s === 403 || s === 401 || s === 429 ? "text-crit" : "text-warn"}"><span class="size-2 rounded-full ${s < 400 ? "bg-good" : s === 403 || s === 401 || s === 429 ? "bg-crit" : "bg-warn"}"></span>${s < 400 ? "OK" : s === 403 ? "Refused" : s === 401 ? "Bad sign-in" : s === 429 ? "Locked out" : "Failed"} <span class="text-muted font-mono text-[11px]">${s}</span></span>`;
