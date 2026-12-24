@@ -41,7 +41,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import db
+from . import db, ui_active
 
 router = APIRouter()
 
@@ -174,9 +174,18 @@ ENTITIES["web"] = {
         ("last_seen", ("Last seen", "{a}.last_seen", "date")),
     ]),
 }
+class _FindingsWhere(str):
+    """The findings entity's base WHERE: not a telecom roll-up row, and in the request's findings mode
+    (?mode=active|passive|all, easm/ui_active.py; default active) — every query, count, saved query and widget over
+    findings follows the switch."""
+
+    def format(self, *args, **kw):
+        return f"{str.format(self, *args, **kw)} AND {ui_active.pred(kw.get('a', ''))}"
+
+
 ENTITIES["findings"] = {
     "label": "Findings", "one": "finding", "icon": "warning", "level": "port",
-    "from": "vulns {a} JOIN hosts {h} ON {h}.ip={a}.ip", "where": "{a}.vuln_id NOT LIKE 'telco-exposure-%'",
+    "from": "vulns {a} JOIN hosts {h} ON {h}.ip={a}.ip", "where": _FindingsWhere("{a}.vuln_id NOT LIKE 'telco-exposure-%'"),
     "ip": "{a}.ip", "port": "{a}.port", "host": "{h}", "key": "{a}.id", "default_sort": ("cvss", "desc"),
     "columns": ["vuln_id", "name", "severity", "cvss", "status", "ip", "port", "first_seen"],
     "fields": OrderedDict([

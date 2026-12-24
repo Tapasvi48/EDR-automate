@@ -278,6 +278,11 @@ class ActiveModeApiTests(unittest.TestCase):
         self.assertIn("mode", csv_text.splitlines()[0])
         self.check("findings report", lambda m: self.get("/api/easm/findings", m)["totals"]["vulns"])
 
+    def test_query_results_and_counts(self):
+        self.check("query run", lambda m: self.get("/api/easm/query/run", m, text="type:findings", size=1)["total"], "1=1")
+        self.check("query counts", lambda m: {e["key"]: e["n"] for e in self.get("/api/easm/query/counts", m)["entities"]}["findings"],
+                   "1=1")
+
     def test_scan_records(self):
         self.check("scan issues", lambda m: sum(g["count"] for g in self.get("/api/easm/ops/scans/2/issues", m, limit=100)["rows"]),
                    "status='open' AND last_scan_id=2")
