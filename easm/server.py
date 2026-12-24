@@ -95,6 +95,7 @@ from . import ui_asset as _ui_asset; app.include_router(_ui_asset.router)   # as
 from . import ui_remed as _ui_remed; app.include_router(_ui_remed.router)   # Remediation Hub, vulnerability funnel, remediation plans, risk configuration
 from . import ui_query as _ui_query; app.include_router(_ui_query.router)   # Queries: builder, saved queries + trends, widgets
 from . import ui_ops as _ui_ops; app.include_router(_ui_ops.router)   # Scan Records, Logbook, Rules & alerts, Domain security (read-only)
+from . import ui_active as _ui_active; app.include_router(_ui_active.router); app.add_middleware(_ui_active.ModeMiddleware)   # noqa: E702 ?mode=active|passive|all for every findings endpoint
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -357,7 +358,8 @@ def _tls_stats():
 def _posture_trend():
     """Posture score + direction, from the two most recent finished scans (fewer serious findings = improving)."""
     sc = db.rows("""SELECT vulns_found, ports_found FROM scans WHERE status IN ('ok','error') ORDER BY id DESC LIMIT 2""")
-    cur = db.one(f"""SELECT SUM(severity='critical')*8 + SUM(severity='high')*3 + SUM(kev=1)*6 s FROM vulns WHERE status='open' AND {CONF}""")["s"] or 0
+    # the posture score rests on active findings only (easm/ui_active.py): a version match is a lead, not exposure
+    cur = db.one(f"""SELECT SUM(severity='critical')*8 + SUM(severity='high')*3 + SUM(kev=1)*6 s FROM vulns WHERE status='open' AND {_ui_active.active_sql()}""")["s"] or 0
     raw = cur + db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND risk>=80")["n"] * 1.5
     now_score = int(round(100 * (1 - math.exp(-raw / 160)))) if raw else 4
     trend = "flat"
@@ -409,7 +411,7 @@ def _delta_stats():
     cut7 = db.iso(db.now() - timedelta(days=7))
     return {
         "new_ports": db.one("SELECT COUNT(*) n FROM ports WHERE state='open' AND baselined=0")["n"],
-        "new_vulns": db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND baselined=0")["n"],
+        "new_vulns": db.one(f"SELECT COUNT(*) n FROM vulns WHERE status='open' AND baselined=0 AND {_ui_active.pred()}")["n"],
         "new_hosts": db.one("SELECT COUNT(*) n FROM hosts WHERE up=1 AND first_seen>=?", (cut7,))["n"],
         # scanner.py writes closed_port; remote scanners, older consoles and the demo seeder write port_closed
         "closed_ports": db.one("SELECT COUNT(*) n FROM changes WHERE kind IN ('closed_port','port_closed')")["n"],
@@ -430,9 +432,9 @@ def _surface_split():
             "open_ports": db.one("""SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip
                                      LEFT JOIN targets t ON t.id=h.target_id
                                      WHERE p.state='open' AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
-            "vulns": db.one("""SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip
+            "vulns": db.one(f"""SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip
                                LEFT JOIN targets t ON t.id=h.target_id
-                               WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%'
+                               WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred('v')}
                                AND COALESCE(NULLIF(t.surface,''),'external')=?""", (like,))["n"],
         }
     return {"external": part("external"), "internal": part("internal")}
@@ -587,10 +589,11 @@ def model_coverage():
 def overview():
     # the dashboard polls this every few seconds; a short TTL cache keeps it cheap on a lakhs-of-rows database.
     import time as _t
-    if not scanner.any_running() and not db.one("SELECT 1 FROM remote_jobs WHERE status IN ('queued','running','ingesting') LIMIT 1") and _OV_CACHE["data"] and _t.time() - _OV_CACHE["at"] < 4:
+    m = _ui_active.current()   # ?mode=active|passive|all: the cache keeps one copy per mode
+    if not scanner.any_running() and not db.one("SELECT 1 FROM remote_jobs WHERE status IN ('queued','running','ingesting') LIMIT 1") and _OV_CACHE["data"] and _OV_CACHE.get("mode") == m and _t.time() - _OV_CACHE["at"] < 4:
         return _OV_CACHE["data"]
     o = _overview_build()
-    _OV_CACHE.update(at=_t.time(), data=o)
+    _OV_CACHE.update(at=_t.time(), data=o, mode=m)
     return o
 
 
@@ -641,12 +644,16 @@ def _overview_build():
         # The dashboard counts every open finding, exactly like the Vulnerabilities page; `confirmed` is the
         # active-engine subset, so the two numbers can never disagree again (they used to: the dashboard applied
         # the CONF predicate and the findings page did not, showing 10 vs 202 on the same database).
+        # Active / Passive / All (easm/ui_active.py): the severity numbers follow the request's mode; `modes` always
+        # carries the split so every total can say how many are active.
         "vulns": db.one(f"""SELECT COUNT(*) total, SUM(CASE WHEN {CONF} THEN 1 ELSE 0 END) confirmed,
                            SUM(severity='critical') critical, SUM(severity='high') high,
                            SUM(severity='medium') medium, SUM(severity='low') low,
                            SUM(severity NOT IN ('critical','high','medium','low') OR severity IS NULL) info, SUM(kev=1) kev,
                            SUM(CASE WHEN kev=1 AND {CONF} THEN 1 ELSE 0 END) kev_confirmed
-                           FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"""),
+                           FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred()}"""),
+        "finding_modes": _ui_active.counts(),
+        "mode": _ui_active.current(),
         "web": db.one("SELECT COUNT(*) n FROM web")["n"],
         "evidence": _evidence_rollup(),
         "tls_stats": _tls_stats(),
@@ -671,8 +678,8 @@ def _overview_build():
         "by_owner": db.rows("""SELECT COALESCE(NULLIF(org,''),COALESCE(NULLIF(asn_holder,''),'Unknown')) org,
                               COALESCE(NULLIF(country,''),'') country, COUNT(*) hosts, COALESCE(MAX(risk),0) top_risk
                               FROM hosts WHERE up=1 GROUP BY org ORDER BY hosts DESC LIMIT 10"""),
-        "categories": db.rows("""SELECT COALESCE(NULLIF(category,''),'Other') category, COUNT(*) n FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY 1 ORDER BY n DESC"""),
-        "top_cves": db.rows("""SELECT vuln_id, name, severity, cvss, kev, epss, COUNT(*) hosts FROM vulns WHERE status='open' AND vuln_id LIKE 'CVE-%'
+        "categories": db.rows(f"""SELECT COALESCE(NULLIF(category,''),'Other') category, COUNT(*) n FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred()} GROUP BY 1 ORDER BY n DESC"""),
+        "top_cves": db.rows(f"""SELECT vuln_id, name, severity, cvss, kev, epss, COUNT(*) hosts FROM vulns WHERE status='open' AND vuln_id LIKE 'CVE-%' AND {_ui_active.pred()}
                                GROUP BY vuln_id ORDER BY kev DESC, CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 ELSE 1 END DESC LIMIT 8"""),
         "tls_grades": db.rows("SELECT COALESCE(tls_grade,'?') grade, COUNT(*) n FROM web WHERE tls_grade IS NOT NULL GROUP BY tls_grade"),
         "alerts_open": db.one("SELECT COUNT(*) n FROM alerts WHERE status='open'")["n"],
@@ -680,8 +687,8 @@ def _overview_build():
                              FROM vulns WHERE status='open' AND category='Telecom exposure'"""),
         "assets": _asset_totals(),
         "posture": _posture_trend(),
-        "critical_feed": db.rows("""SELECT v.ip, v.port, v.name, v.severity, v.category, v.kev, v.first_seen FROM vulns v
-                             WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND (v.severity='critical' OR v.kev=1) ORDER BY v.first_seen DESC LIMIT 6"""),
+        "critical_feed": db.rows(f"""SELECT v.ip, v.port, v.name, v.severity, v.category, v.kev, v.first_seen FROM vulns v
+                             WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred('v')} AND (v.severity='critical' OR v.kev=1) ORDER BY v.first_seen DESC LIMIT 6"""),
         "changes_7d": db.one("SELECT COUNT(*) n FROM changes WHERE at>=?", (cut7,))["n"],
         "delta": _delta_stats(),
         "surfaces": _surface_split(),
@@ -1737,7 +1744,7 @@ def ports(request: Request):
     sort = {"ip": "p.ip", "port": "p.port", "risk": "p.risk", "last_seen": "p.last_seen"}.get(p.get("sort"), "p.risk")
     d = "ASC" if p.get("dir") == "asc" else "DESC"
     out = _paged(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.http, p.risk, p.baselined, p.tls, p.source, p.state, p.first_seen, p.last_seen, p.last_scan_id,
-                     h.hostname, h.os_guess, h.asn, h.asn_holder, h.country, h.org, (SELECT COUNT(*) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') findings,
+                     h.hostname, h.os_guess, h.asn, h.asn_holder, h.country, h.org, (SELECT COUNT(*) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred('v')}) findings,
                      (SELECT GROUP_CONCAT(DISTINCT v.source) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') finding_sources
                      FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, f"{sort} {d}, p.port",
                  count=f"SELECT COUNT(*) FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}", count_params=prm)
@@ -1825,10 +1832,17 @@ def vulns(request: Request):
         prm.append(int(p["priority_min"]))
     # counts on the same slice without the evidence filter, so the filter chips show real totals
     base_where, base_prm = list(w), list(prm)
-    eq, ep = _vuln_evidence_clause(p)
-    if eq:
-        w.append(eq)
-        prm += ep
+    # Active / Passive / All (easm/ui_active.py): ?mode= wins; the older ?evidence= still works (unverified = the
+    # passive rows no engine is recorded for). Default active.
+    if p.get("mode") is not None or p.get("evidence") is None:
+        fmode = _ui_active.norm(p.get("mode"))
+    else:
+        fmode = {"active": "active", "passive": "passive", "unverified": "passive"}.get(str(p["evidence"]).strip().lower(), "all")
+        if str(p["evidence"]).strip().lower() == "unverified":
+            eq, ep = _vuln_evidence_clause(p)
+            w.append(eq)
+            prm += ep
+    w.append(_ui_active.pred("v", fmode))
     # the severity tiles count every other filter on screen, so they read as "of these, how many are critical"
     cnt_where, cnt_prm = list(w), list(prm)
     if sevs:
@@ -1844,6 +1858,10 @@ def vulns(request: Request):
     _annotate_evidence(out["rows"])
     _wf.decorate(out["rows"])   # workflow status (false_positive / accepted_risk ...), assignee, SLA due date
     _annotate_confidence(out["rows"])
+    _ui_active.annotate(out["rows"])
+    mc = db.one(f"SELECT COUNT(*) total, {_ui_active.split_cols('v')} FROM vulns v WHERE {' AND '.join(base_where)}", base_prm) or {}
+    out["modes"] = {"active": int(mc.get("active") or 0), "passive": int(mc.get("passive") or 0), "all": int(mc.get("total") or 0)}
+    out["mode"] = fmode
     # the chips count what each filter shows: `active` = measured, or confirmed / likely by the confidence model
     ev_rows = db.rows(f"SELECT v.source, v.confidence FROM vulns v WHERE {' AND '.join(base_where)}", base_prm)
     out["evidence"] = {"active": 0, "passive": 0, "unverified": 0}
@@ -2001,8 +2019,8 @@ def hosts(request: Request):
     elif p.get("vt") == "unchecked":
         w.append("NOT EXISTS (SELECT 1 FROM threat_intel t WHERE t.ip=h.ip AND t.source='virustotal')")
     if p.get("critical") == "1":  # assets with an open critical finding or a critical-risk open port
-        w.append("""(EXISTS (SELECT 1 FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical'
-                                          AND v.vuln_id NOT LIKE 'telco-exposure-%')
+        w.append(f"""(EXISTS (SELECT 1 FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical'
+                                          AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred('v')})
                     OR EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.risk>=80))""")
     if p.get("new_ports") == "1":  # a port first observed in the last 7 days
         w.append("EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.first_seen>=?)")
@@ -2031,9 +2049,11 @@ def hosts(request: Request):
             pass
     week_ago = db.iso(db.now() - timedelta(days=7))
     out = _paged(f"""SELECT h.*,
-                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns,
-                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical' AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_critical,
-                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='high' AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_high,
+                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred('v')}) vulns,
+                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.active_sql('v')}) vulns_active,
+                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_all,
+                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred('v')}) vulns_critical,
+                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='high' AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred('v')}) vulns_high,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.risk>=80) critical_ports,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.first_seen>=?) new_ports_7d,
                         (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at,
@@ -2194,8 +2214,12 @@ def host_detail(ip: str):
     # every port carries its state; claimed (third-party database only) and unverified ports are listed but never
     # counted as open
     h["port_counts"] = {k: sum(1 for p in h["ports"] if p.get("state") == k) for k in ("open", "claimed", "unverified", "closed")}
-    h["vulns"] = db.rows("""SELECT * FROM vulns WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
+    # ?mode=active|passive|all (easm/ui_active.py, default active); `finding_modes` splits the host's open findings
+    h["vulns"] = db.rows(f"""SELECT * FROM vulns WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' AND {_ui_active.pred()} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
                             WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, last_seen DESC""", (ip,))
+    h["finding_modes"] = _ui_active.counts("ip=? AND status='open'", (ip,))
+    h["finding_mode"] = _ui_active.current()
+    _ui_active.annotate(h["vulns"])
     h["web"] = db.rows("SELECT * FROM web WHERE ip=? ORDER BY port", (ip,))
     h["changes"] = db.rows("SELECT * FROM changes WHERE ip=? ORDER BY id DESC LIMIT 50", (ip,))
     lookup = _source_lookup(h["changes"])
@@ -2514,19 +2538,22 @@ def technologies():
 # ------------------------------------------------------------------ findings / assessment report
 @app.get("/api/easm/findings")
 def findings():
+    fm = _ui_active.pred()   # ?mode=active|passive|all (easm/ui_active.py, default active)
     return {
-        "by_category": db.rows("""SELECT COALESCE(NULLIF(category,''),'Other') category, COUNT(*) n,
+        "by_category": db.rows(f"""SELECT COALESCE(NULLIF(category,''),'Other') category, COUNT(*) n,
             SUM(severity='critical') critical, SUM(severity='high') high, SUM(severity='medium') medium, SUM(severity='low') low
-            FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY 1 ORDER BY n DESC"""),
-        "kev": db.rows("""SELECT vuln_id, name, severity, cvss, epss, COUNT(*) hosts, GROUP_CONCAT(DISTINCT ip) ips
-                          FROM vulns WHERE status='open' AND kev=1 AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY vuln_id ORDER BY cvss DESC"""),
+            FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {fm} GROUP BY 1 ORDER BY n DESC"""),
+        "kev": db.rows(f"""SELECT vuln_id, name, severity, cvss, epss, COUNT(*) hosts, GROUP_CONCAT(DISTINCT ip) ips
+                          FROM vulns WHERE status='open' AND kev=1 AND vuln_id NOT LIKE 'telco-exposure-%' AND {fm} GROUP BY vuln_id ORDER BY cvss DESC"""),
         "remediation": db.rows(f"""SELECT COALESCE(NULLIF(remediation,''),'Review the finding') remediation, severity, COUNT(*) hosts,
-            GROUP_CONCAT(DISTINCT vuln_id) ids FROM vulns WHERE status='open' AND severity IN ('critical','high') AND vuln_id NOT LIKE 'telco-exposure-%' AND {CONF}
+            GROUP_CONCAT(DISTINCT vuln_id) ids FROM vulns WHERE status='open' AND severity IN ('critical','high') AND vuln_id NOT LIKE 'telco-exposure-%' AND {fm}
             GROUP BY remediation ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 ELSE 1 END DESC, hosts DESC LIMIT 20"""),
         "exposed_services": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports WHERE state='open' AND risk>=75 ORDER BY risk DESC, ip LIMIT 40"""),
-        "totals": db.one("""SELECT (SELECT COUNT(*) FROM hosts WHERE up=1) hosts, (SELECT COUNT(*) FROM ports WHERE state='open') ports,
-            (SELECT COUNT(*) FROM web) web, (SELECT COUNT(*) FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%') vulns,
-            (SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1 AND vuln_id NOT LIKE 'telco-exposure-%') kev"""),
+        "totals": db.one(f"""SELECT (SELECT COUNT(*) FROM hosts WHERE up=1) hosts, (SELECT COUNT(*) FROM ports WHERE state='open') ports,
+            (SELECT COUNT(*) FROM web) web, (SELECT COUNT(*) FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {fm}) vulns,
+            (SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1 AND vuln_id NOT LIKE 'telco-exposure-%' AND {fm}) kev"""),
+        "modes": _ui_active.counts(),
+        "mode": _ui_active.current(),
     }
 
 
@@ -2549,7 +2576,13 @@ def export(kind: str, fmt: str = "csv"):
     if kind not in _EXPORTS:
         raise HTTPException(404, "Unknown export")
     sql, cols = _EXPORTS[kind]
+    if kind == "vulns":   # ?mode=active|passive|all (easm/ui_active.py, default active), with the mode of each row
+        sql = sql.replace(" ORDER BY ", f" AND {_ui_active.pred()} ORDER BY ", 1)
+        cols = cols[:11] + ["mode"] + cols[11:]
     rows = _annotate_evidence(db.rows(sql))
+    if kind == "vulns":
+        for r in rows:
+            r["mode"] = _ui_active.classify(r.get("source"))
     stamp = db.iso()[:10]
     if fmt == "json":
         return JSONResponse({"generated": db.iso(), "kind": kind, "count": len(rows), "rows": rows},
@@ -2782,10 +2815,10 @@ def remediation(request: Request):
     """Remediation hub: open findings grouped into prioritised remediation actions with owner / SLA / status."""
     p = dict(request.query_params)
     # group open vulns by a stable signature (remediation text, else name) + severity
-    grouped = db.rows("""SELECT COALESCE(NULLIF(remediation,''), name) AS title, severity, category,
+    grouped = db.rows(f"""SELECT COALESCE(NULLIF(remediation,''), name) AS title, severity, category,
                          COUNT(DISTINCT ip) AS hosts, COUNT(*) AS findings,
                          GROUP_CONCAT(DISTINCT vuln_id) AS ids, MAX(kev) AS kev, MAX(cvss) AS cvss, MIN(first_seen) AS first_seen
-                         FROM vulns WHERE status='open' GROUP BY title, severity ORDER BY
+                         FROM vulns WHERE status='open' AND {_ui_active.pred()} GROUP BY title, severity ORDER BY
                          CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
                          hosts DESC""")
     import hashlib
@@ -4173,16 +4206,20 @@ def dashboards():
     }
     # Count every open CVE, not only the ones whose port row still exists — a finding without a live port is
     # still a finding, and the Vulnerabilities page counts it.
-    total_cves = n("SELECT COUNT(*) FROM vulns v WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%'")
+    # every number follows ?mode=active|passive|all (easm/ui_active.py, default active)
+    fm, fmv = _ui_active.pred(), _ui_active.pred("v")
+    total_cves = n(f"SELECT COUNT(*) FROM vulns v WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%' AND {fmv}")
     # same population as total_cves (a CVE whose port row is gone is still an open CVE), minus the ones on 80 / 443
-    non_std = n("SELECT COUNT(*) FROM vulns v WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%' AND COALESCE(v.port, 0) NOT IN (80,443)")
+    non_std = n(f"SELECT COUNT(*) FROM vulns v WHERE v.status='open' AND v.vuln_id LIKE 'CVE-%' AND COALESCE(v.port, 0) NOT IN (80,443) AND {fmv}")
     vuln = {
         "total_cves": total_cves,
-        "kev": n("SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1"),
+        "kev": n(f"SELECT COUNT(*) FROM vulns WHERE status='open' AND kev=1 AND {fm}"),
         "non_std": non_std,
         "critical_services": [{"name": r["ip"] + ("-" + str(r["port"]) if r["port"] is not None else ""), "id": r["vuln_id"], "cvss": r["cvss"] or 0}
-                              for r in db.rows(f"SELECT ip, port, vuln_id, MAX(cvss) cvss FROM vulns WHERE status='open' AND severity='critical' AND {CONF} GROUP BY ip, port, vuln_id ORDER BY cvss DESC LIMIT 10")],
-        "trend_cves": _daily_series("vulns.first_seen", where="status='open' AND vuln_id LIKE 'CVE-%'"),
+                              for r in db.rows(f"SELECT ip, port, vuln_id, MAX(cvss) cvss FROM vulns WHERE status='open' AND severity='critical' AND {fm} GROUP BY ip, port, vuln_id ORDER BY cvss DESC LIMIT 10")],
+        "trend_cves": _daily_series("vulns.first_seen", where=f"status='open' AND vuln_id LIKE 'CVE-%' AND {fm}"),
+        "modes": _ui_active.counts(),
+        "mode": _ui_active.current(),
     }
     # "risky" is risk >= 80 everywhere: the Overview's high-risk services, Exposure, and the Network Services filter the
     # tile links to (#ports?risky=1). This tile used 75 and said 928 where the page it opens listed 708.
