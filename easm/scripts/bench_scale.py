@@ -30,7 +30,6 @@ import argparse
 import ipaddress
 import os
 import random
-import re
 import resource
 import shutil
 import subprocess
