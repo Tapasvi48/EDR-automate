@@ -162,8 +162,7 @@ def gather_subdomains(domain, s, phase=lambda m: None):
         jobs.append(("alienvault", lambda: alienvault(domain, s.get("otx_key", ""))))
     if s.get("securitytrails_key"):
         jobs.append(("securitytrails", lambda: securitytrails(domain, s["securitytrails_key"])))
-    if s.get("chaos_key"):
-        jobs.append(("chaos", lambda: chaos(domain, s["chaos_key"])))
+    # Chaos (ProjectDiscovery's dataset) is not used: no ProjectDiscovery tools or services (owner's rule, Dec 23)
     if s.get("urlscan_key"):
         jobs.append(("urlscan", lambda: urlscan(domain, s["urlscan_key"])))
     # gau is a separate switch because one call walks the URL archives (bounded at 60 s below)
