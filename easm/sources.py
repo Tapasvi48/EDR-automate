@@ -616,7 +616,10 @@ def _kev_feed(s):
                 return cves
         except Exception:  # noqa: BLE001
             pass
-        return _KEV_CACHE["data"] or set()
+        # no answer: keep what we had and do not ask again for 10 minutes — without this every host of a scan on a
+        # network that cannot reach cisa.gov waited out the 30 s timeout again
+        _KEV_CACHE.update(at=now - 86400 + 600, data=_KEV_CACHE["data"] or set())
+        return _KEV_CACHE["data"]
 
 
 def _epss_lookup(cve):
@@ -704,6 +707,39 @@ def _epss_batch(cves):
     return got
 
 
+def kev_epss(cves, s=None):
+    """{cve: {"kev": 0|1, "epss": float}} from the CISA KEV catalogue (one download a day) and FIRST EPSS (one request
+    per 100 CVEs, answers cached a day). The cheap pair every CVE finding gets, whatever engine found it."""
+    cves = sorted({str(c).upper() for c in cves or () if re.fullmatch(r"(?i)CVE-\d{4}-\d{4,7}", str(c))})
+    if not cves:
+        return {}
+    kev_set = _kev_feed(s or {})
+    missing = [c for c in cves if peek("epss", c) is None]
+    fetched = _epss_batch(missing) if missing else {}
+    out = {}
+    for cve in cves:
+        if cve in fetched:
+            cached_call("epss", cve, 86400, lambda cve=cve: fetched[cve])
+        out[cve] = {"kev": 1 if cve in kev_set else 0, "epss": float(peek("epss", cve) or 0)}
+    return out
+
+
+def backfill_kev_epss(s=None, limit=2000):
+    """KEV flag and EPSS for stored CVE findings that have neither (version-matched CVEs used to be stored with kev 0 /
+    epss 0). -> rows updated."""
+    s = s or db.get_settings()
+    c = db.get_conn()
+    cves = [r[0] for r in c.execute("""SELECT DISTINCT vuln_id FROM vulns WHERE vuln_id LIKE 'CVE-%' AND COALESCE(kev,0)=0
+                                        AND COALESCE(epss,0)=0 AND status<>'fixed' LIMIT ?""", (limit,))]
+    n = 0
+    for cve, e in kev_epss(cves, s).items():
+        if e["kev"] or e["epss"]:
+            n += c.execute("UPDATE vulns SET kev=MAX(COALESCE(kev,0),?), epss=MAX(COALESCE(epss,0),?) WHERE vuln_id=?",
+                           (e["kev"], e["epss"], cve)).rowcount
+    c.commit()
+    return n
+
+
 def _kev_epss_nvd(cves, s, nvd=True):
     """Enrich CVE IDs with the KEV flag, an EPSS score and an NVD CVSS record. Returns {cve: {...}}.
 
@@ -774,6 +810,10 @@ def backfill_cves(s=None, limit=3000):
     fixed = c.execute("""UPDATE vulns SET severity=CASE WHEN cvss>=9 THEN 'critical' WHEN cvss>=7 THEN 'high' WHEN cvss>=4 THEN 'medium'
                          ELSE 'low' END WHERE COALESCE(severity,'') IN ('','unknown') AND COALESCE(cvss,0)>0""").rowcount
     c.commit()
+    try:   # KEV / EPSS for scored CVEs that never got them (version matches); cheap: one feed + one call per 100
+        fixed += backfill_kev_epss(s)
+    except Exception:  # noqa: BLE001 - a bonus; the CVSS backfill below stands without it
+        pass
     cves = [r[0] for r in c.execute("""SELECT DISTINCT vuln_id FROM vulns WHERE vuln_id LIKE 'CVE-%' AND COALESCE(cvss,0)=0
                                         LIMIT ?""", (limit,))]
     if not cves:

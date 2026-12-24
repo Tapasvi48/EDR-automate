@@ -329,6 +329,8 @@ DEFAULT_SETTINGS = {
     # ---- engines & tools ----
     "enrich_enabled": "1",                 # web & TLS enrichment after the active scan (httpx, tlsx, sslscan)
     "httpx_enabled": "1",                  # web probe: status, title, server, technologies, CDN, security headers
+    "web_exposure_checks": "1",            # web probe also GETs a few leak paths per web port (content-checked, no redirects)
+    "web_exposure_paths": "/.git/HEAD,/.env,/.DS_Store,/server-status,/phpinfo.php",   # which of the known leak paths
     "tlsx_enabled": "1",                   # certificate facts for TLS ports
     "sslscan_enabled": "1",                # protocol / cipher audit, Heartbleed
     "testssl_enabled": "1",                # fast protocol and cipher checks on the first TLS port per host
@@ -371,6 +373,7 @@ DEFAULT_SETTINGS = {
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
     "nmap_vuln_scripts": "1",              # nmap verify also runs vulners / ssl-heartbleed / smb-protocols (safe NSE)
+    "nmap_exposure_scripts": "1",          # nmap verify also asks redis / mongodb / memcached / vnc / ftp ... whether they need auth (safe NSE)
     "vulners_min_cvss": "4.0",             # vulners lists CVEs at or above this CVSS for a detected version
     "vt_key": "",                          # optional free VirusTotal API v3 key; the on/off switch is passive_sources
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key
@@ -407,6 +410,7 @@ DEFAULT_SETTINGS = {
     "curl_timeout": "8",                   # curl web probe per URL (s)
     "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
     "openssl_timeout": "15",               # openssl s_client certificate read per port (s)
+    "tls_legacy_probe": "1",               # without sslscan (Basic): 3 short openssl handshakes per TLS port for TLS 1.0 / 1.1 and weak suites
     "sslscan_timeout": "90",               # sslscan per TLS port (s)
     "nikto_timeout": "40",                 # nikto -maxtime per web port (s)
     "zap_timeout": "180",                  # one ZAP passive baseline run per web port, JVM start to report (s)

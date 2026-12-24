@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.94SVN scan initiated Thu Dec 24 08:46:31 2026 as: nmap -sS -sV -Pn -T4 -&#45;open -oX - -&#45;host-timeout 420s -&#45;min-rate 1000 -&#45;max-retries 1 -&#45;max-rtt-timeout 3s -&#45;version-light -p 21,22,23,25,53,80,102,110,111,135,139,143,161,179,389,443,445,465,502,514,548,587,636,830,873,902,993,995,1080,1433,1521,1723,1883,2049,2181,2375,2376,2379,2775,2905,2944,3000,3128,3306,3389,3565,3868,4443,4786,5000,5060,5061,5432,5601,5672,5868,5900,5984,5985,5986,6379,6443,7001,7474,7547,8000,8008,8009,8080,8081,8086,8443,8883,8888,9000,9042,9090,9092,9200,9300,9443,10000,10250,11211,14001,15672,18080,18443,18444,20000,27017,44818 -&#45;script &quot;(default and not external),ssl-cert,http-title,http-headers,vulners,ssl-heartbleed,smb-protocols,ssl-poodle,ssl-ccs-injection,ssl-dh-params,tls-ticketbleed,rsa-vuln-roca,ssl-known-key,ssl-cert-intaddr,smb-vuln-ms17-010,smb-double-pulsar-backdoor,smb2-vuln-uptime,http-vuln-cve2015-1635,http-vuln-cve2011-3192,http-vuln-cve2017-1001000,http-vuln-cve2014-2126,http-vuln-cve2014-2127,http-vuln-cve2014-2128,http-vuln-cve2014-2129,http-vmware-path-vuln,http-git,http-trace,http-cookie-flags,http-internal-ip-disclosure,ftp-anon,redis-info,mongodb-info,mongodb-databases,memcached-info,vnc-info,x11-access,smb2-security-mode,sshv1,rsync-list-modules,nfs-showmount,couchdb-databases&quot; -&#45;script-timeout 30s -&#45;script-args vulners.mincvss=4 127.0.0.1 -->
+<nmaprun scanner="nmap" args="nmap -sS -sV -Pn -T4 -&#45;open -oX - -&#45;host-timeout 420s -&#45;min-rate 1000 -&#45;max-retries 1 -&#45;max-rtt-timeout 3s -&#45;version-light -p 21,22,23,25,53,80,102,110,111,135,139,143,161,179,389,443,445,465,502,514,548,587,636,830,873,902,993,995,1080,1433,1521,1723,1883,2049,2181,2375,2376,2379,2775,2905,2944,3000,3128,3306,3389,3565,3868,4443,4786,5000,5060,5061,5432,5601,5672,5868,5900,5984,5985,5986,6379,6443,7001,7474,7547,8000,8008,8009,8080,8081,8086,8443,8883,8888,9000,9042,9090,9092,9200,9300,9443,10000,10250,11211,14001,15672,18080,18443,18444,20000,27017,44818 -&#45;script &quot;(default and not external),ssl-cert,http-title,http-headers,vulners,ssl-heartbleed,smb-protocols,ssl-poodle,ssl-ccs-injection,ssl-dh-params,tls-ticketbleed,rsa-vuln-roca,ssl-known-key,ssl-cert-intaddr,smb-vuln-ms17-010,smb-double-pulsar-backdoor,smb2-vuln-uptime,http-vuln-cve2015-1635,http-vuln-cve2011-3192,http-vuln-cve2017-1001000,http-vuln-cve2014-2126,http-vuln-cve2014-2127,http-vuln-cve2014-2128,http-vuln-cve2014-2129,http-vmware-path-vuln,http-git,http-trace,http-cookie-flags,http-internal-ip-disclosure,ftp-anon,redis-info,mongodb-info,mongodb-databases,memcached-info,vnc-info,x11-access,smb2-security-mode,sshv1,rsync-list-modules,nfs-showmount,couchdb-databases&quot; -&#45;script-timeout 30s -&#45;script-args vulners.mincvss=4 127.0.0.1" start="1798101991" startstr="Thu Dec 24 08:46:31 2026" version="7.94SVN" xmloutputversion="1.05">
+<scaninfo type="syn" protocol="tcp" numservices="92" services="21-23,25,53,80,102,110-111,135,139,143,161,179,389,443,445,465,502,514,548,587,636,830,873,902,993,995,1080,1433,1521,1723,1883,2049,2181,2375-2376,2379,2775,2905,2944,3000,3128,3306,3389,3565,3868,4443,4786,5000,5060-5061,5432,5601,5672,5868,5900,5984-5986,6379,6443,7001,7474,7547,8000,8008-8009,8080-8081,8086,8443,8883,8888,9000,9042,9090,9092,9200,9300,9443,10000,10250,11211,14001,15672,18080,18443-18444,20000,27017,44818"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1798101991" endtime="1798102012"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<hostnames>
+<hostname name="localhost" type="PTR"/>
+</hostnames>
+<ports><extraports state="closed" count="85">
+<extrareasons reason="reset" count="85" proto="tcp" ports="22-23,25,53,80,102,110-111,135,139,143,161,179,389,443,445,465,502,514,548,587,636,830,873,902,993,995,1080,1433,1521,1723,1883,2049,2181,2375-2376,2379,2775,2905,2944,3000,3128,3306,3389,3565,3868,4443,4786,5000,5060-5061,5432,5601,5672,5868,5984-5986,6443,7001,7474,7547,8000,8008-8009,8080-8081,8086,8443,8883,8888,9000,9042,9090,9092,9200,9300,9443,10000,10250,14001,15672,20000,27017,44818"/>
+</extraports>
+<port protocol="tcp" portid="21"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="ftp" product="vsftpd" version="3.0.3" ostype="Unix" method="probed" conf="10"><cpe>cpe:/a:vsftpd:vsftpd:3.0.3</cpe></service><script id="ftp-anon" output="Anonymous FTP login allowed (FTP code 230)&#xa;Can&apos;t get directory listing: PASV failed: 502 Command not implemented."/></port>
+<port protocol="tcp" portid="5900"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="vnc" product="VNC" extrainfo="protocol 3.8" method="probed" conf="10"/><script id="vnc-info" output="&#xa;  Protocol version: 3.8&#xa;  Security types: &#xa;    None (1)&#xa;  WARNING: Server does not require authentication"><elem key="Protocol version">3.8</elem>
+<table key="Security types">
+<table>
+<elem key="name">None</elem>
+<elem key="type">1</elem>
+</table>
+</table>
+<elem key="WARNING">Server does not require authentication</elem>
+</script></port>
+<port protocol="tcp" portid="6379"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="redis" product="Redis key-value store" version="5.0.7" extrainfo="64 bits" method="probed" conf="10"><cpe>cpe:/a:redislabs:redis:5.0.7</cpe><cpe>cpe:/a:redis:redis:5.0.7</cpe></service><script id="redis-info" output="&#xa;  Version: 5.0.7&#xa;  Operating System: Linux 5.4.0 x86_64&#xa;  Architecture: 64 bits&#xa;  Process ID: 1&#xa;  Used CPU (sys): 1.0&#xa;  Connected clients: 1&#xa;  Role: master"><elem key="Version">5.0.7</elem>
+<elem key="Operating System">Linux 5.4.0 x86_64</elem>
+<elem key="Architecture">64 bits</elem>
+<elem key="Process ID">1</elem>
+<elem key="Used CPU (sys)">1.0</elem>
+<elem key="Connected clients">1</elem>
+<elem key="Role">master</elem>
+</script></port>
+<port protocol="tcp" portid="11211"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="memcached" product="Memcached" version="1.5.22" extrainfo="uptime 100 seconds" method="probed" conf="10"><cpe>cpe:/a:memcached:memcached:1.5.22</cpe></service><script id="memcached-info" output="&#xa;  Process ID: 1&#xa;  Uptime: 100 seconds&#xa;  Server time: 2023-11-14T22:13:20&#xa;  Current connections: 2&#xa;  Total connections: 3"><elem key="Process ID">1</elem>
+<elem key="Uptime">100 seconds</elem>
+<elem key="Server time">2023-11-14T22:13:20</elem>
+<elem key="Current connections">2</elem>
+<elem key="Total connections">3</elem>
+</script></port>
+<port protocol="tcp" portid="18080"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="Apache httpd" version="2.4.29" extrainfo="(Ubuntu)" method="probed" conf="10"><cpe>cpe:/a:apache:http_server:2.4.29</cpe></service><script id="http-cookie-flags" output="&#xa;  /: &#xa;    SESSIONID: &#xa;      httponly flag not set"><table key="/">
+<table key="SESSIONID">
+<elem>httponly flag not set</elem>
+</table>
+</table>
+</script><script id="http-git" output="&#xa;  127.0.0.1:18080/.git/&#xa;    Potential Git repository found (found 1/6 expected files)&#xa;"><table key="127.0.0.1:18080/.git/">
+<table key="files-found">
+<elem key=".git/description">false</elem>
+<elem key=".git/COMMIT_EDITMSG">false</elem>
+<elem key=".gitignore">false</elem>
+<elem key=".git/config">false</elem>
+<elem key=".git/info/exclude">false</elem>
+</table>
+</table>
+</script><script id="http-title" output="Directory listing for /"><elem key="title">Directory listing for /</elem>
+</script><script id="http-headers" output="&#xa;  Server: Apache/2.4.29 (Ubuntu)&#xa;  Date: Thu, 24 Dec 2026 08:46:49 GMT&#xa;  Content-type: text/html; charset=utf-8&#xa;  Content-Length: 292&#xa;  Set-Cookie: SESSIONID=abc123; Path=/&#xa;  Access-Control-Allow-Origin: *&#xa;  Access-Control-Allow-Credentials: true&#xa;  &#xa;  (Request type: HEAD)&#xa;"/></port>
+<port protocol="tcp" portid="18443"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="Apache httpd" version="2.4.29" extrainfo="(Ubuntu)" tunnel="ssl" method="probed" conf="10"><cpe>cpe:/a:apache:http_server:2.4.29</cpe></service><script id="http-git" output="&#xa;  127.0.0.1:18443/.git/&#xa;    Potential Git repository found (found 1/6 expected files)&#xa;"><table key="127.0.0.1:18443/.git/">
+<table key="files-found">
+<elem key=".git/description">false</elem>
+<elem key=".git/COMMIT_EDITMSG">false</elem>
+<elem key=".gitignore">false</elem>
+<elem key=".git/config">false</elem>
+<elem key=".git/info/exclude">false</elem>
+</table>
+</table>
+</script><script id="http-headers" output="&#xa;  Server: Apache/2.4.29 (Ubuntu)&#xa;  Date: Thu, 24 Dec 2026 08:46:48 GMT&#xa;  Content-type: text/html; charset=utf-8&#xa;  Content-Length: 292&#xa;  Set-Cookie: SESSIONID=abc123; Path=/&#xa;  Access-Control-Allow-Origin: *&#xa;  Access-Control-Allow-Credentials: true&#xa;  &#xa;  (Request type: HEAD)&#xa;"/><script id="http-cookie-flags" output="&#xa;  /: &#xa;    SESSIONID: &#xa;      httponly flag not set"><table key="/">
+<table key="SESSIONID">
+<elem>httponly flag not set</elem>
+</table>
+</table>
+</script><script id="http-title" output="Directory listing for /"><elem key="title">Directory listing for /</elem>
+</script><script id="ssl-cert" output="Subject: commonName=weak.example.test&#xa;Not valid before: 2026-12-24T08:28:25&#xa;Not valid after:  2026-12-25T08:28:25"><table key="subject">
+<elem key="commonName">weak.example.test</elem>
+</table>
+<table key="issuer">
+<elem key="commonName">weak.example.test</elem>
+</table>
+<table key="pubkey">
+<elem key="type">rsa</elem>
+<elem key="bits">1024</elem>
+<elem key="modulus">C4E5AB4B8FD976C4586200CFC591B5A9270AD79017C8F1AE775C73842D21707177FA1C77EA892C77902D271E03C3A163F2558EA2ACF53418D3BD4435DBA4960911176AD7AB2F1C65075C834EC9596B2D77217A8E7AD9D26CB771338727717969B646E3C2D3C36893CFB1E849FB2CC810D7CA0D727498878C41D5E0FDDADC3D65</elem>
+<elem key="exponent">65537</elem>
+</table>
+<table key="extensions">
+<table>
+<elem key="name">X509v3 Subject Key Identifier</elem>
+<elem key="value">3A:F8:95:70:69:76:05:8C:5C:A2:25:98:DE:DE:9C:25:7A:B9:88:9D</elem>
+</table>
+<table>
+<elem key="name">X509v3 Authority Key Identifier</elem>
+<elem key="value">3A:F8:95:70:69:76:05:8C:5C:A2:25:98:DE:DE:9C:25:7A:B9:88:9D</elem>
+</table>
+<table>
+<elem key="name">X509v3 Basic Constraints</elem>
+<elem key="value">CA:TRUE</elem>
+<elem key="critical">true</elem>
+</table>
+</table>
+<elem key="sig_algo">sha1WithRSAEncryption</elem>
+<table key="validity">
+<elem key="notBefore">2026-12-24T08:28:25</elem>
+<elem key="notAfter">2026-12-25T08:28:25</elem>
+</table>
+<elem key="md5">be17a56f7cd3aff8f320b1eabac15667</elem>
+<elem key="sha1">fe9608f71219a18fc7126f6a04afa7cf82ff32b2</elem>
+<elem key="pem">-&#45;&#45;&#45;&#45;BEGIN CERTIFICATE-&#45;&#45;&#45;&#45;&#xa;MIICFDCCAX2gAwIBAgIUVMUzlL8pyXx2ze5cSeg50HS/6x0wDQYJKoZIhvcNAQEF&#xa;BQAwHDEaMBgGA1UEAwwRd2Vhay5leGFtcGxlLnRlc3QwHhcNMjYxMjI0MDgyODI1&#xa;WhcNMjYxMjI1MDgyODI1WjAcMRowGAYDVQQDDBF3ZWFrLmV4YW1wbGUudGVzdDCB&#xa;nzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAxOWrS4/ZdsRYYgDPxZG1qScK15AX&#xa;yPGud1xzhC0hcHF3+hx36oksd5AtJx4Dw6Fj8lWOoqz1NBjTvUQ126SWCREXater&#xa;LxxlB1yDTslZay13IXqOetnSbLdxM4cncXlptkbjwtPDaJPPsehJ+yzIENfKDXJ0&#xa;mIeMQdXg/drcPWUCAwEAAaNTMFEwHQYDVR0OBBYEFDr4lXBpdgWMXKIlmN7enCV6&#xa;uYidMB8GA1UdIwQYMBaAFDr4lXBpdgWMXKIlmN7enCV6uYidMA8GA1UdEwEB/wQF&#xa;MAMBAf8wDQYJKoZIhvcNAQEFBQADgYEAM3E71qaw3Ty8GOm+P+iGiJ8O0RRbJEGd&#xa;HXrOtD5HWTECIv3JFOGsq/YZ4b5CGiJid5jB919A889G9Jj9DekRukm04Fm2Q+cy&#xa;AfWJ+GWopvpLZzfIoqCcOAfTosPtz+PqHI5103d1xjTTZvfinPCOpusY9YLlfqUS&#xa;aQAUlFf/SBY=&#xa;-&#45;&#45;&#45;&#45;END CERTIFICATE-&#45;&#45;&#45;&#45;&#xa;</elem>
+</script><script id="ssl-date" output="TLS randomness does not represent time"></script></port>
+<port protocol="tcp" portid="18444"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="Apache httpd" version="2.4.29" extrainfo="(Ubuntu)" tunnel="ssl" method="probed" conf="10"><cpe>cpe:/a:apache:http_server:2.4.29</cpe></service><script id="http-title" output="Directory listing for /"><elem key="title">Directory listing for /</elem>
+</script><script id="ssl-cert" output="Subject: commonName=old.example.test&#xa;Subject Alternative Name: DNS:old.example.test&#xa;Not valid before: 2025-11-19T08:28:25&#xa;Not valid after:  2026-12-19T08:28:25"><table key="subject">
+<elem key="commonName">old.example.test</elem>
+</table>
+<table key="issuer">
+<elem key="commonName">old.example.test</elem>
+</table>
+<table key="pubkey">
+<elem key="type">rsa</elem>
+<elem key="bits">2048</elem>
+<elem key="modulus">AD051731E08290B7850826AADAE6411D1720097990249F4656258F02F107441F5ED1752AE85CA55BED13285FEF3C8B248493D6EDABA43F1B16206D48C18E7BAFBC5D6514A7889139ECAA4E9F86A2C1FEDBABB0D7FFFA449A53ECCC0EF1DF54A82762C5330401BC16C68F899E0B9A7C34F4051B279862EA15BCAED758254F7199DEE5796866B86A73583E8687BA03ED8347074A1FB307C54DB0E213ED875B360F700F493B33A1D1C29FD97BA23CA04BB36EA0CC4C2B7682D6BEA12623F583DAA804DD5739EB631932B855C22F01695D665BAC4C680AC90A9620362AB4FCDBAB96258BAEDEC1BAC1FFC8BCF10472FA32CD8ED0EA4C848F4FC05611DC644E5CC63D</elem>
+<elem key="exponent">65537</elem>
+</table>
+<table key="extensions">
+<table>
+<elem key="name">X509v3 Subject Alternative Name</elem>
+<elem key="value">DNS:old.example.test</elem>
+</table>
+</table>
+<elem key="sig_algo">sha256WithRSAEncryption</elem>
+<table key="validity">
+<elem key="notBefore">2025-11-19T08:28:25</elem>
+<elem key="notAfter">2026-12-19T08:28:25</elem>
+</table>
+<elem key="md5">c0ce1937142ef8f284d4e3e6262b8e1b</elem>
+<elem key="sha1">5761bcd8019ffd47bc6d28971c7b23bd2e9365d5</elem>
+<elem key="pem">-&#45;&#45;&#45;&#45;BEGIN CERTIFICATE-&#45;&#45;&#45;&#45;&#xa;MIIC4zCCAcugAwIBAgIUVVdZfKnkUeY6fAds75SRGQDQki8wDQYJKoZIhvcNAQEL&#xa;BQAwGzEZMBcGA1UEAwwQb2xkLmV4YW1wbGUudGVzdDAeFw0yNTExMTkwODI4MjVa&#xa;Fw0yNjEyMTkwODI4MjVaMBsxGTAXBgNVBAMMEG9sZC5leGFtcGxlLnRlc3QwggEi&#xa;MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCtBRcx4IKQt4UIJqra5kEdFyAJ&#xa;eZAkn0ZWJY8C8QdEH17RdSroXKVb7RMoX+88iySEk9btq6Q/GxYgbUjBjnuvvF1l&#xa;FKeIkTnsqk6fhqLB/tursNf/+kSaU+zMDvHfVKgnYsUzBAG8FsaPiZ4Lmnw09AUb&#xa;J5hi6hW8rtdYJU9xmd7leWhmuGpzWD6Gh7oD7YNHB0ofswfFTbDiE+2HWzYPcA9J&#xa;OzOh0cKf2XuiPKBLs26gzEwrdoLWvqEmI/WD2qgE3Vc562MZMrhVwi8BaV1mW6xM&#xa;aArJCpYgNiq0/NurliWLrt7BusH/yLzxBHL6Ms2O0OpMhI9PwFYR3GROXMY9AgMB&#xa;AAGjHzAdMBsGA1UdEQQUMBKCEG9sZC5leGFtcGxlLnRlc3QwDQYJKoZIhvcNAQEL&#xa;BQADggEBAGqxoos7yoGrLCj0SOiLBxA/PNMq7V9z/hUw3c/DOaWEAkpOMLzLwj29&#xa;K4WPFAhcLCf9bz61NCsH4XkGU/BqhU5umTGwYsFsjmrJU1BDhMCCEFomXVU4dayx&#xa;fxw8kHUdtQ1i8KJA9ASbyPdxewMbyt85zgDwM2yeBTCQK1cnS9h5NdmTLrvIwu5c&#xa;swDU/OmsSG3ndTNSgPgEHDziVFIpn3iTYyoJDBAVpcELZmFQeEvCTT/k71KedsKW&#xa;zxgX0sGYw2pBkhM0PDjtCpETR3KvvIbvspQcj61oBNMQbjm0lxcmCYoZZmeN4psn&#xa;YFXHlLsJUF9V+MKlhMcIPOhaVjBwF70=&#xa;-&#45;&#45;&#45;&#45;END CERTIFICATE-&#45;&#45;&#45;&#45;&#xa;</elem>
+</script><script id="http-cookie-flags" output="&#xa;  /: &#xa;    SESSIONID: &#xa;      httponly flag not set"><table key="/">
+<table key="SESSIONID">
+<elem>httponly flag not set</elem>
+</table>
+</table>
+</script><script id="ssl-date" output="TLS randomness does not represent time"></script><script id="http-git" output="&#xa;  127.0.0.1:18444/.git/&#xa;    Potential Git repository found (found 1/6 expected files)&#xa;"><table key="127.0.0.1:18444/.git/">
+<table key="files-found">
+<elem key=".git/description">false</elem>
+<elem key=".git/COMMIT_EDITMSG">false</elem>
+<elem key=".gitignore">false</elem>
+<elem key=".git/config">false</elem>
+<elem key=".git/info/exclude">false</elem>
+</table>
+</table>
+</script><script id="http-headers" output="&#xa;  Server: Apache/2.4.29 (Ubuntu)&#xa;  Date: Thu, 24 Dec 2026 08:46:48 GMT&#xa;  Content-type: text/html; charset=utf-8&#xa;  Content-Length: 292&#xa;  Set-Cookie: SESSIONID=abc123; Path=/&#xa;  Access-Control-Allow-Origin: *&#xa;  Access-Control-Allow-Credentials: true&#xa;  &#xa;  (Request type: HEAD)&#xa;"/></port>
+</ports>
+<hostscript><script id="clock-skew" output="-1135d10h33m29s"><elem key="stddev">0</elem>
+<elem key="count">1</elem>
+<elem key="median">-98102009</elem>
+<elem key="mean">-98102009</elem>
+</script></hostscript><times srtt="1" rttvar="0" to="100000"/>
+</host>
+<runstats><finished time="1798102012" timestr="Thu Dec 24 08:46:52 2026" summary="Nmap done at Thu Dec 24 08:46:52 2026; 1 IP address (1 host up) scanned in 20.88 seconds" elapsed="20.88" exit="success"/><hosts up="1" down="0" total="1"/>
+</runstats>
+</nmaprun>

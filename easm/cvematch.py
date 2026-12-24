@@ -3,6 +3,7 @@ even when nmap's own vulners NSE script cannot reach vulners.com.
 
 Per distinct versioned CPE: Vulners' keyless software endpoint (the one vulners.nse uses), then NVD API 2.0.
 All HTTP goes through sources._get (proxy, retries, certificate setting); results are cached for 7 days."""
+import os
 import re
 import threading
 import time
@@ -212,4 +213,26 @@ def match_ports(ports, s, max_cpes=40):
     out = []
     for bucket in found.values():
         out += sorted(bucket.values(), key=lambda f: (-(f["cvss"] if f["cvss"] is not None else -1), f["vuln_id"]))[:cap]
+    _kev_epss(out, s)
     return out
+
+
+def _kev_epss(found, s):
+    """CISA KEV flag and FIRST EPSS on every matched CVE (they used to be stored as kev 0 / epss 0, so a known
+    exploited CVE ranked like any other). A KEV CVE is at least high. Skipped offline and when switched off."""
+    if not found or str(s.get("cve_match_kev_epss", "1")) != "1" \
+            or os.environ.get("EASM_OFFLINE", "0").strip().lower() in ("1", "true", "yes"):
+        return
+    try:
+        enr = sources.kev_epss([f["vuln_id"] for f in found], s)
+    except Exception as e:  # noqa: BLE001 - enrichment is a bonus; the finding stands without it
+        last_errors["kev/epss"] = f"kev/epss: {e}"[:200]
+        return
+    for f in found:
+        e = enr.get(f["vuln_id"]) or {}
+        f["kev"] = 1 if e.get("kev") else 0
+        f["epss"] = float(e.get("epss") or 0)
+        if f["kev"]:
+            f["info"]["kev"] = True
+            if f["severity"] in ("low", "medium", "unknown"):
+                f["severity"] = "high"   # exploited in the wild: whatever the base score says

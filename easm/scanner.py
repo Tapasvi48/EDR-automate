@@ -37,7 +37,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, as_completed, wait
 from .jobctx import JobPool as ThreadPoolExecutor   # pool tasks inherit the scan job (artifact attribution)
 
-from . import db, egress, enrich, evidence, intel, jobctx, notify, osmap, procutil, sources, takeover
+from . import db, egress, enrich, evidence, findings, intel, jobctx, notify, osmap, procutil, sources, takeover
 from .cache import cached_call
 
 # ---- port risk weighting: which exposed services matter most on the public internet ----
@@ -754,6 +754,9 @@ def _nse_findings(scr, port, svc):
             out.append({"port": port, "vuln_id": vid, "name": name, "severity": sev, "cvss": cvss, "source": "nmap-nse",
                         "category": "Vulnerability (nmap safe check)", "kev": 0, "epss": 0, "remediation": fix,
                         "info": {"script": sid, "output": text[:600]}})
+    exp = findings.nse_exposure(sid, text, port)
+    if exp:
+        out.append(exp)
     if sid == "smb-protocols" and re.search(r"SMBv1|NT LM 0\.12", text):
         out.append({"port": port, "vuln_id": "smbv1-enabled", "name": "SMBv1 offered to the internet", "severity": "high",
                     "cvss": 8.1, "source": "nmap-nse", "category": "Legacy protocol", "kev": 0, "epss": 0,
@@ -781,6 +784,8 @@ def _parse_nmap(xml_text):
         matches = [(int(m.get("accuracy") or 0), m) for m in host.findall("os/osmatch")]
         os_el = max(matches)[1] if matches else None
         rec = out.setdefault(addr, {"hostname": hn.get("name") if hn is not None else "", "os_guess": os_el.get("name") if os_el is not None else "", "ports": [], "vulns": []})
+        if hn is not None and hn.get("type"):
+            rec["hostname_type"] = hn.get("type")   # "user" = the name the scan was given; "PTR" = reverse DNS
         if host.get("timedout") == "true":
             # --host-timeout fired: whatever is listed is a partial result, and a port NOT listed was simply never
             # probed. The caller must not read this host's silence as "closed".
@@ -1143,6 +1148,25 @@ VULN_ALIASES = {
     "ssh-cbc-mode-ciphers": "CVE-2008-5161",        # SSH Server CBC Mode Ciphers Enabled (Nessus 70658 reports the CVE)
     "nessus-85582": "http-clickjacking",            # Web Application Potentially Vulnerable to Clickjacking
     "nessus-10114": "CVE-1999-0524",                # ICMP Timestamp Request Remote Date Disclosure
+    # testssl.sh check ids (enrich.testssl_items: "testssl-" + its id) -> the sslscan / openssl / nmap finding of the same
+    # weakness, so a TLS port that three engines audit shows each weakness once
+    "testssl-sslv2": "ssl-proto-ssl", "testssl-sslv3": "ssl-proto-ssl",
+    "testssl-tls1": "ssl-proto-tls10", "testssl-tls1-1": "ssl-proto-tls10",
+    "testssl-rc4": "ssl-weak-cipher", "testssl-cipherlist-null": "ssl-weak-cipher", "testssl-cipherlist-anull": "ssl-weak-cipher",
+    "testssl-cipherlist-export": "ssl-weak-cipher", "testssl-cipherlist-low": "ssl-weak-cipher",
+    "testssl-cipherlist-3des-idea": "ssl-weak-cipher",
+    "testssl-cert-signaturealgorithm": "tls-weak-signature", "testssl-cert-keysize": "tls-weak-key",
+    "testssl-fs": "tls-no-forward-secrecy", "testssl-hsts": "http-missing-hsts",
+    "testssl-heartbleed": "CVE-2014-0160", "testssl-ccs": "CVE-2014-0224", "testssl-ticketbleed": "CVE-2016-9244",
+    "testssl-poodle-ssl": "CVE-2014-3566", "testssl-sweet32": "CVE-2016-2183", "testssl-logjam": "CVE-2015-4000",
+    "testssl-drown": "CVE-2016-0800", "testssl-freak": "CVE-2015-0204", "testssl-beast": "CVE-2011-3389",
+    "testssl-lucky13": "CVE-2013-0169", "testssl-crime-tls": "CVE-2012-4929", "testssl-breach": "CVE-2013-3587",
+    # OWASP ZAP passive plugins that the curl web probe also reports (enrich.web_findings)
+    "zap-10010": "http-cookie-flags", "zap-10011": "http-cookie-flags",     # cookie without HttpOnly / Secure
+    "zap-10036": "http-server-version", "zap-10037": "http-server-version",  # Server / X-Powered-By version leak
+    "zap-10098": "http-cors-misconfig",                                     # cross-domain misconfiguration
+    "zap-10033": "http-directory-listing",                                  # directory browsing
+    "zap-10035": "http-missing-hsts", "zap-10038": "http-missing-csp", "zap-10020": "http-clickjacking",
 }
 
 
@@ -1192,6 +1216,26 @@ def merge_duplicate_findings():
         c.execute(f"UPDATE vulns SET {', '.join(sets)} WHERE id=?", (*vals, keep["id"]))
         c.execute("DELETE FROM vulns WHERE id=?", (r["id"],))
         n += 1
+    c.commit()
+    return n
+
+
+def recompute_host_risks():
+    """Re-score every host from its stored open ports and open findings (findings.host_risk): on start-up, so a
+    console upgraded from the old max-port-weight score, or whose findings were just given KEV / EPSS, shows the
+    current numbers before its next scan. -> hosts whose score changed."""
+    c = db.get_conn()
+    port_r, vulns = {}, {}
+    for r in db.rows("SELECT ip, risk FROM ports WHERE state='open'"):
+        port_r.setdefault(r["ip"], []).append(r["risk"] or 0)
+    for r in db.rows("SELECT ip, severity, cvss, kev, epss, source FROM vulns WHERE status IN ('open','in-progress')"):
+        vulns.setdefault(r["ip"], []).append(r)
+    n = 0
+    for h in db.rows("SELECT ip, risk FROM hosts"):
+        new = findings.host_risk(port_r.get(h["ip"], []), vulns.get(h["ip"], []))
+        if new != (h["risk"] or 0):
+            c.execute("UPDATE hosts SET risk=? WHERE ip=?", (new, h["ip"]))
+            n += 1
     c.commit()
     return n
 
@@ -1639,6 +1683,10 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     scripts += ["ssl-cert", "http-title", "http-headers"] if mode != "fast" else ["ssl-cert", "http-title"]
     if s.get("nmap_vuln_scripts", "1") == "1":
         scripts += ["vulners", "ssl-heartbleed", "smb-protocols", *NSE_VULN_SCRIPTS]
+    if s.get("nmap_exposure_scripts", "1") == "1":
+        # services that answer without authentication (redis / mongodb / memcached / vnc / ftp-anon / x11 ...): safe
+        # scripts whose portrule limits them to their own service, so a host without one pays nothing (findings.py)
+        scripts += list(findings.NSE_EXPOSURE_SCRIPTS)
     cmd += ["--script", ",".join(dict.fromkeys(scripts))]
     # cap each script's time per port: vulners asks vulners.com directly, and where the network only lets traffic out
     # through a proxy that call hangs until --host-timeout and drops the whole host's results
@@ -1695,6 +1743,8 @@ def _enrich_version_cves(recs, s):
                 continue
             v["kev"] = e.get("kev") or 0
             v["epss"] = e.get("epss") or 0
+            if v["kev"] and v.get("severity") in ("low", "medium", "unknown"):
+                v["severity"] = "high"   # exploited in the wild (CISA KEV), whatever the base score says
             if e.get("description"):
                 v["info"]["summary"] = e["description"][:600]
             if e.get("remediation"):
@@ -1794,6 +1844,8 @@ def _merge_rec(dst, rec):
     for v in rec.get("vulns") or []:
         if not v.get("vuln_id"):
             continue
+        # one id per weakness before matching: testssl / ZAP / nuclei names of a check another engine reports too
+        v["vuln_id"] = _norm_vuln_id(v["vuln_id"])
         key = (v["vuln_id"], v.get("port") or 0)
         cur = by_vuln.get(key)
         if cur is None and key[1]:  # a passive CVE recorded without a port: confirm it on this port instead of duplicating it
@@ -1828,6 +1880,8 @@ def _merge_rec(dst, rec):
             seen_web.add(w.get("port"))
     if rec.get("hostname") and not dst.get("hostname"):
         dst["hostname"] = rec["hostname"]
+        if rec.get("hostname_type"):
+            dst["hostname_type"] = rec["hostname_type"]
     if rec.get("os_guess") and not dst.get("os_guess"):
         dst["os_guess"] = rec["os_guess"]
         if rec.get("os_source"):
@@ -2063,6 +2117,13 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                                  "category": "Telecom exposure", "kev": 0, "epss": 0,
                                  "remediation": f"Move {tc['short']} ({tc['element']}) off the internet surface; restrict to private signalling/OAM, GRX/IPX or behind a SEG/firewall.",
                                  "info": {"plane": tc["plane"], "element": tc["element"], "note": tc["note"]}})
+    # service exposure (RDP / SMB / Telnet / databases / Docker API / ICS ...): only ports one of our own engines
+    # confirmed — a third-party claim or a bare SYN-ACK is not proof the service faces the internet
+    confirmed = [p for p in rec["ports"]
+                 if any(t.split("-", 1)[0] in _CONFIRMERS for t in evidence.tokens(p.get("source") or rec.get("source") or ""))]
+    for v in findings.exposure_findings(confirmed, have_ids):
+        have_ids.add((v["vuln_id"], v["port"]))
+        rec["vulns"].append(v)
     # vulnerabilities
     for v in rec["vulns"]:
         v["vuln_id"] = _norm_vuln_id(v["vuln_id"])
@@ -2195,6 +2256,10 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                 c.execute("DELETE FROM web WHERE ip=? AND port=?", (ip, row["port"]))
             else:
                 c.execute("UPDATE web SET miss_count=? WHERE ip=? AND port=?", (mc, ip, row["port"]))
+    # host risk: the most exposed open service and the open findings (severity, KEV, EPSS, how many), findings.host_risk
+    risk = findings.host_risk(
+        [r["risk"] for r in db.rows("SELECT risk FROM ports WHERE ip=? AND state='open'", (ip,))] + [risk],
+        db.rows("SELECT severity, cvss, kev, epss, source FROM vulns WHERE ip=? AND status IN ('open','in-progress')", (ip,)))
     num = ipaddress_num(ip)
     was_host = db.one("SELECT up, first_seen FROM hosts WHERE ip=?", (ip,))
     # An OS is only ever learned, never un-learned: a scan that got no fingerprint keeps the previous one instead of
