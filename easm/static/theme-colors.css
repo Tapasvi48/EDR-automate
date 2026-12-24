@@ -245,6 +245,7 @@ html.dark .hover\:bg-surface2\/60:hover { background-color: rgb(var(--c-surface2
 html.dark .hover\:bg-surface2:hover { background-color: rgb(var(--c-surface2) / 1); }
 html.dark .hover\:border-accent\/40:hover { border-color: rgb(var(--c-accent) / 0.4); }
 html.dark .hover\:border-accent\/50:hover { border-color: rgb(var(--c-accent) / 0.5); }
+html.dark .hover\:border-accent\/60:hover { border-color: rgb(var(--c-accent) / 0.6); }
 html.dark .focus\:border-accent:focus,
 html.dark .hover\:border-accent:hover { border-color: rgb(var(--c-accent) / 1); }
 html.dark .focus\:border-borderStrong:focus,

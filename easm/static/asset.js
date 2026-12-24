@@ -71,9 +71,15 @@
               <label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-ax-o="icons" checked class="accent-[rgb(var(--c-accent))]"/>Show source icons</label>
               <label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-ax-o="times" class="accent-[rgb(var(--c-accent))]"/>Show when each value was reported</label>
               <label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-ax-o="all" class="accent-[rgb(var(--c-accent))]"/>Expand every list</label></div></div></div>
-        <div data-ax-tabs class="apx-tabs flex items-end gap-1 mt-2 -mb-px overflow-x-auto whitespace-nowrap"></div></div>
+        <div class="relative mt-2 -mb-px">
+          <div data-ax-tabs class="apx-tabs flex items-end gap-1 overflow-x-auto whitespace-nowrap"></div>
+          <button data-ax-tl class="hidden absolute left-0 top-0 bottom-0 w-9 grid place-items-center bg-gradient-to-r from-surface via-surface to-transparent text-fg2" aria-label="Scroll tabs left">${ph("caret-left", "text-[15px]")}</button>
+          <button data-ax-tr class="hidden absolute right-0 top-0 bottom-0 w-9 grid place-items-center bg-gradient-to-l from-surface via-surface to-transparent text-fg2" aria-label="Scroll tabs right">${ph("caret-right", "text-[15px]")}</button></div></div>
       <div data-ax-body class="flex-1 overflow-y-auto px-5 py-4"></div></aside>`);
     document.body.append(back, panel);
+    // a phone: cover the visible width from the left edge, even when the page under it is wider than the screen
+    const vw = Math.max(document.documentElement.clientWidth, Math.round((window.visualViewport || {}).width || 0));
+    if (vw < 700) Object.assign(panel.style, { left: "0px", right: "auto", width: vw + "px", minWidth: "0" });
     const $p = (s) => panel.querySelector(s);
     const close = () => { back.remove(); panel.remove(); };
     back.onclick = close; escClose(panel, close);
@@ -146,7 +152,7 @@
       (d.sources || []).forEach((s) => { kinds[s.kind] = (kinds[s.kind] || 0) + 1; });
       const cov = d.coverage || {};
       const coverage = ui.q ? "" : `<div class="rounded-xl border border-border bg-surface2/50 px-4 py-3 mb-2">
-          <div class="flex items-center gap-2 text-[12.5px]"><span class="font-semibold text-fg">Data coverage</span>
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px]"><span class="font-semibold text-fg">Data coverage</span>
             <span class="text-muted">${cov.sources || 0} sources · ${cov.properties || 0} properties</span>
             <span class="ml-auto text-muted">Completeness</span><span class="font-semibold tnum ${cov.completeness >= 70 ? "text-good" : cov.completeness >= 40 ? "text-warn" : "text-crit"}">${cov.completeness || 0}%</span></div>
           <div class="h-1.5 rounded-full bg-border/70 mt-2 overflow-hidden"><div class="h-full rounded-full bg-accent" style="width:${Math.max(2, cov.completeness || 0)}%"></div></div>
@@ -219,6 +225,14 @@
       box.querySelectorAll("[data-ax-copy]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); copyText(b.dataset.axCopy); });
     }
 
+    function tabArrows() {
+      const t = $p("[data-ax-tabs]"), l = $p("[data-ax-tl]"), r = $p("[data-ax-tr]");
+      l.classList.toggle("hidden", t.scrollLeft < 4);
+      r.classList.toggle("hidden", t.scrollLeft + t.clientWidth >= t.scrollWidth - 4);
+    }
+    $p("[data-ax-tabs]").addEventListener("scroll", tabArrows, { passive: true });
+    $p("[data-ax-tl]").onclick = () => $p("[data-ax-tabs]").scrollBy({ left: -260, behavior: "smooth" });
+    $p("[data-ax-tr]").onclick = () => $p("[data-ax-tabs]").scrollBy({ left: 260, behavior: "smooth" });
     function paint() {
       const tabs = $p("[data-ax-tabs]"), body = $p("[data-ax-body]");
       const sl = tabs.scrollLeft;
@@ -235,6 +249,7 @@
       const tag = body.querySelector("[data-ax-tag]"); if (tag) tag.onclick = () => runWorkflow("Tag Object", ip);
       const cm = body.querySelector("[data-ax-cmds]"); if (cm) cm.onclick = () => { close(); openHost(ip, "commands"); };
       const t = tabs.querySelector(`[data-ax-tab="${CSS.escape(ui.tab)}"]`); if (t && (t.offsetLeft < tabs.scrollLeft || t.offsetLeft + t.offsetWidth > tabs.scrollLeft + tabs.clientWidth)) tabs.scrollLeft = t.offsetLeft - 16;
+      tabArrows();
     }
 
     async function load() {
