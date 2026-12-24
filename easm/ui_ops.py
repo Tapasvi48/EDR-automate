@@ -436,7 +436,7 @@ def scan_urls(sid: int, request: Request):
                               w.missing_headers, w.last_seen, h.hostname,
                               (SELECT COUNT(*) FROM page_shots s WHERE s.ip=w.ip AND s.port=w.port AND s.last_scan_id=?) pages
                        FROM web w LEFT JOIN hosts h ON h.ip=w.ip WHERE {where}
-                       ORDER BY w.ip, w.port LIMIT ? OFFSET ?""", [sid] + prm + [limit, offset])
+                       ORDER BY (COALESCE(w.screenshot,'')=''), w.ip, w.port LIMIT ? OFFSET ?""", [sid] + prm + [limit, offset])
     for r in rows:
         try:
             r["missing_headers"] = len(json.loads(r["missing_headers"] or "[]"))
