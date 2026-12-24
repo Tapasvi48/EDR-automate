@@ -94,6 +94,7 @@ from . import ui_seeds as _ui_seeds; app.include_router(_ui_seeds.router)   # Di
 from . import ui_asset as _ui_asset; app.include_router(_ui_asset.router)   # asset side panel (per-source properties) + relationship graph per IP
 from . import ui_remed as _ui_remed; app.include_router(_ui_remed.router)   # Remediation Hub, vulnerability funnel, remediation plans, risk configuration
 from . import ui_query as _ui_query; app.include_router(_ui_query.router)   # Queries: builder, saved queries + trends, widgets
+from . import ui_ops as _ui_ops; app.include_router(_ui_ops.router)   # Scan Records, Logbook, Rules & alerts, Domain security (read-only)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
