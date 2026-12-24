@@ -417,6 +417,11 @@ def _edr_summary(cap=500):
     return out
 
 
+# The latest scan of seed `t`: its own latest scan, or the batch scan that started on it after that (a batch scan has
+# no target_id; _worker_body stamps targets.last_attempt_scan_id on each of its seeds).
+_LATEST_SCAN = "MAX(COALESCE((SELECT MAX(x.id) FROM scans x WHERE x.target_id=t.id), 0), COALESCE(t.last_attempt_scan_id, 0))"
+
+
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
     running = {j.get("target_id"): j for j in scanner.jobs_snapshot() if j.get("running") and j.get("target_id")}
@@ -430,9 +435,10 @@ def _scan_queue():
         except (TypeError, ValueError):
             phase = "remote scan"
         running.setdefault(r["target_id"], {"phase": phase, "remote": True})
-    rows = db.rows("""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at, t.scanner_id,
-                      (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
-                      (SELECT s.id FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_id
+    # the seed's latest scan: its own, or the batch scan that last covered it (targets.last_attempt_scan_id)
+    rows = db.rows(f"""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at, t.scanner_id,
+                      (SELECT s.status FROM scans s WHERE s.id={_LATEST_SCAN}) last_scan_status,
+                      (SELECT s.id FROM scans s WHERE s.id={_LATEST_SCAN}) last_scan_id
                       FROM targets t ORDER BY t.id DESC""")
     out = []
     for t in rows:
@@ -674,8 +680,8 @@ def targets():
     rows = db.rows(f"""SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
                       (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.asn IS NOT NULL AND h.asn!='' AND {match}) asns,
                       (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {match}) open_ports,
-                      (SELECT s.status FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_status,
-                      (SELECT s.finished_at FROM scans s WHERE s.target_id=t.id ORDER BY s.id DESC LIMIT 1) last_scan_finished
+                      (SELECT s.status FROM scans s WHERE s.id={_LATEST_SCAN}) last_scan_status,
+                      (SELECT s.finished_at FROM scans s WHERE s.id={_LATEST_SCAN}) last_scan_finished
                       FROM targets t ORDER BY t.id DESC""")
     for r in rows:
         _, _, n = db.parse_scope(r["value"])
@@ -2045,7 +2051,9 @@ def host_detail(ip: str):
         h["tags"] = []
     # Scan rows retain their actual engine and targeted asset scope. Combine these with
     # per-port/per-finding sources so the host panel can show provenance without guessing.
-    scans = db.rows("SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans WHERE target_id=? ORDER BY id DESC LIMIT 100", (h.get("target_id"),)) if h.get("target_id") else []
+    scans = db.rows(f"""SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans s
+                         WHERE {db.SCAN_COVERS_SEED} ORDER BY id DESC LIMIT 100""",
+                    (h["target_id"], h["target_id"])) if h.get("target_id") else []
     try:
         import json as _json
         scans += [r for r in db.rows("SELECT id, kind, status, tool, started_at, finished_at, message, asset_ips FROM scans WHERE asset_ips IS NOT NULL AND asset_ips<>'' ORDER BY id DESC LIMIT 100")

@@ -442,7 +442,8 @@ def overview(s=None):
     seeds = [{"id": t["id"], "value": t["value"], "label": t["label"], "schedule_minutes": t["schedule_minutes"],
               "last_scan_at": t["last_scan_at"], "last_attempt": t["last_attempt"]}
              for t in db.rows("""SELECT id, value, label, schedule_minutes, last_scan_at,
-                                        (SELECT MAX(started_at) FROM scans s WHERE s.target_id=t.id) last_attempt
+                                        NULLIF(MAX(COALESCE((SELECT MAX(started_at) FROM scans s WHERE s.target_id=t.id), ''),
+                                                   COALESCE(t.last_attempt_at, '')), '') last_attempt
                                  FROM targets t WHERE enabled=1 ORDER BY id LIMIT 200""")]
     return {
         "cadences": [{"key": k, "label": CADENCE_LABEL[k], "note": DEFAULT_NOTES[k]} for k in CADENCES],

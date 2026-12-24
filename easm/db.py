@@ -805,6 +805,20 @@ def recover_interrupted(c=None):
     return ids
 
 
+# A scan covers a seed when it is that seed's own scan or a batch scan that lists it (scans.target_ids; target_id is
+# NULL on a batch). Code that looked scans up by target_id alone did not see a batch-scanned seed's scans at all.
+# Use with the scans table aliased `s` and the seed id passed twice.
+SCAN_COVERS_SEED = ("(s.target_id=? OR (s.target_id IS NULL AND COALESCE(s.target_ids,'') NOT IN ('','[]')"
+                    " AND EXISTS (SELECT 1 FROM json_each(s.target_ids) j WHERE j.value=?)))")
+# One row per (scan, seed it covers): a seed scan, each seed of a batch, and an all-seeds scan (seed NULL).
+# Use as a CTE body with a WHERE over `s` spliced in at {where}.
+SCAN_SEEDS_SQL = """SELECT s.id AS id, s.target_id AS tid FROM scans s
+                    WHERE ({where}) AND (s.target_id IS NOT NULL OR COALESCE(s.target_ids,'') IN ('','[]'))
+                    UNION ALL
+                    SELECT s.id, CAST(j.value AS INTEGER) FROM scans s, json_each(s.target_ids) j
+                    WHERE ({where}) AND s.target_id IS NULL AND COALESCE(s.target_ids,'') NOT IN ('','[]')"""
+
+
 def get_settings():
     c = get_conn()
     _seal_existing(c)

@@ -185,6 +185,27 @@ class DigestTests(Base):
         self.assertTrue(d["since"] >= ago(hours=4, minutes=1))
         self.assertEqual(d["summary"]["scans"], 1)
 
+    def test_batch_scans_count_for_their_seeds(self):
+        """A seed scanned only in batch scans (scans.target_id NULL, its id in target_ids): the last-scan window
+        starts at that batch, not at the seed's own scan of 9 days ago, and the seed's digest lists the batch."""
+        self.surface()
+        self.c.execute("INSERT INTO scans(target_id, status, started_at, finished_at) VALUES (?, 'ok', ?, ?)",
+                       (self.ta, ago(days=9), ago(days=9)))
+        bid = self.c.execute("""INSERT INTO scans(target_id, scope, status, started_at, finished_at, target_ids)
+                                VALUES (NULL, '2 seeds · Edge A, Edge B', 'ok', ?, ?, ?)""",
+                             (ago(hours=4), ago(hours=3), json.dumps(sorted([self.ta, self.tb])))).lastrowid
+        d = self.ok(self.client.get(f"/api/easm/reports/digest?period=last-scan&seed={self.ta}")).json()
+        self.assertTrue(d["since"] >= ago(hours=4, minutes=1), d["since"])
+        self.assertEqual([x["id"] for x in d["scans"]], [bid])
+        self.assertEqual(d["scans"][0]["label"], "2 seeds · Edge A, Edge B")
+        d = self.ok(self.client.get("/api/easm/reports/digest?period=last-scan")).json()
+        self.assertTrue(d["since"] >= ago(hours=4, minutes=1), d["since"])
+        # the seed list and the scan queue show the batch as the seed's latest scan
+        self.c.execute("UPDATE targets SET last_attempt_scan_id=? WHERE id IN (?, ?)", (bid, self.ta, self.tb))
+        rows = {r["id"]: r for r in self.ok(self.client.get("/api/easm/targets")).json()["rows"]}
+        self.assertEqual(rows[self.tb]["last_scan_status"], "ok")
+        self.assertEqual(rows[self.tb]["last_scan_finished"][:13], ago(hours=3)[:13])
+
     def test_csv_and_html_formats(self):
         self.surface()
         r = self.ok(self.client.get("/api/easm/reports/digest?period=daily&format=csv"))
@@ -608,6 +629,13 @@ class BudgetTests(Base):
         self.assertEqual(b["due_now"]["seeds"], 1)
         self.assertTrue(b["weekly_scan"])
 
+
+    def test_a_batch_attempt_counts_like_the_scheduler(self):
+        """scanner.due_targets counts targets.last_attempt_at (a batch scan's start); the budget must agree."""
+        tid = self.target("192.0.2.9", schedule_minutes=1440)
+        self.c.execute("UPDATE targets SET last_attempt_at=? WHERE id=?", (ago(hours=2), tid))
+        self.assertEqual([t["id"] for t in scanner.due_targets()], [])
+        self.assertEqual(seedimport.budget(24)["due_now"]["seeds"], 0)
 
 # ------------------------------------------------------------------ UI page wiring
 class PageTests(Base):

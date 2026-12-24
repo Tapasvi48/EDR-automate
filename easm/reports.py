@@ -274,14 +274,18 @@ def _window(period=None, hours=None, since=None, seed_sql=None, seed_prm=()):
     if period == "weekly":
         return db.iso(db.now() - timedelta(days=7)), "last 7 days"
     if period in ("last-scan", "last_scan", "lastscan"):
-        # the start of the latest finished scan of every seed in scope; the earliest of those opens the window
-        w = "WHERE s.status IN ('ok','done','error','partial') AND s.finished_at IS NOT NULL"
-        prm = []
+        # the start of the latest finished scan of every seed in scope; the earliest of those opens the window.
+        # A batch scan counts for each seed it lists (grouping by scans.target_id put every batch in one NULL group,
+        # so a seed scanned only in batches fell back to its last scan of its own, however old)
+        w = "s.status IN ('ok','done','error','partial') AND s.finished_at IS NOT NULL"
+        cover = db.SCAN_SEEDS_SQL.format(where=w)
         if seed_sql:
-            w += " AND s.target_id=?"
-            prm.append(seed_prm[0])
-        r = db.one(f"""SELECT MIN(started_at) since FROM scans WHERE id IN
-                       (SELECT MAX(s.id) FROM scans s {w} GROUP BY s.target_id)""", prm)
+            r = db.one(f"""WITH cover(id, tid) AS ({cover})
+                           SELECT started_at since FROM scans WHERE id=(SELECT MAX(id) FROM cover WHERE tid=? OR tid IS NULL)""",
+                       (seed_prm[0],))
+        else:
+            r = db.one(f"""WITH cover(id, tid) AS ({cover})
+                           SELECT MIN(started_at) since FROM scans WHERE id IN (SELECT MAX(id) FROM cover GROUP BY tid)""")
         since_iso = (r or {}).get("since") or db.iso(db.now() - timedelta(hours=24))
         return since_iso, "since the latest scan"
     if period != "daily":
@@ -345,10 +349,11 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
     new_cves = [f for f in new_findings if str(f["vuln_id"]).upper().startswith("CVE-")]
     new_kev = [f for f in new_findings if f.get("kev")]
     certs = [r for r in cert_rows(seed, s) if r["days_left"] is not None and r["days_left"] <= cert_days]
-    scans = db.rows(f"""SELECT s.id, s.target_id, t.label, t.value, s.status, s.started_at, s.finished_at, s.ips_up,
-                               s.ports_found, s.vulns_found FROM scans s LEFT JOIN targets t ON t.id=s.target_id
-                        WHERE s.started_at>=? {('AND s.target_id=?' if target else '')} ORDER BY s.id DESC""",
-                     [since_iso] + ([target["id"]] if target else []))
+    # a batch scan has no target_id: it is listed under its scope label, and for a seed when it lists that seed
+    scans = db.rows(f"""SELECT s.id, s.target_id, COALESCE(t.label, s.scope) label, t.value, s.status, s.started_at,
+                               s.finished_at, s.ips_up, s.ports_found, s.vulns_found FROM scans s LEFT JOIN targets t ON t.id=s.target_id
+                        WHERE s.started_at>=? {('AND ' + db.SCAN_COVERS_SEED) if target else ''} ORDER BY s.id DESC""",
+                     [since_iso] + ([target["id"], target["id"]] if target else []))
     confirmed = [f for f in new_findings if f["evidence"] == "active"]
     sev_counts = {k: 0 for k in SEV_ORDER[:5]}
     for f in confirmed:

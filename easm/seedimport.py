@@ -283,7 +283,7 @@ def budget(hours=24, now=None, s=None):
     days = [{"date": (now + timedelta(days=i)).strftime("%Y-%m-%d"), "seeds": 0, "addresses": 0} for i in range(7)]
     seeds, due_now, due_window, never = [], {"seeds": 0, "addresses": 0}, {"seeds": 0, "addresses": 0}, 0
     unscheduled = {"seeds": 0, "addresses": 0}
-    for t in db.rows("""SELECT t.id, t.label, t.value, t.enabled, t.schedule_minutes, t.last_scan_at,
+    for t in db.rows("""SELECT t.id, t.label, t.value, t.enabled, t.schedule_minutes, t.last_scan_at, t.last_attempt_at,
                                (SELECT MAX(s.started_at) FROM scans s WHERE s.target_id=t.id) last_attempt
                         FROM targets t WHERE t.enabled=1 ORDER BY t.id"""):
         _, _, size = db.parse_scope(t["value"])
@@ -292,7 +292,8 @@ def budget(hours=24, now=None, s=None):
             unscheduled["seeds"] += 1
             unscheduled["addresses"] += size
             continue
-        last = max([x for x in (t.get("last_scan_at"), t.get("last_attempt")) if x] or [""])
+        # as scanner.due_targets: a batch scan's start counts too (targets.last_attempt_at; its row has no target_id)
+        last = max([x for x in (t.get("last_scan_at"), t.get("last_attempt"), t.get("last_attempt_at")) if x] or [""])
         if last:
             lt = parse_time(last) or now
             nxt = lt + timedelta(minutes=minutes)
