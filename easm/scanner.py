@@ -1347,7 +1347,39 @@ def _ping_sweep(value, s, phase, cancel_event=None, exclude=None):
     return up
 
 
+_DISC_SEM = {"sem": None, "n": 0}
+_DISC_SEM_LOCK = threading.Lock()
+
+
+def _discovery_slots(s):
+    """(process-wide semaphore, slots): how many discovery sweeps may run at once across every scan of this process
+    (discovery_parallel). Each sweep sends fast_rate / slots, so the rate on the wire is fast_rate however many scans
+    and seeds sweep at the same time — before, every scan and every seed worker sent the whole fast_rate."""
+    try:
+        n = max(1, min(16, int(s.get("discovery_parallel") or 1)))
+    except (TypeError, ValueError):
+        n = 1
+    with _DISC_SEM_LOCK:
+        if _DISC_SEM["sem"] is None or _DISC_SEM["n"] != n:
+            _DISC_SEM["sem"], _DISC_SEM["n"] = threading.BoundedSemaphore(n), n
+        return _DISC_SEM["sem"], n
+
+
 def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
+    """One discovery sweep, run when a process-wide discovery slot is free (`_discovery_slots`)."""
+    sem, slots = _discovery_slots(s)
+    while not sem.acquire(timeout=0.5):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelled("Cancelled by user while waiting for a discovery slot")
+    try:
+        if slots > 1:
+            s = dict(s, fast_rate=str(max(100, int(s.get("fast_rate") or 5000) // slots)))
+        return _fast_discover_run(value, profile, s, phase, cancel_event, ports, errors, exclude, status)
+    finally:
+        sem.release()
+
+
+def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
     """Run every installed fast discovery engine concurrently and merge per-port provenance.
 
     A large single range is sliced into shards (`discovery_shard_ips`, via mapcidr when installed) and the shards
@@ -2311,6 +2343,173 @@ def _auto_deep_reason(tids, s, scan_id=None, now=None):
     return None
 
 
+# ------------------------------------------------------------------ scale helpers (batch / stream large work)
+def _scope_bounds(scope_str):
+    """(set of literal addresses, [(lo, hi)] integer ranges) a space-separated scope string covers. Names are
+    skipped: they are never chunked or batched."""
+    singles, ranges = set(), []
+    for tok in str(scope_str or "").split():
+        kind, data, _n = db.parse_scope(tok)
+        if kind == "ip":
+            singles.add(tok)
+        elif kind == "cidr" and data.version == 4:
+            ranges.append((int(data.network_address), int(data.broadcast_address)))
+        elif kind == "range":
+            ranges.append((int(data[0]), int(data[1])))
+    return singles, ranges
+
+
+def _within_fn(scope_str):
+    """ip -> is it inside this scope string (literal addresses, IPv4 CIDRs and a-b ranges)."""
+    singles, ranges = _scope_bounds(scope_str)
+
+    def within(ip):
+        if ip in singles:
+            return True
+        if not ranges:
+            return False
+        n = db.ip_to_num(ip)
+        return n is not None and any(lo <= n <= hi for lo, hi in ranges)
+    return within
+
+
+def _expand_addrs(scope_str, cap):
+    """The addresses of a space-separated scope string as a list, or None when it holds a name or more than `cap`
+    addresses (too many to sweep in streamed groups)."""
+    out = []
+    for tok in str(scope_str or "").split():
+        kind, data, size = db.parse_scope(tok)
+        if kind not in ("ip", "cidr", "range") or len(out) + int(size or 0) > cap:
+            return None
+        if kind == "ip":
+            out.append(tok)
+        elif kind == "cidr":
+            if data.version != 4:
+                return None
+            out.extend(str(a) for a in data)
+        else:
+            out.extend(str(_ipa.ip_address(i)) for i in range(int(data[0]), int(data[1]) + 1))
+    return list(dict.fromkeys(out))
+
+
+def _chunk_scope(value, n):
+    """Split one large IPv4 CIDR / a-b range seed into consecutive blocks of about `n` addresses (a power of two for
+    a CIDR), so the sweep can hand each block's live hosts to nmap while the next block is swept. Anything else, or
+    a seed no larger than 2 x n, comes back whole."""
+    toks = str(value or "").split()
+    if n <= 0 or len(toks) != 1:
+        return [value]
+    kind, data, size = db.parse_scope(toks[0])
+    if kind not in ("cidr", "range") or size <= 2 * n:
+        return [value]
+    if kind == "cidr":
+        if data.version != 4:
+            return [value]
+        prefix = 32 - max(1, int(math.log2(n)))
+        if prefix <= data.prefixlen:
+            return [value]
+        return [str(x) for x in data.subnets(new_prefix=prefix)]
+    lo, hi = int(data[0]), int(data[1])
+    out = []
+    while lo <= hi:
+        top = min(hi, lo + n - 1)
+        out.append(f"{_ipa.ip_address(lo)}-{_ipa.ip_address(top)}")
+        lo = top + 1
+    return out
+
+
+def _batch_members(members, cap):
+    """Group small seeds [(tid, t, ips)] into batches of at most `cap` addresses, in seed order. A seed larger than
+    the cap is a batch of its own."""
+    out, cur, n = [], [], 0
+    for m in members:
+        k = len(m[2])
+        if cur and n + k > cap:
+            out.append(cur)
+            cur, n = [], 0
+        cur.append(m)
+        n += k
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _known_tcp_many(targets, excl=None, skip=()):
+    """{target id: {ip: {tcp ports already open / unverified}}} for these seed rows, in a few indexed queries.
+
+    One query per seed used to join every open port of the whole database (the planner walked the ports-by-state
+    index: ~30 ms per seed on 20,000 ports, ~1 s on 500,000) and matched host names with a LIKE on every host — two
+    calls per seed per scan, 4,000 for 2,000 seeds. Addresses are now looked up by the seed's own hosts
+    (hosts.target_id); only a domain seed also matches hosts by name, as before."""
+    out = {t["id"]: {} for t in targets}
+    tids = list(out)
+    for i in range(0, len(tids), 500):
+        ch = tids[i:i + 500]
+        for r in db.rows(f"""SELECT h.target_id tid, p.ip, p.port FROM hosts h JOIN ports p ON p.ip=h.ip
+                             WHERE h.target_id IN ({','.join('?' * len(ch))})
+                               AND p.proto='tcp' AND p.state IN ('open','unverified')""", ch):
+            out[r["tid"]].setdefault(r["ip"], set()).add(r["port"])
+    for t in targets:
+        if db.parse_scope(t["value"])[0] != "host":
+            continue
+        # a host belongs to one seed (the IP seed usually wins), so a domain seed that resolves to the same address
+        # matches it by name as well
+        for r in db.rows("""SELECT p.ip, p.port FROM hosts h JOIN ports p ON p.ip=h.ip
+                            WHERE (LOWER(h.hostname)=LOWER(?) OR LOWER(h.hostname) LIKE '%.'||LOWER(?))
+                              AND p.proto='tcp' AND p.state IN ('open','unverified')""", (t["value"], t["value"])):
+            out[t["id"]].setdefault(r["ip"], set()).add(r["port"])
+    for tid in out:
+        out[tid] = {ip: ps for ip, ps in out[tid].items()
+                    if not (excl is not None and excl.excluded(ip)) and ip not in skip}
+    return out
+
+
+def _known_hosts_many(targets):
+    """Addresses each seed already knows to be up, or that a passive source claims a port on (the full sweep's
+    stage 2 sweeps them even when they answered no top port). {target id: set(ip)}."""
+    out = {t["id"]: set() for t in targets}
+    tids = list(out)
+    for i in range(0, len(tids), 500):
+        ch = tids[i:i + 500]
+        for r in db.rows(f"""SELECT DISTINCT h.target_id tid, h.ip FROM hosts h LEFT JOIN ports p ON p.ip=h.ip
+                             WHERE h.target_id IN ({','.join('?' * len(ch))}) AND (h.up=1 OR p.state='claimed')""", ch):
+            out[r["tid"]].add(r["ip"])
+    for t in targets:
+        if db.parse_scope(t["value"])[0] != "host":
+            continue
+        for r in db.rows("""SELECT DISTINCT h.ip FROM hosts h LEFT JOIN ports p ON p.ip=h.ip
+                            WHERE LOWER(COALESCE(h.hostname,''))=LOWER(?) AND (h.up=1 OR p.state='claimed')""",
+                         (t["value"],)):
+            out[t["id"]].add(r["ip"])
+    return out
+
+
+def _resume_since(tids, s, now=None):
+    """Start time of the latest INTERRUPTED scan of these seeds when nothing finished them since and it is younger
+    than resume_window_hours — the window in which a host's completed deep pass still counts — else None."""
+    try:
+        hours = float(s.get("resume_window_hours") or 0)
+    except (TypeError, ValueError):
+        hours = 0
+    if hours <= 0 or not tids:
+        return None
+    now = now or db.now()
+    ph = ",".join("?" * len(tids))
+    row = db.one(f"""SELECT MAX(sc.started_at) st FROM targets t JOIN scans sc ON sc.id=t.last_attempt_scan_id
+                     WHERE t.id IN ({ph}) AND sc.interrupted_at IS NOT NULL AND sc.started_at>=?""",
+                 list(tids) + [db.iso(now - timedelta(hours=hours))])
+    return (row or {}).get("st") or None
+
+
+def _resume_done(ip, fp, since):
+    """True when this host's slow engines already ran, on the same service fingerprint, since `since` (an
+    interrupted scan's start): the resumed scan need not run them again."""
+    if not since or not fp:
+        return False
+    row = db.one("SELECT deep_fp, deep_at FROM hosts WHERE ip=?", (ip,)) or {}
+    return (row.get("deep_fp") or "") == fp and (row.get("deep_at") or "") >= since
+
+
 class _PhaseJob(dict):
     """A scan's status dict that also keeps a timeline of its phases (start/end per phase), so the UI and the
     status API show where the time went. Every STATUS.update(phase=...) goes through here."""
@@ -2614,7 +2813,16 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         from . import policy as _policy
         s = _policy.effective_settings(s, _policy.get(policy))
     profile = "standard"   # one full scan every time — there is no profile choice
-    if target_id:
+    # a batch scan (the scheduler packs small due seeds into one run, see scheduler_tick) carries its seeds here
+    target_ids = sorted({int(x) for x in (job.get("scope_target_ids") or [])}) if not target_id else []
+    if target_ids:
+        targets = []
+        for i in range(0, len(target_ids), 500):
+            ch = target_ids[i:i + 500]
+            targets += db.rows(f"SELECT * FROM targets WHERE id IN ({','.join('?' * len(ch))}) AND enabled=1 ORDER BY id", ch)
+        scope_label = (f"{len(targets)} seeds · " + ", ".join(t["label"] or t["value"] for t in targets[:3])
+                       + (f" +{len(targets) - 3} more" if len(targets) > 3 else "")) if targets else "batch"
+    elif target_id:
         targets = db.rows("SELECT * FROM targets WHERE id=? AND enabled=1", (target_id,))
         scope_label = targets[0]["label"] if targets else f"target {target_id}"
         # a scoped (per-asset) scan touches only the chosen IPs — show those, not the seed's whole CIDR, so the
@@ -2629,6 +2837,15 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     (target_id, scope_label, mode, profile, db.iso(), "nmap" if use_nmap else "passive-only", trigger, json.dumps(asset_ips or []))).lastrowid
     if policy:
         c.execute("UPDATE scans SET policy=? WHERE id=?", (policy, sid))
+    tids_all = [t["id"] for t in targets]
+    # read before this scan stamps itself as the seeds' latest attempt: did an interrupted scan just stop on them?
+    resume_since = None if (asset_ips or mode != "full") else _resume_since(tids_all, s)
+    if target_ids:
+        c.execute("UPDATE scans SET target_ids=? WHERE id=?", (json.dumps(sorted(tids_all)), sid))
+    for i in range(0, len(tids_all), 500):
+        ch = tids_all[i:i + 500]
+        c.execute(f"UPDATE targets SET last_attempt_at=?, last_attempt_scan_id=? WHERE id IN ({','.join('?' * len(ch))})",
+                  [db.iso(), sid] + ch)
     c.commit()
     STATUS.update(scan_id=sid, target=scope_label, mode=mode)
     pending = STATUS.pop("_artifact_pending_ids", None) or []
@@ -2982,732 +3199,1007 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
 
             A host belongs to exactly one target_id (the IP seed usually wins), so a domain seed that resolves to the
             same address had an empty known-port set: its warm sweep omitted the high ports and its active pass could
-            then count them as misses. Match the seed's value/hostname as well."""
-            out = {}
-            for kr in db.rows("""SELECT p.ip, p.port FROM ports p JOIN hosts h ON h.ip=p.ip
-                                 WHERE (h.target_id=? OR LOWER(h.hostname)=LOWER(?)
-                                        OR LOWER(h.hostname) LIKE '%.'||LOWER(?))
-                                   AND p.proto='tcp' AND p.state IN ('open','unverified')""", (tid, value, value)):
-                if not excl.excluded(kr["ip"]) and kr["ip"] not in cdn_ips:
-                    out.setdefault(kr["ip"], set()).add(kr["port"])
-            return out
+            then count them as misses. `_known_tcp_many` matches a domain seed's hosts by name as well."""
+            t = by_target[tid][0]
+            return _known_tcp_many([t], excl, cdn_ips).get(tid, {})
 
-        if can_discover and "fast" in phases and active_by_target:
-            STATUS.update(total=max(1, len(active_by_target)), done=0, phase="fast port discovery")
-            n_done = 0
+        def _int(key, default):
+            try:
+                return int(s.get(key) or default)
+            except (TypeError, ValueError):
+                return default
 
-            def _disc_one(tid, t, ips):
+        def _disc_group(members, value=None, stage_size=None, within=None, stamp_target=True):
+            """Sweep one discovery unit and land what it found. A unit is one seed (members = [(tid, t, ips)], the
+            pre-batching behaviour), several small seeds swept together (one masscan run instead of one per seed),
+            or one block of a large range (`value` = the block, `within` = is an address inside it). `stage_size` is
+            the address count the full sweep's one-stage / two-stage rule is judged on: the seed's for a block, the
+            batch's for a batch. `stamp_target` is False on all but a range's last block, so the seed's full-sweep
+            stamp needs every block. Returns the addresses found."""
+            single = len(members) == 1 and value is None
+            batched = len(members) > 1 and value is None
+            phase_fn = lambda m: STATUS.update(phase=m)
+            cancel = STATUS.get("cancel_event")
+            sd = s   # the wire rate is shared by every sweep of the process (_discovery_slots)
+            tids = [m[0] for m in members]
+            tid_set = set(tids)
+            members = [m for m in members if m[2] is None or m[2]]
+            if not members:
+                return set()   # every address of these seeds is excluded / out of scope
+            full_by_tid = {}
+            for tid, _t, _ips in members:
                 tgt_row = db.one("SELECT last_full_sweep_at FROM targets WHERE id=?", (tid,)) or {}
                 full_due = not _fresh(tgt_row.get("last_full_sweep_at"), s)
                 if s.get("policy_sweep") in ("top", "full"):   # a scheduled scan's policy names its sweep
                     full_due = s["policy_sweep"] == "full"
                 # "auto" leaves full_due exactly as the seed's last_full_sweep_at / full_sweep_days decided: top ports
                 # this week, the full 65,535 only when due. This is the mode a million-address seed has to use.
-                phase_fn = lambda m: STATUS.update(phase=m)
-                cancel = STATUS.get("cancel_event")
-                if ips is not None and not ips:
-                    return   # every address of this seed is excluded / out of scope
-                # the warm sweep always includes the ports already known open on this seed: a top-1000 sweep that
-                # skipped a known high port would otherwise read as "that port closed" in a fast-mode scan
-                known = _known_tcp(tid, t["value"])
-                top = sorted(set(top_tcp_ports(int(s.get("warm_top_ports") or 1000))) | set(tcp_major_ports(s))
-                             | {p for ps in known.values() for p in ps})
-                orig_ips = by_target[tid][1]
-                value = _scan_val(t, ips) if (ips is None or ips == orig_ips) else " ".join(ips)
-                cdn_here = [ip for ip in (ips or []) if ip in cdn_ips]
-                newcomers = []
-                found = {}
+                full_by_tid[tid] = full_due
+            # the warm sweep always includes the ports already known open on these seeds: a top-1000 sweep that
+            # skipped a known high port would otherwise read as "that port closed" in a fast-mode scan
+            known = _known_tcp_many([m[1] for m in members], excl, cdn_ips)
+            top = sorted(set(top_tcp_ports(int(s.get("warm_top_ports") or 1000))) | set(tcp_major_ports(s))
+                         | {p for kn in known.values() for ps in kn.values() for p in ps})
+            found = {}
+            swept = within   # is an address inside what this unit swept (None: the seed's own value)
+            if not single and swept is None:
+                swept_set = {ip for m in members for ip in (m[2] or [])}
+                swept = swept_set.__contains__
 
-                def _merge_found(f2):
-                    for ip, ps in f2.items():
-                        tgt_ports = found.setdefault(ip, {})
-                        for p, srcs in ps.items():
-                            tgt_ports.setdefault(p, set()).update(srcs)
-                def _full_sweep(scope_str):
-                    """All 65,535 ports. A scope of up to `full_sweep_one_stage_max` addresses (default 256, a /24) gets one
-                    masscan pass over every address and port, so no host can be skipped — at 3,000 packets/s that is
-                    ~22 s per address. A larger range is two-stage: a top-port sweep finds what answers, and only those
-                    hosts plus the ones the seed already knows get the full sweep (a /16 in one stage would take
-                    weeks). `full_sweep_live_only` = "0" sweeps every address in one stage whatever the size."""
-                    n_addr = _count_addrs(scope_str)
-                    try:
-                        one_stage_max = max(1, int(s.get("full_sweep_one_stage_max") or 256))
-                    except (TypeError, ValueError):
-                        one_stage_max = 256
-                    if s.get("full_sweep_live_only", "1") != "1" or n_addr <= one_stage_max:
-                        _merge_found(_fast_discover(scope_str, profile, s, phase_fn, cancel_event=cancel, ports=None,
-                                                    errors=disc_errors, exclude=excl, status=STATUS)[0])
-                        return
-                    top_found = _fast_discover(scope_str, profile, s, phase_fn, cancel_event=cancel, ports=top,
-                                               errors=disc_errors, exclude=excl, status=STATUS)[0]
-                    _merge_found(top_found)
-                    # live = the hosts the top-port pass found answering. No separate nmap ping sweep: it only added
-                    # hosts that answer ICMP yet have no common port open, many networks drop ICMP anyway, and it was
-                    # one more nmap run per range for little gain.
-                    live = set(top_found)
-                    # A host listening only on a port outside the top list (say 30000) answers nothing in stage 1. Hosts
-                    # this seed already knows — seen up by an earlier scan, or with a port claimed by Shodan / InternetDB
-                    # — get the full sweep anyway, so such a host is caught once any source has ever seen it.
-                    known_hosts = {r["ip"] for r in db.rows(
-                        """SELECT DISTINCT h.ip FROM hosts h LEFT JOIN ports p ON p.ip=h.ip
-                           WHERE (h.target_id=? OR LOWER(COALESCE(h.hostname,''))=LOWER(?))
-                             AND (h.up=1 OR p.state='claimed')""", (tid, t["value"]))}
-                    added = {ip for ip in known_hosts - live if tgt_of(ip) is not None}
-                    live |= added
-                    if live and s.get("cdncheck_enabled", "1") == "1":
-                        # a large range is not expanded up-front, so the pre-sweep cdn_ips set is empty: classify the
-                        # stage-1 survivors now or every CDN edge gets a 65,535-port sweep.
-                        late = cdn_classify(sorted(live), s)
-                        if late:
-                            cdn_ips.update(late)
-                            with _apply_lock:
-                                notes.append(f"{len(late)} CDN-fronted address(es) found at stage 2: top-port sweep only")
-                    live = sorted(ip for ip in live if ip not in cdn_ips and tgt_of(ip) is not None and not excl.excluded(ip))
-                    with _apply_lock:
-                        notes.append(f"full sweep: {len(live)} live host(s) of {n_addr} address(es) (answered a top port"
-                                     + (f", or already known: {len(added)})" if added else ")"))
-                    if live:
-                        phase_fn(f"fast ports · full 65,535 sweep of {len(live)} live host(s)")
-                        _merge_found(_fast_discover(" ".join(live), profile, s, phase_fn, cancel_event=cancel, ports=None,
-                                                    errors=disc_errors, exclude=excl, status=STATUS)[0])
+            def _merge_found(f2):
+                for ip, ps in f2.items():
+                    if swept is not None and not swept(ip):
+                        continue   # a tool's answer outside the unit it was given is never taken
+                    tgt_ports = found.setdefault(ip, {})
+                    for p, srcs in ps.items():
+                        tgt_ports.setdefault(p, set()).update(srcs)
 
-                # With no masscan / naabu, the only discovery engine is nmap, and an nmap -p- sweep of one internet host
-                # takes many minutes (it held the scan at "no results" for 10+ min). The top ports + major ports are
-                # swept instead and land at once; the full sweep runs only when a fast engine is installed or the
-                # setting nmap_full_sweep_without_masscan is "1".
-                fast_engine = (s.get("tcp_discovery_engine") or "masscan") != "nmap" and (have("masscan") or have("naabu"))
-                if not fast_engine and s.get("nmap_full_sweep_without_masscan", "0") != "1" \
-                        and s.get("policy_sweep") != "full":
-                    if full_due:
-                        why = ("nmap is the chosen discovery engine" if s.get("tcp_discovery_engine") == "nmap"
-                               else "masscan is not installed")
-                        with _apply_lock:
-                            notes.append(f"full 65,535-port sweep skipped: {why}, so nmap swept the top {len(top)} ports "
-                                         "(choose 'All 65,535 ports' in Scan Policies to sweep everything with nmap)")
-                    full_due = False
-                if full_due:
-                    rest = [ip for ip in (ips or []) if ip not in cdn_ips]
-                    if cdn_here:
-                        if rest:
-                            _full_sweep(" ".join(rest))
-                        _merge_found(_fast_discover(" ".join(cdn_here), profile, s, phase_fn, cancel_event=cancel, ports=top,
-                                                    errors=disc_errors, exclude=excl, status=STATUS)[0])
-                    else:
-                        _full_sweep(value)
-                else:
-                    _merge_found(_fast_discover(value, profile, s, phase_fn, cancel_event=cancel, ports=top,
-                                                errors=disc_errors, exclude=excl, status=STATUS)[0])
-                    # a host that answers but has never had a full sweep gets one now, on just those addresses —
-                    # unless it is a CDN / shared edge (classified now if it came from an unexpanded range)
-                    newcomers = [ip for ip in found if not _host_full_swept(ip, s) and ip not in cdn_ips] if fast_engine \
-                        or s.get("nmap_full_sweep_without_masscan", "0") == "1" else []
-                    if newcomers and s.get("cdncheck_enabled", "1") == "1":
-                        late = cdn_classify(newcomers, s)
-                        cdn_ips.update(late)
-                        newcomers = [ip for ip in newcomers if ip not in late]
-                    if newcomers:
-                        phase_fn(f"fast ports · full sweep of {len(newcomers)} new host(s)")
-                        _merge_found(_fast_discover(" ".join(newcomers), profile, s, phase_fn, cancel_event=cancel, ports=None,
-                                                    errors=disc_errors, exclude=excl)[0])
-                for ip, port_sources in found.items():
+            landed = set()
+
+            def _land(ips, stream=True):
+                """Land what discovery found on these addresses (scope guard, merge, partial apply) and, when the
+                active phase runs, hand them to it at once: their sweep is over, so nmap can start on them while the
+                rest of this unit is still being swept."""
+                out = []
+                for ip in ips:
+                    port_sources = found.get(ip)
+                    if ip in landed or not port_sources:
+                        continue
                     if tgt_of(ip) is None or excl.excluded(ip):
                         continue   # scope guard: discovery output outside the seed (or excluded) is dropped
+                    if not single and value is None and tgt_of(ip) not in tid_set:
+                        continue   # a batch keeps only its own seeds' addresses
+                    landed.add(ip)
                     with _apply_lock:
                         discovered.setdefault(ip, set()).update(port_sources)
                         active_seen.add(ip)
                     merge_into(ip, {"ports": [{"port": p, "proto": "tcp", "service": "", "product": "", "version": "",
                                                "source": "+".join(sorted(srcs))} for p, srcs in port_sources.items()], "vulns": []})
                     apply_ip(ip, partial=True)
-                # stamp the sweeps that ran: a full sweep stamps the seed and every non-CDN host it reached; a top
-                # sweep stamps only the new hosts that were just given their full sweep above. A sweep with failed
-                # lanes is not a full sweep and stamps nothing.
-                if disc_errors:
-                    pass
-                elif full_due and found:
-                    with _apply_lock:
-                        for ip in found:
-                            if ip not in cdn_ips:
-                                db.get_conn().execute("UPDATE hosts SET full_sweep_at=? WHERE ip=?", (db.iso(), ip))
-                        if not scoped:
-                            db.get_conn().execute("UPDATE targets SET last_full_sweep_at=? WHERE id=?", (db.iso(), tid))
-                elif newcomers:
-                    with _apply_lock:
-                        for ip in newcomers:
-                            db.get_conn().execute("UPDATE hosts SET full_sweep_at=? WHERE ip=?", (db.iso(), ip))
-                db.get_conn().execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
-                db.get_conn().commit()
-            with ThreadPoolExecutor(max_workers=min(tgt_workers, max(1, len(active_by_target)))) as ex:
-                futs = [ex.submit(_disc_one, tid, t, ips) for tid, (t, ips) in active_by_target.items()]
-                for f in as_completed(futs):
+                    out.append(ip)
+                if stream and out and active_on:
+                    ready.append(("hosts", out))
+                return out
+
+            def _release_silent(sub, still):
+                """Small seeds of `sub` that answered nothing in this unit's top-port sweep and are not swept again
+                (`still`) go to their major-port nmap check and UDP pass now, beside the rest of the sweep, instead
+                of after it. The scan thread re-checks them (passive claims, known ports) before it takes them."""
+                if not active_on or "fast" not in phases:
+                    return
+                out = []
+                for tid, _t, ips in sub:
+                    if ips is None or not (0 < len(ips) <= 64) or known.get(tid):
+                        continue
+                    if any(ip in found or ip in still or ip in cdn_ips for ip in ips):
+                        continue
+                    out.append(tid)
+                if out:
+                    ready.append(("silent", out))
+
+            def _full_ports(scope_str, status=True):
+                """A 65,535-port sweep of these addresses. Up to 4,096 addresses are swept in groups of
+                discovery_stream_hosts (at most 64 groups), one after another at the unit's full rate, and each
+                group's hosts are landed and handed to nmap as soon as the group is done: the full sweep is the
+                longest step of a scan (~22 s per address at 3,000 packets/s), and nmap / nuclei no longer wait
+                for all of it. Each group pays masscan's 10 s wait once (16 hosts: +3 %)."""
+                group = max(0, _int("discovery_stream_hosts", 16))
+                addrs = _expand_addrs(scope_str, 4096) if group and active_on else None
+                if not addrs or len(addrs) <= group:
+                    _merge_found(_fast_discover(scope_str, profile, sd, phase_fn, cancel_event=cancel, ports=None,
+                                                errors=disc_errors, exclude=excl, status=STATUS if status else None)[0])
+                    return
+                gsize = max(group, -(-len(addrs) // 64))
+                for i in range(0, len(addrs), gsize):
                     _checkpoint(job)
-                    f.result()   # re-raise ScanCancelled / surface a genuine error
-                    n_done += 1
-                    STATUS["done"] = n_done
-            if disc_errors:
-                degraded.append(f"discovery failed ({'; '.join(sorted(set(disc_errors))[:2])})")
+                    grp = addrs[i:i + gsize]
+                    _merge_found(_fast_discover(" ".join(grp), profile, sd, phase_fn, cancel_event=cancel, ports=None,
+                                                errors=disc_errors, exclude=excl, status=STATUS if status else None)[0])
+                    _land(grp)
 
-        _join_side()   # the active phase verifies passive claims too, so the side passes must be in
-        # ---------------- phase 3: active — service versions on the known ports, then nuclei ----------------
-        if use_nmap and "active" in phases and active_by_target:
-            STATUS.update(total=max(1, len(active_by_target)), done=0, phase="active scan")
-            n_done = 0
-            shots_left = int(s.get("screenshot_cap") or 60)
-            # Per-target workers share a deep/enrich budget, so split it across the concurrent targets to keep the
-            # total thread count bounded (tgt_workers × inner-workers stays near the configured deep_workers).
-            inner_div = max(1, min(tgt_workers, max(1, len(active_by_target))))
-
-            def _verify_host(ip, pset, known_p):
-                """nmap one host on its own ports — one run: the ports masscan found, the ports passive sources claim,
-                the ports open before and the major ports. No second "re-check" run for known ports it missed: a port
-                is closed only after it is missed in port_close_misses (2) consecutive scans, which already absorbs a
-                lost packet."""
-                errs = []
-                r1 = _nmap_detail(ip, pset, profile, s, lambda m: None, STATUS.get("cancel_event"), errors=errs)
-                if s.get("cve_match_enabled", "1") == "1" and r1:
-                    # every open port's product + version matched to known CVEs in Python (vulners, then NVD), so
-                    # versions get CVEs even when nmap's own vulners script cannot reach vulners.com
-                    from . import cvematch
-                    for rip, rec in r1.items():
-                        try:
-                            got = cvematch.match_ports(rec.get("ports") or [], s)
-                        except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
-                            got = []
-                            with _apply_lock:
-                                cve_errs.append(sources.net_reason(e))
-                        have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
-                        rec.setdefault("vulns", []).extend(
-                            v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
-                        if cvematch.last_errors:
-                            with _apply_lock:
-                                cve_errs.extend(sorted(set(cvematch.last_errors.values()))[:2])
-                if errs:
-                    with _apply_lock:
-                        unreliable_ips.add(ip)
-                return r1
-
-            def _active_one(tid, t, ips):
-                nonlocal n_done, shots_left
-                STATUS["target_id"] = tid
-                # for a large (unexpanded) range, the IPs to version-scan are the ones discovery actually found
-                tips = ips if ips is not None else [ip for ip in discovered if tgt_of(ip) == tid]
-                # ports already known open on this seed's hosts are re-verified every scan, even when this sweep
-                # (a top-port sweep) did not reach them — a cheap rescan that catches closures. A scoped (asset) scan
-                # re-verifies only its chosen hosts; excluded / out-of-scope hosts are never touched.
-                known_by_ip = _known_tcp(tid, t["value"])
-                if scoped:
-                    known_by_ip = {ip: ps for ip, ps in known_by_ip.items() if ip in (ips or [])}
-                # CDN / shared-edge addresses get the discovery sweep but never service probes / vuln scans: findings
-                # there describe the provider's edge, not the tenant.
-                tips = [ip for ip in dict.fromkeys(list(tips) + [ip for ip in known_by_ip if ip not in tips])
-                        if ip not in cdn_ips]
-                tips = excl.filter(tips)
-                # The deep stage's switches, read once per seed. Each host flows from its own nmap verification
-                # straight into its crawl → nuclei → web & TLS pass (below), so they are needed before any host is done.
-                slow_on = any(s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
-                # a light policy (daily: httpx / tlsx only) is not a deep pass: it must not stamp the fingerprint
-                # that lets the next scan skip nuclei and the crawl
-                slow_full = s.get("policy_sweep") is None or all(
-                    s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
-                # Incremental deep pass: nuclei (108-224 s/host measured), web & TLS (54-168 s) and the crawl are the
-                # scan's whole cost, and on a repeat scan of an unchanged host they re-measure the same services.
-                # Skip only on an identical TCP service fingerprint within deep_recheck_hours — and record the skipped
-                # engines as "did not answer" so their old findings stay open instead of being closed on silence.
-                recheck_on = not deep and slow_on and int(s.get("deep_recheck_hours") or 0) > 0
-                crawl_on = enrich.crawl_ready(s)   # hakrawler, plus gospider / xnLinkFinder when switched on
-                nuc_on = s.get("nuclei_enabled", "1") == "1"
-                enr_on = s.get("enrich_enabled", "1") == "1"
-                deep_workers = max(1, min(32, int(s.get("deep_workers") or 10) // inner_div))
-                skip_deep = set()
-                deep_hard = set()     # hosts whose slow engines did not answer at all — not a baseline to skip on
-                deep_fp = {}          # ip -> service fingerprint taken BEFORE the slow engines ran (like-for-like)
-                crawl_urls = {}
-                nuc_status = {}
-                enrich_dead = {}
-                planned = set()
-                deep_q = deque()      # hosts verified and waiting for a deep worker
-                deep_plans = []       # every host handed to the deep stage (progress counter)
-
-                def _merge_verified(recs):
-                    """Scan thread: merge nmap records, land them at once (partial apply — the versions show in the
-                    console while other hosts are still in nmap) and return the addresses they covered."""
-                    got = []
-                    for ip, rec in (recs or {}).items():
-                        if tgt_of(ip) is not None and not excl.excluded(ip):
-                            if rec.get("ports"):
-                                with _apply_lock:
-                                    active_seen.add(ip)
-                            merge_into(ip, rec)
-                            if ip not in tips:
-                                tips.append(ip)
-                            apply_ip(ip, partial=True)
-                            got.append(ip)
-                    return got
-
-                def _plan_deep(ip):
-                    """Scan thread, once the host's verification is merged: fingerprint it, decide which slow engines
-                    run on it and freeze the record they work from. Queues the host for a deep worker."""
-                    nonlocal shots_left
-                    if ip in planned:
-                        return
-                    planned.add(ip)
-                    with _apply_lock:
-                        r = merged.get(ip)
-                        ports = list(r["ports"]) if r else []
-                        rec_copy = dict(r, ports=ports) if r else None
-                        unverified = ip in unreliable_ips
-                    fp = deep_fingerprint(ports)
-                    deep_fp[ip] = fp
-                    # a host whose nmap verification failed has no measured fingerprint to call "unchanged" on
-                    if recheck_on and not unverified:
-                        due, _why = _slow_pass_due(ip, fp, s)
-                        if not due:
-                            skip_deep.add(ip)
-                            with _apply_lock:
-                                failed_by_ip.setdefault(ip, set()).update(_DEEP_ENGINES)
-                            return
-                    if not r:
-                        return
-                    web = enrich.web_targets(ports)
-                    plan = {"ip": ip, "ports": ports, "rec": rec_copy, "web": web, "crawl": crawl_on and bool(web),
-                            "nuc": nuc_on, "enr": enr_on and bool(web or enrich.tls_ports(ports, [])), "shot": False}
-                    if not (plan["crawl"] or plan["nuc"] or plan["enr"]):
-                        return
-                    if plan["enr"]:
-                        with _apply_lock:   # screenshot cap is shared across the parallel targets
-                            if shots_left > 0:
-                                shots_left -= 1
-                                plan["shot"] = True
-                    if plan["nuc"]:
-                        nuc_status[ip] = {}
-                    deep_q.append(plan)
-                    deep_plans.append(ip)
-
-                def _deep_run(plan):
-                    """Deep worker: crawl, then nuclei (fed the crawled pages), then web & TLS, one after the other on
-                    this host — both at once against the same host made nuclei judge it "unresponsive" and skip it.
-                    -> (ip, crawled urls | None, nuclei vulns | None, web/TLS record | None, web/TLS exception | None)"""
-                    ip = plan["ip"]
-                    urls = vulns = er = err = None
-                    if plan["crawl"]:
-                        try:
-                            bases = [f"{sch}://{ip}:{p}" for p, sch in plan["web"]]
-                            # scope guard: only this host's own pages go on to nuclei / mirror / screenshots
-                            urls = _same_host_urls(ip, enrich.katana_crawl(bases, s)) or None
-                        except ScanCancelled:
-                            raise
-                        except Exception:  # noqa: BLE001 - one crawl failing never aborts the scan
-                            urls = None
-                    if plan["nuc"]:
-                        try:
-                            vulns = _run_nuclei(ip, plan["ports"], lambda m: None, STATUS.get("cancel_event"),
-                                                urls, nuc_status[ip], s)
-                        except ScanCancelled:
-                            raise
-                        except Exception:  # noqa: BLE001 - one host failing never aborts the batch
-                            vulns = []
-                            nuc_status[ip]["status"] = "error"
-                    if plan["enr"]:
-                        try:
-                            er = enrich.enrich_host(ip, plan["rec"], s, profile, allow_shot=plan["shot"])
-                        except ScanCancelled:
-                            raise
-                        except Exception as e:  # noqa: BLE001
-                            err = e
-                    return ip, urls, vulns, er, err
-
-                def _deep_done(ip, urls, vulns, er, err):
-                    """Scan thread: record one host's deep results (the DB write stays on this thread)."""
-                    if urls:
-                        crawl_urls[ip] = urls
-                    if ip in nuc_status:
-                        st = nuc_status[ip].get("status")
-                        if st in ("timeout", "error"):
-                            # timed out / failed is not "0 findings": its silence must not fix nuclei findings,
-                            # and a host whose slow engines never answered has no fingerprint worth skipping on.
-                            with _apply_lock:
-                                failed_by_ip.setdefault(ip, set()).add("nuclei")
-                                nuclei_failed.append(f"{ip} {st}")
-                            deep_hard.add(ip)
-                        elif st == "partial":
-                            # nuclei dropped targets it judged unresponsive: its silence proves nothing about
-                            # exactly those ports, so closure is suppressed per port instead of per host.
-                            ports_ = skipped_port_set(nuc_status[ip].get("skipped") or ())
-                            with _apply_lock:
-                                nuclei_skipped_by_ip.setdefault(ip, set()).update(ports_)
-                                nuclei_partial.append(f"{ip} {len(ports_)}")
-                        if vulns:
-                            merge_into(ip, {"ports": [], "vulns": vulns})
-                    if err is not None:
-                        notes.append(f"web/TLS {ip}: {str(err)[:60]}")
-                        deep_hard.add(ip)
+            def _full_sweep(scope_str, sub, force=None):
+                """All 65,535 ports. A scope of up to `full_sweep_one_stage_max` addresses (default 256, a /24) gets one
+                masscan pass over every address and port, so no host can be skipped — at 3,000 packets/s that is
+                ~22 s per address. A larger range (or a block of one, or a batch of small seeds swept together) is
+                two-stage: a top-port sweep finds what answers, and only those hosts plus the ones the seeds already
+                know get the full sweep (a /16 in one stage would take weeks). `full_sweep_live_only` = "0" sweeps
+                every address in one stage whatever the size."""
+                n_addr = _count_addrs(scope_str) if batched else (stage_size or _count_addrs(scope_str))
+                one_stage_max = max(1, _int("full_sweep_one_stage_max", 256))
+                if force == "two":
+                    n_addr = max(n_addr, one_stage_max + 1)   # one-address seeds of a batch: judged as one range
+                elif force == "one":
+                    n_addr = 1   # small seeds of a batch that each keep their one-stage rule, swept in one go
+                if s.get("full_sweep_live_only", "1") != "1" or n_addr <= one_stage_max:
+                    _full_ports(scope_str)
+                    return
+                top_found = _fast_discover(scope_str, profile, sd, phase_fn, cancel_event=cancel, ports=top,
+                                           errors=disc_errors, exclude=excl, status=STATUS)[0]
+                _merge_found(top_found)
+                # live = the hosts the top-port pass found answering. No separate nmap ping sweep: it only added
+                # hosts that answer ICMP yet have no common port open, many networks drop ICMP anyway, and it was
+                # one more nmap run per range for little gain.
+                live = {ip for ip in top_found if swept is None or swept(ip)}
+                # A host listening only on a port outside the top list (say 30000) answers nothing in stage 1. Hosts
+                # these seeds already know — seen up by an earlier scan, or with a port claimed by Shodan / InternetDB
+                # — get the full sweep anyway, so such a host is caught once any source has ever seen it.
+                known_hosts = set().union(*_known_hosts_many([m[1] for m in sub]).values())
+                sub_tids = {m[0] for m in sub}
+                added = {ip for ip in known_hosts - live if tgt_of(ip) in sub_tids and (swept is None or swept(ip))}
+                live |= added
+                if live and s.get("cdncheck_enabled", "1") == "1":
+                    # a large range is not expanded up-front, so the pre-sweep cdn_ips set is empty: classify the
+                    # stage-1 survivors now or every CDN edge gets a 65,535-port sweep.
+                    late = cdn_classify(sorted(live), s)
+                    if late:
+                        cdn_ips.update(late)
                         with _apply_lock:
-                            failed_by_ip.setdefault(ip, set()).update(_ENRICH_ENGINES)
-                    elif er is not None:
-                        if er.get("intercepted"):
-                            with _apply_lock:
-                                for port_, proxy_ in er["intercepted"].items():
-                                    intercepted.setdefault(proxy_, set()).add((ip, port_))
-                        if er.get("silent"):
-                            with _apply_lock:
-                                for port_, why_ in er["silent"].items():
-                                    silent_web.setdefault(ip, {})[port_] = why_
-                        if er["ports"] or er["vulns"] or er["web"]:
-                            merge_into(ip, er)
-                        # The host's other engines can all return data while one of them died, and
-                        # `enrich_host` still returns normally. Without this the dead engine is credited as
-                        # having run, and last scan's nikto / TLS finding on this host takes an authoritative
-                        # "miss" and is auto-closed on a probe that never answered.
-                        dead = set(er.get("failed") or ()) & _ENRICH_ENGINES
-                        if dead:
-                            with _apply_lock:
-                                failed_by_ip.setdefault(ip, set()).update(dead)
-                            for t_ in dead:
-                                enrich_dead[t_] = enrich_dead.get(t_, 0) + 1
-                    apply_ip(ip, partial=True)
+                            notes.append(f"{len(late)} CDN-fronted address(es) found at stage 2: top-port sweep only")
+                live = sorted(ip for ip in live if ip not in cdn_ips and tgt_of(ip) is not None and not excl.excluded(ip))
+                _release_silent(sub, set(live))
+                with _apply_lock:
+                    sweep_notes.append((len(live), _count_addrs(scope_str), len(added)))
+                if live:
+                    phase_fn(f"fast ports · full 65,535 sweep of {len(live)} live host(s)")
+                    _full_ports(" ".join(live))
 
-                verify_jobs = []
-                recs = {}
-                if "fast" in phases:
-                    # Version-scan ONLY the hosts the fast phase proved have open ports — never the whole CIDR.
-                    # Because the -sV pass uses -Pn, handing nmap a /24 makes it service-probe all 256 addresses
-                    # (dead ones included), which is the classic sparse-subnet stall that takes hours. Restricting
-                    # to the live IPs turns a /24 from ~2 h into seconds-to-minutes (masscan sweep → nmap -sV on
-                    # just the open hosts/ports).
-                    live_ips, psets = [], {}
-                    for ip in tips:
-                        _checkpoint(job)
+            # With no masscan / naabu, the only discovery engine is nmap, and an nmap -p- sweep of one internet host
+            # takes many minutes (it held the scan at "no results" for 10+ min). The top ports + major ports are
+            # swept instead and land at once; the full sweep runs only when a fast engine is installed or the
+            # setting nmap_full_sweep_without_masscan is "1".
+            fast_engine = (s.get("tcp_discovery_engine") or "masscan") != "nmap" and (have("masscan") or have("naabu"))
+            if not fast_engine and s.get("nmap_full_sweep_without_masscan", "0") != "1" \
+                    and s.get("policy_sweep") != "full":
+                if any(full_by_tid.values()):
+                    why = ("nmap is the chosen discovery engine" if s.get("tcp_discovery_engine") == "nmap"
+                           else "masscan is not installed")
+                    with _apply_lock:
+                        note = (f"full 65,535-port sweep skipped: {why}, so nmap swept the top {len(top)} ports "
+                                "(choose 'All 65,535 ports' in Scan Policies to sweep everything with nmap)")
+                        if note not in notes:
+                            notes.append(note)
+                full_by_tid = {tid: False for tid in full_by_tid}
+            full_sub = [m for m in members if full_by_tid[m[0]]]
+            top_sub = [m for m in members if not full_by_tid[m[0]]]
+            newcomers, full_found = [], set()
+
+            def _unit_value(sub):
+                if value is not None:
+                    return value
+                if single:
+                    tid, t, ips = sub[0]
+                    orig_ips = by_target[tid][1]
+                    return _scan_val(t, ips) if (ips is None or ips == orig_ips) else " ".join(ips)
+                return " ".join(ip for _tid, _t, ips in sub for ip in ips)
+
+            if full_sub:
+                ips_all = None if (value is not None or any(m[2] is None for m in full_sub)) else \
+                    [ip for m in full_sub for ip in m[2]]
+                cdn_here = [ip for ip in (ips_all or []) if ip in cdn_ips]
+                if batched:
+                    # Seeds swept together. The one-address seeds are judged as one range — top ports first, all
+                    # 65,535 only on the hosts that answer or are known — instead of a one-stage sweep each (~22 s
+                    # per address at 3,000 pps: 2,000 seeds were 12 h of masscan). A seed of several addresses keeps
+                    # its own rule (a /24 still gets every port on every address). full_sweep_batch_one_stage = 1
+                    # keeps every seed's own rule.
+                    one_max = max(1, _int("full_sweep_one_stage_max", 256))
+                    if s.get("full_sweep_batch_one_stage", "0") == "1":
+                        small_ = [m for m in full_sub if len(m[2]) <= one_max]
+                        groups_ = [([m], None) for m in full_sub if len(m[2]) > one_max] + ([(small_, "one")] if small_ else [])
+                    else:
+                        groups_ = [([m], None) for m in full_sub if len(m[2]) > 1]
+                        ones = [m for m in full_sub if len(m[2]) == 1]
+                        if ones:
+                            groups_.append((ones, "two"))
+                    for sub_, force in groups_:
+                        rest = [ip for m in sub_ for ip in m[2] if ip not in cdn_ips]
+                        if rest:
+                            _full_sweep(" ".join(rest), sub_, force=force)
+                    if cdn_here:
+                        _merge_found(_fast_discover(" ".join(cdn_here), profile, sd, phase_fn, cancel_event=cancel, ports=top,
+                                                    errors=disc_errors, exclude=excl, status=STATUS)[0])
+                elif cdn_here:
+                    rest = [ip for ip in ips_all if ip not in cdn_ips]
+                    if rest:
+                        _full_sweep(" ".join(rest), full_sub)
+                    _merge_found(_fast_discover(" ".join(cdn_here), profile, sd, phase_fn, cancel_event=cancel, ports=top,
+                                                errors=disc_errors, exclude=excl, status=STATUS)[0])
+                else:
+                    _full_sweep(_unit_value(full_sub), full_sub)
+                full_found = set(found)   # the full sweep runs first in a unit, so everything so far is its
+            if top_sub:
+                _merge_found(_fast_discover(_unit_value(top_sub), profile, sd, phase_fn, cancel_event=cancel, ports=top,
+                                            errors=disc_errors, exclude=excl, status=STATUS)[0])
+                # a host that answers but has never had a full sweep gets one now, on just those addresses —
+                # unless it is a CDN / shared edge (classified now if it came from an unexpanded range)
+                newcomers = [ip for ip in found if ip not in full_found and not _host_full_swept(ip, s)
+                             and ip not in cdn_ips] if fast_engine \
+                    or s.get("nmap_full_sweep_without_masscan", "0") == "1" else []
+                if newcomers and s.get("cdncheck_enabled", "1") == "1":
+                    late = cdn_classify(newcomers, s)
+                    cdn_ips.update(late)
+                    newcomers = [ip for ip in newcomers if ip not in late]
+                # the hosts with nothing left to sweep go on to nmap now
+                _land([ip for ip in found if ip not in set(newcomers)])
+                _release_silent(top_sub, set(newcomers))
+                if newcomers:
+                    phase_fn(f"fast ports · full sweep of {len(newcomers)} new host(s)")
+                    _full_ports(" ".join(newcomers), status=False)
+            _land(list(found), stream=False)   # the rest: the unit's completion hands its seeds on (_prep)
+            kept = set(landed)
+            # stamp the sweeps that ran: a full sweep stamps the seed and every non-CDN host it reached; a top
+            # sweep stamps only the new hosts that were just given their full sweep above. A sweep with failed
+            # lanes is not a full sweep and stamps nothing.
+            conn = db.get_conn()
+            if not disc_errors:
+                with _apply_lock:
+                    if full_sub and full_found:
+                        for ip in full_found:
+                            if ip not in cdn_ips:
+                                conn.execute("UPDATE hosts SET full_sweep_at=? WHERE ip=?", (db.iso(), ip))
+                        full_hit.update(m[0] for m in full_sub)
+                    if full_sub and stamp_target and not scoped:
+                        # a range swept block by block is stamped on its last block, when any block reached a host
+                        for tid, _t, _ips in full_sub:
+                            if tid in full_hit:
+                                conn.execute("UPDATE targets SET last_full_sweep_at=? WHERE id=?", (db.iso(), tid))
+                    for ip in newcomers:
+                        conn.execute("UPDATE hosts SET full_sweep_at=? WHERE ip=?", (db.iso(), ip))
+            for tid in tids:
+                conn.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
+            conn.commit()
+            return kept
+
+        # ---------------- phase 2 + 3 as one pipeline ----------------
+        # Discovery units run on a pool; as each unit finishes, its seeds' hosts are prepared for the active phase and
+        # flow host by host through nmap -sV -> crawl / nuclei / web & TLS on ONE scan-wide pool. Before, discovery
+        # had to finish for every seed before any nmap started, and the active phase ran seed by seed with the
+        # verify / deep pools split per seed: a scan of 2,000 one-address seeds verified two hosts at a time and ran
+        # 2,000 masscans, 2,000 nmap -sV and 2,000 nmap -sU (measured with easm/scripts/bench_scale.py).
+        ready = deque()       # host lists a unit finished sweeping before the unit itself ended (streamed to nmap)
+        sweep_notes = []      # (live hosts, addresses, of which known) per full sweep
+        full_hit = set()      # seeds a full sweep of this scan reached (a range's blocks add up)
+        disc_on = can_discover and "fast" in phases and bool(active_by_target)
+        active_on = use_nmap and "active" in phases and bool(active_by_target)
+        units = []            # (members, value, stage_size, within, stamp_target, label)
+        chained = {}          # tid -> remaining blocks of a large range, swept one after another
+        if disc_on:
+            batch_cap = max(0, _int("discovery_batch_ips", 1024))
+            stream_n = max(0, _int("discovery_stream_ips", 4096))
+            small = [(tid, t, ips) for tid, (t, ips) in active_by_target.items() if ips is not None]
+            large = [(tid, t, ips) for tid, (t, ips) in active_by_target.items() if ips is None]
+            if batch_cap and len(small) > 1:
+                for grp in _batch_members(small, batch_cap):
+                    if len(grp) == 1:
+                        units.append((grp, None, None, None, True, grp[0][1]["value"]))
+                    else:
+                        n_grp = sum(len(m[2]) for m in grp)
+                        units.append((grp, None, n_grp, None, True, f"{len(grp)} seeds · {n_grp} addresses"))
+            else:
+                units += [([m], None, None, None, True, m[1]["value"]) for m in small]
+            for m in large:
+                blocks = _chunk_scope(m[1]["value"], stream_n) if stream_n else [m[1]["value"]]
+                if len(blocks) <= 1:
+                    units.append(([m], None, None, None, True, m[1]["value"]))
+                    continue
+                size = db.parse_scope(m[1]["value"])[2]
+                chained[m[0]] = [([m], b, size, _within_fn(b), i == len(blocks) - 1, f"{m[1]['value']} · block {i + 1}/{len(blocks)}")
+                                 for i, b in enumerate(blocks)]
+                units.append(chained[m[0]].pop(0))
+            n_units_total = len(units) + sum(len(v) for v in chained.values())
+            if len(small) > 1 and batch_cap:
+                notes.append(f"{len(small)} seeds swept together in {sum(1 for u in units if u[1] is None and len(u[0]) > 1)} batch(es)"
+                             if any(len(u[0]) > 1 for u in units) else f"{len(small)} seeds")
+        else:
+            n_units_total = 0
+
+        # ---- the active pipeline's state (scan-wide) ----
+        shots_left = int(s.get("screenshot_cap") or 60)
+        slow_on = any(s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
+        # a light policy (daily: httpx / tlsx only) is not a deep pass: it must not stamp the fingerprint
+        # that lets the next scan skip nuclei and the crawl
+        slow_full = s.get("policy_sweep") is None or all(
+            s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
+        # Incremental deep pass: nuclei (108-224 s/host measured), web & TLS (54-168 s) and the crawl are the
+        # scan's whole cost, and on a repeat scan of an unchanged host they re-measure the same services.
+        # Skip only on an identical TCP service fingerprint within deep_recheck_hours — and record the skipped
+        # engines as "did not answer" so their old findings stay open instead of being closed on silence.
+        recheck_on = not deep and slow_on and int(s.get("deep_recheck_hours") or 0) > 0
+        crawl_on = enrich.crawl_ready(s) if active_on else False   # hakrawler, plus gospider / xnLinkFinder when on
+        nuc_on = s.get("nuclei_enabled", "1") == "1"
+        enr_on = s.get("enrich_enabled", "1") == "1"
+        deep_workers = max(1, min(32, _int("deep_workers", 10)))
+        skip_deep = set()
+        resumed = set()       # hosts an interrupted scan of these seeds already finished (resume_window_hours)
+        deep_hard = set()     # hosts whose slow engines did not answer at all — not a baseline to skip on
+        deep_fp = {}          # ip -> service fingerprint taken BEFORE the slow engines ran (like-for-like)
+        fp_stamped = set()
+        crawl_urls = {}
+        nuc_status = {}
+        enrich_dead = {}
+        planned = set()
+        deep_q = deque()      # hosts verified and waiting for a deep worker
+        deep_plans = []       # every host handed to the deep stage (progress counter)
+        all_tips = {}         # ip -> seed: every host the active phase touched (ordered)
+        prepped = set()       # seeds whose hosts were handed to the active phase
+        vq = deque()          # ("v", ip, pset, known) one host | ("b", ips, kind, tid, value) one batch nmap run
+        udp_pending = []      # hosts waiting for a UDP batch
+        udp_errs = []
+        silent_pending = []   # small seeds' addresses the sweep found nothing on (nmap-checked in batches)
+        udp_on = active_on and s.get("udp_enabled", "1") == "1"
+        udp_batch = max(1, _int("udp_batch_hosts", 32))
+        udp_workers = max(1, _int("udp_workers", 2))
+        silent_batch = max(1, _int("silent_verify_batch", 64))
+
+        def _fp_stamp(ip):
+            """Remember what the slow engines just measured on this host, as soon as its own deep pass is over (an
+            interrupted scan keeps the progress: the resumed one skips this host). The fingerprint is the one taken
+            BEFORE enrich ran, so the comparison is like-for-like. A pass with the slow engines switched off is not
+            one, a host whose nuclei or web/TLS pass never answered is not a baseline either, and neither is a host
+            whose nmap verification failed (its ports were never measured) — but one that skipped a target under
+            load still is, or the speed-up would never apply to a busy host."""
+            fp = deep_fp.get(ip) or ""
+            if (ip in fp_stamped or not fp or not slow_on or not slow_full or ip in skip_deep or ip in deep_hard
+                    or ip in unreliable_ips or ip in resumed):
+                return
+            fp_stamped.add(ip)
+            db.get_conn().execute("UPDATE hosts SET deep_fp=?, deep_at=? WHERE ip=?", (fp, db.iso(), ip))
+
+        def _verify_host(ip, pset, known_p):
+            """nmap one host on its own ports — one run: the ports masscan found, the ports passive sources claim,
+            the ports open before and the major ports. No second "re-check" run for known ports it missed: a port
+            is closed only after it is missed in port_close_misses (2) consecutive scans, which already absorbs a
+            lost packet."""
+            errs = []
+            r1 = _nmap_detail(ip, pset, profile, s, lambda m: None, STATUS.get("cancel_event"), errors=errs)
+            if s.get("cve_match_enabled", "1") == "1" and r1:
+                # every open port's product + version matched to known CVEs in Python (vulners, then NVD), so
+                # versions get CVEs even when nmap's own vulners script cannot reach vulners.com
+                from . import cvematch
+                for rip, rec in r1.items():
+                    try:
+                        got = cvematch.match_ports(rec.get("ports") or [], s)
+                    except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
+                        got = []
+                        with _apply_lock:
+                            cve_errs.append(sources.net_reason(e))
+                    have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
+                    rec.setdefault("vulns", []).extend(
+                        v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
+                    if cvematch.last_errors:
+                        with _apply_lock:
+                            cve_errs.extend(sorted(set(cvematch.last_errors.values()))[:2])
+            if errs:
+                with _apply_lock:
+                    unreliable_ips.add(ip)
+            return r1
+
+        def _verify_batch(ips, kind, tid, value):
+            """One nmap run over several addresses: the major-port check of small seeds the sweep found nothing on
+            ("silent"), or the profile scan of a seed when the scan has no discovery phase ("profile")."""
+            errs = []
+            if kind == "silent":
+                recs = _nmap_detail(" ".join(ips), set(), profile, s, lambda m: None,
+                                    cancel_event=STATUS.get("cancel_event"), errors=errs)
+                with _apply_lock:
+                    unreliable_ips.update(errs)
+                return recs
+            recs = _run_nmap(value, profile, lambda m: None, cancel_event=STATUS.get("cancel_event"), errors=errs)
+            if errs:
+                with _apply_lock:   # the whole profile scan failed: nothing on this seed may close
+                    unreliable_ips.update(ips)
+                    unreliable_ips.update(_known_tcp(tid, by_target[tid][0]["value"]))
+                    unreliable_tids.add(tid)
+            return recs
+
+        def _merge_verified(recs):
+            """Scan thread: merge nmap records, land them at once (partial apply — the versions show in the
+            console while other hosts are still in nmap) and return the addresses they covered."""
+            got = []
+            for ip, rec in (recs or {}).items():
+                if tgt_of(ip) is not None and not excl.excluded(ip):
+                    if rec.get("ports"):
+                        with _apply_lock:
+                            active_seen.add(ip)
+                    merge_into(ip, rec)
+                    all_tips.setdefault(ip, tgt_of(ip))
+                    apply_ip(ip, partial=True)
+                    got.append(ip)
+            return got
+
+        def _plan_deep(ip):
+            """Scan thread, once the host's verification is merged: fingerprint it, decide which slow engines
+            run on it and freeze the record they work from. Queues the host for a deep worker."""
+            if ip in planned:
+                return
+            planned.add(ip)
+            if not _plan_deep_queue(ip):
+                _post_ready(ip)   # nothing slow to run on it: its snapshot / mirror can start now
+
+        def _plan_deep_queue(ip):
+            """-> True when the host was queued for a deep worker."""
+            nonlocal shots_left
+            with _apply_lock:
+                r = merged.get(ip)
+                ports = list(r["ports"]) if r else []
+                rec_copy = dict(r, ports=ports) if r else None
+                unverified = ip in unreliable_ips
+            fp = deep_fp[ip] = deep_fingerprint(ports)
+            # a host whose nmap verification failed has no measured fingerprint to call "unchanged" on
+            if not unverified and not deep and slow_on and _resume_done(ip, fp, resume_since):
+                resumed.add(ip)   # the interrupted scan this one resumes already ran the slow engines here
+                with _apply_lock:
+                    failed_by_ip.setdefault(ip, set()).update(_DEEP_ENGINES)
+                return False
+            if recheck_on and not unverified:
+                due, _why = _slow_pass_due(ip, fp, s)
+                if not due:
+                    skip_deep.add(ip)
+                    with _apply_lock:
+                        failed_by_ip.setdefault(ip, set()).update(_DEEP_ENGINES)
+                    return False
+            if not r:
+                return False
+            web = enrich.web_targets(ports)
+            plan = {"ip": ip, "ports": ports, "rec": rec_copy, "web": web, "crawl": crawl_on and bool(web),
+                    "nuc": nuc_on, "enr": enr_on and bool(web or enrich.tls_ports(ports, [])), "shot": False}
+            if not (plan["crawl"] or plan["nuc"] or plan["enr"]):
+                return False
+            if plan["enr"]:
+                with _apply_lock:   # screenshot cap is shared across the scan
+                    if shots_left > 0:
+                        shots_left -= 1
+                        plan["shot"] = True
+            if plan["nuc"]:
+                nuc_status[ip] = {}
+            deep_q.append(plan)
+            deep_plans.append(ip)
+            return True
+
+        def _deep_run(plan):
+            """Deep worker: crawl, then nuclei (fed the crawled pages), then web & TLS, one after the other on
+            this host — both at once against the same host made nuclei judge it "unresponsive" and skip it.
+            -> (ip, crawled urls | None, nuclei vulns | None, web/TLS record | None, web/TLS exception | None)"""
+            ip = plan["ip"]
+            urls = vulns = er = err = None
+            if plan["crawl"]:
+                try:
+                    bases = [f"{sch}://{ip}:{p}" for p, sch in plan["web"]]
+                    # scope guard: only this host's own pages go on to nuclei / mirror / screenshots
+                    urls = _same_host_urls(ip, enrich.katana_crawl(bases, s)) or None
+                except ScanCancelled:
+                    raise
+                except Exception:  # noqa: BLE001 - one crawl failing never aborts the scan
+                    urls = None
+            if plan["nuc"]:
+                try:
+                    vulns = _run_nuclei(ip, plan["ports"], lambda m: None, STATUS.get("cancel_event"),
+                                        urls, nuc_status[ip], s)
+                except ScanCancelled:
+                    raise
+                except Exception:  # noqa: BLE001 - one host failing never aborts the batch
+                    vulns = []
+                    nuc_status[ip]["status"] = "error"
+            if plan["enr"]:
+                try:
+                    er = enrich.enrich_host(ip, plan["rec"], s, profile, allow_shot=plan["shot"])
+                except ScanCancelled:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    err = e
+            return ip, urls, vulns, er, err
+
+        def _deep_done(ip, urls, vulns, er, err):
+            """Scan thread: record one host's deep results (the DB write stays on this thread)."""
+            if urls:
+                crawl_urls[ip] = urls
+            if ip in nuc_status:
+                st = nuc_status[ip].get("status")
+                if st in ("timeout", "error"):
+                    # timed out / failed is not "0 findings": its silence must not fix nuclei findings,
+                    # and a host whose slow engines never answered has no fingerprint worth skipping on.
+                    with _apply_lock:
+                        failed_by_ip.setdefault(ip, set()).add("nuclei")
+                        nuclei_failed.append(f"{ip} {st}")
+                    deep_hard.add(ip)
+                elif st == "partial":
+                    # nuclei dropped targets it judged unresponsive: its silence proves nothing about
+                    # exactly those ports, so closure is suppressed per port instead of per host.
+                    ports_ = skipped_port_set(nuc_status[ip].get("skipped") or ())
+                    with _apply_lock:
+                        nuclei_skipped_by_ip.setdefault(ip, set()).update(ports_)
+                        nuclei_partial.append(f"{ip} {len(ports_)}")
+                if vulns:
+                    merge_into(ip, {"ports": [], "vulns": vulns})
+            if err is not None:
+                notes.append(f"web/TLS {ip}: {str(err)[:60]}")
+                deep_hard.add(ip)
+                with _apply_lock:
+                    failed_by_ip.setdefault(ip, set()).update(_ENRICH_ENGINES)
+            elif er is not None:
+                if er.get("intercepted"):
+                    with _apply_lock:
+                        for port_, proxy_ in er["intercepted"].items():
+                            intercepted.setdefault(proxy_, set()).add((ip, port_))
+                if er.get("silent"):
+                    with _apply_lock:
+                        for port_, why_ in er["silent"].items():
+                            silent_web.setdefault(ip, {})[port_] = why_
+                if er["ports"] or er["vulns"] or er["web"]:
+                    merge_into(ip, er)
+                # The host's other engines can all return data while one of them died, and
+                # `enrich_host` still returns normally. Without this the dead engine is credited as
+                # having run, and last scan's nikto / TLS finding on this host takes an authoritative
+                # "miss" and is auto-closed on a probe that never answered.
+                dead = set(er.get("failed") or ()) & _ENRICH_ENGINES
+                if dead:
+                    with _apply_lock:
+                        failed_by_ip.setdefault(ip, set()).update(dead)
+                    for t_ in dead:
+                        enrich_dead[t_] = enrich_dead.get(t_, 0) + 1
+            apply_ip(ip, partial=True)
+            _fp_stamp(ip)
+            db.get_conn().commit()
+            _post_ready(ip)
+
+        # ---- per-host post steps: page snapshot, site mirror, page screenshots ----
+        post_on = active_on and (s.get("snapshot_enabled", "1") == "1" or s.get("mirror_enabled", "1") == "1"
+                                 or (int(s.get("page_shots_per_host") or 0) > 0 and s.get("screenshot_enabled", "1") == "1"))
+        post_q = deque()      # hosts whose deep pass is over (or was skipped), waiting for their post steps
+        post_queued = set()
+        post_count = {"snap": 0, "mirror": 0}
+        snap_dir = os.path.join(os.path.dirname(db.DB_PATH), "snapshots")
+        mirror_dir = os.path.join(os.path.dirname(db.DB_PATH), "mirror")
+        mirror_cap = int(s.get("mirror_pages_per_host") or 100)
+        per_host = int(s.get("page_shots_per_host") or 0)
+        tval_of = {}
+        _NOT_PAGE = enrich._SKIP_EXT
+
+        def _post_ready(ip):
+            with _apply_lock:
+                has_rec = bool(merged.get(ip))
+            if post_on and has_rec and ip not in post_queued:
+                post_queued.add(ip)
+                post_q.append(ip)
+
+        def _domains_for(row):
+            host = (row.get("hostname") or "").lower()
+            parts = host.split(".")
+            base = ".".join(parts[-2:]) if len(parts) >= 2 else ""
+            tid_ = row.get("target_id")
+            if tid_ not in tval_of:
+                tv = db.one("SELECT value FROM targets WHERE id=?", (tid_,)) if tid_ else None
+                tval_of[tid_] = (tv or {}).get("value", "").lower()
+            tval = tval_of[tid_]
+            return {d for d in (base, tval if "." in tval and not re.match(r"^[\d.]+$", tval) else "") if d}
+
+        def _page_rank(u):
+            pth = urlparse(u).path or "/"
+            return (pth.rstrip("/") != "", pth.count("/"), len(pth), pth)
+
+        def _post_host(ip):
+            """Post worker, once the host's deep pass is over: its page snapshots, site mirror and page screenshots.
+            They used to run for every host of a seed only after the seed's last deep pass, as a tail of their own;
+            now a host's run as soon as its own deep pass is done. Writes go through this thread's connection."""
+            conn = db.get_conn()
+            with _apply_lock:
+                rec = merged.get(ip) or {}
+                web_ports = enrich.web_targets(list(rec.get("ports") or []))
+                web_rows_rec = list(rec.get("web") or [])
+                urls_crawled = list(crawl_urls.get(ip) or [])
+            # page snapshots: fetch each live web service's landing page once — text hash (change detection), HTML
+            # copy, favicon hash, login-form presence and the e-mail addresses printed on the page (for the seed's
+            # domains)
+            if s.get("snapshot_enabled", "1") == "1":
+                rows_ = db.rows("""SELECT w.ip, w.port, w.scheme, h.hostname, h.target_id FROM web w
+                                   JOIN hosts h ON h.ip=w.ip WHERE w.ip=? AND h.last_scan_id=?""", (ip, sid))
+                for r in rows_:
+                    _checkpoint(job)
+                    if r.get("hostname") and not _name_resolves_to(r["hostname"], r["ip"]):
+                        r["hostname"] = None   # fetch by name only when the name really points at this address
+                    try:
+                        snap = enrich.page_snapshot(r["ip"], r["port"], r["scheme"] or "http", r.get("hostname"),
+                                                    _domains_for(r), snap_dir)
+                    except Exception:  # noqa: BLE001
+                        snap = None
+                    with _apply_lock:
+                        post_count["snap"] += 1
+                    if snap:
+                        _store_snapshot(r, snap, sid)
+            # site mirror: follow the web service's own links (same host, HTML pages, up to 3 clicks deep and
+            # mirror_pages_per_host pages), plus the pages the crawl found, and keep each page's HTML. Scripts,
+            # styles and images are not mirrored; forms are never submitted.
+            mirrored = []   # (port, url, info) — also what the page screenshots below are taken of
+            if s.get("mirror_enabled", "1") == "1" and web_ports:
+                hn = (db.one("SELECT hostname FROM hosts WHERE ip=?", (ip,)) or {}).get("hostname") or ""
+                if hn and not _name_resolves_to(hn, ip):
+                    hn = ""   # a name that resolves elsewhere would mirror a different (out-of-scope) machine
+                for port_, sch_ in web_ports:
+                    _checkpoint(job)
+                    try:
+                        site = enrich.mirror_site(f"{sch_}://{hn or ip}:{port_}/", mirror_dir, mirror_cap)
+                    except Exception:  # noqa: BLE001
+                        site = {}
+                    mirrored += [(port_, u, inf) for u, inf in (site or {}).items()]
+                mirrored_keys = {(port_, urlparse(u).path or "/") for port_, u, _ in mirrored}
+                # pages the crawl found that the link-following mirror did not reach
+                extra = {}
+                for u in urls_crawled:
+                    pu = urlparse(u)
+                    port_ = pu.port or (443 if pu.scheme == "https" else 80)
+                    if (port_, pu.path or "/") in mirrored_keys or _NOT_PAGE.search(pu.path or ""):
+                        continue
+                    extra.setdefault(u, port_)
+                if extra:
+                    got = enrich.mirror_pages(list(extra), mirror_dir) or {}
+                    mirrored += [(extra[u], u, inf) for u, inf in got.items()]
+                t_now = db.iso()
+                for port_, mu, mi in mirrored:
+                    conn.execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id, html_path, body_hash, size, content_type)
+                                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                    ON CONFLICT(url) DO UPDATE SET title=COALESCE(NULLIF(excluded.title,''), page_shots.title),
+                                    status=excluded.status, html_path=excluded.html_path, body_hash=excluded.body_hash,
+                                    size=excluded.size, content_type=excluded.content_type, last_seen=excluded.last_seen,
+                                    last_scan_id=excluded.last_scan_id, ip=excluded.ip, port=excluded.port""",
+                                 (mu, ip, port_, None, mi["title"], mi["status"], t_now, t_now, sid,
+                                  mi["html_path"], mi["body_hash"], mi["size"], mi["content_type"]))
+                conn.commit()
+                with _apply_lock:
+                    post_count["mirror"] += len(mirrored)
+            # page screenshots: the pages the mirror saved, so each page has its screenshot AND its HTML under one
+            # URL. Per web service: the home page first, then the shallowest paths, up to page_shots_per_host.
+            # Error pages are not mirrored, so they are not captured either. A host the mirror could not reach
+            # falls back to the pages the crawl found on it. Never off-site links, never styles/scripts/images.
+            if per_host <= 0 or s.get("screenshot_enabled", "1") != "1" or not (mirrored or urls_crawled):
+                return
+            by_svc = {}
+            for port_, mu, mi in mirrored:
+                if (mi.get("status") or 0) < 400 and not _NOT_PAGE.search(urlparse(mu).path or ""):
+                    by_svc.setdefault(port_, []).append(mu)
+            urls = []
+            for _port, us in by_svc.items():
+                urls.extend(sorted(dict.fromkeys(us), key=_page_rank)[:per_host])
+            if not by_svc:
+                pick = [u for u in urls_crawled if re.match(r"https?://\[?" + re.escape(ip) + r"(?:[:/\]]|$)", u)
+                        and not _NOT_PAGE.search(urlparse(u).path or "")]
+                urls = sorted(dict.fromkeys(pick), key=_page_rank)[:per_host]
+            # A service's home page was already photographed by the web / TLS stage. Reuse that file for the page
+            # row instead of launching Chrome a second time for the same page.
+            shot_of = {w.get("port"): w for w in web_rows_rec if w.get("screenshot")}
+            keep, t_now = [], db.iso()
+            for u in urls:
+                pu = urlparse(u)
+                port_ = pu.port or (443 if pu.scheme == "https" else 80)
+                w = shot_of.get(port_)
+                if w and (pu.path or "/") == "/" and not pu.query:
+                    conn.execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id)
+                                    VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET file=excluded.file,
+                                    title=COALESCE(NULLIF(excluded.title,''), page_shots.title), status=excluded.status,
+                                    last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
+                                 (u, ip, port_, w["screenshot"], (w.get("title") or "")[:200], w.get("status") or 0, t_now, t_now, sid))
+                else:
+                    keep.append(u)
+            if keep:
+                _checkpoint(job)
+                try:
+                    shots = enrich.page_screenshots(ip, keep) or []
+                except Exception as e:  # noqa: BLE001
+                    with _apply_lock:
+                        notes.append(f"page screenshots {ip}: {str(e)[:60]}")
+                    shots = []
+                t_now = db.iso()
+                for sh in shots:
+                    # same URL as the mirrored row → the shot lands on that row (HTML kept)
+                    conn.execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id)
+                                    VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET file=excluded.file,
+                                    title=COALESCE(NULLIF(excluded.title,''), page_shots.title), status=excluded.status,
+                                    last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
+                                 (sh["url"], ip, sh["port"], sh["file"], sh["title"], sh["status"], t_now, t_now, sid))
+            conn.commit()
+
+        def _silent(tid, ips, tips):
+            fresh = [ip for ip in ips if ip not in all_tips]
+            for ip in fresh:
+                all_tips[ip] = tid
+            silent_pending.extend(fresh)
+            fresh_set = set(fresh)
+            udp_pending.extend(ip for ip in tips if ip in fresh_set)
+
+        def _prep_silent(tid):
+            """Scan thread: a small seed its unit released as silent before the unit ended (_release_silent). Taken
+            only when nothing — the sweep, a passive claim, a port known from before — gives it a port to verify;
+            otherwise its unit's own completion handles it as usual."""
+            t, ips = active_by_target[tid]
+            if not ips or any(all_tips.get(ip) == tid for ip in ips) or _known_tcp(tid, t["value"]):
+                return
+            with _apply_lock:
+                if any(discovered.get(ip) or (merged.get(ip) or {}).get("ports") for ip in ips):
+                    return
+            tips = excl.filter([ip for ip in ips if ip not in cdn_ips])
+            _silent(tid, ips, tips)
+
+        def _prep(tid, within=None, last=True, only=None):
+            """Scan thread: hand one seed's hosts (or one block's) to the active phase — queue each live host's nmap
+            verification, the silent small seeds' batch check, and the UDP pass. Runs once the seed's own discovery
+            (or block) is in; `only` = just these hosts, whose sweep finished early (streamed)."""
+            t, ips = active_by_target[tid]
+            if only is not None:
+                within = only.__contains__
+                last = False
+            # for a large (unexpanded) range, the IPs to version-scan are the ones discovery actually found
+            if only is not None:
+                tips = [ip for ip in only if tgt_of(ip) == tid]
+            elif ips is not None:
+                tips = list(ips)
+            else:
+                with _apply_lock:
+                    tips = [ip for ip in discovered if tgt_of(ip) == tid and (within is None or within(ip))]
+            # ports already known open on this seed's hosts are re-verified every scan, even when this sweep
+            # (a top-port sweep) did not reach them — a cheap rescan that catches closures. A scoped (asset) scan
+            # re-verifies only its chosen hosts; excluded / out-of-scope hosts are never touched.
+            known_by_ip = _known_tcp(tid, t["value"])
+            if scoped:
+                known_by_ip = {ip: ps for ip, ps in known_by_ip.items() if ip in (ips or [])}
+            if within is not None:
+                known_by_ip = {ip: ps for ip, ps in known_by_ip.items() if within(ip)}
+            # CDN / shared-edge addresses get the discovery sweep but never service probes / vuln scans: findings
+            # there describe the provider's edge, not the tenant.
+            tips = [ip for ip in dict.fromkeys(list(tips) + [ip for ip in known_by_ip if ip not in tips])
+                    if ip not in cdn_ips]
+            tips = excl.filter(tips)
+            if last:
+                prepped.add(tid)
+            if "fast" in phases:
+                # Version-scan ONLY the hosts the fast phase proved have open ports — never the whole CIDR.
+                # Because the -sV pass uses -Pn, handing nmap a /24 makes it service-probe all 256 addresses
+                # (dead ones included), which is the classic sparse-subnet stall that takes hours. Restricting
+                # to the live IPs turns a /24 from ~2 h into seconds-to-minutes (masscan sweep → nmap -sV on
+                # just the open hosts/ports).
+                live_ips = []
+                for ip in tips:
+                    with _apply_lock:
                         pset = (set(discovered.get(ip, set())) | {p["port"] for p in merged.get(ip, {}).get("ports", [])}
                                 | known_by_ip.get(ip, set()))
-                        if pset:
-                            live_ips.append(ip)
-                            psets[ip] = pset
-                    if live_ips:
-                        # one nmap run per live host, each probing only its own discovered ports (+ the major and telecom
-                        # set). A single run over the range's UNION of ports probed every host on every port any host
-                        # had open — ~hosts × union probes instead of ~sum(ports) — so it was slower and noisier.
-                        verify_jobs = [(ip, psets[ip], known_by_ip.get(ip, set())) for ip in live_ips]
-                        tips = live_ips  # downstream nuclei / katana / web+TLS enrich touch only proven-live hosts
-                    elif ips is not None and 0 < len(ips) <= 64:
-                        # a small / explicitly-chosen target with nothing found in discovery: still fingerprint the
-                        # requested hosts directly (top ports) — cheap, it is a handful of IPs, not a whole range.
-                        errs = []
-                        recs = _nmap_detail(" ".join(ips), set(), profile, s, lambda m: STATUS.update(phase=m),
-                                            cancel_event=STATUS.get("cancel_event"), errors=errs)
-                        with _apply_lock:
-                            unreliable_ips.update(errs)
-                    else:
-                        recs = {}  # large range, no live hosts discovered → nothing to version-scan
-                        tips = []
-                else:
-                    # no discovery phase requested: one profile scan discovers and fingerprints together
-                    errs = []
-                    recs = _run_nmap(_scan_val(t, tips) if not excl else " ".join(tips), profile,
-                                     lambda m: STATUS.update(phase=m), cancel_event=STATUS.get("cancel_event"), errors=errs)
-                    if errs:
-                        with _apply_lock:   # the whole profile scan failed: nothing on this seed may close
-                            unreliable_ips.update(tips)
-                            unreliable_ips.update(known_by_ip)
-                            unreliable_tids.add(tid)
-                _merge_verified(recs)
-                # UDP service discovery runs CONCURRENTLY with the TCP steps (nmap -sV and the deep pass after it): it
-                # is the slowest, wholly-independent step, so it starts as soon as the host list is known — the seed's
-                # wall-clock becomes max(tcp, udp), not tcp + udp.
-                udp_ex = udp_future = None
-                udp_errs = []
-                if s.get("udp_enabled", "1") == "1" and tips:
-                    udp_ex = ThreadPoolExecutor(max_workers=1)
-                    udp_future = udp_ex.submit(_nmap_udp, " ".join(tips), s, lambda m: None, STATUS.get("cancel_event"), udp_errs)
-                    # recorded before the probe returns: a host with no UDP answer produces no record, and "we asked
-                    # and nothing replied" is exactly the case where closing a previously-open UDP port is justified.
-                    with _apply_lock:
-                        udp_probe_ips.update(tips)
-                if not verify_jobs:
-                    for ip in list(tips):   # one batch nmap run already covered them: all go straight to deep
-                        _plan_deep(ip)
-
-                # Pipeline: each host's nmap verification and its deep pass are separate tasks, and a host is handed to
-                # a deep worker the moment its own nmap finishes — hosts no longer wait for the slowest host's nmap.
-                # One scheduler (this, the scan thread) submits every task and collects every result, so the DB
-                # writes stay on this thread. Concurrency stays within today's bounds: nmap runs at most
-                # verify_workers at once (and no more than the process-wide heavy-tool cap would let start anyway),
-                # the deep pass at most deep_workers, and both together never more than the larger of the two.
-                vworkers = max(1, min(int(s.get("verify_workers") or 16), len(verify_jobs) or 1))
-                vcap = max(1, min(vworkers, int(s.get("max_tool_procs") or 12)))
-                budget = max(vworkers, deep_workers)
-                vq = deque(verify_jobs)
-                n_verify = len(verify_jobs)
-                running = {}
-                nv = nd = v_done = d_done = 0
-                deep_names = " + ".join(n for n, on in (("crawl", crawl_on), ("nuclei", nuc_on), ("web & TLS", enr_on)) if on) or "deep"
-                if vq or deep_q:
-                    vx = ThreadPoolExecutor(max_workers=vcap, thread_name_prefix="easm-verify")
-                    dx = ThreadPoolExecutor(max_workers=deep_workers, thread_name_prefix="easm-deep")
-                    try:
-                        while vq or deep_q or running:
-                            _checkpoint(job)
-                            while vq and nv < vcap and nv + nd < budget:
-                                ip, pset, known_p = vq.popleft()
-                                running[vx.submit(_verify_host, ip, pset, known_p)] = ("v", ip)
-                                nv += 1
-                            while deep_q and nd < deep_workers and nv + nd < budget:
-                                plan = deep_q.popleft()
-                                running[dx.submit(_deep_run, plan)] = ("d", plan["ip"])
-                                nd += 1
-                            n_deep = len(deep_plans)
-                            STATUS.update(total=max(1, n_verify + n_deep), done=v_done + d_done,
-                                          phase=(f"active scan · nmap {v_done}/{n_verify} hosts · " if n_verify else "active scan · ")
-                                          + f"{deep_names} {d_done} done · {nv + nd} running")
-                            done_, _pending = wait(list(running), timeout=1.0, return_when=FIRST_COMPLETED)
-                            for f in done_:
-                                kind, ip = running.pop(f)
-                                if kind == "v":
-                                    nv -= 1
-                                    v_done += 1
-                                    try:
-                                        r_ = f.result() or {}
-                                    except ScanCancelled:
-                                        raise
-                                    except Exception:  # noqa: BLE001 — one host's verify failing must not sink the others
-                                        r_ = {}
-                                        with _apply_lock:
-                                            unreliable_ips.add(ip)
-                                    got = _merge_verified(r_)
-                                    # the host goes on to its deep pass even when nmap failed (on the ports discovery
-                                    # and passive sources know); it stays unreliable, so its silence closes nothing
-                                    for ip_ in [ip] + [x for x in got if x != ip]:
-                                        _plan_deep(ip_)
-                                else:
-                                    nd -= 1
-                                    d_done += 1
-                                    _deep_done(*f.result())
-                    except BaseException:
-                        if udp_ex is not None:   # cancelled / failed: the UDP pass has nobody to read it
-                            udp_ex.shutdown(wait=False, cancel_futures=True)
-                        raise
-                    finally:
-                        vx.shutdown(wait=True, cancel_futures=True)
-                        dx.shutdown(wait=True, cancel_futures=True)
-                if skip_deep:
-                    # Lead the notes: the scan summary keeps only the first few, and "the slow engines did not run"
-                    # is the one thing an operator must not miss — without this the run reads as a clean, complete
-                    # measurement (45.33.32.156's 21:35 scan showed only the BBOT notes).
-                    notes[:0] = [f"{len(skip_deep)} host(s) unchanged since the last deep pass · slow engines skipped"]
-                if enrich_dead:
-                    # One aggregated note, not one per host: the scan summary only shows the first few notes.
-                    notes.append("web/TLS · " + ", ".join(f"{k} no answer on {v} host(s)" for k, v in sorted(enrich_dead.items()))
-                                 + " · their findings stay open")
-                with _apply_lock:
-                    n_done += 1
-                    STATUS["done"] = n_done
-                # Remember what the slow engines just measured, so the next scan of an unchanged host can skip them.
-                # The fingerprint is the one taken BEFORE enrich ran, so the comparison is like-for-like. A pass with
-                # the slow engines switched off is not one, a host whose nuclei or web/TLS pass never answered is
-                # not a baseline either, and neither is a host whose nmap verification failed (its ports were never
-                # measured) — but one that skipped a target under load still is, or the speed-up would never apply to
-                # a busy host.
-                hc = db.get_conn()
+                    if pset and ip not in all_tips:
+                        live_ips.append(ip)
+                        all_tips[ip] = tid
+                        # one nmap run per live host, each probing only its own discovered ports (+ the major and
+                        # telecom set). A single run over the range's UNION of ports probed every host on every
+                        # port any host had open — ~hosts × union probes instead of ~sum(ports).
+                        vq.append(("v", ip, pset, known_by_ip.get(ip, set())))
+                if live_ips:
+                    udp_pending.extend(live_ips)
+                elif only is not None:
+                    pass   # a streamed group: the seed's own completion decides about its silent addresses
+                elif ips is not None and 0 < len(ips) <= 64 and not any(all_tips.get(ip) == tid for ip in ips):
+                    # a small / explicitly-chosen target with nothing found in discovery: still fingerprint the
+                    # requested hosts directly (top ports) — cheap, it is a handful of IPs, not a whole range. They
+                    # are checked in batches of silent_verify_batch addresses (one nmap run per seed before).
+                    _silent(tid, ips, tips)
+            else:
+                # no discovery phase requested: one profile scan discovers and fingerprints together
                 for ip in tips:
-                    fp = deep_fp.get(ip) or ""
-                    if (not fp or not slow_on or not slow_full or ip in skip_deep or ip in deep_hard
-                            or ip in unreliable_ips):
-                        continue
-                    hc.execute("UPDATE hosts SET deep_fp=?, deep_at=? WHERE ip=?", (fp, db.iso(), ip))
-                hc.commit()
-                # page snapshots: fetch each live web service's landing page once — text hash (change detection), HTML copy,
-                # favicon hash, login-form presence and the e-mail addresses printed on the page (for the seed's domains)
-                if s.get("snapshot_enabled", "1") == "1":
-                    # only this seed's hosts (the query used to return every host of the scan, so with several
-                    # seeds in parallel each one re-snapshotted the others' services)
-                    tip_set = set(tips)
-                    snap_rows = [r for r in db.rows("""SELECT w.ip, w.port, w.scheme, h.hostname, h.target_id FROM web w
-                                           JOIN hosts h ON h.ip=w.ip WHERE h.last_scan_id=?""", (sid,)) if r["ip"] in tip_set]
-                    for r in snap_rows:   # fetch by name only when the name really points at this address
-                        if r.get("hostname") and not _name_resolves_to(r["hostname"], r["ip"]):
-                            r["hostname"] = None
-                    if snap_rows:
-                        STATUS.update(total=len(snap_rows), done=0, phase=f"page snapshots · {len(snap_rows)} service(s)")
-                        snap_dir = os.path.join(os.path.dirname(db.DB_PATH), "snapshots")
-                        def _domains_for(row):
-                            host = (row.get("hostname") or "").lower()
-                            parts = host.split(".")
-                            base = ".".join(parts[-2:]) if len(parts) >= 2 else ""
-                            tv = db.one("SELECT value FROM targets WHERE id=?", (row.get("target_id"),)) if row.get("target_id") else None
-                            tval = (tv or {}).get("value", "").lower()
-                            return {d for d in (base, tval if "." in tval and not re.match(r"^[\d.]+$", tval) else "") if d}
-                        with ThreadPoolExecutor(max_workers=max(1, min(4, len(snap_rows)))) as ex:
-                            sfuts = {ex.submit(enrich.page_snapshot, r["ip"], r["port"], r["scheme"] or "http", r.get("hostname"),
-                                               _domains_for(r), snap_dir): r for r in snap_rows}
-                            for sf in as_completed(sfuts):
-                                _checkpoint(job)
-                                r = sfuts[sf]
-                                try:
-                                    snap = sf.result()
-                                except Exception:  # noqa: BLE001
-                                    snap = None
-                                STATUS["done"] = STATUS.get("done", 0) + 1
-                                if not snap:
-                                    continue
-                                _store_snapshot(r, snap, sid)
-                        notes.append(f"{len(snap_rows)} page snapshot(s)")
+                    all_tips.setdefault(ip, tid)
+                vq.append(("b", list(tips), "profile", tid, _scan_val(t, tips) if not excl else " ".join(tips)))
+                udp_pending.extend(tips)
 
-                # site mirror: follow every web service's own links (same host, HTML pages, up to 3 clicks deep and
-                # mirror_pages_per_host pages), plus the pages katana found, and keep each page's HTML. Scripts, styles and
-                # images are not mirrored; forms are never submitted.
-                mirror_cap = int(s.get("mirror_pages_per_host") or 100)
-                mirrored = []   # (ip, port, url, info) — also what the page screenshots below are taken of
-                if s.get("mirror_enabled", "1") == "1":
-                    mirror_dir = os.path.join(os.path.dirname(db.DB_PATH), "mirror")
-                    svc_jobs = []
-                    for ip_ in tips:
-                        if not merged.get(ip_):
+        if (disc_on or active_on) and active_by_target:
+            if disc_on:
+                STATUS.update(total=max(1, n_units_total), done=0, phase="fast port discovery")
+            dx_pool = ThreadPoolExecutor(max_workers=min(tgt_workers, max(1, len(units) + len(chained))),
+                                         thread_name_prefix=f"easm-disc-{sid}") if disc_on and units else None
+            vworkers = max(1, _int("verify_workers", 16))
+            vcap = max(1, min(vworkers, _int("max_tool_procs", 12)))
+            budget = max(vcap, deep_workers)
+            vx = dx = ux = px = None
+            post_workers = max(1, _int("post_workers", 4))
+            if active_on:
+                vx = ThreadPoolExecutor(max_workers=vcap, thread_name_prefix="easm-verify")
+                dx = ThreadPoolExecutor(max_workers=deep_workers, thread_name_prefix="easm-deep")
+                if udp_on:
+                    ux = ThreadPoolExecutor(max_workers=udp_workers, thread_name_prefix="easm-udp")
+                if post_on:
+                    px = ThreadPoolExecutor(max_workers=post_workers, thread_name_prefix="easm-post")
+            running = {}          # future -> (kind, info)
+            nv = nd = nu = np_ = 0
+            p_done = 0
+            v_done = d_done = u_done = n_disc_done = 0
+            deep_names = " + ".join(n for n, on in (("crawl", crawl_on), ("nuclei", nuc_on), ("web & TLS", enr_on)) if on) or "deep"
+            try:
+                if dx_pool is not None:
+                    for u in units:
+                        running[dx_pool.submit(_disc_group, u[0], u[1], u[2], u[3], u[4])] = ("disc", u)
+                # the active phase verifies passive claims too, so the side passes must be in before nmap starts
+                _join_side()
+                if active_on and not disc_on:
+                    for tid in active_by_target:
+                        _prep(tid)
+                while True:
+                    _checkpoint(job)
+                    while ready:
+                        kind_, got_ = ready.popleft()
+                        if kind_ == "silent":
+                            for tid in got_:
+                                _prep_silent(tid)
                             continue
-                        hn = (db.one("SELECT hostname FROM hosts WHERE ip=?", (ip_,)) or {}).get("hostname") or ""
-                        if hn and not _name_resolves_to(hn, ip_):
-                            hn = ""   # a name that resolves elsewhere would mirror a different (out-of-scope) machine
-                        for port_, sch_ in enrich.web_targets(merged[ip_]["ports"]):
-                            svc_jobs.append((ip_, port_, f"{sch_}://{hn or ip_}:{port_}/"))
-                    if svc_jobs:
-                        STATUS.update(total=len(svc_jobs), done=0, phase=f"site mirror · {len(svc_jobs)} service(s)")
-                        with ThreadPoolExecutor(max_workers=max(1, min(4, len(svc_jobs)))) as ex:
-                            futs = {ex.submit(enrich.mirror_site, base, mirror_dir, mirror_cap): (ip_, port_) for ip_, port_, base in svc_jobs}
-                            for f in as_completed(futs):
-                                _checkpoint(job)
-                                ip_, port_ = futs[f]
-                                try:
-                                    site = f.result()
-                                except Exception:  # noqa: BLE001
-                                    site = {}
-                                mirrored += [(ip_, port_, u, inf) for u, inf in site.items()]
-                                STATUS["done"] = STATUS.get("done", 0) + 1
-                        mirrored_keys = {(ip_, port_, urlparse(u).path or "/") for ip_, port_, u, _ in mirrored}
-                        # pages katana found that the link-following crawl did not reach
-                        extra = {}
-                        for ip_, urls in crawl_urls.items():
-                            for u in urls:
-                                pu = urlparse(u)
-                                port_ = pu.port or (443 if pu.scheme == "https" else 80)
-                                if (ip_, port_, pu.path or "/") in mirrored_keys or enrich._SKIP_EXT.search(pu.path or ""):
-                                    continue
-                                extra.setdefault(u, (ip_, port_))
-                        if extra:
-                            got = enrich.mirror_pages(list(extra), mirror_dir)
-                            mirrored += [(extra[u][0], extra[u][1], u, inf) for u, inf in got.items()]
-                        t_now = db.iso()
-                        for ip_, port_, mu, mi in mirrored:
-                            db.get_conn().execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id, html_path, body_hash, size, content_type)
-                                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-                                                     ON CONFLICT(url) DO UPDATE SET title=COALESCE(NULLIF(excluded.title,''), page_shots.title),
-                                                     status=excluded.status, html_path=excluded.html_path, body_hash=excluded.body_hash,
-                                                     size=excluded.size, content_type=excluded.content_type, last_seen=excluded.last_seen,
-                                                     last_scan_id=excluded.last_scan_id, ip=excluded.ip, port=excluded.port""",
-                                              (mu, ip_, port_, None, mi["title"], mi["status"], t_now, t_now, sid,
-                                               mi["html_path"], mi["body_hash"], mi["size"], mi["content_type"]))
-                        db.get_conn().commit()
-                        if mirrored:
-                            notes.append(f"{len(mirrored)} page(s) mirrored")
-
-                # page screenshots: the pages the mirror saved, so each page has its screenshot AND its HTML under one
-                # URL. Per web service: the home page first, then the shallowest paths, up to page_shots_per_host.
-                # Error pages are not mirrored, so they are not captured either. A service the mirror could not reach
-                # falls back to the pages katana crawled on it. Never off-site links, never styles/scripts/images.
-                per_host = int(s.get("page_shots_per_host") or 0)
-                if per_host > 0 and s.get("screenshot_enabled", "1") == "1" and (mirrored or crawl_urls):
-                    def _same_host(ip, u):
-                        m = re.match(r"https?://\[?([^/\]:]+)", u)
-                        return bool(m) and m.group(1) == ip
-                    _NOT_PAGE = enrich._SKIP_EXT
-
-                    def _page_rank(u):
-                        pth = urlparse(u).path or "/"
-                        return (pth.rstrip("/") != "", pth.count("/"), len(pth), pth)
-                    by_svc = {}
-                    for ip_, port_, mu, mi in mirrored:
-                        if (mi.get("status") or 0) < 400 and not _NOT_PAGE.search(urlparse(mu).path or ""):
-                            by_svc.setdefault((ip_, port_), []).append(mu)
-                    pg_jobs = {}
-                    for (ip_, _port), urls in by_svc.items():
-                        pg_jobs.setdefault(ip_, []).extend(sorted(dict.fromkeys(urls), key=_page_rank)[:per_host])
-                    for ip_, urls in crawl_urls.items():
-                        if ip_ in pg_jobs:
-                            continue
-                        pick = [u for u in urls if _same_host(ip_, u) and not _NOT_PAGE.search(urlparse(u).path or "")]
-                        pg_jobs[ip_] = sorted(dict.fromkeys(pick), key=_page_rank)[:per_host]
-                    # A service's home page was already photographed by the web / TLS stage (httpx -ss). Reuse that
-                    # file for the page row instead of launching Chrome a second time for the same page.
-                    reused, t_now = 0, db.iso()
-                    for ip_, urls in list(pg_jobs.items()):
-                        shot_of = {w.get("port"): w for w in ((merged.get(ip_) or {}).get("web") or []) if w.get("screenshot")}
-                        keep = []
-                        for u in urls:
-                            pu = urlparse(u)
-                            port_ = pu.port or (443 if pu.scheme == "https" else 80)
-                            w = shot_of.get(port_)
-                            if w and (pu.path or "/") == "/" and not pu.query:
-                                db.get_conn().execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id)
-                                             VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET file=excluded.file,
-                                             title=COALESCE(NULLIF(excluded.title,''), page_shots.title), status=excluded.status,
-                                             last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
-                                                      (u, ip_, port_, w["screenshot"], (w.get("title") or "")[:200], w.get("status") or 0, t_now, t_now, sid))
-                                reused += 1
+                        by_tid = {}
+                        for ip in got_:
+                            by_tid.setdefault(tgt_of(ip), set()).add(ip)
+                        for tid, ips_ in by_tid.items():
+                            if tid in active_by_target:
+                                _prep(tid, only=ips_)
+                    disc_left = any(k == "disc" for k, _ in running.values()) or any(chained.values())
+                    if active_on:
+                        if silent_pending and (len(silent_pending) >= silent_batch or not disc_left):
+                            chunk, silent_pending[:] = silent_pending[:silent_batch], silent_pending[silent_batch:]
+                            vq.append(("b", chunk, "silent", None, None))
+                        while vq and nv < vcap and nv + nd < budget:
+                            item = vq.popleft()
+                            if item[0] == "v":
+                                running[vx.submit(_verify_host, item[1], item[2], item[3])] = ("v", item)
                             else:
-                                keep.append(u)
-                        pg_jobs[ip_] = keep
-                    if reused:
-                        db.get_conn().commit()
-                    pg_jobs = {ip: urls for ip, urls in pg_jobs.items() if urls}
-                    if pg_jobs:
-                        STATUS.update(total=len(pg_jobs), done=0, phase=f"page screenshots · {sum(map(len, pg_jobs.values()))} pages")
-                        n_pg = 0
-                        with ThreadPoolExecutor(max_workers=max(1, min(4, len(pg_jobs)))) as ex:
-                            futs = {ex.submit(enrich.page_screenshots, ip, urls): ip for ip, urls in pg_jobs.items()}
-                            for f in as_completed(futs):
-                                _checkpoint(job)
-                                ip = futs[f]
-                                try:
-                                    shots = f.result()
-                                except Exception as e:  # noqa: BLE001
-                                    notes.append(f"page screenshots {ip}: {str(e)[:60]}")
-                                    shots = []
-                                t_now = db.iso()
-                                for sh in shots:   # thread-local connection (safe in the per-target worker)
-                                    # same URL as the mirrored row → the shot lands on that row (HTML kept)
-                                    db.get_conn().execute("""INSERT INTO page_shots(url, ip, port, file, title, status, first_seen, last_seen, last_scan_id)
-                                                 VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET file=excluded.file,
-                                                 title=COALESCE(NULLIF(excluded.title,''), page_shots.title), status=excluded.status,
-                                                 last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id""",
-                                              (sh["url"], ip, sh["port"], sh["file"], sh["title"], sh["status"], t_now, t_now, sid))
-                                n_pg += 1
-                                STATUS["done"] = n_pg
-                        db.get_conn().commit()
-                # join the overlapped UDP scan and merge its open ports/services
-                if udp_future is not None:
-                    STATUS.update(phase=f"udp scan · {len(tips)} host(s)")
-                    try:
-                        for ip, urec in (udp_future.result() or {}).items():
-                            if tgt_of(ip) is not None and not excl.excluded(ip):
+                                running[vx.submit(_verify_batch, item[1], item[2], item[3], item[4])] = ("b", item)
+                            nv += 1
+                        while deep_q and nd < deep_workers and nv + nd < budget:
+                            plan = deep_q.popleft()
+                            running[dx.submit(_deep_run, plan)] = ("d", plan["ip"])
+                            nd += 1
+                        while px is not None and post_q and np_ < post_workers:
+                            ip_ = post_q.popleft()
+                            running[px.submit(_post_host, ip_)] = ("p", ip_)
+                            np_ += 1
+                        while ux is not None and udp_pending and nu < udp_workers and (
+                                len(udp_pending) >= udp_batch or not disc_left):
+                            chunk, udp_pending[:] = udp_pending[:udp_batch], udp_pending[udp_batch:]
+                            # recorded before the probe returns: a host with no UDP answer produces no record, and
+                            # "we asked and nothing replied" is exactly the case where closing a previously-open UDP
+                            # port is justified.
+                            with _apply_lock:
+                                udp_probe_ips.update(chunk)
+                            running[ux.submit(_nmap_udp, " ".join(chunk), s, lambda m: None,
+                                              STATUS.get("cancel_event"), udp_errs)] = ("u", chunk)
+                            nu += 1
+                    if not running and not ready and not vq and not deep_q and not silent_pending and not post_q \
+                            and not (ux is not None and udp_pending) and not any(chained.values()):
+                        break
+                    n_deep = len(deep_plans)
+                    n_verify = sum(1 for k, _ in running.values() if k in ("v", "b")) + len(vq) + v_done
+                    head = (f"fast ports · {n_disc_done}/{n_units_total} sweep(s) · " if disc_left else "")
+                    if active_on and (n_verify or n_deep):
+                        STATUS.update(total=max(1, n_verify + n_deep), done=v_done + d_done,
+                                      phase=head + (f"active scan · nmap {v_done}/{n_verify} · " if n_verify else "active scan · ")
+                                      + f"{deep_names} {d_done} done · {nv + nd} running"
+                                      + (f" · udp {u_done} batch(es)" if u_done or nu else "")
+                                      + (f" · pages {p_done}/{len(post_queued)}" if post_queued else ""))
+                    elif disc_left:
+                        STATUS.update(total=max(1, n_units_total), done=n_disc_done)
+                    # while discovery runs, look at the streamed hosts (`ready`) often: they are not futures
+                    done_, _pending = wait(list(running), timeout=0.2 if disc_left else 1.0, return_when=FIRST_COMPLETED)
+                    for f in done_:
+                        kind, info = running.pop(f)
+                        if kind == "disc":
+                            f.result()   # re-raise ScanCancelled / surface a genuine error
+                            n_disc_done += 1
+                            members, value, _sz, within, last = info[:5]
+                            tid0 = members[0][0]
+                            if chained.get(tid0) and value is not None:
+                                nxt = chained[tid0].pop(0)   # the range's next block, at the full rate
+                                running[dx_pool.submit(_disc_group, nxt[0], nxt[1], nxt[2], nxt[3], nxt[4])] = ("disc", nxt)
+                            if active_on:
+                                for tid, _t, _ips in members:
+                                    _prep(tid, within=within, last=last)
+                        elif kind in ("v", "b"):
+                            nv -= 1
+                            v_done += 1
+                            try:
+                                r_ = f.result() or {}
+                            except ScanCancelled:
+                                raise
+                            except Exception:  # noqa: BLE001 — one host's verify failing must not sink the others
+                                r_ = {}
                                 with _apply_lock:
-                                    active_seen.add(ip)
-                                merge_into(ip, urec)
-                                apply_ip(ip, partial=True)
-                    except ScanCancelled:
-                        raise
-                    except Exception as e:  # noqa: BLE001
-                        notes.append(f"udp scan: {str(e)[:60]}")
-                        udp_errs.extend(tips)
-                    finally:
-                        udp_ex.shutdown(wait=False)
-                    if udp_errs:
-                        # the UDP pass failed / timed out for these hosts: no UDP measurement, so no UDP closure
-                        with _apply_lock:
-                            udp_probe_ips.difference_update(udp_errs)
-                            degraded.append(f"udp scan incomplete on {len(set(udp_errs))} host(s)")
+                                    if kind == "v":
+                                        unreliable_ips.add(info[1])
+                                    else:
+                                        unreliable_ips.update(info[1])
+                            got = _merge_verified(r_)
+                            # the host goes on to its deep pass even when nmap failed (on the ports discovery
+                            # and passive sources know); it stays unreliable, so its silence closes nothing
+                            first = [info[1]] if kind == "v" else list(info[1])
+                            for ip_ in first + [x for x in got if x not in first]:
+                                _plan_deep(ip_)
+                        elif kind == "d":
+                            nd -= 1
+                            d_done += 1
+                            _deep_done(*f.result())
+                        elif kind == "p":
+                            np_ -= 1
+                            p_done += 1
+                            try:
+                                f.result()
+                            except ScanCancelled:
+                                raise
+                            except Exception as e:  # noqa: BLE001 - a page step failing never fails the scan
+                                notes.append(f"page steps {info}: {str(e)[:60]}")
+                        else:   # "u": one UDP batch
+                            nu -= 1
+                            u_done += 1
+                            try:
+                                for ip, urec in (f.result() or {}).items():
+                                    if tgt_of(ip) is not None and not excl.excluded(ip):
+                                        with _apply_lock:
+                                            active_seen.add(ip)
+                                        merge_into(ip, urec)
+                                        apply_ip(ip, partial=True)
+                            except ScanCancelled:
+                                raise
+                            except Exception as e:  # noqa: BLE001
+                                notes.append(f"udp scan: {str(e)[:60]}")
+                                udp_errs.extend(info)
+            finally:
+                for pool in (dx_pool, vx, dx, ux, px):
+                    if pool is not None:
+                        pool.shutdown(wait=True, cancel_futures=True)
+            if disc_errors:
+                degraded.append(f"discovery failed ({'; '.join(sorted(set(disc_errors))[:2])})")
+            if sweep_notes:
+                n_live = sum(x[0] for x in sweep_notes)
+                n_addr = sum(x[1] for x in sweep_notes)
+                n_known = sum(x[2] for x in sweep_notes)
+                notes.append(f"full sweep: {n_live} live host(s) of {n_addr} address(es) (answered a top port"
+                             + (f", or already known: {n_known})" if n_known else ")"))
+        else:
+            _join_side()   # the active phase verifies passive claims too, so the side passes must be in
+
+        if active_on:
+            tips = list(all_tips)
+            if udp_errs:
+                # the UDP pass failed / timed out for these hosts: no UDP measurement, so no UDP closure
+                with _apply_lock:
+                    udp_probe_ips.difference_update(udp_errs)
+                    degraded.append(f"udp scan incomplete on {len(set(udp_errs))} host(s)")
+            if skip_deep:
+                # Lead the notes: the scan summary keeps only the first few, and "the slow engines did not run"
+                # is the one thing an operator must not miss — without this the run reads as a clean, complete
+                # measurement (45.33.32.156's 21:35 scan showed only the BBOT notes).
+                notes[:0] = [f"{len(skip_deep)} host(s) unchanged since the last deep pass · slow engines skipped"]
+            if resumed:
+                notes[:0] = [f"{len(resumed)} host(s) already finished by the interrupted scan this one resumes · "
+                             "slow engines skipped"]
+            if enrich_dead:
+                # One aggregated note, not one per host: the scan summary only shows the first few notes.
+                notes.append("web/TLS · " + ", ".join(f"{k} no answer on {v} host(s)" for k, v in sorted(enrich_dead.items()))
+                             + " · their findings stay open")
+            for ip in tips:   # hosts that never needed a deep worker (nothing slow to run on them)
+                _fp_stamp(ip)
+            db.get_conn().commit()
+            if post_count["snap"]:
+                notes.append(f"{post_count['snap']} page snapshot(s)")
+            if post_count["mirror"]:
+                notes.append(f"{post_count['mirror']} page(s) mirrored")
+            for tid in active_by_target:
                 db.get_conn().execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
-                db.get_conn().commit()
-            # run the targets through a bounded pool so multi-seed scans assess several seeds at once
-            with ThreadPoolExecutor(max_workers=min(tgt_workers, max(1, len(active_by_target)))) as ex:
-                futs = [ex.submit(_active_one, tid, t, ips) for tid, (t, ips) in active_by_target.items()]
-                for f in as_completed(futs):
-                    f.result()   # surface ScanCancelled / a genuine error
+            db.get_conn().commit()
         # ---------------- optional deep vulnerability scan (Nessus / OpenVAS) ----------------
         pol_deep = s.get("policy_deep")   # a scheduled scan's policy: off / due (the toggles below) / on
         if not deep and pol_deep == "on" and mode == "full" and not asset_ips and deep_engines_to_run(deep_engine_set(s), s):
