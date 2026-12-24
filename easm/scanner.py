@@ -4648,6 +4648,14 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             for ip, prov in cdn_ips.items():
                 c.execute("UPDATE hosts SET cdn=? WHERE ip=?", (prov, ip))
             c.commit()
+        # why each host this scan touched belongs to the organisation (seed, owned names in its certificate, RDAP
+        # owner, owned ASN), and whether it is a CDN / shared-hosting / cloud address; a change of either is a change row
+        try:
+            from . import attribution
+            attribution.refresh_hosts([r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE last_scan_id=?", (sid,))],
+                                      scan_id=sid, s=s)
+        except Exception as e:  # noqa: BLE001 - attribution is context; it must never fail the scan
+            logging.getLogger("easm.scanner").warning("attribution refresh failed: %s", e)
         for tid in by_target:
             c.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (db.iso(), sid, tid))
         total_ips = scope_total

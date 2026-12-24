@@ -112,7 +112,11 @@ def _startup():
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
     threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings),
                                      None if scanner.offline() else _quiet(sources.backfill_cves),
-                                     _quiet(scanner.recompute_host_risks)), daemon=True,
+                                     _quiet(scanner.recompute_host_risks),
+                                     # re-assess what depends on code / settings, not on a scan: confidence of every
+                                     # finding, its priority, and why each asset is attributed to the organisation
+                                     _quiet(confidence.refresh), _quiet(priority.refresh),
+                                     _quiet(lambda: attribution.refresh_hosts(record_changes=False))), daemon=True,
                      name="findings-upkeep").start()
 
 
@@ -1840,7 +1844,8 @@ def vuln_bulk(request: Request, data: dict = Body(...)):
 _HOST_SORTS = {"ip": "h.ip_num", "ip_num": "h.ip_num", "risk": "h.risk", "asn": "h.asn",
                "org": "h.org", "last_seen": "h.last_seen", "first_seen": "h.first_seen",
                "hostname": "h.hostname", "country": "h.country", "ports": "h.open_ports",
-               "netname": "h.netname", "os_guess": "h.os_guess", "attribution": "h.attribution"}
+               "netname": "h.netname", "os_guess": "h.os_guess", "attribution": "h.attribution",
+               "attr_score": "h.attr_score", "priority": "priority_max"}
 
 
 def _host_order(p):
@@ -1899,6 +1904,14 @@ def hosts(request: Request):
         vals = [x.strip().lower() for x in p["attribution"].split("|") if x.strip()]
         w.append(f"LOWER(COALESCE(h.attribution,'unverified')) IN ({','.join('?' * len(vals))})")
         prm += vals
+    if p.get("attr_flag"):   # cdn | shared-hosting | cloud | none (organisation infrastructure), several with |
+        vals = [x.strip().lower() for x in p["attr_flag"].split("|") if x.strip()]
+        w.append(f"COALESCE(NULLIF(h.attr_flag,''),'none') IN ({','.join('?' * len(vals))})")
+        prm += vals
+    if p.get("attr_confidence"):   # high | medium | low | none, several with |
+        vals = [x.strip().lower() for x in p["attr_confidence"].split("|") if x.strip()]
+        w.append(f"COALESCE(h.attr_confidence,'none') IN ({','.join('?' * len(vals))})")
+        prm += vals
     if p.get("watched") == "1":
         w.append("h.watched=1")
     if p.get("vt") == "flagged":  # VirusTotal vendors flag the address
@@ -1941,7 +1954,9 @@ def hosts(request: Request):
                         (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='high' AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_high,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.risk>=80) critical_ports,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.first_seen>=?) new_ports_7d,
-                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at
+                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at,
+                        (SELECT MAX(COALESCE(v.priority,0)) FROM vulns v WHERE v.ip=h.ip AND v.status IN ('open','in-progress')
+                           AND v.vuln_id NOT LIKE 'telco-exposure-%' AND COALESCE(v.confidence,'') IN ('confirmed','likely')) priority_max
                      FROM hosts h WHERE {' AND '.join(w)}""",
                  [week_ago] + prm, p, _host_order(p),
                  count=f"SELECT COUNT(*) FROM hosts h WHERE {' AND '.join(w)}", count_params=prm)
@@ -1955,6 +1970,9 @@ def hosts(request: Request):
         r["vt"] = {k: vt.get(k) for k in ("malicious", "suspicious", "harmless", "undetected", "reputation", "fetched_at", "link")} if vt else None
         r["ports"] = db.rows("SELECT port, proto, service, risk FROM ports WHERE ip=? AND state='open' ORDER BY port", (r["ip"],))
         r["nessus_status"] = _nessus_match(nessus, r["ip"], r.get("target_id"))
+        r["priority_max"] = int(r.get("priority_max") or 0)
+        r["priority_band"] = priority.band(r["priority_max"])
+        r["attribution_detail"] = _attr_detail(r)
     return out
 
 
@@ -2242,6 +2260,14 @@ def host_criticality(ip: str, data: dict = Body(...)):
     priority.refresh([ip], commit=False)
     conn.commit()
     return {"ok": True, "criticality": crit or None}
+
+
+@app.post("/api/easm/attribution/assets/refresh")
+def attribution_assets_refresh(data: dict = Body(default={})):
+    """Re-explain why inventory assets belong to the organisation (all, or `ips`), e.g. after editing the
+    org_names / org_asns / org_domains settings. Reads the database only."""
+    ips = [str(x) for x in (data.get("ips") or [])][:100000] or None
+    return {"ok": True, **attribution.refresh_hosts(ips)}
 
 
 @app.get("/api/easm/priorities/rollup")
