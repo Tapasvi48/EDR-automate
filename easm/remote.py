@@ -20,6 +20,7 @@ import threading
 from datetime import datetime, timezone
 
 from . import db, evidence, findings, policy, scanner
+from . import policy as _policy_mod   # `policy` is shadowed by dispatch()'s argument
 
 NODE_ONLINE_SECONDS = 120
 JOB_STALE_SECONDS = int(os.environ.get("EASM_NODE_STALE_SECONDS") or 900)
@@ -143,8 +144,10 @@ def pick_node():
     return db.one("SELECT * FROM scanner_nodes WHERE id=?", (rows[0]["id"],))
 
 
-def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual"):
-    """Queue one scan for a node. Returns (remote_job_id, scan_id)."""
+def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual", profile=None):
+    """Queue one scan for a node. Returns (remote_job_id, scan_id). `profile` (a policy.PROFILES key) runs that
+    profile's steps instead of the policy's for this scan only; the scanner receives them in the job's settings."""
+    profile = profile if profile in _policy_mod.PROFILES else None
     node = db.one("SELECT * FROM scanner_nodes WHERE id=?", (int(node_id),))
     if not node:
         raise ValueError("No such scanner")
@@ -159,15 +162,17 @@ def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="o
     scope = label if not asset_ips else (", ".join(asset_ips[:3]) + (f" +{len(asset_ips) - 3} more" if len(asset_ips) > 3 else ""))
     c = db.get_conn()
     sid = c.execute(
-        """INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message)
-           VALUES (?,?,?, 'standard', 'running', ?, ?, ?, ?, ?)""",
+        """INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
+                             scan_profile)
+           VALUES (?,?,?, 'standard', 'running', ?, ?, ?, ?, ?, ?)""",
         (tid, scope, mode, _iso(), f"remote:{node['name']}", str(trigger or "manual"), json.dumps(asset_ips),
-         f"Queued on {node['name']}")).lastrowid
+         f"Queued on {node['name']}", profile)).lastrowid
     rid = c.execute(
-        """INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at, message)
-           VALUES (?,?,?,?,?,?,?, 'queued', ?, ?)""",
+        """INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at, message,
+                                   profile)
+           VALUES (?,?,?,?,?,?,?, 'queued', ?, ?, ?)""",
         (node["id"], sid, tid, mode, 1 if deep else 0, policy or "ondemand", json.dumps(asset_ips), _iso(),
-         f"Queued on {node['name']}")).lastrowid
+         f"Queued on {node['name']}", profile)).lastrowid
     c.commit()
     return rid, sid
 
@@ -207,10 +212,12 @@ def next_job(node, meta=None, ip=""):
         "mode": row.get("mode") or "full",
         "deep": bool(row.get("deep")),
         "policy": row.get("policy") or "ondemand",
+        "profile": row.get("profile") or "",
         "asset_ips": asset_ips,
         "cancel_requested": bool(row.get("cancel_requested")),
         "target": target,
-        "settings": policy.effective_settings(db.get_settings(), policy.get(row.get("policy") or "ondemand")),
+        "settings": policy.effective_settings(db.get_settings(), policy.for_run(row.get("policy") or "ondemand", row.get("profile")),
+                                              row.get("profile")),
     }
 
 
@@ -653,10 +660,13 @@ def push(node, body):
     asset_ips = sorted({str(x).strip() for x in (payload.get("asset_ips") or []) if str(x).strip()})
     label = t.get("label") or value
     scope = label if not asset_ips else (", ".join(asset_ips[:3]) + (f" +{len(asset_ips) - 3} more" if len(asset_ips) > 3 else ""))
-    sid = c.execute("""INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message)
-                       VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?)""",
+    pushed_profile = str(body.get("scan_profile") or "").strip().lower()
+    pushed_profile = pushed_profile if pushed_profile in _policy_mod.PROFILES else None   # the profile it ran there
+    sid = c.execute("""INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
+                                         scan_profile)
+                       VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?, ?)""",
                     (tid, scope, mode, started or _iso(), f"remote:{node['name']}", json.dumps(asset_ips),
-                     f"Synced from {node['name']}")).lastrowid
+                     f"Synced from {node['name']}", pushed_profile)).lastrowid
     rid = c.execute("""INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at,
                                                started_at, heartbeat_at, message)
                        VALUES (?,?,?,?,0,?,?, 'running', ?, ?, ?, ?)""",

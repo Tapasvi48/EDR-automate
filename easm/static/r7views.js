@@ -217,7 +217,7 @@
         body.querySelectorAll("[data-sel]").forEach((c) => c.onchange = () => { const id = +c.dataset.sel; c.checked ? sel.add(id) : sel.delete(id); paint(); });
         body.querySelectorAll("[data-seed-open]").forEach((b) => b.onclick = () => { const r = all.find((x) => String(x.id) === b.dataset.seedOpen); if (r) openSeedPanel(r); });
         body.querySelectorAll("[data-seed-scan]").forEach((b) => b.onclick = async () => {
-          try { const r = await api("/scan", { method: "POST", body: { target_id: +b.dataset.seedScan, mode: "full", deep: !!state.deepScan } }); toast(r.ok ? "Full scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+          try { const r = await api("/scan", { method: "POST", body: { target_id: +b.dataset.seedScan, mode: "full", deep: !!state.deepScan, ...(state.scanProfile ? { profile: state.scanProfile } : {}) } }); toast(r.ok ? "Full scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
           catch (e) { toast(e.message, true); }
         });
         body.querySelectorAll("[data-seed-del]").forEach((b) => b.onclick = async () => {

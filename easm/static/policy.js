@@ -82,7 +82,16 @@
     const stepKeys = d.steps.map((s) => s.key);
     const toolLabel = (step, t) => (step.tool_labels || {})[t] || t;
     const DOC = () => window.TOOLDOC || { tools: {}, parse: () => ({ items: [] }) };
-    const cmdsOf = (cad, key) => ((d.commands || {})[cad] || {})[key] || [];
+    // the saved policy's commands; while an unsaved edit matches a profile exactly, that profile's commands
+    // (GET /policies sends each profile's preview), so picking Fast / Medium shows its commands before saving
+    const cmdsOf = (cad, key) => {
+      const w = work[cad], saved = (d.policies || {})[cad];
+      if (w && JSON.stringify(w) !== JSON.stringify(saved)) {
+        const pr = (d.profiles || []).find((x) => x.commands && Object.keys(x.steps).every((k) => JSON.stringify(w[k]) === JSON.stringify(x.steps[k])));
+        if (pr) return pr.commands[key] || [];
+      }
+      return ((d.commands || {})[cad] || {})[key] || [];
+    };
     const SWEEP = { off: "Off", top: `Top ${top}`, auto: `Auto (top ${top}, full when due)`, full: "All 65,535 ports" };
     const DEEP = { off: "Off", due: "When due", on: "Every run" };
 

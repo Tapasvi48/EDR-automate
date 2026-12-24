@@ -1290,6 +1290,12 @@ def start_scan(request: Request, data: dict = Body(default={})):
     deep = bool(data.get("deep"))
     if deep and mode in ("passive", "fast"):
         mode = "full"   # a deep scan is always on top of the full scan
+    try:   # the profile for this run only (Scan now / Run now / re-run); none = the On-demand policy as saved
+        scan_profile = policy.check_profile(data.get("profile"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if scan_profile and mode != "full":
+        raise HTTPException(400, "A scan profile applies to a full scan; leave profile out for a passive, fast or deep-only scan")
     node_id = data.get("node_id")
     if node_id not in (None, "", 0):
         if groups:
@@ -1297,12 +1303,13 @@ def start_scan(request: Request, data: dict = Body(default={})):
         if not tid:
             raise HTTPException(400, "Choose a seed to scan on a remote scanner")
         try:
-            rid, sid = remote.dispatch(int(node_id), t, mode=mode, deep=deep, asset_ips=asset_ips, policy="ondemand")
+            rid, sid = remote.dispatch(int(node_id), t, mode=mode, deep=deep, asset_ips=asset_ips, policy="ondemand",
+                                       profile=scan_profile)
         except ValueError as exc:
             raise HTTPException(409, str(exc))
         node = db.one("SELECT name FROM scanner_nodes WHERE id=?", (int(node_id),)) or {}
         request.state.audit_target = f"remote scan {sid} on scanner {(node.get('name') or node_id)}"
-        return {"ok": True, "mode": mode, "job_id": -rid, "remote_job_id": rid, "scan_id": sid,
+        return {"ok": True, "mode": mode, "profile": scan_profile, "job_id": -rid, "remote_job_id": rid, "scan_id": sid,
                 "node": node.get("name") or str(node_id),
                 "message": f"Scan queued on {node.get('name') or 'the remote scanner'}"}
     scan_settings = db.get_settings()
@@ -1319,21 +1326,31 @@ def start_scan(request: Request, data: dict = Body(default={})):
             if not t or not t["enabled"]:
                 refused.append(f"{(t or {}).get('label') or g_tid}: seed is disabled")
                 continue
-            jid = scanner.run_scan(g_tid, None, trigger="manual", mode=mode, asset_ips=sorted(g_ips) if g_ips else None, deep=deep, policy="ondemand")
+            jid = scanner.run_scan(g_tid, None, trigger="manual", mode=mode, asset_ips=sorted(g_ips) if g_ips else None, deep=deep,
+                                   policy="ondemand", scan_profile=scan_profile)
             if jid is None:
                 refused.append(f"{t['label']}: {scanner.refusal_reason(g_tid)}")
             else:
                 jobs.append(jid)
-        return {"ok": bool(jobs), "mode": mode, "job_id": jobs[0] if jobs else None, "jobs": jobs, "started": len(jobs),
+        return {"ok": bool(jobs), "mode": mode, "profile": scan_profile, "job_id": jobs[0] if jobs else None, "jobs": jobs,
+                "started": len(jobs),
                 "refused": refused, "message": "; ".join(refused) if refused else ""}
-    job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep, policy="ondemand")
+    job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep, policy="ondemand",
+                              scan_profile=scan_profile)
     if job_id is None:
         return {"ok": False, "message": scanner.refusal_reason(tid)}
     if job_id < 0:   # remote-only console: queued on a scanner
         node = db.one("SELECT n.name FROM remote_jobs j JOIN scanner_nodes n ON n.id=j.node_id WHERE j.id=?", (-job_id,)) or {}
-        return {"ok": True, "mode": mode, "job_id": job_id, "remote_job_id": -job_id,
+        return {"ok": True, "mode": mode, "profile": scan_profile, "job_id": job_id, "remote_job_id": -job_id,
                 "node": node.get("name"), "message": f"Scan queued on {node.get('name') or 'a remote scanner'}"}
-    return {"ok": True, "mode": mode, "job_id": job_id}
+    return {"ok": True, "mode": mode, "profile": scan_profile, "job_id": job_id}
+
+
+@app.get("/api/easm/scan/profiles")
+def scan_profiles():
+    """The profiles a Scan now / Run now / re-run can pick, fastest first, and the profile the On-demand policy matches
+    (what a run without a profile does). Each scan row's scan_profile says which one a past run used."""
+    return {"profiles": policy.profiles_brief(), "ondemand_profile": policy.profile_of(policy.get("ondemand"))}
 
 
 # weighted pipeline phases → a monotonic overall progress and a real ETA (per scan job)
