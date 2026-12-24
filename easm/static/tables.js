@@ -108,6 +108,7 @@
         .aq-scroll { max-height: none; }
         .aq-search { width: 100%; }
         .aq-hide-sm { display: none !important; }
+        .aq-foot { flex-wrap: wrap; padding: 8px 12px; row-gap: 6px; }
         table.aqt { font-size: 12.5px; }
       }`;
     document.head.appendChild(s);
@@ -198,7 +199,7 @@
     const tid = "qt" + key;
     let seq = 0, allBuilt = [], tableServerPaged = false, lastTotalAll = null, viewName = st.viewName || fetch_.viewName || title;
     const colKey = (i) => (fetch_.colParams || {})[plainHeads[i]] || null;     // server parameter behind a column
-    const canFilter = (i) => F ? !!colKey(i) : true;
+    const canFilter = (i) => (F || !fetch_.client) ? !!colKey(i) : true;   // a server table filters only the columns it maps
     const colFiltered = (i) => { const k = colKey(i); return F && k ? F.get(k).length > 0 : !!(st.colFilters[i] && st.colFilters[i].length); };
     const qh = (label, i) => { const active = st.sort && st.sort.i === i;
       return `<th data-sort="${i}" class="qth select-none cursor-pointer" title="Sort by ${esc(plainHeads[i])}"><span class="aq-th">${label}<span class="srt ${active ? "on" : ""}">${ph(active ? (st.sort.dir > 0 ? "arrow-up" : "arrow-down") : "arrow-up", "text-[12px]")}</span>${canFilter(i) ? `<button type="button" data-qfilter="${i}" class="aq-fbtn ${colFiltered(i) ? "on" : ""}" title="Filter ${esc(plainHeads[i])}" aria-label="Filter ${esc(plainHeads[i])}">${ph(colFiltered(i) ? "funnel-fill" : "funnel", "text-[13px]")}</button>` : ""}</span></th>`; };
@@ -232,7 +233,7 @@
         <tbody id="q-body"><tr class="aq-empty"><td colspan="${heads.length + 2}" class="px-5 py-10 text-center text-muted text-[13px]"><span class="animate-pulse">Loading…</span></td></tr></tbody></table></div>
       <div id="q-foot" class="aq-foot"></div></div></div>`;
     const wrap = v.querySelector("[data-aq-wrap]");
-    const bulk = el(`<div id="qs-bulk" style="display:none" class="fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] aq-card flex-row px-3 py-2 items-center gap-2 text-[13px]" style="display:none;flex-direction:row;box-shadow:0 12px 30px -6px rgba(16,24,40,.28)">
+    const bulk = el(`<div id="qs-bulk" class="fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] aq-card flex-row px-3 py-2 items-center gap-2 text-[13px]" style="display:none;flex-direction:row;box-shadow:0 12px 30px -6px rgba(16,24,40,.28)">
       <span class="tnum font-semibold text-fg px-1" data-bsel>0 selected</span><span class="aq-sep"></span>
       <button data-bexp class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5">${ph("download-simple", "text-[14px]")}Export</button>
       <button data-bwf class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5">${ph("flow-arrow", "text-[14px]")}Run workflow ${ph("caret-down", "text-[11px]")}</button>
