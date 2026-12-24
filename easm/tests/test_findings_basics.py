@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from easm import enrich
+from easm import enrich, findings, scanner
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures", "findings")
 
@@ -219,6 +219,124 @@ class WebFindingTests(unittest.TestCase):
         with mock.patch.object(enrich, "_curl_one", side_effect=fake):
             web, v = enrich.httpx_probe("192.0.2.1", [(80, "http"), (443, "https")], s={"whatweb_tech": "0"})
         self.assertEqual([(x["vuln_id"], x["port"]) for x in v], [("http-no-https-redirect", 80)])
+
+
+class NmapExposureTests(unittest.TestCase):
+    def test_recorded_nmap_run(self):
+        """nmap 7.94 with the exposure scripts against local fake redis / memcached / vnc / ftp services."""
+        rec = scanner._parse_nmap(_fix("nmap_exposure.xml"))["127.0.0.1"]
+        got = {(v["port"], v["vuln_id"]): v for v in rec["vulns"]}
+        self.assertEqual(got[(6379, "redis-unauthenticated")]["severity"], "critical")
+        self.assertEqual(got[(11211, "memcached-unauthenticated")]["severity"], "high")
+        self.assertEqual(got[(5900, "vnc-no-auth")]["severity"], "critical")
+        self.assertEqual(got[(21, "ftp-anonymous-login")]["severity"], "medium")
+        exp = {(v["port"], v["vuln_id"]) for v in findings.exposure_findings(rec["ports"])}
+        self.assertTrue({(6379, "exposed-database-nosql"), (11211, "exposed-database-nosql"), (5900, "exposed-vnc"),
+                         (21, "exposed-ftp")} <= exp)
+        self.assertFalse(any(p in (18080, 18443, 18444) for p, _ in exp))   # plain web services are not "exposures"
+
+    def test_auth_required_is_not_a_finding(self):
+        self.assertIsNone(findings.nse_exposure("redis-info", "ERROR: Authentication required", 6379))
+        self.assertIsNone(findings.nse_exposure("mongodb-databases",
+                                                "errmsg = command listDatabases requires authentication\n  code = 13", 27017))
+        self.assertIsNone(findings.nse_exposure("vnc-info", "Protocol version: 3.8\n  Security types: \n    VNC Authentication (2)", 5900))
+        self.assertIsNone(findings.nse_exposure("smb2-security-mode", "3:1:1: \n    Message signing enabled and required", 445))
+        v = findings.nse_exposure("smb2-security-mode", "3:1:1: \n    Message signing enabled but not required", 445)
+        self.assertEqual(v["vuln_id"], "smb-signing-not-required")
+        v = findings.nse_exposure("ftp-anon", "Anonymous FTP login allowed (FTP code 230)\ndrwxrwxrwx 2 0 0 6 pub [NSE: writeable]", 21)
+        self.assertEqual(v["severity"], "high")
+        v = findings.nse_exposure("nfs-showmount", "\n  /srv/share *\n", 111)
+        self.assertEqual(v["severity"], "high")
+        self.assertIsNone(findings.nse_exposure("nfs-showmount", "", 111))
+
+    def test_exposure_rules(self):
+        ports = [{"port": 3389, "service": "ms-wbt-server", "product": "Microsoft Terminal Services"},
+                 {"port": 445, "service": "microsoft-ds"}, {"port": 23, "service": "telnet"},
+                 {"port": 2375, "service": "docker", "product": "Docker"}, {"port": 2376, "service": "docker"},
+                 {"port": 3306, "service": "mysql", "product": "MySQL", "version": "8.0.36"},
+                 {"port": 9200, "service": "http", "product": "Elasticsearch REST API"},
+                 {"port": 502, "service": "modbus"}, {"port": 22, "service": "ssh"}, {"port": 443, "service": "https"},
+                 {"port": 161, "proto": "udp", "service": "snmp", "extrainfo": "SNMPv1 server; net-snmp SNMPv3 server (public)"},
+                 {"port": 3389, "service": "ms-wbt-server", "state": "claimed"}]
+        got = {(v["port"], v["vuln_id"]): v for v in findings.exposure_findings(ports)}
+        self.assertEqual(got[(3389, "exposed-rdp")]["severity"], "high")
+        self.assertEqual(got[(2375, "exposed-docker-api")]["severity"], "critical")
+        self.assertNotIn((2376, "exposed-docker-api"), got)
+        self.assertEqual(got[(3306, "exposed-database")]["name"], "Database server exposed to the internet (MySQL 8.0.36)")
+        self.assertIn((9200, "exposed-database-nosql"), got)
+        self.assertEqual(got[(502, "exposed-ics")]["severity"], "critical")
+        self.assertEqual(got[(161, "snmp-public-community")]["severity"], "high")
+        self.assertFalse({k for k in got if k[0] in (22, 443)})
+        self.assertEqual(len([k for k in got if k[0] == 3389]), 1)
+        # already recorded: not added twice
+        self.assertEqual(findings.exposure_findings([ports[2]], {("exposed-telnet", 23)}), [])
+
+
+class RiskTests(unittest.TestCase):
+    def test_finding_scores(self):
+        fs = findings.finding_score
+        self.assertEqual(fs({"severity": "high", "cvss": 7.5, "kev": 1}), 95)
+        self.assertGreater(fs({"severity": "high", "cvss": 7.5, "epss": 0.7, "source": "nmap"}),
+                           fs({"severity": "high", "cvss": 7.5, "epss": 0.01, "source": "nmap"}))
+        self.assertLess(fs({"severity": "high", "cvss": 7.5, "source": "cve-match"}),
+                        fs({"severity": "high", "cvss": 7.5, "source": "nmap-nse"}))
+        self.assertEqual(fs({"severity": "info"}), 0)
+
+    def test_host_risk(self):
+        hr = findings.host_risk
+        self.assertEqual(hr([15], []), 15)                          # a web server with nothing found
+        self.assertEqual(hr([95], []), 95)                          # SMB on the internet is bad by itself
+        one = hr([15], [{"severity": "critical", "cvss": 9.8, "source": "nmap-nse"}])
+        two = hr([15], [{"severity": "critical", "cvss": 9.8, "source": "nmap-nse"}, {"severity": "high", "cvss": 8.1}])
+        self.assertGreater(two, one)
+        self.assertLess(hr([15], [{"severity": "low", "cvss": 3.1}] * 30), 40)   # many lows never reach "elevated"
+        self.assertEqual(hr([100], [{"severity": "critical", "kev": 1}] * 5), 100)
+
+
+class ApplyHostTests(unittest.TestCase):
+    """Exposure findings and host risk through the real _apply_host on a throw-away database."""
+    def setUp(self):
+        import tempfile
+        from easm import db
+        self.db, self.tmp = db, tempfile.mkdtemp(prefix="easm-find-")
+        self._orig = db.DB_PATH
+        c = getattr(db._local, "conn", None)
+        if c is not None:
+            c.close()
+            db._local.conn = None
+        db.DB_PATH = os.path.join(self.tmp, "t.db")
+        db._FERNET["checked"] = False
+        db.init_db()
+        self.s = db.get_settings()
+        self._n = mock.patch.object(scanner.notify, "dispatch", return_value={})
+        self._n.start()
+
+    def tearDown(self):
+        import shutil
+        self._n.stop()
+        c = getattr(self.db._local, "conn", None)
+        if c is not None:
+            c.close()
+            self.db._local.conn = None
+        self.db.DB_PATH = self._orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_exposure_only_for_confirmed_ports_and_risk_follows_findings(self):
+        ip = "192.0.2.10"
+        rec = {"ports": [{"port": 3389, "proto": "tcp", "service": "ms-wbt-server", "source": "masscan+nmap"},
+                         {"port": 6379, "proto": "tcp", "service": "redis", "source": "internetdb"},
+                         {"port": 80, "proto": "tcp", "service": "http", "source": "nmap"}],
+               "vulns": [], "web": []}
+        scanner._apply_host(1, ip, rec, self.s, True, target_id=1)
+        ids = {(r["port"], r["vuln_id"]) for r in self.db.rows("SELECT port, vuln_id FROM vulns WHERE ip=?", (ip,))}
+        self.assertIn((3389, "exposed-rdp"), ids)
+        self.assertNotIn((6379, "exposed-database-nosql"), ids)   # only a third-party claim
+        base = self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"]
+        rec["vulns"].append({"port": 80, "vuln_id": "CVE-2021-41773", "name": "Apache path traversal", "severity": "critical",
+                             "cvss": 9.8, "source": "nmap-nse", "kev": 1, "epss": 0.97})
+        scanner._apply_host(2, ip, rec, self.s, False, target_id=1)
+        self.assertGreater(self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"], base)
+        self.assertGreaterEqual(self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"], 95)
 
 
 if __name__ == "__main__":

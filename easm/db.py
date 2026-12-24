@@ -368,6 +368,7 @@ DEFAULT_SETTINGS = {
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
     "nmap_vuln_scripts": "1",              # nmap verify also runs vulners / ssl-heartbleed / smb-protocols (safe NSE)
+    "nmap_exposure_scripts": "1",          # nmap verify also asks redis / mongodb / memcached / vnc / ftp ... whether they need auth (safe NSE)
     "vulners_min_cvss": "4.0",             # vulners lists CVEs at or above this CVSS for a detected version
     "vt_key": "",                          # optional free VirusTotal API v3 key; the on/off switch is passive_sources
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key

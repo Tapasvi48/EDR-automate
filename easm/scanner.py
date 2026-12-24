@@ -37,7 +37,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, as_completed, wait
 from .jobctx import JobPool as ThreadPoolExecutor   # pool tasks inherit the scan job (artifact attribution)
 
-from . import db, egress, enrich, evidence, intel, jobctx, notify, osmap, procutil, sources, takeover
+from . import db, egress, enrich, evidence, findings, intel, jobctx, notify, osmap, procutil, sources, takeover
 from .cache import cached_call
 
 # ---- port risk weighting: which exposed services matter most on the public internet ----
@@ -729,6 +729,9 @@ def _nse_findings(scr, port, svc):
             out.append({"port": port, "vuln_id": vid, "name": name, "severity": sev, "cvss": cvss, "source": "nmap-nse",
                         "category": "Vulnerability (nmap safe check)", "kev": 0, "epss": 0, "remediation": fix,
                         "info": {"script": sid, "output": text[:600]}})
+    exp = findings.nse_exposure(sid, text, port)
+    if exp:
+        out.append(exp)
     if sid == "smb-protocols" and re.search(r"SMBv1|NT LM 0\.12", text):
         out.append({"port": port, "vuln_id": "smbv1-enabled", "name": "SMBv1 offered to the internet", "severity": "high",
                     "cvss": 8.1, "source": "nmap-nse", "category": "Legacy protocol", "kev": 0, "epss": 0,
@@ -1584,6 +1587,10 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     scripts += ["ssl-cert", "http-title", "http-headers"] if mode != "fast" else ["ssl-cert", "http-title"]
     if s.get("nmap_vuln_scripts", "1") == "1":
         scripts += ["vulners", "ssl-heartbleed", "smb-protocols", *NSE_VULN_SCRIPTS]
+    if s.get("nmap_exposure_scripts", "1") == "1":
+        # services that answer without authentication (redis / mongodb / memcached / vnc / ftp-anon / x11 ...): safe
+        # scripts whose portrule limits them to their own service, so a host without one pays nothing (findings.py)
+        scripts += list(findings.NSE_EXPOSURE_SCRIPTS)
     cmd += ["--script", ",".join(dict.fromkeys(scripts))]
     # cap each script's time per port: vulners asks vulners.com directly, and where the network only lets traffic out
     # through a proxy that call hangs until --host-timeout and drops the whole host's results
@@ -2010,6 +2017,13 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                                  "category": "Telecom exposure", "kev": 0, "epss": 0,
                                  "remediation": f"Move {tc['short']} ({tc['element']}) off the internet surface; restrict to private signalling/OAM, GRX/IPX or behind a SEG/firewall.",
                                  "info": {"plane": tc["plane"], "element": tc["element"], "note": tc["note"]}})
+    # service exposure (RDP / SMB / Telnet / databases / Docker API / ICS ...): only ports one of our own engines
+    # confirmed — a third-party claim or a bare SYN-ACK is not proof the service faces the internet
+    confirmed = [p for p in rec["ports"]
+                 if any(t.split("-", 1)[0] in _CONFIRMERS for t in evidence.tokens(p.get("source") or rec.get("source") or ""))]
+    for v in findings.exposure_findings(confirmed, have_ids):
+        have_ids.add((v["vuln_id"], v["port"]))
+        rec["vulns"].append(v)
     # vulnerabilities
     for v in rec["vulns"]:
         v["vuln_id"] = _norm_vuln_id(v["vuln_id"])
@@ -2142,6 +2156,10 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                 c.execute("DELETE FROM web WHERE ip=? AND port=?", (ip, row["port"]))
             else:
                 c.execute("UPDATE web SET miss_count=? WHERE ip=? AND port=?", (mc, ip, row["port"]))
+    # host risk: the most exposed open service and the open findings (severity, KEV, EPSS, how many), findings.host_risk
+    risk = findings.host_risk(
+        [r["risk"] for r in db.rows("SELECT risk FROM ports WHERE ip=? AND state='open'", (ip,))] + [risk],
+        db.rows("SELECT severity, cvss, kev, epss, source FROM vulns WHERE ip=? AND status IN ('open','in-progress')", (ip,)))
     num = ipaddress_num(ip)
     was_host = db.one("SELECT up, first_seen FROM hosts WHERE ip=?", (ip,))
     # An OS is only ever learned, never un-learned: a scan that got no fingerprint keeps the previous one instead of
