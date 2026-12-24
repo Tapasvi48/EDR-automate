@@ -84,6 +84,7 @@ app.include_router(sso.router)
 app.include_router(ui_certweb.router)   # certificates + web exposure views (read-only)
 from . import ui_scanlive as _ui_scanlive; app.include_router(_ui_scanlive.router)   # scan timing per stage / tool / host
 from . import ui_logic as _ui_logic; app.include_router(_ui_logic.router)   # consistent counts: domain names list, consistency check
+from . import ui_overview as _ui_overview; app.include_router(_ui_overview.router)   # Overview insights, trend, since last scan
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -548,20 +549,38 @@ def overview():
 
 def _evidence_rollup():
     """Surface size split by evidence class: what an active scan measured versus what a third-party
-    database merely claims. Drives the 'confirmed / unverified' framing across the UI."""
+    database merely claims. Drives the 'confirmed / unverified' framing across the UI.
+
+    Each bucket also carries `unverified`: rows no known engine is recorded for (an empty `source`, a bare SYN-ACK
+    from a discovery sweep, or rows written before engines were tracked). They are neither measured nor claimed, so
+    the overview shows them as their own bucket instead of letting active + passive silently fall short of the open-port
+    total. Classification runs once per distinct `source` string with evidence.classify() (the reference the SQL
+    clause mirrors) — the per-row instr() predicate took ~0.3 s on 4,000 ports."""
+    memo = {}
+
+    def cls(src):
+        if src not in memo:
+            memo[src] = evidence.classify(src)
+        return memo[src]
+
     out = {}
     # claimed ports are the passive side of the split: they are shown as claims, never counted as measured open ports
-    for key, sql in (("ports", "SELECT source FROM ports WHERE state IN ('open','claimed')"),
-                     ("vulns", "SELECT source FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%'"),
-                     ("web", "SELECT source FROM web")):
-        out[key] = evidence.summary(db.rows(sql))
-    act_sql, act_prm = evidence.clause("p.source", "active")
-    pas_sql, pas_prm = evidence.clause("p.source", "passive")
-    confirmed = db.one(f"SELECT COUNT(DISTINCT p.ip) n FROM ports p WHERE p.state='open' AND ({act_sql})", act_prm)["n"]
-    intel_only = db.one(f"""SELECT COUNT(DISTINCT p.ip) n FROM ports p WHERE p.state IN ('open','claimed') AND ({pas_sql})
-                            AND p.ip NOT IN (SELECT DISTINCT p2.ip FROM ports p2 WHERE p2.state='open' AND ({act_sql}))""",
-                        pas_prm + act_prm)["n"]
-    out["hosts"] = {"active": confirmed, "passive": intel_only, "unverified": 0}
+    for key, sql in (("ports", "SELECT source, COUNT(*) n FROM ports WHERE state IN ('open','claimed') GROUP BY source"),
+                     ("vulns", "SELECT source, COUNT(*) n FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY source"),
+                     ("web", "SELECT source, COUNT(*) n FROM web GROUP BY source")):
+        c = {"active": 0, "passive": 0, "unverified": 0}
+        for r in db.rows(sql):
+            c[cls(r["source"])] += r["n"]
+        out[key] = c
+    # per host: proved live by an active engine / known only from databases / open ports with no engine recorded
+    per = {}
+    for r in db.rows("SELECT ip, state, source FROM ports WHERE state IN ('open','claimed') GROUP BY ip, state, source"):
+        k = cls(r["source"])
+        a, p, o = per.get(r["ip"], (False, False, False))
+        per[r["ip"]] = (a or (r["state"] == "open" and k == "active"), p or k == "passive", o or r["state"] == "open")
+    out["hosts"] = {"active": sum(1 for a, _p, _o in per.values() if a),
+                    "passive": sum(1 for a, p, _o in per.values() if p and not a),
+                    "unverified": sum(1 for a, p, o in per.values() if o and not a and not p)}
     return out
 
 
@@ -3017,10 +3036,18 @@ def changes(request: Request):
     w, prm = ["1=1"], []
     if p.get("kind"):
         kinds = p["kind"].split("|")
-        w.append(f"kind IN ({','.join('?' * len(kinds))})")
+        w.append(f"c.kind IN ({','.join('?' * len(kinds))})")
         prm += kinds
+    if p.get("scan"):   # #changes?scan=2|3 — the rows written by those scans (the Overview's "Since last scan" links)
+        sids = [int(x) for x in str(p["scan"]).split("|") if x.strip().isdigit()][:50]
+        if sids:
+            w.append(f"c.scan_id IN ({','.join('?' * len(sids))})")
+            prm += sids
+    if str(p.get("days") or "").isdigit() and 0 < int(p["days"]) <= 3650:   # #changes?days=7 — the last N days
+        w.append("c.at>=?")
+        prm.append(db.iso(db.now() - timedelta(days=int(p["days"]))))
     if p.get("q"):
-        w.append("(ip LIKE ? OR detail LIKE ?)")
+        w.append("(c.ip LIKE ? OR c.detail LIKE ?)")   # qualified: hosts (joined below) has an ip column too
         prm += [f"%{p['q']}%"] * 2
     out = _paged(f"SELECT c.*, h.asn, h.asn_holder FROM changes c LEFT JOIN hosts h ON h.ip=c.ip WHERE {' AND '.join(w)}", prm, p, "c.id DESC")
     lookup = _source_lookup(out["rows"])

@@ -62,6 +62,32 @@ def vary_tls(tls, r, now):
     return tls
 
 
+def port_source(r, port):
+    """Engines that observed a demo port, as the scanner records them: mostly the masscan sweep confirmed by nmap, some
+    also reported by a third-party database, a few legacy rows written before engines were tracked (no source)."""
+    roll = r.random()
+    if roll < .03:
+        return None
+    if roll < .10:
+        return "masscan+nmap+internetdb"
+    return "masscan+nmap-udp" if port in (161, 500) else "masscan+nmap"
+
+
+def seed_recon(c, r, ips, now):
+    """Sub-domains of the demo domain (resolving to demo hosts) and a few harvested e-mail identities, so the domain
+    and identity counts on the Overview are not empty."""
+    words = ["www", "vpn", "mail", "portal", "api", "sso", "cdn", "dev", "test", "m", "selfcare", "owa", "billing", "status",
+             "partners", "noc", "radius", "ftp", "smtp", "webmail", "intranet", "jira", "git", "grafana", "kibana", "backup",
+             "remote", "citrix", "ns1", "ns2", "mx1", "mx2", "crm", "erp", "shop", "media", "static", "assets", "auth", "admin"]
+    for w in words:
+        first = iso(now - timedelta(days=r.randint(2, 200)))
+        c.execute("INSERT OR IGNORE INTO subdomains(target_id,host,ips,source,first_seen,last_seen) VALUES(1,?,?,?,?,?)",
+                  (f"{w}.demo.example", json.dumps(r.sample(ips, r.choice([1, 1, 2]))), r.choice(["assetfinder", "crtsh", "findomain"]), first, iso(now)))
+    for local in ["admin", "noc", "security", "j.rao", "p.iyer", "support", "billing", "hostmaster", "a.khan", "devops", "s.mehta", "postmaster"]:
+        c.execute("INSERT OR IGNORE INTO identities(target_id,value,type,source,context,first_seen,last_seen) VALUES(1,?,'email',?,?,?,?)",
+                  (f"{local}@demo.example", r.choice(["theharvester", "cert-san"]), "demo", iso(now - timedelta(days=r.randint(1, 90))), iso(now)))
+
+
 def iso(d):
     return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -239,6 +265,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     rnd = random.Random(a.seed)
     tls_rnd = random.Random(a.seed + 1)
+    src_rnd = random.Random(a.seed + 4)   # engine provenance + recon rows: own RNG, every other demo row stays as before
     db.init_db()
     c = db.get_conn()
     if c.execute("SELECT COUNT(*) FROM hosts").fetchone()[0] and not a.force:
@@ -277,12 +304,9 @@ def main(argv=None):
                        "self_signed": rnd.random() < .1, "days_left": dl, "expires": iso(now + timedelta(days=dl)), "protocols": ["TLSv1.3", "TLSv1.2"],
                        "key": "RSA 2048", "sig_algo": "sha256-with-rsa", "serial": f"{rnd.getrandbits(64):x}", "grade": rnd.choice(["A", "A", "B", "C", "F"])}
                 vary_tls(tls, tls_rnd, now)
-            udp = port in (161, 500)
-            # the engines a real scan records on the row (evidence.py classifies it as active): without a source every
-            # demo port read as "unverified" and the Overview / Events evidence split showed 0 measured services
             c.execute("INSERT OR REPLACE INTO ports(ip,port,proto,service,product,version,state,tls,risk,first_seen,last_seen,last_scan_id,source) VALUES(?,?,?,?,?,?,'open',?,?,?,?,2,?)",
-                      (ip, port, "udp" if udp else "tcp", svc, prod, ver, json.dumps(tls) if tls else None, RISKY.get(port, 10), iso(first), iso(s2),
-                       "nmap-udp" if udp else "masscan+nmap"))
+                      (ip, port, "udp" if port in (161, 500) else "tcp", svc, prod, ver, json.dumps(tls) if tls else None, RISKY.get(port, 10), iso(first), iso(s2),
+                       port_source(src_rnd, port)))
             nports += 1
             if svc.startswith("http"):
                 scheme = "https" if "https" in svc else "http"
@@ -291,6 +315,7 @@ def main(argv=None):
                                                                 rnd.choice(["Login", "Welcome to nginx!", "Router admin", "Customer portal", "403 Forbidden"]), prod,
                                                                 json.dumps(rnd.sample(TECH, 3)), json.dumps(["strict-transport-security", "content-security-policy"][: rnd.randint(0, 2)]),
                                                                 (tls or {}).get("grade", ""), iso(first), iso(s2)))
+                c.execute("UPDATE web SET source=? WHERE ip=? AND port=?", ("curl+whatweb+openssl" if scheme == "https" else "curl+whatweb", ip, port))
             if rnd.random() < .22:
                 vid, name, sev, cvss, kev = rnd.choice(VULNS)
                 c.execute("INSERT OR IGNORE INTO vulns(ip,port,vuln_id,name,severity,cvss,source,status,first_seen,last_seen,last_scan_id,category,kev,epss) "
@@ -302,6 +327,7 @@ def main(argv=None):
             kind = rnd.choice(["new_port", "new_host", "port_closed", "new_vuln", "cert_change"])
             c.execute("INSERT INTO changes(at,ip,port,kind,severity,detail,scan_id) VALUES(?,?,?,?,?,?,2)",
                       (iso(s2 + timedelta(minutes=rnd.randint(1, 40))), ip, port, kind, rnd.choice(["high", "medium", "low"]), f"{kind.replace('_', ' ')} on {ip}:{port}"))
+    seed_recon(c, src_rnd, ips, now)
     # the command ledger: every stage of a real run, on many hosts, with worker-pool timings (Scan Artifacts, Run details)
     t_end2 = seed_artifacts(c, random.Random(a.seed + 2), 2, s2, ips, "198.18.0.0/20")
     c.execute("UPDATE scans SET finished_at=? WHERE id=2", (iso(t_end2 + timedelta(seconds=35)),))
