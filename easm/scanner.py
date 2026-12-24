@@ -1184,6 +1184,8 @@ def merge_duplicate_findings():
     """Once per start: rows stored under an alias (or an old CVE spelling) fold into the canonical row of the same
     host + port. Sources are merged, the worse severity / higher CVSS / KEV / EPSS kept, and a remark, ticket or
     triage status on the alias row survives. -> rows merged."""
+    from . import workflow   # lazy: the finding workflow table (assignee, due date, false-positive resolution)
+    workflow.ensure()
     c = db.get_conn()
     n = 0
     for r in db.rows("SELECT * FROM vulns"):
@@ -1204,20 +1206,48 @@ def merge_duplicate_findings():
         worse = SEV_RANK.get((r["severity"] or "unknown").lower(), 1) > SEV_RANK.get((keep["severity"] or "unknown").lower(), 1)
         sets = ["source=?", "severity=?", "cvss=MAX(COALESCE(cvss,0),?)", "kev=MAX(COALESCE(kev,0),?)", "epss=MAX(COALESCE(epss,0),?)",
                 "first_seen=MIN(first_seen,?)", "last_seen=MAX(last_seen,?)",
-                "status=CASE WHEN status='open' AND ? IN ('accepted','in-progress') THEN ? ELSE status END"]
+                # triage wins over detection state: an accepted / in-progress alias row makes an open or (stale)
+                # fixed canonical row accepted / in-progress, and an alias row still open re-opens a fixed one
+                # (otherwise the next scan reports the finding as "back after being fixed")
+                "status=CASE WHEN status IN ('open','fixed') AND ? IN ('accepted','in-progress') THEN ? "
+                "WHEN status='in-progress' AND ?='accepted' THEN 'accepted' "
+                "WHEN status='fixed' AND ?='open' THEN 'open' ELSE status END"]
         vals = [evidence.merge(keep["source"], r["source"]), r["severity"] if worse else keep["severity"], r["cvss"] or 0,
                 r["kev"] or 0, r["epss"] or 0, r["first_seen"] or keep["first_seen"], r["last_seen"] or keep["last_seen"],
-                r["status"], r["status"]]
+                r["status"], r["status"], r["status"], r["status"]]
         # triage the analyst did on the alias row survives (ticket columns exist once the ticketing module ran)
         for col in ("remark", "ticket_key", "ticket_url", "ticket_status"):
             if col in r:
                 sets.append(f"{col}=COALESCE(NULLIF({col},''),?)")
                 vals.append(r[col])
         c.execute(f"UPDATE vulns SET {', '.join(sets)} WHERE id=?", (*vals, keep["id"]))
+        _move_workflow(c, r["id"], keep["id"])
         c.execute("DELETE FROM vulns WHERE id=?", (r["id"],))
         n += 1
     c.commit()
     return n
+
+
+def _move_workflow(c, from_vid, to_vid):
+    """The finding workflow of a row folded into another (merge_duplicate_findings): its assignee, note, due date
+    and false-positive / risk-acceptance resolution go to the kept row, where that row has none of its own, and its
+    history goes with it. Left on the deleted id, a false positive came back as a plain accepted risk (and into the
+    digest) and the assignee was lost."""
+    src = db.one("SELECT * FROM finding_workflow WHERE vid=?", (from_vid,))
+    if src:
+        dst = db.one("SELECT * FROM finding_workflow WHERE vid=?", (to_vid,))
+        if not dst:
+            c.execute("UPDATE finding_workflow SET vid=? WHERE vid=?", (to_vid, from_vid))
+        else:
+            sets, vals = [], []
+            for col in ("resolution", "assignee", "due_at", "note", "accept_until"):
+                if not dst.get(col) and src.get(col):
+                    sets.append(f"{col}=?")
+                    vals.append(src[col])
+            if sets:
+                c.execute(f"UPDATE finding_workflow SET {', '.join(sets)} WHERE vid=?", (*vals, to_vid))
+            c.execute("DELETE FROM finding_workflow WHERE vid=?", (from_vid,))
+    c.execute("UPDATE finding_workflow_log SET vid=? WHERE vid=?", (to_vid, from_vid))
 
 
 def recompute_host_risks():
@@ -2226,6 +2256,10 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
         stale = c.execute("SELECT id, port, vuln_id, name, severity, source, COALESCE(miss_count,0) mc FROM vulns WHERE ip=? AND status IN ('open','in-progress') "
                           "AND COALESCE(last_scan_id,-1)<>?", (ip, scan_id)).fetchall()
         for row in stale:
+            if _norm_vuln_id(row["vuln_id"]) != row["vuln_id"]:
+                # stored under an alias (merge_duplicate_findings folds it into its canonical row at start-up):
+                # this scan reported the weakness under its canonical id, so its silence here is a rename, not a fix
+                continue
             if ran_engines is not None and not _vuln_engines_ran(row["source"], ran_engines, failed):
                 # Silence from an engine that never ran (this scan did not reach Nessus) or failed proves nothing.
                 continue

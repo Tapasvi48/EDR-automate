@@ -172,6 +172,43 @@ class FindingsDB(unittest.TestCase):
         self.assertEqual((mac["remark"], mac["ticket_key"]), ("vendor appliance, accepted", "SEC-12"))
         self.assertEqual(scanner.merge_duplicate_findings(), 0)   # idempotent
 
+    def test_merge_keeps_the_alias_rows_workflow(self):
+        """A false positive marked on the testssl row survives its fold into the sslscan row: status, resolution,
+        assignee and history move to the kept row (they were left on the deleted id)."""
+        from easm import workflow
+        self.vuln("ssl-proto-tls10", "sslscan", "medium", port=443)
+        self.vuln("testssl-tls1", "testssl", "medium", port=443)
+        alias = db.one("SELECT id FROM vulns WHERE vuln_id='testssl-tls1'")["id"]
+        workflow.update([alias], {"status": "false_positive", "assignee": "noc"}, actor="tester")
+        self.assertEqual(scanner.merge_duplicate_findings(), 1)
+        keep = db.one("SELECT id, status FROM vulns WHERE vuln_id='ssl-proto-tls10'")
+        self.assertEqual(keep["status"], "accepted")
+        row = workflow.decorate([dict(db.one("SELECT * FROM vulns WHERE id=?", (keep["id"],)))])[0]
+        self.assertEqual((row["workflow_status"], row["assignee"]), ("false_positive", "noc"))
+        self.assertEqual([h["new"] for h in workflow.history(keep["id"])], ["false_positive", "noc"])
+        self.assertIsNone(db.one("SELECT 1 FROM finding_workflow WHERE vid=?", (alias,)))
+
+    def test_merge_triaged_alias_over_a_fixed_canonical_row(self):
+        self.vuln("ssl-weak-cipher", "sslscan", "medium", port=443, status="fixed")
+        self.vuln("testssl-rc4", "testssl", "medium", port=443, status="in-progress")
+        self.vuln("ssl-proto-ssl", "sslscan", "high", port=8443, status="fixed")
+        self.vuln("testssl-sslv3", "testssl", "high", port=8443)
+        scanner.merge_duplicate_findings()
+        self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='ssl-weak-cipher'")["status"], "in-progress")
+        self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='ssl-proto-ssl'")["status"], "open")
+
+    def test_alias_row_is_not_closed_by_a_scan_that_reported_the_canonical_id(self):
+        db.set_settings({"port_close_misses": "1"})
+        self.vuln("testssl-tls1", "testssl", "medium", port=443, last_scan_id=1)
+        rec = {"ports": [{"port": 443, "proto": "tcp", "service": "https", "source": "nmap"}],
+               "vulns": [{"port": 443, "vuln_id": "ssl-proto-tls10", "name": "TLS 1.0", "severity": "medium",
+                          "source": "testssl"}], "web": []}
+        with mock.patch.object(scanner.notify, "dispatch", return_value={}):
+            scanner._apply_host(2, "198.51.100.7", rec, db.get_settings(), False, partial=False,
+                                ran_engines={"nmap", "testssl"})
+        self.assertEqual(db.one("SELECT status FROM vulns WHERE vuln_id='testssl-tls1'")["status"], "open")
+        self.assertIsNone(db.one("SELECT 1 FROM changes WHERE kind='vuln_fixed'"))
+
     def test_portless_duplicate_of_a_placed_finding_folds_into_it(self):
         self.vuln("CVE-2017-9798", "internetdb+nmap-vulners", "high", port=80)
         self.vuln("CVE-2017-9798", "internetdb", "high", port=0)
