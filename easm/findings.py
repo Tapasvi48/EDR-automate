@@ -250,3 +250,23 @@ def host_risk(port_risks, vulns):
     serious = [x for x in scores[1:] if x >= 60]
     bonus = min(10, 2 * len(serious)) + (3 if sum(1 for v in vulns or [] if v.get("kev")) > 1 else 0)
     return max(0, min(100, max(exposure, worst) + (bonus if worst >= 40 else 0)))
+
+
+def rescore_hosts(ips):
+    """Re-score these hosts from their stored open ports and open / in-progress findings, as a scan would. A triage
+    change (false positive, risk accepted, fixed, re-opened) changes what counts, and the host's risk used to stay
+    at the old number until its next scan. -> hosts whose score changed."""
+    from . import db   # lazy: this module is also imported where no database is set up
+    c = db.get_conn()
+    n = 0
+    for ip in sorted({str(x) for x in ips or () if x}):
+        h = db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))
+        if not h:
+            continue
+        ports = [r["risk"] or 0 for r in db.rows("SELECT risk FROM ports WHERE ip=? AND state='open'", (ip,))]
+        vulns = db.rows("SELECT severity, cvss, kev, epss, source FROM vulns WHERE ip=? AND status IN ('open','in-progress')", (ip,))
+        new = host_risk(ports, vulns)
+        if new != (h["risk"] or 0):
+            c.execute("UPDATE hosts SET risk=? WHERE ip=?", (new, ip))
+            n += 1
+    return n

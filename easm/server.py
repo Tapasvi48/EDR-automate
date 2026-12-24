@@ -1713,24 +1713,44 @@ def vulns(request: Request):
 _VULN_STATUSES = ("open", "in-progress", "fixed", "accepted")
 
 
+def _triage_via_workflow(ids, st, actor):
+    """The Vulnerabilities page's status change, made through the finding workflow so its resolution, risk
+    acceptance end date and history follow: a direct UPDATE left a false-positive resolution or an old accept_until
+    behind, so a finding re-opened and later accepted here read as a false positive (left out of the digest) or
+    re-opened by itself on the stale date. 'accepted' on a finding that is already accepted keeps its resolution."""
+    if st == "accepted":
+        ch = [int(i) for i in ids]
+        already = set()
+        for i in range(0, len(ch), 500):
+            part = ch[i:i + 500]
+            already |= {r["id"] for r in db.rows(f"SELECT id FROM vulns WHERE status='accepted' AND id IN ({','.join('?' * len(part))})", part)}
+        ids = [i for i in ch if i not in already]
+    for i in range(0, len(ids), 500):
+        try:
+            _wf.update(ids[i:i + 500], {"status": st}, actor=actor)
+        except LookupError:
+            pass
+
+
 @app.put("/api/easm/vulns/{vid}")
-def vuln_status(vid: int, data: dict = Body(...)):
+def vuln_status(vid: int, request: Request, data: dict = Body(...)):
     """Triage one finding: open | in-progress | accepted (risk accepted — never auto-closed or auto-reopened by a
     scan) | fixed. Unknown values are rejected (they used to be silently ignored with ok=true)."""
     st = str(data.get("status") or "").strip().lower()
     if st not in _VULN_STATUSES:
         raise HTTPException(400, f"status must be one of {', '.join(_VULN_STATUSES)}")
     remark = str(data.get("remark") or "").strip()[:2000]
-    n = db.get_conn().execute("UPDATE vulns SET status=?, miss_count=0, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
-                              (st, remark, remark, vid)).rowcount
-    db.get_conn().commit()
-    if not n:
+    if not db.one("SELECT 1 FROM vulns WHERE id=?", (vid,)):
         raise HTTPException(404, "No such finding")
+    _triage_via_workflow([vid], st, auth.actor_name(request))
+    db.get_conn().execute("UPDATE vulns SET status=?, miss_count=0, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id=?",
+                          (st, remark, remark, vid))
+    db.get_conn().commit()
     return {"ok": True, "status": st}
 
 
 @app.post("/api/easm/vulns/bulk")
-def vuln_bulk(data: dict = Body(...)):
+def vuln_bulk(request: Request, data: dict = Body(...)):
     """Bulk-update the status (and optional remark) of many findings at once."""
     st = str(data.get("status") or "").strip().lower()
     ids = [int(i) for i in (data.get("ids") or []) if str(i).isdigit()][:10000]
@@ -1739,8 +1759,12 @@ def vuln_bulk(data: dict = Body(...)):
     if not ids:
         raise HTTPException(400, "no finding ids given")
     remark = str(data.get("remark") or "").strip()
-    q = f"UPDATE vulns SET status=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id IN ({','.join('?' * len(ids))})"
-    n = db.get_conn().execute(q, [st, remark, remark, *ids]).rowcount
+    _triage_via_workflow(ids, st, auth.actor_name(request))
+    n = 0
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        q = f"UPDATE vulns SET status=?, remark=CASE WHEN ?<>'' THEN ? ELSE remark END WHERE id IN ({','.join('?' * len(part))})"
+        n += db.get_conn().execute(q, [st, remark, remark, *part]).rowcount
     db.get_conn().commit()
     return {"ok": True, "updated": n}
 

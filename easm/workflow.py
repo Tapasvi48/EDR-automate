@@ -178,8 +178,21 @@ def update(ids, data, actor="api"):
         if "note" in fields and fields["note"]:
             # keep the finding's own remark column (shown by the Vulnerabilities page) in step with the note
             c.execute("UPDATE vulns SET remark=? WHERE id=?", (fields["note"][:2000], vid))
+    if st:
+        _rescore(existing)
     c.commit()
     return len(existing)
+
+
+def _rescore(vids):
+    """Host risk counts open / in-progress findings only, so a status change re-scores the findings' hosts."""
+    from . import findings
+    ids = [int(i) for i in vids]
+    ips = set()
+    for i in range(0, len(ids), 500):
+        ch = ids[i:i + 500]
+        ips |= {r["ip"] for r in db.rows(f"SELECT DISTINCT ip FROM vulns WHERE id IN ({','.join('?' * len(ch))})", ch)}
+    findings.rescore_hosts(ips)
 
 
 def expire_acceptances(now=None):
@@ -200,6 +213,8 @@ def expire_acceptances(now=None):
         c.execute("INSERT INTO changes(at, ip, port, kind, severity, detail, scan_id) VALUES (?,?,?,?,?,?,NULL)",
                   (now_iso, r["ip"], r["port"], "risk_acceptance_expired", r["severity"] or "info",
                    f"{r['vuln_id']}: risk acceptance ended, finding re-opened: {r['name'] or r['vuln_id']}"))
+    if rows:
+        _rescore([r["vid"] for r in rows])
     c.commit()
     return [r["vid"] for r in rows]
 

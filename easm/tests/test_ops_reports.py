@@ -458,6 +458,37 @@ class WorkflowTests(Base):
         workflow.update([vid], {"status": "in-progress"})
         self.assertEqual(db.one("SELECT accept_until FROM finding_workflow WHERE vid=?", (vid,))["accept_until"], "")
 
+    def test_vulnerabilities_page_triage_goes_through_the_workflow(self):
+        """The Vulnerabilities page's own status endpoints: a false positive re-opened there and later accepted
+        there is an accepted risk (not still a false positive), and an old acceptance end date is gone."""
+        self.host("203.0.113.46")
+        vid = self.vuln("203.0.113.46", "CVE-2024-0007", "high", first=ago(hours=1))
+        workflow.update([vid], {"status": "false_positive"})
+        self.ok(self.client.put(f"/api/easm/vulns/{vid}", json={"status": "open"}))
+        self.ok(self.client.post("/api/easm/vulns/bulk", json={"ids": [vid], "status": "accepted"}))
+        row = workflow.decorate([db.one("SELECT * FROM vulns WHERE id=?", (vid,))])[0]
+        self.assertEqual(row["workflow_status"], "accepted_risk")
+        self.assertEqual(reports.digest(period="daily")["summary"]["new_findings"], 1, "an accepted risk is still news")
+        # re-saving 'accepted' keeps a false positive a false positive
+        workflow.update([vid], {"status": "false_positive"})
+        self.ok(self.client.put(f"/api/easm/vulns/{vid}", json={"status": "accepted", "remark": "still FP"}))
+        row = workflow.decorate([db.one("SELECT * FROM vulns WHERE id=?", (vid,))])[0]
+        self.assertEqual((row["workflow_status"], db.one("SELECT remark FROM vulns WHERE id=?", (vid,))["remark"]),
+                         ("false_positive", "still FP"))
+        workflow.update([vid], {"status": "accepted_risk", "accept_until": ahead(days=2)[:10]})
+        self.ok(self.client.put(f"/api/easm/vulns/{vid}", json={"status": "in-progress"}))
+        self.assertEqual(db.one("SELECT accept_until FROM finding_workflow WHERE vid=?", (vid,))["accept_until"], "")
+        self.assertIn("in-progress", [h["new"] for h in workflow.history(vid)])
+
+    def test_triage_re_scores_the_host(self):
+        self.host("203.0.113.47", risk=0)
+        vid = self.vuln("203.0.113.47", "CVE-2024-0008", "critical", cvss=9.8, kev=1)
+        workflow.update([vid], {"status": "in-progress"})
+        high = db.one("SELECT risk FROM hosts WHERE ip='203.0.113.47'")["risk"]
+        self.assertGreater(high, 50)
+        workflow.update([vid], {"status": "false_positive"})
+        self.assertLess(db.one("SELECT risk FROM hosts WHERE ip='203.0.113.47'")["risk"], high)
+
     def test_manual_fix_shows_in_the_digest(self):
         self.host("203.0.113.45")
         vid = self.vuln("203.0.113.45", "CVE-2024-0006", "high")
