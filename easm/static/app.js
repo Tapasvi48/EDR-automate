@@ -349,7 +349,7 @@ const NAV = [
   ["exposure", "Exposure", "", "gauge", "How exposed you are right now, and what changed in the last scan."],
   ["overview", "Overview", "", "compass", "Your attack surface at a glance — the ASM overview."],
   ["dashboards", "Dashboards", "", "chart-pie-left", "External attack-surface insights — summary, vulnerabilities, risky services, applications."],
-  ["dashboard", "Scan Console", "", "radar", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
+  ["dashboard", "Scan Console", "", "broadcast", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
   ["artifacts", "Scan Artifacts", "", "scroll", "Every command a scan ran — exact arguments, exit code, duration and output tail."],
   ["policies", "Scan Policies", "", "sliders-horizontal", "Which tools run in a Scan now and in the weekly scan — per stage, per tool."],
   ["assets", "Assets", "Inventory", "monitor", "Every asset with its owner and running services."],

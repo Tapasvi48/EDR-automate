@@ -242,6 +242,7 @@ html.dark .hover\:bg-surface2\/60:hover { background-color: rgb(var(--c-surface2
 html.dark .hover\:bg-surface2:hover { background-color: rgb(var(--c-surface2) / 1); }
 html.dark .hover\:border-accent\/40:hover { border-color: rgb(var(--c-accent) / 0.4); }
 html.dark .hover\:border-accent\/50:hover { border-color: rgb(var(--c-accent) / 0.5); }
+html.dark .focus\:border-accent:focus,
 html.dark .hover\:border-accent:hover { border-color: rgb(var(--c-accent) / 1); }
 html.dark .focus\:border-borderStrong:focus,
 html.dark .hover\:border-borderStrong:hover { border-color: rgb(var(--c-borderStrong) / 1); }
@@ -249,8 +250,10 @@ html.dark .hover\:border-crit\/40:hover { border-color: rgb(var(--c-crit) / 0.4)
 html.dark .group:hover .group-hover\:text-accent,
 html.dark .hover\:text-accent:hover { color: rgb(var(--c-accent) / 1); }
 html.dark .hover\:text-crit:hover { color: rgb(var(--c-crit) / 1); }
+html.dark .group:hover .group-hover\:text-fg,
 html.dark .hover\:text-fg:hover { color: rgb(var(--c-fg) / 1); }
 html.dark .hover\:text-fg2:hover { color: rgb(var(--c-fg2) / 1); }
+html.dark .hover\:text-serious:hover { color: rgb(var(--c-serious) / 1); }
 html .text-\[\#7dd3fc\] { color: #10759a; }
 html .text-\[\#1e7f4f\] { color: #197c4c; }
 html .text-\[\#2f6bed\] { color: #2661e3; }

@@ -73,6 +73,8 @@
     html { scroll-behavior: smooth; }
     /* no single orphaned word on the last line of descriptions; headings stay balanced */
     p, .text-muted, [data-desc] { text-wrap: pretty; }
+    /* a utility asking for one line wins over the pretty-wrap rule above (it otherwise broke nowrap labels) */
+    .whitespace-nowrap, .truncate { text-wrap: nowrap; }
     h1, h2, h3, #page-title { text-wrap: balance; }
     *:focus-visible { outline: 2px solid #2f6bed; outline-offset: 2px; border-radius: 8px; }
     /* utility `outline-none` must not hide the keyboard ring on buttons, links, menu items and form controls */
