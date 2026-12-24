@@ -62,6 +62,36 @@ META = {
                            "Re-issue the certificate with a SHA-256 (or stronger) signature."),
     "tls-weak-key": ("TLS certificate key is too short", "medium", 5.9, "Weak cryptography",
                      "Re-issue the certificate with an RSA key of 2048 bits or more, or an EC key of 256 bits."),
+    "http-server-version": ("Server version disclosed in HTTP headers", "low", 2.6, "Information disclosure",
+                            "Hide the product version (Apache ServerTokens Prod, nginx server_tokens off, remove X-Powered-By)."),
+    "http-directory-listing": ("Directory listing enabled", "medium", 5.3, "Information disclosure",
+                               "Turn off directory indexes (Apache Options -Indexes, nginx autoindex off)."),
+    "http-default-page": ("Web server default page", "low", 2.6, "Misconfiguration",
+                          "Replace the default page or turn the unused web server off: it is often unmanaged."),
+    "http-admin-interface": ("Administrative interface exposed to the internet", "medium", 5.3, "Exposed admin interface",
+                             "Put the management interface behind a VPN or an allow-list; do not expose it to the internet."),
+    "http-no-https-redirect": ("HTTP does not redirect to HTTPS", "low", 3.1, "Transport security",
+                               "Redirect every plain-HTTP request to the HTTPS site (301) and set HSTS there."),
+    "http-cleartext-password": ("Password form served over clear-text HTTP", "medium", 5.3, "Transport security",
+                                "Serve the log-in page and its form target only over HTTPS."),
+    "http-cookie-flags": ("Cookies without HttpOnly / Secure", "low", 3.1, "Security headers",
+                          "Set the HttpOnly and Secure flags on session cookies."),
+    "http-cors-misconfig": ("CORS allows any origin with credentials", "low", 3.1, "Security headers",
+                            "Return an explicit allow-list in Access-Control-Allow-Origin when credentials are allowed."),
+    "elasticsearch-unauthenticated": ("Elasticsearch answers without authentication", "high", 7.5, "Unauthenticated service",
+                                      "Enable Elasticsearch security (authentication) and keep 9200 off the internet."),
+    "docker-api-unauthenticated": ("Docker Engine API answers without authentication", "critical", 9.8, "Unauthenticated service",
+                                   "Never expose the Docker API (2375) to the internet; use TLS client certificates or SSH."),
+    "http-git-exposed": ("Git repository exposed over HTTP", "high", 7.5, "Sensitive file exposure",
+                         "Remove the .git directory from the web root or deny access to it."),
+    "http-env-exposed": (".env file exposed over HTTP", "high", 7.5, "Sensitive file exposure",
+                         "Remove the .env file from the web root, deny dot-files, and rotate every secret it held."),
+    "http-ds-store-exposed": (".DS_Store file exposed (lists the folder's files)", "low", 3.7, "Sensitive file exposure",
+                              "Delete .DS_Store files from the web root and deny dot-files."),
+    "http-server-status-exposed": ("Apache server-status page exposed", "medium", 5.3, "Information disclosure",
+                                   "Restrict /server-status to local or admin addresses (Require local)."),
+    "http-phpinfo-exposed": ("phpinfo() page exposed", "medium", 5.3, "Information disclosure",
+                             "Delete the phpinfo page from the web root."),
     "tls-no-forward-secrecy": ("TLS without forward secrecy (no ECDHE / DHE key exchange)", "low", 3.7, "Weak cryptography",
                                "Enable ECDHE cipher suites (and TLS 1.3) and prefer them over static RSA key exchange."),
 }
@@ -222,10 +252,11 @@ _CURL_EXIT = {6: "could not resolve the name", 7: "connection refused", 28: "tim
               52: "empty reply", 56: "connection reset while reading"}
 
 
-def _curl_one(url, timeout=None):
-    """One GET with curl, following up to 3 redirects. -> (status, {header: value} of the last answer, body bytes,
-    final url) or None. The response headers go to stdout, so the Scan Artifacts page shows what the server answered;
-    the body is capped at 512 KB: a fingerprint needs the landing page, not a download."""
+def _curl_one(url, timeout=None, follow=True, max_bytes=524288):
+    """One GET with curl, following up to 3 redirects (unless `follow` is off). -> (status, {header: value} of the last
+    answer, body bytes, final url) or None. The response headers go to stdout, so the Scan Artifacts page shows what the
+    server answered; the body is capped at 512 KB: a fingerprint needs the landing page, not a download. Several
+    Set-Cookie headers are kept, one per line."""
     timeout = timeout or _tset("curl_timeout", 8)
     import shutil as _sh
     exe = _sh.which("curl")
@@ -234,8 +265,8 @@ def _curl_one(url, timeout=None):
     body = tempfile.NamedTemporaryFile(delete=False, suffix=".body")
     body.close()
     try:
-        out = _run([exe, "-sSk", "-L", "--max-redirs", "3", "--proto", "=http,https", "--proto-redir", "=http,https",
-                    "--connect-timeout", "5", "--max-time", str(timeout), "-A", _UA,
+        out = _run([exe, "-sSk", *(["-L", "--max-redirs", "3"] if follow else []), "--proto", "=http,https",
+                    "--proto-redir", "=http,https", "--connect-timeout", "5", "--max-time", str(timeout), "-A", _UA,
                     "-D", "-", "-o", body.name, "-w", "\n__EASM__ %{http_code} %{exitcode} %{url_effective}\n", url],
                    timeout=timeout + 5, engine="curl")
         m = re.search(r"__EASM__ (\d{3}) (\d+) (\S*)", out or "")
@@ -245,7 +276,7 @@ def _curl_one(url, timeout=None):
             return None
         raw_h = out[:m.start()]
         with open(body.name, "rb") as fh:
-            raw_b = fh.read(524288)
+            raw_b = fh.read(max_bytes)
     except OSError:
         return None
     finally:
@@ -258,7 +289,8 @@ def _curl_one(url, timeout=None):
     for line in (block[-1].splitlines()[1:] if block else []):
         k, sep, v = line.partition(":")
         if sep and k.strip():
-            headers[k.strip().lower()] = v.strip()
+            k = k.strip().lower()
+            headers[k] = (headers[k] + "\n" + v.strip()) if k == "set-cookie" and k in headers else v.strip()
     return int(m.group(1)), headers, raw_b, (m.group(3) or url)
 
 
@@ -319,6 +351,139 @@ def _whatweb_tech(urls, timeout=None):
     return res
 
 
+# ------------------------------------------------------------------ web findings from the curl answer (no extra requests)
+_VERSION_HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator", "x-runtime-version")
+_DEFAULT_PAGES = (
+    (r"Apache2 (Ubuntu|Debian) Default Page|Test Page for the Apache HTTP Server|<h1>It works!</h1>", "Apache"),
+    (r"Welcome to nginx!", "nginx"), (r"Welcome to OpenResty!", "OpenResty"),
+    (r"IIS Windows Server|Internet Information Services|<title>IIS\d", "Microsoft IIS"),
+    (r"Apache Tomcat/\d[\d.]*</title>|If you're seeing this, you've successfully installed Tomcat", "Apache Tomcat"),
+    (r"Welcome to CentOS|Fedora Test Page|Red Hat Enterprise Linux Test Page", "Linux distribution test page"),
+    (r"Welcome to Caddy|Caddy works!", "Caddy"), (r"lighttpd :: Default|Placeholder page", "lighttpd"),
+)
+# management products by page title: an exposed console is a takeover target even when it asks for a log-in
+_ADMIN_TITLES = re.compile(
+    r"phpMyAdmin|pgAdmin|Adminer|Jenkins|Grafana|Kibana|RabbitMQ Management|Tomcat Web Application Manager|Webmin|"
+    r"cPanel|WHM|Plesk|Portainer|Jupyter|SonarQube|Prometheus Time Series|Alertmanager|Consul by HashiCorp|Vault|"
+    r"Nomad|Traefik|Argo CD|Rancher|Kubernetes Dashboard|Hadoop|Apache Solr|Apache Airflow|Zabbix|Nagios|Cacti|"
+    r"pfSense|OPNsense|FortiGate|FortiWeb|SonicWall|Sophos|WatchGuard|MikroTik|RouterOS|Ubiquiti|UniFi|"
+    r"iDRAC|Integrated Dell Remote Access|iLO|Integrated Lights-Out|Supermicro|IPMI|"
+    r"VMware ESXi|vSphere|VMware Horizon|Citrix Gateway|NetScaler|Pulse Secure|GlobalProtect|"
+    r"Synology|DiskStation|QNAP|TrueNAS|FreeNAS|Proxmox|Webmin|Cockpit|ISPConfig|DirectAdmin|"
+    r"Cisco|Huawei|ZTE|Juniper|Palo Alto|Check Point|F5 BIG-IP|Configuration Utility", re.I)
+_ADMIN_GENERIC = re.compile(r"\b(admin(istrat(ion|or))?|control panel|management (console|interface)|dashboard login)\b", re.I)
+_SESSION_COOKIE = re.compile(r"sess|sid$|^sid|auth|token|jwt|login|remember|phpsessid|jsessionid|asp\.net", re.I)
+
+
+def _cookie_problems(set_cookie, https):
+    """[(cookie, missing flags)] for session-like cookies: no HttpOnly, or no Secure on an HTTPS site."""
+    bad = []
+    for line in str(set_cookie or "").split("\n"):
+        name = line.split("=", 1)[0].strip()
+        if not name or not _SESSION_COOKIE.search(name):
+            continue
+        attrs = {a.strip().split("=", 1)[0].lower() for a in line.split(";")[1:]}
+        miss = [f for f, need in (("HttpOnly", True), ("Secure", https)) if need and f.lower() not in attrs]
+        if miss:
+            bad.append((name[:60], miss))
+    return bad
+
+
+def web_findings(port, scheme, status, headers, body, title, final_url=""):
+    """Findings one web answer shows by itself (headers, landing page, title): no extra request. Pure, so the unit
+    tests drive it with recorded curl output."""
+    h = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    body = body or b""
+    text = body[:200000].decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body)
+    out, url = [], final_url or f"{scheme}://host:{port}/"
+    leaks = {k: h[k][:120] for k in _VERSION_HEADERS if h.get(k) and re.search(r"\d+\.\d+", h[k])}
+    if leaks:
+        out.append(_rec("http-server-version", port, "curl", name="Server version disclosed: " + "; ".join(leaks.values())[:120],
+                        info={"headers": leaks, "url": url}))
+    if re.search(r"<title>\s*(Index of /|Directory listing for /)|<h1>\s*Index of /|\[To Parent Directory\]", text, re.I):
+        out.append(_rec("http-directory-listing", port, "curl", info={"url": url, "title": title}))
+    for rx, prod in _DEFAULT_PAGES:
+        if re.search(rx, text, re.I):
+            out.append(_rec("http-default-page", port, "curl", name=f"{prod} default page", info={"url": url, "product": prod}))
+            break
+    if title and _ADMIN_TITLES.search(title):
+        m = _ADMIN_TITLES.search(title)
+        out.append(_rec("http-admin-interface", port, "curl", name=f"Administrative interface exposed: {m.group(0)}",
+                        info={"url": url, "title": title[:120]}))
+    elif title and _ADMIN_GENERIC.search(title):
+        out.append(_rec("http-admin-interface", port, "curl", severity="low", name=f"Admin page exposed: {title[:80]}",
+                        info={"url": url, "title": title[:120]}))
+    final_scheme = (final_url.split(":", 1)[0] if "://" in final_url else scheme).lower()
+    if final_scheme == "http" and re.search(r"<input[^>]+type\s*=\s*[\"']?password", text, re.I):
+        out.append(_rec("http-cleartext-password", port, "curl", info={"url": url}))
+    bad = _cookie_problems(h.get("set-cookie"), final_scheme == "https")
+    if bad:
+        out.append(_rec("http-cookie-flags", port, "curl", info={"cookies": [f"{n}: no {' / '.join(m)}" for n, m in bad][:8]}))
+    acao, acac = h.get("access-control-allow-origin", "").strip(), h.get("access-control-allow-credentials", "").strip().lower()
+    if acac == "true" and acao in ("*", "null"):
+        out.append(_rec("http-cors-misconfig", port, "curl", severity="medium" if acao == "null" else "low",
+                        name=f"CORS allows origin '{acao}' with credentials", info={"url": url, "allow_origin": acao}))
+    if re.search(r'"tagline"\s*:\s*"You Know, for Search"', text):
+        out.append(_rec("elasticsearch-unauthenticated", port, "curl",
+                        info={"url": url, "cluster": (re.search(r'"cluster_name"\s*:\s*"([^"]{0,80})"', text) or [None, ""])[1]}))
+    if re.match(r"docker/", h.get("server", ""), re.I) and h.get("api-version"):
+        out.append(_rec("docker-api-unauthenticated", port, "curl", info={"url": url, "server": h.get("server"),
+                                                                        "api_version": h.get("api-version")}))
+    return out
+
+
+# A handful of well-known leak paths, one plain GET each (no redirect followed), and a finding only when the answer's
+# CONTENT proves the file: a soft-404 page that answers 200 for everything never matches. Setting web_exposure_paths.
+def _env_check(b):
+    lines = [x for x in b.decode("utf-8", "replace").splitlines()[:200] if re.match(r"^\s*(export\s+)?[A-Z][A-Z0-9_]{1,60}\s*=", x)]
+    if len(lines) < 2 or b.lstrip()[:1] == b"<":
+        return None
+    secret = any(re.search(r"PASS|SECRET|KEY|TOKEN|PRIVATE|CREDENTIAL", x.split("=", 1)[0]) for x in lines)
+    return {"variables": len(lines), "severity": "critical" if secret else "high"}
+
+
+EXPOSURE_CHECKS = {
+    "/.git/HEAD": ("http-git-exposed", lambda b: {} if re.match(rb"^\s*(ref: refs/|[0-9a-f]{40}\s*$)", b) else None),
+    "/.env": ("http-env-exposed", _env_check),
+    "/.DS_Store": ("http-ds-store-exposed", lambda b: {} if b[:8] == b"\x00\x00\x00\x01Bud1" else None),
+    "/server-status": ("http-server-status-exposed", lambda b: {} if b"Apache Server Status for" in b else None),
+    "/phpinfo.php": ("http-phpinfo-exposed", lambda b: {} if re.search(rb"<title>phpinfo\(\)</title>|PHP Version \d.*PHP License", b, re.S)
+                     else None),
+}
+DEFAULT_EXPOSURE_PATHS = ",".join(EXPOSURE_CHECKS)
+
+
+def exposure_paths(s):
+    """The known leak paths switched on in settings (unknown entries are ignored: each path needs its content check)."""
+    s = s or {}
+    if str(s.get("web_exposure_checks", "1")) != "1":
+        return []
+    raw = s.get("web_exposure_paths")
+    want = [p.strip() for p in (DEFAULT_EXPOSURE_PATHS if raw is None else str(raw)).split(",") if p.strip()]
+    return [p for p in dict.fromkeys(want) if p in EXPOSURE_CHECKS]
+
+
+def exposure_findings(base_url, port, paths, timeout=None):
+    """One GET per path (no redirect followed, 64 KB read) and a finding for each answer whose content proves the
+    file is there. Runs the paths at once: a handful of small requests to a port that has just answered."""
+    if not paths:
+        return []
+    timeout = min(int(timeout or _tset("curl_timeout", 8)), 6)
+
+    def one(path):
+        r = _curl_one(base_url.rstrip("/") + path, timeout=timeout, follow=False, max_bytes=65536)
+        if not r or r[0] != 200:
+            return None
+        vid, check = EXPOSURE_CHECKS[path]
+        got = check(r[2] or b"")
+        if got is None:
+            return None
+        sev = got.pop("severity", None)
+        return _rec(vid, port, "curl", severity=sev, info={"url": base_url.rstrip("/") + path, **got})
+    with ThreadPoolExecutor(max_workers=min(5, len(paths))) as ex:
+        return [x for x in ex.map(one, paths) if x]
+
+
 def httpx_probe(ip, targets, hostname=None, s=None):
     """Probe each web port with curl (status, title, server, headers) and whatweb (technologies). Returns
     ([web rows], [findings]) in the shape the ProjectDiscovery httpx probe had; the name is kept for its callers."""
@@ -326,7 +491,8 @@ def httpx_probe(ip, targets, hostname=None, s=None):
     if not targets:
         return [], []
     s = s or {}
-    web, vulns, urls = [], [], {}
+    web, vulns, urls, finals = [], [], {}, {}
+    paths = exposure_paths(s)
     for port, scheme in targets:
         url = f"{scheme}://{ip}:{port}"
         r = _curl_one(url + "/")
@@ -340,7 +506,7 @@ def httpx_probe(ip, targets, hostname=None, s=None):
             if why.startswith("timed out") or why.startswith("TLS handshake failed") or why.startswith("empty reply"):
                 _silent(ip, port, f"curl: {why.split(' (')[0]}")
             continue
-        status, h, body, _final = r
+        status, h, body, final = r
         m = re.search(rb"(?is)<title[^>]*>(.*?)</title>", body or b"")
         title = re.sub(r"\s+", " ", _html.unescape(m.group(1).decode("utf-8", "replace"))).strip() if m else ""
         hdr = {k.replace("-", "_"): str(v)[:140] for k, v in list(h.items())[:24]}
@@ -352,6 +518,10 @@ def httpx_probe(ip, targets, hostname=None, s=None):
                 if key.replace("_", "-") not in h:
                     missing.append(label)
                     vulns.append(_rec(vid, port, "curl", info={"url": url}))
+        vulns += web_findings(port, scheme, status, h, body, title, final)
+        finals[port] = (scheme, status, final)
+        if status and 100 <= int(status) < 600 and paths:
+            vulns += exposure_findings(url, port, paths)
         cdn, waf = "", ""
         for name, label, is_waf in _CDN_HEADERS:
             if name in h:
@@ -367,6 +537,11 @@ def httpx_probe(ip, targets, hostname=None, s=None):
         web.append({"port": port, "scheme": scheme, "status": status, "title": title[:120], "server": h.get("server", ""),
                     "tech": [], "headers": hdr, "missing_headers": missing, "tls_grade": None,
                     "cdn": cdn, "waf": waf, "source": "curl"})
+    # a plain-HTTP site that serves its page instead of redirecting, while the same host does answer over HTTPS
+    if any(sch == "https" for sch, _st, _f in finals.values()):
+        for port, (sch, st, fin) in finals.items():
+            if sch == "http" and st and 200 <= int(st) < 300 and not str(fin).lower().startswith("https://"):
+                vulns.append(_rec("http-no-https-redirect", port, "curl", info={"url": fin or f"http://{ip}:{port}/"}))
     if web and s.get("whatweb_tech", "1") == "1":
         tech = _whatweb_tech(list(urls))
         for url, i in urls.items():

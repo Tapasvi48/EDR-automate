@@ -148,5 +148,78 @@ class TlsFindingTests(unittest.TestCase):
         self.assertIn("ssl-proto-tls10", _ids(v))
 
 
+class WebFindingTests(unittest.TestCase):
+    def test_landing_page_checks(self):
+        h = {"server": "Apache/2.4.29 (Ubuntu)", "x-powered-by": "PHP/7.2.24",
+             "set-cookie": "PHPSESSID=abc; path=/\ntheme=dark; path=/",
+             "access-control-allow-origin": "*", "access-control-allow-credentials": "true"}
+        body = b"<html><title>Index of /backup</title><h1>Index of /backup</h1></html>"
+        v = _ids(enrich.web_findings(80, "http", 200, h, body, "Index of /backup", "http://192.0.2.1:80/"))
+        self.assertIn("PHP/7.2.24", v["http-server-version"]["name"])
+        self.assertEqual(v["http-directory-listing"]["severity"], "medium")
+        self.assertEqual(v["http-cookie-flags"]["info"]["cookies"], ["PHPSESSID: no HttpOnly"])   # theme is no session
+        self.assertIn("http-cors-misconfig", v)
+
+    def test_quiet_page_has_no_findings(self):
+        h = {"server": "nginx", "set-cookie": "sid=1; Secure; HttpOnly; SameSite=Lax"}
+        self.assertEqual(enrich.web_findings(443, "https", 200, h, b"<title>Shop</title>", "Shop", "https://x/"), [])
+
+    def test_default_pages_admin_panels_and_cleartext_logins(self):
+        v = _ids(enrich.web_findings(80, "http", 200, {}, b"<title>Welcome to nginx!</title>", "Welcome to nginx!"))
+        self.assertEqual(v["http-default-page"]["name"], "nginx default page")
+        v = _ids(enrich.web_findings(8080, "http", 200, {}, b'<form><input type="password" name="p"></form>',
+                                     "Dashboard [Jenkins]", "http://192.0.2.1:8080/login"))
+        self.assertEqual(v["http-admin-interface"]["severity"], "medium")
+        self.assertIn("Jenkins", v["http-admin-interface"]["name"])
+        self.assertIn("http-cleartext-password", v)
+        v = _ids(enrich.web_findings(443, "https", 200, {}, b'<input type=password>', "Admin Login", "https://x/"))
+        self.assertEqual(v["http-admin-interface"]["severity"], "low")
+        self.assertNotIn("http-cleartext-password", v)
+
+    def test_unauthenticated_services_on_http(self):
+        es = b'{"name":"n1","cluster_name":"prod","version":{"number":"7.10.2"},"tagline" : "You Know, for Search"}'
+        v = _ids(enrich.web_findings(9200, "http", 200, {}, es, ""))
+        self.assertEqual(v["elasticsearch-unauthenticated"]["info"]["cluster"], "prod")
+        v = _ids(enrich.web_findings(2375, "http", 404, {"server": "Docker/24.0.7 (linux)", "api-version": "1.43"},
+                                     b'{"message":"page not found"}', ""))
+        self.assertEqual(v["docker-api-unauthenticated"]["severity"], "critical")
+
+    def test_exposure_paths_need_proof_in_the_content(self):
+        answers = {"/.git/HEAD": (200, {}, b"ref: refs/heads/main\n", ""),
+                   "/.env": (200, {}, b"<html>soft 404 page</html>", ""),       # 200 for everything: no finding
+                   "/.DS_Store": (404, {}, b"", ""),
+                   "/server-status": (200, {}, b"<h1>Apache Server Status for x</h1>", ""),
+                   "/phpinfo.php": (200, {}, b"<title>Home</title>", "")}
+        calls = []
+
+        def fake(url, timeout=None, follow=True, max_bytes=0):
+            calls.append((url, follow))
+            return answers[url.split(":8080", 1)[1]]
+        with mock.patch.object(enrich, "_curl_one", side_effect=fake):
+            v = _ids(enrich.exposure_findings("http://192.0.2.1:8080", 8080, enrich.exposure_paths({})))
+        self.assertEqual(set(v), {"http-git-exposed", "http-server-status-exposed"})
+        self.assertTrue(all(not follow for _u, follow in calls))   # never follows a redirect
+        self.assertEqual(len(calls), 5)
+
+    def test_env_with_secrets_is_critical(self):
+        self.assertEqual(enrich._env_check(b"APP_ENV=prod\nDB_PASSWORD=x\n")["severity"], "critical")
+        self.assertEqual(enrich._env_check(b"APP_ENV=prod\nDEBUG=0\n")["severity"], "high")
+        self.assertIsNone(enrich._env_check(b"<html>APP=1\nB=2</html>"))
+
+    def test_exposure_paths_setting(self):
+        self.assertEqual(enrich.exposure_paths({"web_exposure_checks": "0"}), [])
+        self.assertEqual(enrich.exposure_paths({"web_exposure_paths": "/.env, /etc/passwd"}), ["/.env"])
+
+    def test_probe_flags_http_without_redirect_when_https_answers(self):
+        def fake(url, timeout=None, follow=True, max_bytes=0):
+            if url.endswith(("/.git/HEAD", "/.env", "/.DS_Store", "/server-status", "/phpinfo.php")):
+                return (404, {}, b"", url)
+            return (200, {"strict-transport-security": "max-age=1", "content-security-policy": "x", "x-frame-options": "DENY"},
+                    b"<title>t</title>", url)
+        with mock.patch.object(enrich, "_curl_one", side_effect=fake):
+            web, v = enrich.httpx_probe("192.0.2.1", [(80, "http"), (443, "https")], s={"whatweb_tech": "0"})
+        self.assertEqual([(x["vuln_id"], x["port"]) for x in v], [("http-no-https-redirect", 80)])
+
+
 if __name__ == "__main__":
     unittest.main()

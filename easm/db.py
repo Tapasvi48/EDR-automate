@@ -324,6 +324,8 @@ DEFAULT_SETTINGS = {
     # ---- engines & tools ----
     "enrich_enabled": "1",                 # web & TLS enrichment after the active scan (httpx, tlsx, sslscan)
     "httpx_enabled": "1",                  # web probe: status, title, server, technologies, CDN, security headers
+    "web_exposure_checks": "1",            # web probe also GETs a few leak paths per web port (content-checked, no redirects)
+    "web_exposure_paths": "/.git/HEAD,/.env,/.DS_Store,/server-status,/phpinfo.php",   # which of the known leak paths
     "tlsx_enabled": "1",                   # certificate facts for TLS ports
     "sslscan_enabled": "1",                # protocol / cipher audit, Heartbleed
     "testssl_enabled": "1",                # fast protocol and cipher checks on the first TLS port per host
