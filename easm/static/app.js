@@ -2609,29 +2609,60 @@ function colCellVals(td) {
   const fv = td.getAttribute("data-fv"); if (fv != null) return fv ? [fv] : [];
   const sel = td.querySelector("select");
   if (sel) { const o = sel.options[sel.selectedIndex]; return o ? [o.text.trim()] : []; }
+  // a value with a sub-line under it ("40 issues" above "by severity …"): the first line is the value
+  const first = td.firstElementChild;
+  if (first && td.children.length > 1 && td.isConnected && getComputedStyle(first).display === "block") { const t = qsCellText(first); if (t) return [t]; }
   const c = td.cloneNode(true);
   c.querySelectorAll("option,select,button,input,script,style,[data-col-filter]").forEach((n) => n.remove());
   const t = qsCellText(c);
   return t ? [t] : [];
 }
+/* A plain table (one that is not drawn by qpage and has no filters of its own) gets a funnel on every column: the
+   value list of that column with counts (over the rows the other column filters keep), a search, Only / several
+   values, and "contains" text — the same popover as the inventory tables (AQ.valuePop) — and removable pills above. */
+const _cfRowOk = (tr, fs, skip) => {
+  const cells = tr.querySelectorAll("td");
+  return Object.entries(fs).every(([k, f]) => {
+    if (k === skip || !f) return true;
+    const i = +k, td = cells[i];
+    if (f.vals && f.vals.length && !colCellVals(td).some((x) => f.vals.includes(x))) return false;
+    if (f.text && !(td ? qsCellText(td) : "").toLowerCase().includes(f.text.toLowerCase())) return false;
+    return true;
+  });
+};
+function _cfApply(table) {
+  const key = table.dataset.columnFilterKey, fs = _tableColFilters.get(key) || {};
+  table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length > 1 || Object.keys(fs).length) tr.hidden = !_cfRowOk(tr, fs); });
+  table.querySelectorAll("[data-col-filter]").forEach((b) => { const on = !!fs[b.dataset.colFilter]; b.classList.toggle("text-accent", on); b.classList.toggle("bg-accent/10", on); b.classList.toggle("text-muted", !on); const ic = `<i class="${on ? "ph-fill" : "ph"} ph-funnel-simple text-[13px]"></i>`; if (b.dataset.ic !== ic) { b.innerHTML = ic; b.dataset.ic = ic; } });
+  // the active filters as removable pills right above the table
+  const wrap = table.closest(".overflow-x-auto") || table;
+  let strip = wrap.previousElementSibling && wrap.previousElementSibling.matches("[data-cf-pills]") ? wrap.previousElementSibling : null;
+  const act = Object.entries(fs).filter(([, f]) => f && ((f.vals && f.vals.length) || f.text));
+  const heads = [...table.querySelectorAll("thead th")].map((th) => (th.textContent || "").replace(/\s+/g, " ").trim());
+  const html = act.length ? act.map(([i, f]) => `<span class="aq-pill"><button type="button" data-cfe="${i}" class="inline-flex items-center gap-1.5 min-w-0"><span class="k">${esc(heads[+i] || "Column")}${f.text && !(f.vals || []).length ? " contains" : ""}</span><span class="v">${esc((f.vals || []).length ? f.vals.slice(0, 2).join(", ") + (f.vals.length > 2 ? ` +${f.vals.length - 2}` : "") : `“${f.text}”`)}</span></button><button type="button" class="x" data-cfx="${i}" aria-label="Remove filter">${ph("x-circle", "text-[14px]")}</button></span>`).join("")
+    + `<button type="button" data-cfclear class="text-[12px] text-muted hover:text-fg px-1">Clear all</button>` : "";
+  if (!act.length) { if (strip) strip.remove(); return; }
+  if (!strip) { strip = document.createElement("div"); strip.dataset.cfPills = "1"; strip.className = "flex flex-wrap items-center gap-1.5 px-4 py-2 border-b border-border"; wrap.parentNode.insertBefore(strip, wrap); }
+  if (strip.dataset.sig !== html) { strip.innerHTML = html; strip.dataset.sig = html; }
+  strip.querySelectorAll("[data-cfx]").forEach((x) => x.onclick = (e) => { e.stopPropagation(); delete fs[x.dataset.cfx]; _tableColFilters.set(key, fs); _cfApply(table); });
+  strip.querySelectorAll("[data-cfe]").forEach((x) => x.onclick = (e) => { e.stopPropagation(); const b = table.querySelector(`[data-col-filter="${x.dataset.cfe}"]`); if (b) b.click(); });
+  const ca = strip.querySelector("[data-cfclear]"); if (ca) ca.onclick = () => { _tableColFilters.set(key, {}); _cfApply(table); };
+}
 function installTableColumnFilters(root = document) {
   root.querySelectorAll("table").forEach((table) => {
     if (table.dataset.nativeFilters === "1") return;  // qpage tables carry their own filter/sort integrated with pagination
-    const tableKey = table.id || (table.closest(".card,.r7card")?.querySelector("h1,h2,h3,[data-table-title]")?.textContent || "table") + ":" + [...table.querySelectorAll("th")].map((x) => x.textContent.trim()).join("|");
+    if (!table.querySelector("thead th")) return;
+    const tableKey = table.id || (table.closest(".card,.r7card")?.querySelector("h1,h2,h3,[data-table-title]")?.textContent || "table") + ":" + [...table.querySelectorAll("thead th")].map((x) => x.textContent.trim()).join("|");
     table.dataset.columnFilterKey = tableKey;
-    const filters = _tableColFilters.get(tableKey) || {};
     table.querySelectorAll("thead th").forEach((th, i) => {
       const label = (th.textContent || "").replace(/\s+/g, " ").trim();
       if (!label || th.querySelector("[data-col-filter]")) return;
       const b = document.createElement("button"); b.type = "button"; b.dataset.colFilter = String(i); b.title = `Filter ${label}`; b.setAttribute("aria-label", `Filter ${label}`);
-      b.className = `ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle ${filters[i] ? "text-accent bg-accent/10" : "text-muted hover:bg-surface2"}`;
+      b.className = "ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle text-muted hover:bg-surface2";
       b.innerHTML = '<i class="ph ph-funnel-simple text-[13px]"></i>'; th.appendChild(b);
     });
-    const apply = () => table.querySelectorAll("tbody tr").forEach((tr) => {
-      const cells = tr.querySelectorAll("td");
-      tr.hidden = Object.entries(filters).some(([idx, selected]) => selected?.length && !colCellVals(cells[+idx]).some((x) => selected.includes(x)));
-    });
-    apply();
+    const fs = _tableColFilters.get(tableKey);
+    if (fs && Object.keys(fs).length) _cfApply(table);
   });
 }
 if (!window.__tableColumnFilterEvents) {
@@ -2642,16 +2673,21 @@ if (!window.__tableColumnFilterEvents) {
     const table = b.closest("table"), key = table?.dataset.columnFilterKey, idx = b.dataset.colFilter;
     if (!table || !key) return;
     const th = b.closest("th"), label = (th.textContent || "").replace(/\s+/g, " ").trim();
-    const cells = [...table.querySelectorAll("tbody tr")].flatMap((tr) => colCellVals(tr.querySelectorAll("td")[+idx]));
-    const values = [...new Set(cells.filter(Boolean))].sort((a, c) => a.localeCompare(c, undefined, { numeric: true, sensitivity: "base" }));
-    const selected = (_tableColFilters.get(key) || {})[idx] || [];
-    const options = values.map((value) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-col-value value="${esc(value)}" ${selected.includes(value) ? "checked" : ""}/><span class="truncate">${esc(value)}</span></label>`).join("");
-    const pop = qsMenu(b, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(label)}</div><div class="flex gap-2 px-2 py-1 text-[11px]"><button type="button" data-col-select-all class="text-accent">Select all</button><button type="button" data-col-select-none class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${options || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-col-done class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
-    const update = () => { const fs = _tableColFilters.get(key) || {}; const checked = [...pop.querySelectorAll("[data-col-value]:checked")].map((x) => x.value); if (checked.length === values.length || !checked.length) delete fs[idx]; else fs[idx] = checked; _tableColFilters.set(key, fs); const active = !!fs[idx]; b.className = `ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle ${active ? "text-accent bg-accent/10" : "text-muted hover:bg-surface2"}`; table.querySelectorAll("tbody tr").forEach((tr) => { const cells = tr.querySelectorAll("td"); tr.hidden = Object.entries(fs).some(([col, vals]) => vals?.length && !vals.includes((cells[+col]?.textContent || "").replace(/\s+/g, " ").trim())); }); };
-    pop.querySelectorAll("[data-col-value]").forEach((x) => x.onchange = update);
-    pop.querySelector("[data-col-select-all]").onclick = () => { pop.querySelectorAll("[data-col-value]").forEach((x) => x.checked = true); update(); };
-    pop.querySelector("[data-col-select-none]").onclick = () => { pop.querySelectorAll("[data-col-value]").forEach((x) => x.checked = false); update(); };
-    pop.querySelector("[data-col-done]").onclick = () => pop.remove();
+    const fs = _tableColFilters.get(key) || {}; _tableColFilters.set(key, fs);
+    const counts = {};
+    // counted over the rows the OTHER column filters keep, so the numbers match what picking a value shows
+    table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length < 2 || !_cfRowOk(tr, fs, idx)) return; new Set(colCellVals(tr.querySelectorAll("td")[+idx])).forEach((x) => { if (x) counts[x] = (counts[x] || 0) + 1; }); });
+    const values = Object.keys(counts).sort((a, c) => a.localeCompare(c, undefined, { numeric: true, sensitivity: "base" })).map((x) => ({ value: x, n: counts[x] }));
+    const cur = fs[idx] || {};
+    const set = (f) => { if (f && ((f.vals && f.vals.length) || f.text)) fs[idx] = f; else delete fs[idx]; _cfApply(table); };
+    if (window.AQ && AQ.valuePop) {
+      AQ.valuePop(b, { title: label, values, selected: cur.vals || [], contains: cur.text || "",
+        onContains: (t) => set({ vals: (fs[idx] || {}).vals || [], text: t }), onApply: (vals) => set({ vals, text: (fs[idx] || {}).text || "" }), onReset: () => set(null) });
+      return;
+    }
+    const options = values.map((x) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-col-value value="${esc(x.value)}" ${(cur.vals || []).includes(x.value) ? "checked" : ""}/><span class="truncate flex-1">${esc(x.value)}</span><span class="text-muted tnum text-[11px]">${x.n}</span></label>`).join("");
+    const pop = qsMenu(b, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(label)}</div><div class="max-h-64 overflow-y-auto">${options || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-col-done class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
+    pop.querySelector("[data-col-done]").onclick = () => { set({ vals: [...pop.querySelectorAll("[data-col-value]:checked")].map((x) => x.value) }); pop.remove(); };
   });
   const obs = new MutationObserver(() => installTableColumnFilters());
   obs.observe(document.getElementById("app") || document.body, { childList: true, subtree: true });
