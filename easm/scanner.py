@@ -2459,6 +2459,12 @@ def _batch_members(members, cap):
     return out
 
 
+# CROSS JOIN fixes the join order: hosts by seed (ix_hosts_tgt), then each host's ports. With a plain JOIN the planner
+# (no ANALYZE statistics) walks every open port of the database through ix_ports_risk first.
+_KNOWN_TCP_SQL = """SELECT h.target_id, p.ip, p.port FROM hosts h CROSS JOIN ports p ON p.ip=h.ip
+                    WHERE h.target_id IN ({ph}) AND p.proto='tcp' AND p.state IN ('open','unverified')"""
+
+
 def _known_tcp_many(targets, excl=None, skip=()):
     """{target id: {ip: {tcp ports already open / unverified}}} for these seed rows, in a few indexed queries.
 
@@ -2468,12 +2474,11 @@ def _known_tcp_many(targets, excl=None, skip=()):
     (hosts.target_id); only a domain seed also matches hosts by name, as before."""
     out = {t["id"]: {} for t in targets}
     tids = list(out)
+    conn = db.get_conn()
     for i in range(0, len(tids), 500):
         ch = tids[i:i + 500]
-        for r in db.rows(f"""SELECT h.target_id tid, p.ip, p.port FROM hosts h JOIN ports p ON p.ip=h.ip
-                             WHERE h.target_id IN ({','.join('?' * len(ch))})
-                               AND p.proto='tcp' AND p.state IN ('open','unverified')""", ch):
-            out[r["tid"]].setdefault(r["ip"], set()).add(r["port"])
+        for tid, ip, port in conn.execute(_KNOWN_TCP_SQL.format(ph=",".join("?" * len(ch))), ch):
+            out[tid].setdefault(ip, set()).add(port)
     for t in targets:
         if db.parse_scope(t["value"])[0] != "host":
             continue
@@ -2483,9 +2488,10 @@ def _known_tcp_many(targets, excl=None, skip=()):
                             WHERE (LOWER(h.hostname)=LOWER(?) OR LOWER(h.hostname) LIKE '%.'||LOWER(?))
                               AND p.proto='tcp' AND p.state IN ('open','unverified')""", (t["value"], t["value"])):
             out[t["id"]].setdefault(r["ip"], set()).add(r["port"])
-    for tid in out:
-        out[tid] = {ip: ps for ip, ps in out[tid].items()
-                    if not (excl is not None and excl.excluded(ip)) and ip not in skip}
+    if (excl is not None and excl) or skip:
+        for tid in out:
+            out[tid] = {ip: ps for ip, ps in out[tid].items()
+                        if not (excl is not None and excl.excluded(ip)) and ip not in skip}
     return out
 
 
@@ -3006,8 +3012,15 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         STATUS["total"] = scope_total
         # First-scan baseline is per seed: a seed with no stored ports yet captures its baseline silently. (It was
         # DB-wide, so adding a new seed to a populated install raised a "new port" alert for every one of its ports.)
-        baseline_tids = {tid for tid in by_target if not db.one(
-            "SELECT 1 FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=? LIMIT 1", (tid,))}
+        # One indexed query per 500 seeds (hosts by seed, then a port of the host): the per-seed join let the planner
+        # walk every port of the database first, ~20 ms a seed on 20,000 ports — 40 s for a 2,000-seed batch.
+        with_ports, tid_list = set(), list(by_target)
+        for i in range(0, len(tid_list), 500):
+            ch = tid_list[i:i + 500]
+            with_ports.update(r[0] for r in c.execute(
+                f"""SELECT DISTINCT h.target_id FROM hosts h WHERE h.target_id IN ({','.join('?' * len(ch))})
+                    AND EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip)""", ch))
+        baseline_tids = {tid for tid in by_target if tid not in with_ports}
         first_baseline = bool(by_target) and baseline_tids == set(by_target)
 
         def fb(ip):

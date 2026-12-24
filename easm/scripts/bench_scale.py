@@ -333,9 +333,9 @@ HOT_QUERIES = [
     ("scan port count", "SELECT COUNT(*) FROM ports WHERE last_scan_id=? AND state='open'", "sid"),
     ("scan vuln ids", "SELECT COUNT(*) FROM vulns WHERE last_scan_id=?", "sid"),
     ("artifacts by scan", "SELECT id FROM scan_artifacts WHERE scan_id=? ORDER BY id DESC LIMIT 200", "sid"),
-    ("known tcp of seed", "SELECT p.ip, p.port FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=? "
+    ("known tcp, /20 (old JOIN)", "SELECT p.ip, p.port FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=? "
                           "AND p.proto='tcp' AND p.state IN ('open','unverified')", "tid"),
-    ("known tcp (scan query)", "SELECT p.ip, p.port FROM ports p JOIN hosts h ON h.ip=p.ip WHERE (h.target_id=? OR "
+    ("known tcp, /20 (old scan)", "SELECT p.ip, p.port FROM ports p JOIN hosts h ON h.ip=p.ip WHERE (h.target_id=? OR "
                                "LOWER(h.hostname)=LOWER(?) OR LOWER(h.hostname) LIKE '%.'||LOWER(?)) AND p.proto='tcp' "
                                "AND p.state IN ('open','unverified')", "tidval"),
     ("running scans", "SELECT id FROM scans WHERE status='running'", None),
@@ -387,12 +387,27 @@ def scenario_db(n_hosts, tmp):
         ms = (time.perf_counter() - t0) / 50 * 1000
         scan = "SCAN " in plan and "USING" not in plan.split("SCAN ", 1)[1].split("|")[0]
         print(f"  {name:22s} {ms:7.3f} ms  {'FULL SCAN  ' if scan else ''}{plan}")
+    # the per-seed known-port lookup with 2,000 one-address seeds (each owns one of the hosts): every scan asks it
+    # once or twice per seed
+    for i, ip in enumerate(ips):
+        c.execute("INSERT INTO targets(label, value, kind, enabled, created_at) VALUES (?,?, 'ip', 1, ?)", (ip, ip, db.iso()))
+    c.execute("UPDATE hosts SET target_id=(SELECT id FROM targets WHERE value=hosts.ip)")
+    c.commit()
+    one = db.one("SELECT * FROM targets WHERE value=?", (ips[7],))
+    old_sql = next(q for n, q, _k in HOT_QUERIES if n.endswith("(old scan)"))
+    t0 = time.perf_counter()
+    for _ in range(50):
+        c.execute(old_sql, (one["id"], one["value"], one["value"])).fetchall()
+    print(f"  {'known tcp, 1 of 2,000 seeds (old)':34s} {(time.perf_counter() - t0) / 50 * 1000:7.3f} ms")
     if hasattr(scanner, "_known_tcp_many"):
-        t = db.rows("SELECT * FROM targets")
         t0 = time.perf_counter()
         for _ in range(50):
-            scanner._known_tcp_many(t)
-        print(f"  {'known tcp (_known_tcp_many)':22s} {(time.perf_counter() - t0) / 50 * 1000:7.3f} ms  (the scan's query now)")
+            scanner._known_tcp_many([one])
+        print(f"  {'known tcp, 1 of 2,000 seeds (new)':34s} {(time.perf_counter() - t0) / 50 * 1000:7.3f} ms")
+        every = db.rows("SELECT * FROM targets WHERE kind='ip'")
+        t0 = time.perf_counter()
+        scanner._known_tcp_many(every)
+        print(f"  {'known tcp, all 2,000 seeds at once':34s} {(time.perf_counter() - t0) * 1000:7.3f} ms")
     jm = c.execute("PRAGMA journal_mode").fetchone()[0]
     bt = c.execute("PRAGMA busy_timeout").fetchone()[0]
     print(f"  journal_mode={jm} busy_timeout={bt}")

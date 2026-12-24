@@ -196,6 +196,10 @@ class DBTests(Base):
         self.assertIsNone(db.one("SELECT interrupted_at FROM scans WHERE id=?", (done,))["interrupted_at"])
         self.assertEqual(db.recover_interrupted(), [])  # idempotent
 
+    def test_known_tcp_query_starts_from_the_seeds_hosts(self):
+        plan = " | ".join(r[3] for r in self.c.execute("EXPLAIN QUERY PLAN " + scanner._KNOWN_TCP_SQL.format(ph="?,?"), (1, 2)))
+        self.assertTrue(plan.startswith("SEARCH h USING INDEX ix_hosts_tgt"), plan)   # never every port of the DB
+
     def test_known_tcp_many_by_seed_and_by_name(self):
         a = self.add("45.33.32.0/30")
         d = self.add("example.com")
