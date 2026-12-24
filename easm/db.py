@@ -302,7 +302,10 @@ DEFAULT_SETTINGS = {
     "deep_recheck_hours": "12",            # a host whose measured service set is unchanged gets its slow engines
                                            # (nuclei / web+TLS / crawl / screenshots) this often, not every scan; 0 = every scan
     "warm_top_ports": "1000",              # ports in the top-port sweep (nmap's frequency ranking) plus the major/telecom set
-    "fast_rate": "3000",                   # discovery rate (packets/sec): 10k lost ports on a 1-host test; 2-3k found every port on repeat runs
+    "fast_rate": "300",                    # discovery rate (packets/sec) for NEW installs: safe for a laptop behind a home
+                                           # router (3,000 pps over a /26 knocked a home router over). An office line
+                                           # takes 1,000, a datacenter scanner 3,000+ (10k lost ports on a 1-host test).
+                                           # Scan Policies → profile builder / Settings → Scan speed set it.
     "tcp_discovery_engine": "masscan",     # one engine by default (masscan: fastest raw SYN sweep); naabu or both are optional
     "discovery_shard_ips": "65536",        # split a single range seed larger than this into shards swept in parallel (0 = never shard)
     "udp_enabled": "1",                    # phase 3b: UDP service discovery + version via nmap -sU on the UDP port set

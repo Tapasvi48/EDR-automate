@@ -231,16 +231,85 @@ def check_profile(name):
     key = str(name).strip().lower()
     if key in ("", "policy", "default", "none"):
         return None
-    if key not in PROFILES:
-        raise ValueError("profile must be one of: " + ", ".join(PROFILE_ORDER) + " (or leave it out for the policy)")
+    if key not in PROFILES and key not in custom_profiles():
+        raise ValueError("profile must be one of: " + ", ".join([*PROFILE_ORDER, *custom_profiles()])
+                         + " (or leave it out for the policy)")
     return key
 
 
 def for_run(cadence, profile=None):
-    """The steps one run takes: the chosen profile's when the run names one, else the stored policy of its cadence."""
+    """The steps one run takes: the chosen profile's when the run names one (built-in or saved on Scan Policies), else
+    the stored policy of its cadence."""
     if profile in PROFILES:
         return _copy(PROFILES[profile])
-    return get(cadence or "ondemand")
+    cp = custom_profiles().get(profile) if profile else None
+    if cp:
+        return _copy(cp["steps"])
+    pol = get(cadence or "ondemand")
+    cp = assigned_profile(cadence or "ondemand", pol)
+    if cp:   # the policy was switched to a saved profile: its rates go with it (effective_settings reads _profile)
+        pol["_profile"] = cp["key"]
+    return pol
+
+
+# ------------------------------------------------------------------ saved profiles (Scan Policies → profile builder)
+# A saved profile is a base profile (fast … complete) with its own step toggles and, optionally, its own packet rates
+# and sweep size. Its key (a lower-case slug, never a built-in key) is what a run, a seed or the Scan Console names.
+# Its steps are read over its base profile, so a step added to the pipeline later gets the base profile's choice.
+CUSTOM_SCHEMA = """CREATE TABLE IF NOT EXISTS scan_profiles_custom (
+  key TEXT PRIMARY KEY, label TEXT NOT NULL, base TEXT NOT NULL, steps TEXT NOT NULL, tuning TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT, updated_at TEXT, updated_by TEXT);"""
+# settings a saved profile may set for its own runs (exact values, unlike PROFILE_TUNING's lower-only limits):
+# key → (min, max). fast_rate = discovery packets/sec, rate_limit = nmap --min-rate, verify_workers = nmaps at once
+CUSTOM_TUNING = {"fast_rate": (10, 100000), "rate_limit": (10, 100000), "warm_top_ports": (10, 65535),
+                 "verify_workers": (1, 64)}
+
+
+def custom_profiles():
+    """{key: {key, label, base, steps, tuning}} of the saved profiles, by label. A row whose steps no longer validate
+    is left out (a run naming it then falls back to its policy, never to a half-read profile)."""
+    try:
+        rows = db.rows("SELECT key, label, base, steps, tuning FROM scan_profiles_custom ORDER BY label COLLATE NOCASE")
+    except Exception:  # noqa: BLE001 - an older database without the table: no saved profiles
+        return {}
+    out = {}
+    for r in rows:
+        try:
+            steps, tuning = json.loads(r["steps"] or "{}"), json.loads(r["tuning"] or "{}")
+        except ValueError:
+            continue
+        base = r["base"] if r["base"] in PROFILES else "standard"
+        clean, errs = validate({**PROFILES[base], **_migrate(steps if isinstance(steps, dict) else {})})
+        if errs:
+            continue
+        tune = {k: str(v) for k, v in (tuning if isinstance(tuning, dict) else {}).items()
+                if k in CUSTOM_TUNING and str(v).strip()}
+        out[r["key"]] = {"key": r["key"], "label": r["label"], "base": base, "steps": clean, "tuning": tune}
+    return out
+
+
+def is_profile(name):
+    """True for a built-in profile key or a saved profile's key."""
+    return bool(name) and (name in PROFILES or name in custom_profiles())
+
+
+def assigned_profile(cadence, pol=None):
+    """The saved profile a policy was switched to on Scan Policies (setting policy_profile_<cadence>), while the stored
+    policy still has exactly its steps; else None."""
+    key = (db.get_settings().get(f"policy_profile_{cadence}") or "").strip()
+    cp = custom_profiles().get(key) if key else None
+    if not cp:
+        return None
+    pol = get(cadence) if pol is None else pol
+    return cp if all(pol.get(k) == v for k, v in cp["steps"].items()) else None
+
+
+def custom_for_policy(pol):
+    """The saved profile whose steps are exactly this policy (a cadence switched to it on Scan Policies), or None."""
+    for cp in custom_profiles().values():
+        if all(pol.get(k) == v for k, v in cp["steps"].items()):
+            return cp
+    return None
 
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
@@ -250,7 +319,10 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS scan_policies (
 def init_schema(c):
     """Create the policy table, the scans.policy column (which policy a scan ran) and scans.scan_profile (the profile
     a run was started with — empty when it ran its policy as stored), plus remote_jobs.profile for a queued scan."""
-    c.executescript(SCHEMA)
+    c.executescript(SCHEMA + CUSTOM_SCHEMA)
+    tcols = {r[1] for r in c.execute("PRAGMA table_info(targets)")}
+    if tcols and "scan_profile" not in tcols:   # the profile a seed's scans use ("" = its policy)
+        c.execute("ALTER TABLE targets ADD COLUMN scan_profile TEXT NOT NULL DEFAULT ''")
     cols = {r[1] for r in c.execute("PRAGMA table_info(scans)")}
     if "policy" not in cols:
         c.execute("ALTER TABLE scans ADD COLUMN policy TEXT")
@@ -441,7 +513,15 @@ def effective_settings(s, pol, profile=None):
     `profile` (or, when None, the profile the policy matches exactly) also applies that profile's PROFILE_TUNING:
     Fast and Medium tighten the per-tool limits and raise host parallelism."""
     e = dict(s)
-    _tune(e, profile if profile in PROFILES else profile_of(pol))
+    profile = profile or pol.get("_profile")   # for_run marks a policy that runs a saved profile
+    cp = custom_profiles().get(profile) if profile and profile not in PROFILES else None
+    if cp is None and profile not in PROFILES and profile_of(pol) == "custom":
+        cp = custom_for_policy(pol)
+    if cp:   # a saved profile: its base profile's tuning, then its own rates / sweep size exactly
+        _tune(e, cp["base"])
+        e.update(cp["tuning"])
+    else:
+        _tune(e, profile if profile in PROFILES else profile_of(pol))
 
     def gate(flag, key):
         e[key] = "1" if flag else "0"
@@ -547,7 +627,9 @@ def _profile_commands(name, s):
 
 def profiles_brief():
     """[{key, label, note}] in PROFILE_ORDER: what a profile picker (Scan now / re-run) lists."""
-    return [{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k]} for k in PROFILE_ORDER]
+    return ([{"key": k, "label": PROFILE_LABEL[k], "note": PROFILE_NOTE[k]} for k in PROFILE_ORDER]
+            + [{"key": k, "label": cp["label"], "note": f"Saved profile, based on {PROFILE_LABEL[cp['base']]}", "custom": True}
+               for k, cp in custom_profiles().items()])
 
 
 def overview(s=None):
