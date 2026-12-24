@@ -1195,7 +1195,9 @@ def _disc_cmd(engine, shard, full, plist, rate, exclude=None, listfile=None):
         if exclude and exclude.tool_list():
             cmd += ["--exclude", exclude.tool_list()]
         return cmd
-    cmd = ["nmap", "-Pn", "-T4", "--open", "-oX", "-", "--min-rate", rate, "--max-retries", "1", "--min-parallelism", "10"]
+    # -n: no reverse DNS for every address; -sS when root: half-open SYN, the fastest nmap sweep
+    cmd = ["nmap", *(["-sS"] if os.geteuid() == 0 else []), "-n", "-Pn", "-T4", "--open", "-oX", "-", "--min-rate", rate,
+           "--max-retries", "1", "--min-parallelism", "10", "--max-rtt-timeout", "1s"]
     cmd += ["-p-"] if full else ["-p", plist]
     if exclude and exclude.tool_list(ranges=False):
         cmd += ["--exclude", exclude.tool_list(ranges=False)]
@@ -1261,7 +1263,8 @@ def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, erro
     # TCP discovery engine is configurable: masscan, naabu or both (Settings → Scan pipeline). nmap is only the
     # fallback when the chosen engine(s) are not installed — on a healthy install it is reserved for verification.
     choice = (s.get("tcp_discovery_engine") or "both").lower()
-    wanted = {"masscan": ["masscan"], "naabu": ["naabu"], "both": ["naabu", "masscan"]}.get(choice, ["naabu", "masscan"])
+    wanted = {"masscan": ["masscan"], "naabu": ["naabu"], "nmap": ["nmap"],
+              "both": ["naabu", "masscan"]}.get(choice, ["naabu", "masscan"])
     engines = [e for e in wanted if have(e)]
     if not engines:   # neither chosen engine present → fall back to nmap's quick pass so discovery still runs
         engines = [e for e in ("naabu", "masscan", "nmap") if have(e) and (e != "nmap" or s.get("nmap_enabled") == "1")]
@@ -1413,6 +1416,9 @@ def _check_rc(engine, proc):
 # ------------------------------------------------------------------ active detail (phase 3): versions on known ports
 def _why(err):
     """A plain reason for a failed passive lookup, for the scan notes."""
+    r = sources.net_reason(err)
+    if r != str(err or "")[:160]:
+        return r
     e = str(err or "").lower()
     if "403" in e or "forbidden" in e or "proxy" in e or "refused" in e:
         return "blocked by the network"
@@ -1437,16 +1443,20 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
         cmd.insert(1, "-sS")
     # OS fingerprint (device/OS detection): only on the already-small live-host set, so it adds little time.
     # Needs raw sockets (root / NET_RAW) — the container runs as root, so this is available in the sandbox.
-    if s.get("os_detect_enabled", "1") == "1":
+    # nmap mode (Scan Policies): fast = light versions, vulnerability scripts only, no OS guess · standard = light
+    # versions, safe default scripts + vulnerability scripts, one OS guess · thorough = full version probes, longer
+    # script time. Measured on 4 slow ports: full version probing 115 s, light 11 s.
+    mode = (s.get("nmap_mode") or ("thorough" if profile == "thorough" else "standard")).lower()
+    if s.get("os_detect_enabled", "1") == "1" and mode != "fast":
         # No --osscan-limit: that flag makes nmap skip OS detection unless it sees an open *and* a closed port, and a
         # host behind a default-deny firewall has no closed ports to offer — so the flag silently disabled
         # fingerprinting on exactly the hosts we care about. The live-host set is small, so the probe cost is bounded.
-        cmd += ["-O", "--osscan-guess"]
+        cmd += ["-O", "--osscan-guess", "--max-os-tries", "1"]
     # Version probing: nmap's default intensity sends every probe to a port that answers none of them (tcpwrapped /
     # custom services), measured 115 s for 4 such ports against 11 s with --version-light. "light" (the default for
     # the fast and standard profiles) still names ssh / http / smtp / tls and the other common services that the
     # vulners script needs; "full" keeps nmap's default, which the thorough profile uses.
-    vi = (s.get("nmap_version_intensity") or ("full" if profile == "thorough" else "light")).lower()
+    vi = (s.get("nmap_version_intensity") or ("full" if mode == "thorough" else "light")).lower()
     if vi == "light":
         cmd += ["--version-light"]
     elif vi.isdigit():
@@ -1467,14 +1477,16 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     # NSE scripts in the "safe" category, none of which logs in:
     #   vulners        product + version -> known CVEs with CVSS (asks vulners.com about the CPE, not the target)
     #   ssl-heartbleed CVE-2014-0160 on TLS ports      smb-protocols  flags SMBv1 still offered
-    scripts = ["default"] if "-sC" in prof["scripts"] else []
-    scripts += ["ssl-cert", "http-title", "http-headers"]
+    # "default" without its "external" scripts: http-open-proxy and socks-open-proxy make the target fetch an outside
+    # site through itself, and nothing in a scan may make a target contact an outside host (egress.py)
+    scripts = ["(default and not external)"] if "-sC" in prof["scripts"] and mode != "fast" else []
+    scripts += ["ssl-cert", "http-title", "http-headers"] if mode != "fast" else ["ssl-cert", "http-title", "banner"]
     if s.get("nmap_vuln_scripts", "1") == "1":
         scripts += ["vulners", "ssl-heartbleed", "smb-protocols"]
     cmd += ["--script", ",".join(dict.fromkeys(scripts))]
     # cap each script's time per port: vulners asks vulners.com directly, and where the network only lets traffic out
     # through a proxy that call hangs until --host-timeout and drops the whole host's results
-    cmd += ["--script-timeout", f"{int(s.get('nmap_script_timeout') or 60)}s"]
+    cmd += ["--script-timeout", f"{int(s.get('nmap_script_timeout') or {'fast': 20, 'thorough': 60}.get(mode, 30))}s"]
     if "vulners" in scripts:
         cmd += ["--script-args", f"vulners.mincvss={float(s.get('vulners_min_cvss') or 4.0):g}"]
     cmd += value.split()
@@ -2941,12 +2953,15 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 # takes many minutes (it held the scan at "no results" for 10+ min). The top ports + major ports are
                 # swept instead and land at once; the full sweep runs only when a fast engine is installed or the
                 # setting nmap_full_sweep_without_masscan is "1".
-                fast_engine = have("masscan") or have("naabu")
-                if not fast_engine and s.get("nmap_full_sweep_without_masscan", "0") != "1":
+                fast_engine = (s.get("tcp_discovery_engine") or "masscan") != "nmap" and (have("masscan") or have("naabu"))
+                if not fast_engine and s.get("nmap_full_sweep_without_masscan", "0") != "1" \
+                        and s.get("policy_sweep") != "full":
                     if full_due:
+                        why = ("nmap is the chosen discovery engine" if s.get("tcp_discovery_engine") == "nmap"
+                               else "masscan is not installed")
                         with _apply_lock:
-                            notes.append("full 65,535-port sweep skipped: masscan is not installed, so ports were found "
-                                         f"with nmap on the top {len(top)} ports")
+                            notes.append(f"full 65,535-port sweep skipped: {why}, so nmap swept the top {len(top)} ports "
+                                         "(choose 'All 65,535 ports' in Scan Policies to sweep everything with nmap)")
                     full_due = False
                 if full_due:
                     rest = [ip for ip in (ips or []) if ip not in cdn_ips]
@@ -3067,7 +3082,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         # set). A single run over the range's UNION of ports probed every host on every port any host
                         # had open — ~hosts × union probes instead of ~sum(ports) — so it was slower and noisier.
                         recs = {}
-                        vworkers = max(1, min(8, len(live_ips)))
+                        vworkers = max(1, min(int(s.get("verify_workers") or 16), len(live_ips)))
                         with ThreadPoolExecutor(max_workers=vworkers) as vx:
                             vfuts = [vx.submit(_verify_host, ip, psets[ip], known_by_ip.get(ip, set())) for ip in live_ips]
                             for ip_, vf in zip(live_ips, vfuts):
@@ -3644,8 +3659,15 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         if need and s.get("policy_identity", "1") == "1":
             STATUS.update(total=len(need), done=0, phase=f"identity · ASN / whois · {len(need)} hosts")
             idents = {}
-            for ip in need:
-                idents.update(cached_call("identity", ip, 86400, lambda ip=ip: {ip: intel.identities([ip], workers=1).get(ip)}))
+            # one RDAP / whois lookup per address, several at once: one after another, a /24 with 200 live hosts
+            # waited 200 lookups in a row at the very end of the scan
+            def _ident(ip):
+                return cached_call("identity", ip, 86400, lambda ip=ip: {ip: intel.identities([ip], workers=1).get(ip)})
+            with ThreadPoolExecutor(max_workers=max(1, min(int(s.get("identity_workers") or 8), len(need)))) as ix:
+                for n_q, got in enumerate(ix.map(_ident, need), 1):
+                    _checkpoint(job)
+                    idents.update(got or {})
+                    STATUS["done"] = n_q
             for n_id, (ip, idn) in enumerate(idents.items(), 1):
                 if idn:
                     c.execute("""UPDATE hosts SET asn=?, asn_holder=?, netname=?, country=?, org=?, identity_at=?, whois=? WHERE ip=?""",
@@ -4016,7 +4038,9 @@ def command_preview(pol, s=None):
                     "two-stage full sweep instead — top ports across the range, then all 65,535 ports on the hosts that answered or are already known",
                     "full sweep when due", "http")
     if pol.get("verify"):
-        add("verify", "nmap", _nmap_detail_cmd(host, [22, 80, 443], "standard", s), "on the ports discovery found (example: 22, 80, 443)")
+        add("verify", "nmap", _nmap_detail_cmd(host, [22, 80, 443], "standard", s),
+            f"nmap mode {s.get('nmap_mode') or 'standard'}, on the ports discovery found (example: 22, 80, 443); "
+            "one nmap per live host, several hosts at once (verify_workers)")
     if pol.get("udp"):
         add("udp", "nmap", _nmap_udp_cmd(host, s)[0], "major UDP services")
     if pol.get("katana"):
@@ -4052,4 +4076,9 @@ def command_preview(pol, s=None):
         add("deep", (s.get("deep_scan_engine") or "nessus").split(",")[0],
             "Nessus / OpenVAS REST API: create a scan for the live hosts, launch it, poll, import the results",
             "every run" if pol.get("deep") == "on" else "when due (first scan / every 14 days)", "http")
+    # the discovery and nmap-mode steps show the same commands as the sweep and the verification they set
+    if out.get("ports"):
+        out["engines"] = list(out["ports"])
+    if out.get("verify"):
+        out["nmap_mode"] = list(out["verify"])
     return out

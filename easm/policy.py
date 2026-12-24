@@ -42,7 +42,9 @@ OSINT_SWITCH = {"hackertarget": "osint_hackertarget", "wayback": "osint_wayback"
 OSINT_KEYED = {"urlscan": "urlscan_key", "securitytrails": "securitytrails_key", "chaos": "chaos_key"}
 # naabu (ProjectDiscovery) was swapped for the standard tools: masscan sweeps, nmap verifies (and sweeps when masscan
 # is missing). A stored or posted policy that still names naabu has it dropped quietly.
-ENGINES = ("masscan",)
+ENGINES = ("masscan", "nmap")   # nmap: fast SYN sweep by nmap itself (no masscan needed, slower on large ranges)
+NMAP_MODES = ("fast", "standard", "thorough")
+NMAP_MODE_LABEL = {"fast": "Fast", "standard": "Standard", "thorough": "Thorough"}
 REMOVED_TOKENS = {"naabu"}
 WEB_TOOLS = ("httpx", "tlsx", "sslscan", "testssl", "nikto", "whatweb", "wafw00f")
 # "httpx" and "tlsx" stay as tokens (stored policies) and now run curl + whatweb and openssl (egress.py)
@@ -56,6 +58,14 @@ DEEP_CHOICES = ("off", "due", "on")
 
 # step key → how the UI shows it. `type`: bool | ports | tools | deep
 STEPS = [
+    {"key": "engines", "label": "Port discovery", "type": "tools", "tools": list(ENGINES),
+     "what": "The first active step: which tool finds the open TCP ports. masscan is the fastest raw SYN sweep (best for "
+             "ranges); nmap alone sweeps with -sS -n at a high packet rate (fine for single hosts and small ranges, and used "
+             "automatically when masscan is not installed). Every port either finds goes to nmap for service versions and "
+             "vulnerability scripts."},
+    {"key": "ports", "label": "Port sweep", "type": "ports",
+     "what": "Top ports (plus every port already known open), an automatic choice (top ports, with a full 65,535 sweep "
+             "when the seed is due for one), or all 65,535 — one pass over every address of a range up to 256 addresses; on a larger range only on hosts that answer a top port or that an earlier scan or Shodan already knows."},
     {"key": "passive", "label": "Passive recon", "type": "tools", "tools": list(PASSIVE_TOOLS), "tool_labels": PASSIVE_LABEL,
      "what": "No packets to the target: Shodan InternetDB, crt.sh, reputation feeds, assetfinder + dig sub-domains, "
              "takeover check and the keyless OSINT sources."},
@@ -65,15 +75,15 @@ STEPS = [
     {"key": "osint_sources", "label": "OSINT sources", "type": "tools", "tools": list(OSINT_SOURCES),
      "tool_labels": OSINT_LABEL, "sub_of": "passive",
      "what": "Which sub-domain databases the 'OSINT sources' source queries for domain seeds."},
-    {"key": "ports", "label": "Port sweep", "type": "ports",
-     "what": "Top ports (plus every port already known open), an automatic choice (top ports, with a full 65,535 sweep "
-             "when the seed is due for one), or all 65,535 — one pass over every address of a range up to 256 addresses; on a larger range only on hosts that answer a top port or that an earlier scan or Shodan already knows."},
-    {"key": "engines", "label": "Discovery engine", "type": "tools", "tools": list(ENGINES),
-     "what": "masscan raw SYN sweep; nmap verifies what it finds (and sweeps by itself when masscan is missing)."},
     {"key": "verify", "label": "Nmap verification", "type": "bool",
      "what": "nmap -sV on the ports the sweep found, the ports passive sources claim and the ports already known open — "
              "confirms, versions and closes; safe NSE scripts add version-matched CVEs with CVSS (vulners), Heartbleed "
              "and SMBv1."},
+    {"key": "nmap_mode", "label": "Nmap mode", "type": "choice",
+     "choices": NMAP_MODE_LABEL,
+     "what": "How hard nmap verifies the open ports. Fast: light version probes and the vulnerability scripts only, no OS "
+             "guess (quickest). Standard: light version probes, safe default scripts, vulnerability scripts and one OS "
+             "guess. Thorough: full version probes and longer script time (slowest, most detail)."},
     {"key": "udp", "label": "UDP", "type": "bool", "what": "nmap UDP probe of the major UDP services (DNS, SNMP, IKE, SIP, …)."},
     {"key": "katana", "label": "hakrawler crawl", "type": "bool", "what": "Crawls each web service for extra same-site pages (hakrawler)."},
     {"key": "nuclei", "label": "Nuclei (removed)", "type": "bool", "removed": True,
@@ -112,18 +122,18 @@ PROFILE_NOTE = {
 FAST_OSINT = [x for x in OSINT_SOURCES if x not in ("wayback", "gau")]   # the URL archives take minutes per domain
 STANDARD_WEB_TOOLS = ["httpx", "tlsx", "sslscan"]
 PROFILES = {
-    "standard": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "udp": True,
+    "standard": {"passive": list(PASSIVE_TOOLS), "ports": "auto", "engines": ["masscan"], "verify": True, "nmap_mode": "standard", "udp": True,
                  "katana": True, "nuclei": False, "web": list(STANDARD_WEB_TOOLS), "screenshots": True, "mirror": False,
                  "identity": True, "bbot": False, "deep": "off", "reputation_feeds": list(REPUTATION_TOKENS),
                  "osint_sources": list(FAST_OSINT)},
-    "complete": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "udp": True,
+    "complete": {"passive": list(PASSIVE_TOOLS), "ports": "full", "engines": ["masscan"], "verify": True, "nmap_mode": "thorough", "udp": True,
                  "katana": True, "nuclei": False, "web": list(DEFAULT_WEB_TOOLS), "screenshots": True, "mirror": True,
                  "identity": True, "bbot": False, "deep": "due", "reputation_feeds": list(REPUTATION_TOKENS),
                  "osint_sources": list(OSINT_SOURCES)},
 }
 # The policies this version used to ship as the default for both cadences (now the Complete profile). A stored policy
 # that is still exactly this was never customised: it moves to Standard once (see `get_all`).
-_OLD_DEFAULT = {**{k: v for k, v in PROFILES["complete"].items() if k != "screenshots"}, "nuclei": True}   # as shipped then
+_OLD_DEFAULT = {**{k: v for k, v in PROFILES["complete"].items() if k not in ("screenshots", "nmap_mode")}, "nuclei": True}   # as shipped then
 
 DEFAULTS = {"ondemand": json.loads(json.dumps(PROFILES["standard"])), "weekly": json.loads(json.dumps(PROFILES["standard"]))}
 DEFAULT_NOTES = {
@@ -164,7 +174,7 @@ def validate(pol):
     if not isinstance(pol, dict):
         return None, ["policy must be an object"]
     # the per-source choices came later: a policy (or API caller) without them runs every source, as before
-    pol = {**{k: list(TOOL_STEPS[k]) for k in ("reputation_feeds", "osint_sources")}, **pol}
+    pol = {**{k: list(TOOL_STEPS[k]) for k in ("reputation_feeds", "osint_sources")}, "nmap_mode": "standard", **pol}
     if "screenshots" not in pol and "mirror" in pol:   # added later: a policy without it keeps what `mirror` did
         pol["screenshots"] = pol["mirror"]
     unknown = sorted(set(pol) - set(STEP_KEYS))
@@ -184,6 +194,9 @@ def validate(pol):
     # for a host seen for the first time and every full_sweep_days (the Standard profile) · full: all 65,535 ports of
     # the live hosts on every scan (the Complete profile) · off: passive only.
     out["ports"] = pol["ports"]
+    if pol["nmap_mode"] not in NMAP_MODES:
+        errs.append("nmap_mode must be one of " + ", ".join(NMAP_MODES))
+    out["nmap_mode"] = pol["nmap_mode"]
     if pol["deep"] not in DEEP_CHOICES:
         errs.append("deep must be one of " + ", ".join(DEEP_CHOICES))
     out["deep"] = pol["deep"]
@@ -198,7 +211,7 @@ def validate(pol):
     if errs:
         return None, errs
     if out["ports"] != "off" and not out["engines"]:
-        errs.append("a port sweep needs a discovery engine (masscan)")
+        errs.append("a port sweep needs a discovery engine (masscan or nmap)")
     if out["verify"] and out["ports"] == "off":
         errs.append("nmap verification needs a port sweep (off is not a sweep)")
     if not out["verify"]:
@@ -318,6 +331,7 @@ def effective_settings(s, pol):
     gate(pol["ports"] != "off", "fast_enabled")
     eng = pol["engines"]
     e["tcp_discovery_engine"] = eng[0] if eng else "masscan"
+    e["nmap_mode"] = pol.get("nmap_mode") or "standard"
     if pol["ports"] != "off" or pol["verify"] or pol["udp"]:
         e["nmap_enabled"] = "1"   # verification, UDP and the ping stage of a full sweep all need nmap
     gate(pol["verify"], "active_enabled")

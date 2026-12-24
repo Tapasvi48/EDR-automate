@@ -252,6 +252,7 @@
       if (!step) return "";
       if (step.type === "bool") return sw(!!p[key] && !step.removed, `${data} aria-label="${esc(step.label)}"`, dis || !!step.removed);
       if (step.type === "ports") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="Port sweep">${Object.entries(SWEEP).map(([k, l]) => `<option value="${k}" ${p.ports === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+      if (step.type === "choice") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="${esc(step.label)}">${Object.entries(step.choices || {}).map(([k, l]) => `<option value="${k}" ${p[key] === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
       if (step.type === "deep") return `<select ${data} class="${sel}" ${dis ? "disabled" : ""} aria-label="Deep scan">${Object.entries(DEEP).map(([k, l]) => `<option value="${k}" ${p.deep === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
       return sw(p[key].length > 0, `${data} data-group="1" aria-label="${esc(step.label)}"`, dis);
     };

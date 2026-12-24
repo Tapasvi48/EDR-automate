@@ -389,8 +389,10 @@ DEFAULT_SETTINGS = {
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
     "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
-    "nmap_script_timeout": "60",           # nmap --script-timeout per script (s): a script that hangs (vulners behind a proxy) stops here
+    "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 20, standard 30, thorough 60)
     "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
+    "verify_workers": "16",                # nmap verification runs at once (one per live host)
+    "identity_workers": "8",               # RDAP / whois owner lookups at once at the end of a scan
     "curl_timeout": "8",                   # curl web probe per URL (s)
     "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
     "openssl_timeout": "15",               # openssl s_client certificate read per port (s)

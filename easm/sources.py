@@ -213,6 +213,36 @@ def _session():
     return _tls.s
 
 
+_NET_REASONS = ("certificate not trusted", "the network proxy refused", "TLS connection broken", "blocked by the network",
+                "timed out", "could not resolve", "connection refused")
+
+
+def net_reason(err):
+    """Plain words for why an HTTPS call to an outside service failed. A certificate error almost always means a
+    TLS-inspecting proxy (Zscaler and the like) re-signed the connection with a root CA this container does not trust."""
+    e = str(err or "")
+    if e.startswith(_NET_REASONS):
+        return e   # already plain words
+    low = e.lower()
+    if "certificate verify failed" in low or "sslcertverification" in low or "self-signed certificate" in low \
+            or "unable to get local issuer" in low:
+        return ("certificate not trusted: a proxy such as Zscaler re-signs HTTPS on this network. Put its root CA "
+                "(.crt / .cer / .pem) in easm/certs and restart the container")
+    if "proxyerror" in low or "407" in low:
+        return "the network proxy refused the connection"
+    if "ssl" in low and ("eof" in low or "handshake" in low or "wrong version" in low):
+        return "TLS connection broken by the network (a proxy or firewall closed it)"
+    if "403" in low or "forbidden" in low:
+        return "blocked by the network (HTTP 403)"
+    if "timed out" in low or "timeout" in low:
+        return "timed out (the network may block it)"
+    if "name or service" in low or "nodename" in low or "getaddrinfo" in low or "failed to resolve" in low:
+        return "could not resolve the name (no DNS for outside names)"
+    if "refused" in low:
+        return "connection refused"
+    return e[:160]
+
+
 def _get(url, timeout=12, headers=None, auth=None, retries=3):
     """GET JSON with small retries. Returns (data, error)."""
     last = ""
@@ -220,7 +250,7 @@ def _get(url, timeout=12, headers=None, auth=None, retries=3):
         try:
             r = _session().get(url, timeout=timeout, headers=headers or {}, auth=auth)
         except Exception as e:  # noqa: BLE001
-            last = str(e)[:200]
+            last = net_reason(e)
             # a connection that timed out or that a proxy refused does the same again: one retry, not three full
             # timeouts per source per address
             if attempt >= 1:
@@ -285,7 +315,7 @@ def internetdb(ip):
     try:
         r = _session().get(f"https://internetdb.shodan.io/{ip}", timeout=10)
     except Exception as e:  # noqa: BLE001
-        return None, str(e)[:200]
+        return None, net_reason(e)
     if r.status_code in (403, 429):
         _IDB_COOLDOWN["until"] = time.time() + 6 * 3600
         return None, f"InternetDB HTTP {r.status_code} — rate-limited, backing off 6 h"

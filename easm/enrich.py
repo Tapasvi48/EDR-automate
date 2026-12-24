@@ -185,44 +185,53 @@ _CDN_SERVERS = (("cloudflare", "Cloudflare", True), ("akamaighost", "Akamai", Tr
                 ("sucuri", "Sucuri", True), ("bigip", "F5 BIG-IP", True))
 
 
+_CURL_EXIT = {6: "could not resolve the name", 7: "connection refused", 28: "timed out",
+              35: "TLS handshake failed (the port answered but spoke no TLS: a plain-HTTP port, or a proxy such as "
+                  "Zscaler answering for the host)",
+              52: "empty reply", 56: "connection reset while reading"}
+
+
 def _curl_one(url, timeout=None):
-    timeout = timeout or _tset("curl_timeout", 8)
     """One GET with curl, following up to 3 redirects. -> (status, {header: value} of the last answer, body bytes,
-    final url) or None. The body is capped at 512 KB: a fingerprint needs the landing page, not a download."""
+    final url) or None. The response headers go to stdout, so the Scan Artifacts page shows what the server answered;
+    the body is capped at 512 KB: a fingerprint needs the landing page, not a download."""
+    timeout = timeout or _tset("curl_timeout", 8)
     import shutil as _sh
     exe = _sh.which("curl")
     if not exe:
         return None
-    hdr = tempfile.NamedTemporaryFile(delete=False, suffix=".hdr")
     body = tempfile.NamedTemporaryFile(delete=False, suffix=".body")
-    hdr.close()
     body.close()
     try:
-        out = _run([exe, "-sk", "-L", "--max-redirs", "3", "--proto", "=http,https", "--proto-redir", "=http,https",
+        out = _run([exe, "-sSk", "-L", "--max-redirs", "3", "--proto", "=http,https", "--proto-redir", "=http,https",
                     "--connect-timeout", "5", "--max-time", str(timeout), "-A", _UA,
-                    "-D", hdr.name, "-o", body.name, "-w", "%{http_code} %{url_effective}", url], timeout=timeout + 5, engine="curl")
-        parts = out.strip().split(" ", 1)
-        if not parts or not parts[0].isdigit() or parts[0] == "000":
+                    "-D", "-", "-o", body.name, "-w", "\n__EASM__ %{http_code} %{exitcode} %{url_effective}\n", url],
+                   timeout=timeout + 5, engine="curl")
+        m = re.search(r"__EASM__ (\d{3}) (\d+) (\S*)", out or "")
+        if not m or m.group(1) == "000":
+            code = int(m.group(2)) if m else -1
+            _CURL_FAIL[url] = _CURL_EXIT.get(code, f"curl exit {code}" if code >= 0 else "no answer")
             return None
-        with open(hdr.name, "rb") as fh:
-            raw_h = fh.read().decode("iso-8859-1", "replace")
+        raw_h = out[:m.start()]
         with open(body.name, "rb") as fh:
             raw_b = fh.read(524288)
     except OSError:
         return None
     finally:
-        for f in (hdr.name, body.name):
-            try:
-                os.unlink(f)
-            except OSError:
-                pass
+        try:
+            os.unlink(body.name)
+        except OSError:
+            pass
     block = [b for b in re.split(r"\r?\n\r?\n", raw_h) if b.strip().upper().startswith("HTTP/")]
     headers = {}
     for line in (block[-1].splitlines()[1:] if block else []):
         k, sep, v = line.partition(":")
         if sep and k.strip():
             headers[k.strip().lower()] = v.strip()
-    return int(parts[0]), headers, raw_b, (parts[1] if len(parts) > 1 else url)
+    return int(m.group(1)), headers, raw_b, (m.group(3) or url)
+
+
+_CURL_FAIL = {}   # url -> why curl got no answer (read by the web probe for the scan notes)
 
 
 def _whatweb_tech(urls, timeout=None):
@@ -566,10 +575,20 @@ def intercepted_by(t, ss):
     return nettrust.interceptor_name(issuer) if issuer else None
 
 
+def _which_openssl():
+    import shutil as _sh
+    return _sh.which("openssl")
+
+
 def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, testssl_timeout=None, hostname=None):
     """Combine openssl (certificate) + sslscan for one TLS port. Returns (tls dict for the port, [findings]) or
     (None, [])."""
     t = tlsx_probe(ip, port, hostname=hostname) if use_tlsx else None
+    if use_tlsx and t is None and _which_openssl():
+        # openssl got no certificate: the port answered but spoke no TLS (a plain-HTTP port, or a proxy such as Zscaler
+        # answering for the host and closing the handshake). sslscan and testssl would only spend their full time
+        # limits on the same silence, so they are skipped for this port.
+        return None, []
     ss = sslscan_probe(ip, port) if use_sslscan else None
     proxy = intercepted_by(t, ss)
     if proxy:

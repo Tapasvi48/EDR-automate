@@ -3242,7 +3242,7 @@ def _rdap_probe():
         r = requests.get("https://rdap.org/ip/1.1.1.1", timeout=15)
         return {"ok": r.status_code == 200, "detail": "RDAP answered" if r.status_code == 200 else f"RDAP HTTP {r.status_code}"}
     except requests.RequestException as e:
-        return {"ok": False, "detail": f"RDAP unreachable: {e}"[:200]}
+        return {"ok": False, "detail": f"RDAP unreachable: {sources.net_reason(e)}"[:300]}
 
 
 def _connector_probe(name: str):
@@ -3460,7 +3460,7 @@ def _connector_probe(name: str):
             return {"ok": ok, "detail": detail, "quota": None}
         return {"ok": False, "detail": f"Unknown connector: {name}"}
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "detail": f"Test failed: {str(e)[:300]}"}
+        return {"ok": False, "detail": f"Test failed: {sources.net_reason(e)}"[:400]}
 
 
 @app.get("/api/easm/context")
