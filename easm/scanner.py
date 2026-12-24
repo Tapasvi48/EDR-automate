@@ -100,7 +100,20 @@ TELCO_PLANE_SEV = {"SS7 / SIGTRAN": "critical", "Mobile core (signalling)": "cri
                    "Subscriber data / billing": "critical", "Routing": "high", "OAM (network mgmt)": "high",
                    "OAM (CPE mgmt)": "high", "Voice / VoLTE / IMS": "high", "Voice (media gw ctrl)": "high",
                    "Messaging (SMS)": "high", "AAA": "high", "Mobile core (charging)": "high"}
-_TELCO_BY_SVC = {"sip": 5060, "diameter": 3868, "gtp": 2123, "radius": 1812, "smpp": 2775, "sigtran": 2905, "megaco": 2944, "mgcp": 2427, "bgp": 179, "netconf": 830}
+# nmap's service names (nmap-service-probes / the NSE that identified the port) -> the TELCO entry they mean. A telecom
+# exposure is raised only when nmap (or a banner we read) NAMED the protocol: port 5060 open with nothing identified
+# is an open port, not "SIP exposed" (user rule, Dec 24: never label a service from its port number).
+_TELCO_BY_SVC = {"sip": 5060, "sip-tls": 5061, "sips": 5061, "diameter": 3868, "diameters": 5868,
+                 "gtp": 2123, "gtp-control": 2123, "gtp-c": 2123, "gtp-user": 2152, "gtp-u": 2152, "pfcp": 8805,
+                 "radius": 1812, "radius-acct": 1813, "radacct": 1813, "smpp": 2775,
+                 "sigtran": 2905, "m3ua": 2905, "sua": 14001, "m2pa": 3565,
+                 "megaco": 2944, "h248": 2944, "megaco-h248": 2944, "mgcp": 2427, "mgcp-gateway": 2427, "mgcp-callagent": 2427,
+                 "bgp": 179, "netconf": 830, "netconf-ssh": 830, "netconf-tls": 830, "cwmp": 7547, "tr-069": 7547,
+                 "ldap": 389, "ldaps": 636, "ldapssl": 636, "oracle-tns": 1521, "oracle": 1521, "snmptrap": 162}
+# a product nmap read off the banner that names the protocol even where the service name is generic
+_TELCO_BY_PRODUCT = ((r"\bSIP\b|Asterisk|FreeSWITCH|Kamailio|OpenSIPS|Session Border", 5060), (r"\bDiameter\b", 3868),
+                     (r"\bSMPP\b", 2775), (r"\bNETCONF\b", 830), (r"\bTR-069\b|\bCWMP\b", 7547))
+_UNIDENTIFIED = {"", "unknown", "tcpwrapped"}
 
 # Major TCP ports always version-verified on a live host (so 21/22/25/… are never missed by a sparse discovery
 # sweep), plus every TCP telecom port from the TELCO map above.
@@ -145,18 +158,41 @@ def udp_major_ports(s=None):
     """The UDP ports the UDP pass probes: Settings → udp_major_ports, or the built-in list when that is empty."""
     return port_list((s or db.get_settings()).get("udp_major_ports")) or list(UDP_MAJOR_PORTS)
 
-def telco_classify(port, proto="tcp", service=""):
-    """Return telecom classification for a port/service, or None. Matches by port first, then by service name."""
-    hit = TELCO.get(port)
-    if not hit:
-        p = _TELCO_BY_SVC.get((service or "").lower())
-        hit = TELCO.get(p) if p else None
-        port = p or port
+def service_name(service):
+    """nmap's service name without its TLS layer ("ssl/sip" -> "sip"), lower-case; "" when nothing was identified."""
+    s = str(service or "").strip().lower()
+    s = s.split("/", 1)[1] if s.startswith("ssl/") else s
+    return "" if s in _UNIDENTIFIED else s
+
+
+def telco_classify(port, proto="tcp", service="", product=""):
+    """Telecom classification of a port whose protocol nmap (or a banner we read) IDENTIFIED, or None. The port number
+    alone never classifies: an unidentified 5060 is an open port, not SIP. The returned "port" is the TELCO entry the
+    protocol belongs to; the finding stays on the port it was measured on."""
+    key = _TELCO_BY_SVC.get(service_name(service))
+    if key is None and product:
+        key = next((k for rx, k in _TELCO_BY_PRODUCT if re.search(rx, str(product), re.I)), None)
+    hit = TELCO.get(key) if key else None
     if not hit:
         return None
     _proto, short, plane, element, note = hit
-    return {"port": port, "short": short, "plane": plane, "element": element, "note": note,
+    return {"port": key, "short": short, "plane": plane, "element": element, "note": note,
             "severity": TELCO_PLANE_SEV.get(plane, "high")}
+
+
+def port_hint(port, proto="tcp"):
+    """What a port NUMBER usually carries ("sip?" for 5060) — a hint for an unidentified port, never its service."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return ""
+    if port in TELCO and TELCO[port][0] == (proto or "tcp"):
+        return TELCO[port][1].lower()
+    if port in RISKY:
+        return RISKY[port][0]
+    return {110: "pop3", 143: "imap", 993: "imaps", 995: "pop3s", 587: "submission", 465: "smtps", 5060: "sip",
+            1521: "oracle-tns", 11211: "memcached", 5601: "kibana", 15672: "rabbitmq-mgmt"}.get(port, "")
+
 PROFILES = {
     "fast": {"ports": "--top-ports 100", "scripts": "", "desc": "top 100 ports, no scripts"},
     "standard": {"ports": "--top-ports 1000", "scripts": "-sC", "desc": "top 1000 ports + safe default scripts + service versions"},
@@ -585,13 +621,22 @@ def have(tool):
     return hit[0]
 
 
-def port_risk(port, service=""):
-    tc = telco_classify(port, service=service)
+# exposure weight by the service nmap identified (the RISKY table above, keyed by nmap's service names)
+_RISK_BY_SVC = {"ms-wbt-server": 90, "rdp": 90, "microsoft-ds": 95, "smb": 95, "netbios-ssn": 80, "telnet": 85, "ftp": 60,
+                "mysql": 80, "postgresql": 80, "ms-sql-s": 80, "ms-sql": 80, "mongodb": 85, "mongod": 85, "redis": 85,
+                "elasticsearch": 80, "vnc": 85, "docker": 95, "smtp": 40, "snmp": 60, "http-proxy": 35, "ssh": 30,
+                "http": 20, "https": 15, "domain": 30}
+
+
+def port_risk(port, service="", product=""):
+    """0-100 exposure weight of an open port, from the service nmap (or a banner we read) identified on it. An
+    unidentified port gets the base weight: its number alone says nothing about what answers there."""
+    tc = telco_classify(port, service=service, product=product)
     if tc:  # exposed telecom signalling/core/OAM is the worst case on an internet surface
         return 100 if tc["severity"] == "critical" else 90
-    if port in RISKY:
-        return RISKY[port][1]
-    s = (service or "").lower()
+    s = service_name(service)
+    if s in _RISK_BY_SVC:
+        return _RISK_BY_SVC[s]
     if any(x in s for x in ("sql", "mongo", "redis", "elastic", "rdp", "vnc", "telnet")):
         return 75
     if "http" in s:
@@ -798,6 +843,13 @@ def _parse_nmap(xml_text):
             if state is None or state.get("state") != "open":
                 continue
             svc = p.find("service")
+            hint = ""
+            if svc is not None and (svc.get("method") or "").lower() == "table":
+                # method="table": no probe answered, so nmap printed the name its nmap-services file lists for this
+                # PORT NUMBER ("sip" for 5060, "ms-wbt-server" for 3389). That is a guess, not an identification: the
+                # service stays unknown and the guess is kept apart as a hint. A TLS layer nmap did see stays.
+                hint = svc.get("name") or ""
+                svc.set("name", "unknown")
             if svc is not None and svc.get("tunnel") == "ssl" and not (svc.get("name") or "").startswith(("ssl", "https")):
                 # nmap reports HTTPS as name="http" tunnel="ssl"; dropping the tunnel made every TLS web service read as
                 # plain http, so httpx / nikto / nuclei were pointed at http://ip:443
@@ -814,7 +866,8 @@ def _parse_nmap(xml_text):
                                  "product": svc.get("product", "") if svc is not None else "", "version": svc.get("version", "") if svc is not None else "",
                                  "extrainfo": svc.get("extrainfo", "") if svc is not None else "",
                                  "cpe": [c_.text for c_ in svc.findall("cpe") if c_.text] if svc is not None else [],
-                                 "tls": tls, "http": None})
+                                 "tls": tls, "http": None,
+                                 **({"service_hint": hint} if hint else {})})
     return out
 
 
@@ -835,6 +888,8 @@ def _run_nmap(value, profile, phase, cancel_event=None, errors=None):
     for ip, rec in out.items():
         if rec.get("timedout") and errors is not None:
             errors.append(ip)
+        for p in rec["ports"]:
+            p.setdefault("source", "nmap")
     return out
 
 
@@ -1792,6 +1847,15 @@ def _why(err):
     return (str(err) or "failed")[:60]
 
 
+def detail_port_set(ports, s):
+    """The TCP ports the nmap verify pass probes on a host: what discovery (masscan) found, what passive sources claim,
+    what was open before — `ports` — plus the major TCP ports, so a sparse sweep never leaves 22/21/25/… unchecked."""
+    want = {int(p) for p in ports or () if 0 < int(p) <= 65535}
+    if s.get("verify_major_ports", "1") == "1":
+        want |= set(tcp_major_ports(s))
+    return want
+
+
 def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     """The nmap service/version command for these ports — shared by the scan and the Scan Policies preview."""
     prof = PROFILES.get(profile, PROFILES["standard"])
@@ -1822,11 +1886,7 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
         cmd += ["--version-light"]
     elif vi.isdigit():
         cmd += ["--version-intensity", vi]
-    want = {p for p in ports if 0 < p <= 65535}
-    # Always version-verify the major TCP ports on a live host, so a sparse discovery sweep never leaves 22/21/25/…
-    # unchecked. This only adds a fixed handful of ports to the already-small live-host run.
-    if s.get("verify_major_ports", "1") == "1":
-        want |= set(tcp_major_ports(s))
+    want = detail_port_set(ports, s)
     plist = ",".join(str(p) for p in sorted(want))
     if plist:
         cmd += ["-p", plist]
@@ -1977,6 +2037,12 @@ def _port_state(source):
     return "open"
 
 
+def _measured_src(source):
+    """True when one of our own service-level engines (nmap, curl, openssl …) is among `source`'s engines — not a bare
+    SYN-ACK (masscan) and not a third-party database."""
+    return any(t.split("-", 1)[0] in _CONFIRMERS for t in evidence.tokens(source))
+
+
 def _merge_rec(dst, rec):
     """Merge one source's record (passive / discovery / active / Nessus / OpenVAS) into the accumulated per-IP record.
     Ports union by (port, proto) with service-detail enrichment; vulns union by id, keeping the better severity."""
@@ -1992,11 +2058,17 @@ def _merge_rec(dst, rec):
             dst["ports"].append(p)
             by_key[k] = p
             continue
-        # fill empty service/product/version (a passive port confirmed by nmap), combine the source tags
-        if (p.get("service") or p.get("product") or p.get("version")) and not (cur.get("service") or cur.get("product") or cur.get("version")):
-            for f in ("service", "product", "version", "extrainfo", "tls", "http"):
+        # fill empty service/product/version (a passive port confirmed by nmap), combine the source tags. What our own
+        # engine read off the port replaces a third-party database's label (LeakIX "protocol", a passive banner):
+        # the service shown is the one nmap / a banner we read identified, never someone else's or a port-number guess
+        new_id = bool(p.get("service") or p.get("product") or p.get("version"))
+        cur_id = bool(cur.get("service") or cur.get("product") or cur.get("version"))
+        if new_id and (not cur_id or (_measured_src(p.get("source")) and not _measured_src(cur.get("source")))):
+            for f in ("service", "product", "version", "extrainfo", "cpe", "tls", "http"):
                 if p.get(f):
                     cur[f] = p[f]
+        if p.get("service_hint") and not cur.get("service_hint"):
+            cur["service_hint"] = p["service_hint"]
         if p.get("tls"):  # later probes (tlsx / sslscan: grade, expiry, protocols) enrich nmap's bare certificate record
             cur["tls"] = {**(cur.get("tls") or {}), **p["tls"]} if isinstance(cur.get("tls"), dict) and isinstance(p["tls"], dict) else (cur.get("tls") or p["tls"])
         srcs = {x for x in (cur.get("source", ""), p.get("source", "")) if x}
@@ -2163,6 +2235,8 @@ def _svc_changed(was, p):
     """True when a field both observations name differs: a blank field (one engine printed no version) is not a change."""
     for f in ("service", "product", "version"):
         a, b = str(was.get(f) or "").strip().lower(), str(p.get(f) or "").strip().lower()
+        if f == "service":   # nmap's "unknown" / "tcpwrapped" names nothing: identified -> unknown is not a change
+            a, b = ("" if x.split("/")[-1] in _UNIDENTIFIED else x for x in (a, b))
         if a and b and a != b and not (f == "service" and {a, b} <= {"http", "https", "ssl/http", "http-alt", "http-proxy"}):
             return True
     return False
@@ -2262,7 +2336,7 @@ def _vuln_engines_ran(source, ran_engines, failed=()):
 
 def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, target_id=None,
                 close_vulns=True, udp_probed=False, ran_engines=None, close_ports=True, failed_engines=None,
-                nuclei_skipped=()):
+                nuclei_skipped=(), refuted=()):
     """Merge one host's findings into the current state, diff against the baseline, and raise changes/alerts.
     `partial=True` is used for the progressive applies between pipeline phases: results land immediately, but
     nothing is marked closed/fixed until the final apply of the scan (so a port seen by the passive phase is not
@@ -2273,7 +2347,10 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
     finding-closing to the engines that ran — a Nessus finding is never called fixed by a scan that never reached
     Nessus; `failed_engines` are engines that ran but failed for THIS host (their silence proves nothing either).
     Ports and findings close only after `port_close_misses` consecutive authoritative misses. `nuclei_skipped` is
-    the set of ports an otherwise finished nuclei run gave up on: findings from those ports are left open."""
+    the set of ports an otherwise finished nuclei run gave up on: findings from those ports are left open.
+    `refuted` = {(port, proto)} that this scan's nmap verification of the host probed and did NOT find open (the run
+    completed): a passive claim or a bare masscan sighting of such a port is not listed as open — passive-only becomes
+    'closed', a masscan sighting 'unverified', with check_note saying what nmap found."""
     c = db.get_conn()
     t = db.iso()
     failed = set(failed_engines or ())
@@ -2293,18 +2370,34 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
         prior_src = was["source"] if (was and was["state"] in ("open", "unverified")) else None
         src = evidence.merge(prior_src, p.get("source") or rec.get("source") or "scanner")
         state = _port_state(src)
-        if was and was["state"] == "closed" and state == "claimed":
+        check_note = None
+        if key in refuted and not _measured_src(p.get("source")):
+            # nmap probed this port on this host in this scan and did not find it open: a third-party claim or a bare
+            # SYN-ACK is not listed as open. A port an earlier scan measured open is left to the miss counter below
+            # (it closes after port_close_misses authoritative misses), which a passive claim must not keep resetting.
+            seen.discard(key)
+            if was and was["state"] == "open" and _measured_src(was["source"]):
+                continue
+            disc = any(x.split("-", 1)[0] in _DISCOVERY_ONLY for x in evidence.tokens(p.get("source")))
+            state = "unverified" if disc else "closed"
+            check_note = (f"{'masscan saw a SYN-ACK' if disc else 'a passive source (' + '+'.join(evidence.tokens(p.get('source'))) + ') listed it open'}"
+                          f"; nmap found it closed or filtered on {t[:10]} (scan {scan_id})")
+            if was and was["state"] == "closed" and not disc:
+                c.execute("UPDATE ports SET check_note=?, last_scan_id=? WHERE ip=? AND port=? AND proto=?",
+                          (check_note, scan_id, ip, p["port"], p["proto"]))
+                continue
+        elif was and was["state"] == "closed" and state == "claimed":
             # Third-party claim for a port we measured closed: not a sighting, and it must not resurrect the row.
             continue
         if state == "open":
-            risk = max(risk, port_risk(p["port"], p.get("service") or ""))
+            risk = max(risk, port_risk(p["port"], p.get("service") or "", p.get("product") or ""))
         banner = [p.get("service") or "", p.get("product") or "", p.get("version") or ""]
         if was and was["state"] == "open" and evidence.classify(p.get("source") or "") == "passive":
             # a third-party database's banner never overwrites what our own engine read off the port (it is often
             # weeks old), so the service / version shown — and the next measured change — stay ours
             banner = ["" if was[f] else banner[i] for i, f in enumerate(("service", "product", "version"))]
-        c.execute("""INSERT INTO ports(ip, port, proto, service, product, version, extrainfo, tls, http, risk, baselined, first_seen, last_seen, last_scan_id, source, state, miss_count)
-                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+        c.execute("""INSERT INTO ports(ip, port, proto, service, product, version, extrainfo, tls, http, risk, baselined, first_seen, last_seen, last_scan_id, source, state, service_hint, check_note, miss_count)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
                      ON CONFLICT(ip, port, proto) DO UPDATE SET
                      service=CASE WHEN COALESCE(excluded.service,'')<>'' THEN excluded.service ELSE ports.service END,
                      product=CASE WHEN COALESCE(excluded.product,'')<>'' THEN excluded.product ELSE ports.product END,
@@ -2313,26 +2406,39 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                      tls=CASE WHEN excluded.tls IS NOT NULL THEN excluded.tls ELSE ports.tls END,
                      http=CASE WHEN excluded.http IS NOT NULL THEN excluded.http ELSE ports.http END,
                      risk=MAX(excluded.risk, ports.risk),
+                     service_hint=CASE WHEN COALESCE(excluded.service_hint,'')<>'' THEN excluded.service_hint ELSE ports.service_hint END,
+                     check_note=excluded.check_note,
                      state=excluded.state, last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id, miss_count=0,
                      source=CASE WHEN COALESCE(excluded.source,'')='' THEN ports.source ELSE excluded.source END""",
                   (ip, p["port"], p["proto"], *banner,
                    p.get("extrainfo") or "",
                    json.dumps(tls_val) if tls_val else None, json.dumps(http_val) if http_val else None,
-                   port_risk(p["port"], p.get("service") or ""), 1 if first_baseline else (was["baselined"] if was else 0),
-                   t, t, scan_id, src, state))
+                   port_risk(p["port"], p.get("service") or "", p.get("product") or ""), 1 if first_baseline else (was["baselined"] if was else 0),
+                   t, t, scan_id, src, state, p.get("service_hint") or ("" if service_name(p.get("service")) else port_hint(p["port"], p["proto"])),
+                   check_note))
         if first_baseline:
             continue
         # A port is NEW only when it becomes confirmed-open and was not open before. A discovery-only (unverified)
         # sighting raises nothing — and its later confirmation by nmap raises the change exactly once (it used to
         # raise once for the masscan sighting and again when nmap confirmed it).
-        if state == "open" and (not was or was["state"] != "open"):
+        # The state the port had before THIS scan: a progressive apply may already have stored a corroborated
+        # (masscan + passive) sighting as open before nmap looked at it. That sighting raises nothing yet — nmap may
+        # refute it — and the change is raised once nmap confirms the port, or at the final apply if it stays open.
+        pre_states = _pre_scan(scan_id, ip).setdefault("state", {})
+        if key not in pre_states:
+            pre_states[key] = was["state"] if was else None
+        if (state == "open" and pre_states[key] != "open" and (not partial or _measured_src(src))
+                and not (was and was["state"] == "open" and db.one(
+                    "SELECT 1 FROM changes WHERE scan_id=? AND ip=? AND port=? AND kind='new_port'", (scan_id, ip, p["port"])))):
             new_ports += 1
-            label = RISKY.get(p["port"], ("", 0, f"{p.get('service') or 'service'} on {p['port']}/{p['proto']}"))[2]
-            pr = port_risk(p["port"], p.get("service") or "")
+            pr = port_risk(p["port"], p.get("service") or "", p.get("product") or "")
             sev = "high" if pr >= 80 else "medium" if pr >= 40 else "low"
-            svc = p.get("service") or label or "service"
+            # the service nmap identified, never a name guessed from the port number
+            svc = (_svc_text(p.get("service") if service_name(p.get("service")) else "", p.get("product"), p.get("version"))
+                   if (service_name(p.get("service")) or p.get("product")) else "service not identified")
             _change(scan_id, ip, p["port"], "new_port", sev, f"Port {p['port']}/{p['proto']} opened — {svc}")
-        elif was and was["state"] == "open" and state == "open" and evidence.classify(p.get("source") or "") == "active":
+        elif (was and was["state"] == "open" and state == "open" and pre_states.get(key) == "open"
+              and evidence.classify(p.get("source") or "") == "active"):
             # the service, product or version on a port that stays open changed — measured by our own engine, never on
             # a third-party claim (InternetDB's banner of last month is not a change). Once per port per scan.
             old_s = _svc_text(was.get("service"), was.get("product"), was.get("version"))
@@ -2378,8 +2484,13 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
     # telecom exposure: every open signalling / core / OAM port becomes a finding (these must never face the internet).
     # Added once per port — this function runs on every progressive apply with the same accumulated record.
     have_ids = {(v.get("vuln_id"), v.get("port")) for v in rec["vulns"]}
-    for p in rec["ports"]:
-        tc = telco_classify(p["port"], p.get("proto", "tcp"), p.get("service") or "")
+    # Only on ports one of our own engines measured, and only where nmap (or a banner we read) NAMED the protocol: an
+    # open 5060 that answered nothing nmap recognised is not "SIP exposed" (user rule, Dec 24)
+    confirmed = [p for p in rec["ports"]
+                 if any(t.split("-", 1)[0] in _CONFIRMERS for t in evidence.tokens(p.get("source") or rec.get("source") or ""))
+                 and (p["port"], p.get("proto") or "tcp") not in refuted]
+    for p in confirmed:
+        tc = telco_classify(p["port"], p.get("proto", "tcp"), p.get("service") or "", p.get("product") or "")
         if tc:
             vid = f"telco-exposure-{tc['short'].lower().replace('/', '-').replace(' ', '')}"
             if (vid, p["port"]) in have_ids:
@@ -2389,11 +2500,12 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                                  "name": f"{tc['short']} exposed — {tc['plane']}", "severity": tc["severity"], "cvss": 0, "source": "telecom",
                                  "category": "Telecom exposure", "kev": 0, "epss": 0,
                                  "remediation": f"Move {tc['short']} ({tc['element']}) off the internet surface; restrict to private signalling/OAM, GRX/IPX or behind a SEG/firewall.",
-                                 "info": {"plane": tc["plane"], "element": tc["element"], "note": tc["note"]}})
+                                 "info": {"plane": tc["plane"], "element": tc["element"], "note": tc["note"],
+                                          "identified_as": " ".join(x for x in (p.get("service") or "", p.get("product") or "",
+                                                                                 p.get("version") or "") if x),
+                                          "identified_by": "+".join(evidence.tokens(p.get("source")))}})
     # service exposure (RDP / SMB / Telnet / databases / Docker API / ICS ...): only ports one of our own engines
-    # confirmed — a third-party claim or a bare SYN-ACK is not proof the service faces the internet
-    confirmed = [p for p in rec["ports"]
-                 if any(t.split("-", 1)[0] in _CONFIRMERS for t in evidence.tokens(p.get("source") or rec.get("source") or ""))]
+    # confirmed (above) — a third-party claim or a bare SYN-ACK is not proof the service faces the internet
     for v in findings.exposure_findings(confirmed, have_ids):
         have_ids.add((v["vuln_id"], v["port"]))
         rec["vulns"].append(v)
@@ -3428,6 +3540,12 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             with _apply_lock:
                 return merged.setdefault(ip, {"ports": [], "vulns": [], "web": [], "hostname": "", "os_guess": ""})
 
+        refuted_by_ip = {}   # ip -> {(port, proto)} nmap's completed verification probed and did not find open
+
+        def refuted_of(ip):
+            with _apply_lock:
+                return set(refuted_by_ip.get(ip, ()))
+
         def merge_into(ip, rec):
             """Thread-safe accumulate: several targets may be scanning at once."""
             with _apply_lock:
@@ -3491,7 +3609,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             if own_tx:
                 conn.execute("BEGIN IMMEDIATE")
             try:
-                _apply_host(sid, ip, r, s, fb(ip), partial=partial, target_id=tid)
+                _apply_host(sid, ip, r, s, fb(ip), partial=partial, target_id=tid, refuted=refuted_of(ip))
             except BaseException:
                 if own_tx and conn.in_transaction:
                     conn.execute("ROLLBACK")
@@ -4074,6 +4192,13 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             if errs:
                 with _apply_lock:
                     unreliable_ips.add(ip)
+            else:
+                # the run completed for this host: every TCP port it probed and did not report open is closed or
+                # filtered — so a passive claim (InternetDB / Shodan / LeakIX) or a masscan SYN-ACK of it is not open
+                probed = detail_port_set(pset, s)
+                got = {p["port"] for p in ((r1 or {}).get(ip) or {}).get("ports") or [] if (p.get("proto") or "tcp") == "tcp"}
+                with _apply_lock:
+                    refuted_by_ip.setdefault(ip, set()).update((p, "tcp") for p in probed - got)
             return r1
 
         def _verify_batch(ips, kind, tid, value):
@@ -4127,7 +4252,9 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             nonlocal shots_left
             with _apply_lock:
                 r = merged.get(ip)
-                ports = list(r["ports"]) if r else []
+                # ports nmap just probed and found closed / filtered (a stale passive claim) get no web / TLS probe
+                gone = refuted_by_ip.get(ip, set())
+                ports = [p for p in r["ports"] if (p.get("port"), p.get("proto") or "tcp") not in gone] if r else []
                 rec_copy = dict(r, ports=ports) if r else None
                 unverified = ip in unreliable_ips
             fp = deep_fp[ip] = deep_fingerprint(ports)
@@ -4829,7 +4956,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 failed |= {"nmap", "discovery", "active", "telecom", "naabu", "masscan"}
             _apply_host(sid, ip, r, s, fb(ip), partial=final_partial, target_id=tid,
                         close_vulns=close_vulns, udp_probed=probed_udp and measured(ip), ran_engines=ran,
-                        close_ports=measured(ip), failed_engines=failed, nuclei_skipped=nuc_skip)
+                        close_ports=measured(ip), failed_engines=failed, nuclei_skipped=nuc_skip,
+                        refuted=refuted_of(ip) if measured(ip) else ())
             if i % 10 == 0:
                 c.commit()
         c.commit()

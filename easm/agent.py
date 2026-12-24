@@ -349,8 +349,11 @@ def _collect(tid, sid, with_media=True):
                      FROM web WHERE last_scan_id=? AND status>0""", (sid,))
     page_shots = db.rows("""SELECT url, ip, port, file, title, status, html_path, body_hash, size, content_type
                             FROM page_shots WHERE last_scan_id=? LIMIT 5000""", (sid,))
-    ports = db.rows("""SELECT ip, port, proto, service, product, version, extrainfo, tls, http, source
-                       FROM ports WHERE last_scan_id=? AND state IN ('open','unverified','claimed')""", (sid,))
+    # a port a passive source / masscan reported that nmap then found closed or filtered rides along with its
+    # check_note, so the console lists it the same way (not open) instead of re-deriving "open" from its source
+    ports = db.rows("""SELECT ip, port, proto, service, product, version, extrainfo, tls, http, source, service_hint, check_note
+                       FROM ports WHERE last_scan_id=? AND (state IN ('open','unverified','claimed')
+                                                            OR COALESCE(check_note,'')<>'')""", (sid,))
     ips = sorted({h["ip"] for h in hosts} | {p["ip"] for p in ports})
     intel_rows = []
     for i in range(0, len(ips), 500):

@@ -300,7 +300,8 @@ def _port(p):
     return {"port": int(p["port"]), "proto": p.get("proto") or "tcp", "service": p.get("service") or "",
             "product": p.get("product") or "", "version": p.get("version") or "",
             "extrainfo": p.get("extrainfo") or "", "source": p.get("source") or "remote",
-            "tls": _json(p.get("tls"), None), "http": _json(p.get("http"), None)}
+            "tls": _json(p.get("tls"), None), "http": _json(p.get("http"), None),
+            **({"service_hint": str(p["service_hint"])[:40]} if p.get("service_hint") else {})}
 
 
 def _vuln(v):
@@ -447,10 +448,13 @@ def ingest(job, payload, cancelled=False):
         r["hostname"] = h.get("hostname") or ""
         r["os_guess"] = h.get("os_guess") or ""
         r["os_source"] = h.get("os_source") or ""
+    refuted = {}   # ip -> {(port, proto)} the worker's nmap probed and did not find open (check_note set)
     for p in payload.get("ports") or []:
         ip = str(p.get("ip") or "")
         if ip:
             rec(ip)["ports"].append(_port(p))
+            if p.get("check_note"):
+                refuted.setdefault(ip, set()).add((int(p["port"]), p.get("proto") or "tcp"))
     for v in payload.get("vulns") or []:
         ip = str(v.get("ip") or "")
         if ip:
@@ -476,7 +480,8 @@ def ingest(job, payload, cancelled=False):
                     sid, ip, recs[ip], settings, first_baseline, partial=partial, target_id=tid,
                     close_vulns=close_vulns, udp_probed=udp_probed,
                     ran_engines=ran, close_ports=close_ports and not failed,
-                    failed_engines=failed, nuclei_skipped=set(payload.get("nuclei_skipped") or ()))
+                    failed_engines=failed, nuclei_skipped=set(payload.get("nuclei_skipped") or ()),
+                    refuted=refuted.get(ip, set()))
             applied += 1
         except Exception as exc:  # noqa: BLE001 - one bad host must not lose the rest of the run
             errors.append(f"{ip}: {exc}")

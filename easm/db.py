@@ -604,6 +604,12 @@ def init_db(recover=True):
         c.execute("ALTER TABLE ports ADD COLUMN miss_count INTEGER DEFAULT 0")
     if "extrainfo" not in pcols:  # nmap's version extra-info — where a banner names its own OS ("... Ubuntu 2ubuntu2.13")
         c.execute("ALTER TABLE ports ADD COLUMN extrainfo TEXT")
+    # service_hint: what the port NUMBER usually carries (nmap's nmap-services guess, method="table") for a port whose
+    # service nothing identified — a hint, never shown as the service. check_note: why a port a passive source or
+    # masscan reported is not listed open (nmap probed it and found it closed / filtered).
+    for col in ("service_hint", "check_note"):
+        if col not in pcols:
+            c.execute(f"ALTER TABLE ports ADD COLUMN {col} TEXT")
     wcols = {r[1] for r in c.execute("PRAGMA table_info(web)")}
     if "source" not in wcols:  # same provenance for the fingerprinted web service (httpx | tlsx | nmap | passive)
         c.execute("ALTER TABLE web ADD COLUMN source TEXT")
