@@ -781,8 +781,11 @@ def _parse_nmap(xml_text):
         hn = host.find("hostnames/hostname")
         # nmap lists several candidate matches; the first is not the best when --osscan-guess is on, so take the
         # highest-reported accuracy and keep it out of os_guess itself (the UI says what kind of proof this is).
-        matches = [(int(m.get("accuracy") or 0), m) for m in host.findall("os/osmatch")]
-        os_el = max(matches)[1] if matches else None
+        # key=: two matches of the same accuracy (common: "Linux 4.15 - 5.8" and "Linux 5.0", both 95) used to make
+        # max() compare the XML elements themselves, raise TypeError and lose the whole host's verification
+        matches = [(int(m.get("accuracy")) if str(m.get("accuracy") or "").isdigit() else 0, m)
+                   for m in host.findall("os/osmatch")]
+        os_el = max(matches, key=lambda m: m[0])[1] if matches else None
         rec = out.setdefault(addr, {"hostname": hn.get("name") if hn is not None else "", "os_guess": os_el.get("name") if os_el is not None else "", "ports": [], "vulns": []})
         if hn is not None and hn.get("type"):
             rec["hostname_type"] = hn.get("type")   # "user" = the name the scan was given; "PTR" = reverse DNS
