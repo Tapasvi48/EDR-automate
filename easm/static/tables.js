@@ -92,6 +92,21 @@
       .aq-pop { position: fixed; z-index: 96; width: 320px; background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); border-radius: 10px; box-shadow: 0 12px 32px -8px rgba(16,24,40,.28); font-size: 13px; color: rgb(var(--c-fg)); }
       .aq-pop .row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
       .aq-pop .row:hover { background: rgb(var(--c-surface2)); }
+      .aq-only { opacity: 0; font-size: 11px; font-weight: 600; color: rgb(var(--c-accent)); padding: 0 4px; border-radius: 4px; }
+      .aq-pop .row:hover .aq-only, .aq-only:focus-visible { opacity: 1; } .aq-only:hover { text-decoration: underline; }
+      .aq-fbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+      .aq-qchip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px 0 9px; border-radius: 6px; font-size: 12.5px; font-weight: 500; color: rgb(var(--c-fg2)); border: 1px solid rgb(var(--c-border)); background: rgb(var(--c-surface)); white-space: nowrap; }
+      .aq-qchip:hover { border-color: rgb(var(--c-borderStrong)); color: rgb(var(--c-fg)); }
+      .aq-qchip.on { border-color: rgb(var(--c-accent) / .45); background: rgb(var(--c-accent) / .07); color: rgb(var(--c-accent)); }
+      .aq-qchip .cnt { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: rgb(var(--c-accent)); color: #fff; font-size: 10.5px; font-weight: 600; display: inline-grid; place-items: center; }
+      .aq-more { width: 560px; max-width: calc(100vw - 16px); }
+      .aq-more .sec { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: rgb(var(--c-muted)); padding: 8px 10px 4px; }
+      .aq-more .fld { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 6px 10px; border-radius: 6px; font-size: 12.5px; color: rgb(var(--c-fg)); }
+      .aq-more .fld:hover { background: rgb(var(--c-surface2)); }
+      .aq-more .fld .sum { margin-left: auto; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: rgb(var(--c-accent)); font-size: 11.5px; font-weight: 500; }
+      .aq-sw { width: 28px; height: 16px; border-radius: 999px; background: rgb(var(--c-border)); position: relative; flex-shrink: 0; margin-left: auto; transition: background .12s; }
+      .aq-sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 999px; background: #fff; transition: left .12s; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+      .aq-sw.on { background: rgb(var(--c-accent)); } .aq-sw.on::after { left: 14px; }
       .aq-tog { display: inline-flex; padding: 2px; border-radius: 999px; background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); }
       .aq-tog button { height: 24px; padding: 0 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; color: rgb(var(--c-fg2)); display: inline-flex; align-items: center; gap: 4px; }
       .aq-tog button.on { background: rgb(var(--c-accent-solid, var(--c-accent))); color: #fff; }
@@ -117,56 +132,89 @@
   /* ------------------------------------------------------------------ value-list popover (column funnel, + Filter)
      o = { title, values: [{value, label, n}], selected: [..], single, gap: false|{not}, onApply(vals, not), onReset() } */
   AQ.valuePop = (anchor, o) => {
+    /* o = { title, values: [{value, label, n}] | load(search) -> Promise<{values, distinct, truncated}>, selected: [..],
+             single, mono, gap: false|{not}, contains: "text" | undefined, onContains(text), onApply(vals, not), onReset() }
+       A value list (every distinct value of the column, with counts, from the server when `load` is given), a search
+       box that narrows it (on the server for big lists), a checkbox per value (several = any of them), "Only" for a
+       single value, and "Contains <text>" for a free text match. */
     document.querySelectorAll(".aq-pop, .qs-menu-pop").forEach((m) => m.remove());
     const sel = new Set((o.selected || []).map(String));
     let not = !!(o.gap && o.gap.not);
-    const vals = [...(o.values || [])];
-    sel.forEach((v) => { if (!vals.some((e) => String(e.value) === v)) vals.push({ value: v, n: null }); });
-    const max = Math.max(1, ...vals.map((e) => +e.n || 0));
-    const lab = (e) => String(e.label != null ? e.label : e.value);
+    let vals = [...(o.values || [])], meta = null, loading = !!o.load, lseq = 0;
+    const canContains = typeof o.onContains === "function";
+    const lab = (e) => (String(e.value) === "__empty__" ? "(blank)" : String(e.label != null && e.label !== "" ? e.label : e.value));
     const pop = el(`<div class="aq-pop" role="dialog" aria-label="${esc(o.title)}">
       <div class="flex items-center gap-2 px-3 pt-3 pb-2">
         <div class="text-[13.5px] font-semibold flex-1 truncate">${o.gap ? `<span data-gt>${not ? "Coverage gap by source" : esc(o.title)}</span>` : esc(o.title)}</div>
         ${o.gap ? `<div class="aq-tog" role="group" aria-label="Match mode"><button type="button" data-gm="not" class="${not ? "on" : ""}" title="Coverage gap: show assets NOT seen by the selected sources" aria-label="Coverage gap">${ph("prohibit", "text-[13px]")}</button><button type="button" data-gm="in" class="${not ? "" : "on"}" title="Show assets seen by any of the selected sources" aria-label="Seen by">${ph("faders-horizontal", "text-[13px]")}</button></div>` : ""}
         <button type="button" data-px class="aq-ico" style="width:26px;height:26px" aria-label="Close">${ph("x", "text-[14px]")}</button></div>
-      <div class="px-3 pb-2"><div class="relative">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input data-pq placeholder="Search" class="aq-search" style="width:100%"/></div></div>
+      <div class="px-3 pb-2"><div class="relative">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input data-pq placeholder="${canContains ? "Search values or type text to match" : "Search values"}" class="aq-search" style="width:100%" autocomplete="off" value="${esc(o.contains || "")}"/></div></div>
       ${o.gap ? `<div data-gn class="px-3 pb-1.5 text-[12px] text-fg2">${not ? "Show assets <b>NOT</b> covered by the selected sources." : "Show assets seen by any of the selected sources."}</div>` : ""}
+      ${canContains ? `<div data-pcon class="px-1.5"></div>` : ""}
       <div data-pl class="max-h-[300px] overflow-y-auto px-1.5 pb-1"></div>
+      <div data-pnote class="px-3 pb-1.5 text-[11.5px] text-muted empty:hidden"></div>
       <div class="flex items-center justify-between gap-2 border-t border-border px-3 py-2">
         <button type="button" data-pr class="text-[12.5px] font-medium text-fg2 hover:text-fg">Reset</button>
         <span class="flex items-center gap-2"><span data-pc class="text-[11.5px] text-muted tnum"></span><button type="button" data-pa class="btn btn-accent h-8 px-3.5 text-[12.5px]">Apply</button></span></div></div>`);
     document.body.appendChild(pop);
-    const list = pop.querySelector("[data-pl]");
-    const paint = (flt) => {
-      const rows = vals.filter((e) => !flt || lab(e).toLowerCase().includes(flt) || String(e.value).toLowerCase().includes(flt));
-      list.innerHTML = rows.map((e) => { const on = sel.has(String(e.value));
+    const list = pop.querySelector("[data-pl]"), note = pop.querySelector("[data-pnote]"), con = pop.querySelector("[data-pcon]");
+    const q = pop.querySelector("[data-pq]");
+    const paint = () => {
+      const flt = q.value.trim().toLowerCase();
+      const shown = (o.load ? vals : vals.filter((e) => !flt || lab(e).toLowerCase().includes(flt) || String(e.value).toLowerCase().includes(flt)));
+      // a picked value the current list does not hold (another search, or past the limit) stays visible and ticked
+      const extra = [...sel].filter((x) => !shown.some((e) => String(e.value) === x)).map((x) => ({ value: x, n: null }));
+      const rows = [...extra, ...shown];
+      const max = Math.max(1, ...rows.map((e) => +e.n || 0));
+      if (con) {
+        const t = q.value.trim();
+        con.innerHTML = (t ? `<button type="button" data-pcq class="row w-full text-left ${o.contains && o.contains === t ? "bg-accent/[.07]" : ""}"><span class="grid place-items-center size-4 text-accent">${ph("text-aa", "text-[14px]")}</span><span class="flex-1 min-w-0 truncate">Contains <b class="font-semibold">“${esc(t)}”</b></span><span class="text-[11px] text-muted whitespace-nowrap">text match</span></button>` : "")
+          + (o.contains && o.contains !== t ? `<div class="row text-[12px] text-fg2"><span class="text-accent">${ph("text-aa", "text-[14px]")}</span><span class="flex-1 truncate">Active: contains “${esc(o.contains)}”</span><button type="button" data-pcx class="text-muted hover:text-crit" aria-label="Remove the text match">${ph("x", "text-[12px]")}</button></div>` : "");
+        const b = con.querySelector("[data-pcq]"); if (b) b.onclick = () => { close(); o.onContains(q.value.trim()); };
+        const x = con.querySelector("[data-pcx]"); if (x) x.onclick = () => { close(); o.onContains(""); };
+      }
+      list.innerHTML = loading && !rows.length ? `<div class="px-3 py-4 text-[12.5px] text-muted animate-pulse">Loading values…</div>`
+        : rows.map((e) => { const on = sel.has(String(e.value));
         return `<label class="row relative"><input type="${o.single ? "radio" : "checkbox"}" name="aqv" value="${esc(e.value)}" ${on ? "checked" : ""} class="size-4 accent-[#2f6bed] shrink-0"/>
           ${o.gap && on && not ? `<span class="text-crit -ml-1">${ph("x-square", "text-[14px]")}</span>` : ""}
-          <span class="flex-1 min-w-0 truncate ${o.mono ? "font-mono text-[12px]" : ""}" title="${esc(lab(e))}">${esc(lab(e))}</span>
+          <span class="flex-1 min-w-0 truncate ${o.mono ? "font-mono text-[12px]" : ""} ${String(e.value) === "__empty__" ? "text-muted italic" : ""}" title="${esc(lab(e))}">${esc(lab(e))}</span>
+          ${o.single ? "" : `<button type="button" data-only="${esc(e.value)}" class="aq-only" title="Show only this value">Only</button>`}
           ${e.n != null ? `<span class="tnum text-[11.5px] text-muted">${fmt(e.n)}</span>` : ""}
           ${e.n != null ? `<span class="absolute left-2.5 right-2.5 bottom-0.5 h-[2px] rounded-full bg-accent/15"><span class="block h-full rounded-full bg-accent/40" style="width:${Math.round((+e.n || 0) / max * 100)}%"></span></span>` : ""}</label>`; }).join("")
-        || `<div class="px-3 py-4 text-[12.5px] text-muted">No values${flt ? " match" : " in this result"}.</div>`;
+        || `<div class="px-3 py-4 text-[12.5px] text-muted">No values${flt ? " match" : " in this result"}.${flt && canContains ? " Use the text match above." : ""}</div>`;
+      note.textContent = meta && meta.truncated ? `Showing ${fmt(vals.length)} of ${fmt(meta.distinct)} values — type to narrow.` : (meta && meta.distinct > 8 ? `${fmt(meta.distinct)} values` : "");
       pop.querySelector("[data-pc]").textContent = sel.size ? `${fmt(sel.size)} selected` : "";
     };
-    paint("");
+    const fetchVals = async () => {
+      if (!o.load) return;
+      const my = ++lseq; loading = true; paint();
+      try { const d = await o.load(q.value.trim()); if (my !== lseq || !pop.isConnected) return; vals = (d && d.values) || []; meta = d || null; }
+      catch (e) { if (my === lseq) { vals = []; meta = null; note.textContent = e.message; } }
+      loading = false; if (my === lseq && pop.isConnected) { paint(); place(); }
+    };
     const place = () => { const r = anchor.getBoundingClientRect(), h = pop.offsetHeight, w = pop.offsetWidth;
       const below = r.bottom + 6 + h <= window.innerHeight - 8;
       pop.style.top = Math.max(8, below ? r.bottom + 6 : r.top - h - 6) + "px";
       pop.style.left = Math.max(8, Math.min(r.left - 8, window.innerWidth - w - 8)) + "px"; };
-    place();
+    // a contains filter opens on its text; the value list then starts unfiltered so every value stays reachable
+    const startText = q.value; if (o.load && startText) q.value = "";
+    paint(); place(); fetchVals().then(() => { if (startText && !q.value) { q.value = startText; paint(); } });
     const close = () => { pop.remove(); document.removeEventListener("mousedown", off, true); document.removeEventListener("keydown", esc_, true); };
     const off = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) close(); };
     const esc_ = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); if (anchor.isConnected) anchor.focus(); } };
     setTimeout(() => { document.addEventListener("mousedown", off, true); document.addEventListener("keydown", esc_, true); }, 0);
-    const q = pop.querySelector("[data-pq]"); setTimeout(() => q.focus(), 0);
-    q.oninput = () => paint(q.value.trim().toLowerCase());
-    list.addEventListener("change", (e) => { const t = e.target; if (!t || t.name !== "aqv") return; if (o.single) sel.clear(); t.checked ? sel.add(t.value) : sel.delete(t.value); paint(q.value.trim().toLowerCase()); });
+    setTimeout(() => { q.focus(); q.select(); }, 0);
+    let tq; q.oninput = () => { paint(); if (o.load) { clearTimeout(tq); tq = setTimeout(fetchVals, 220); } };
+    list.addEventListener("change", (e) => { const t = e.target; if (!t || t.name !== "aqv") return; if (o.single) sel.clear(); t.checked ? sel.add(t.value) : sel.delete(t.value); paint(); });
+    list.addEventListener("click", (e) => { const b = e.target.closest("[data-only]"); if (!b) return; e.preventDefault(); e.stopPropagation(); close(); o.onApply([b.dataset.only], not); });
     pop.querySelectorAll("[data-gm]").forEach((b) => b.onclick = () => { not = b.dataset.gm === "not"; pop.querySelectorAll("[data-gm]").forEach((x) => x.classList.toggle("on", x === b));
-      pop.querySelector("[data-gt]").textContent = not ? "Coverage gap by source" : o.title; pop.querySelector("[data-gn]").innerHTML = not ? "Show assets <b>NOT</b> covered by the selected sources." : "Show assets seen by any of the selected sources."; paint(q.value.trim().toLowerCase()); });
+      pop.querySelector("[data-gt]").textContent = not ? "Coverage gap by source" : o.title; pop.querySelector("[data-gn]").innerHTML = not ? "Show assets <b>NOT</b> covered by the selected sources." : "Show assets seen by any of the selected sources."; paint(); });
     pop.querySelector("[data-px]").onclick = close;
     pop.querySelector("[data-pr]").onclick = () => { close(); o.onReset ? o.onReset() : o.onApply([], false); };
     pop.querySelector("[data-pa]").onclick = () => { close(); o.onApply([...sel], not); };
-    q.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); pop.querySelector("[data-pa]").click(); } };
+    q.onkeydown = (e) => { if (e.key !== "Enter") return; e.preventDefault();
+      // Enter applies the ticked values; with nothing ticked it applies the typed text as a "contains" match
+      if (!sel.size && canContains && q.value.trim()) { close(); o.onContains(q.value.trim()); } else pop.querySelector("[data-pa]").click(); };
     return pop;
   };
 
@@ -198,9 +246,13 @@
     const route = fetch_.route || state.route;
     const tid = "qt" + key;
     let seq = 0, allBuilt = [], tableServerPaged = false, lastTotalAll = null, viewName = st.viewName || fetch_.viewName || title;
-    const colKey = (i) => (fetch_.colParams || {})[plainHeads[i]] || null;     // server parameter behind a column
+    if (!st.colContains) st.colContains = {};
+    // the server column behind a header: a column key of the values API (colKeys) or the table's own parameter (colParams)
+    const colKey = (i) => (fetch_.colKeys || {})[plainHeads[i]] || (fetch_.colParams || {})[plainHeads[i]] || null;
     const canFilter = (i) => (F || !fetch_.client) ? !!colKey(i) : true;   // a server table filters only the columns it maps
-    const colFiltered = (i) => { const k = colKey(i); return F && k ? F.get(k).length > 0 : !!(st.colFilters[i] && st.colFilters[i].length); };
+    const colFiltered = (i) => { const k = colKey(i); if (F && k) return F.colOn ? F.colOn(k) : F.get(k).length > 0;
+      return !!((st.colFilters[i] && st.colFilters[i].length) || st.colContains[i]); };
+    const srvParam = (i) => (fetch_.colParams || {})[plainHeads[i]] || "cf_" + colKey(i);   // the IN parameter of a non-explorer server table
     const qh = (label, i) => { const active = st.sort && st.sort.i === i;
       return `<th data-sort="${i}" class="qth select-none cursor-pointer" title="Sort by ${esc(plainHeads[i])}"><span class="aq-th">${label}<span class="srt ${active ? "on" : ""}">${ph(active ? (st.sort.dir > 0 ? "arrow-up" : "arrow-down") : "arrow-up", "text-[12px]")}</span>${canFilter(i) ? `<button type="button" data-qfilter="${i}" class="aq-fbtn ${colFiltered(i) ? "on" : ""}" title="Filter ${esc(plainHeads[i])}" aria-label="Filter ${esc(plainHeads[i])}">${ph(colFiltered(i) ? "funnel-fill" : "funnel", "text-[13px]")}</button>` : ""}</span></th>`; };
     const headRow = () => `<tr><th class="aq-chk" style="width:36px"><input id="q-all" type="checkbox" class="size-4 accent-[#2f6bed] align-middle" aria-label="Select all rows on this page"/></th>${heads.map(qh).join("")}<th class="aq-colmgr"><button id="q-cols" type="button" class="aq-ico" style="width:26px;height:26px" title="Manage columns" aria-label="Manage columns">${ph("columns", "text-[15px]")}</button></th></tr>`;
@@ -221,8 +273,9 @@
           <button id="q-save" type="button" class="ml-1.5 h-8 px-3 rounded-md border border-border bg-surface text-[12.5px] font-semibold text-fg hover:border-borderStrong whitespace-nowrap">Save View</button></span></div>
       <div class="flex flex-wrap items-center gap-1.5 px-2.5 sm:px-3 py-2 border-b border-border min-h-[44px]">
         <span class="text-muted grid place-items-center size-6 shrink-0" title="Filters">${ph("funnel-simple", "text-[15px]")}</span>
+        ${F && F.quick ? `<span data-quick class="contents"></span><button id="q-addf" type="button" class="aq-add" title="Every filter, grouped by section">${ph("sliders-horizontal", "text-[13px]")}More filters</button><span class="aq-sep aq-hide-sm" data-pillsep></span>` : ""}
         <span data-pills class="contents"></span>
-        <button id="q-addf" type="button" class="aq-add">${ph("plus", "text-[12px]")}Filter</button>
+        ${F && F.quick ? "" : `<button id="q-addf" type="button" class="aq-add">${ph("plus", "text-[12px]")}Filter</button>`}
         <span class="ml-auto flex items-center gap-2 max-sm:w-full max-sm:mt-1">
           <span id="q-count" class="text-[12px] text-muted tnum whitespace-nowrap aq-hide-sm"></span>
           <span id="q-wrap" class="relative max-sm:flex-1">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}
@@ -256,7 +309,11 @@
     const pills = () => {
       const out = [];
       if (F) F.chips().forEach((c) => out.push(c));
-      else Object.entries(st.colFilters).forEach(([i, vals]) => { if (vals && vals.length) out.push({ k: plainHeads[+i], v: vals.slice(0, 2).join(", ") + (vals.length > 2 ? ` +${vals.length - 2}` : ""), clear: () => { delete st.colFilters[i]; paintHead(); reload(); }, open: (a) => openColFilter(a, +i) }); });
+      else {
+        const show = (x) => (x === "__empty__" ? "(blank)" : x);
+        Object.entries(st.colFilters).forEach(([i, vals]) => { if (vals && vals.length) out.push({ k: plainHeads[+i], v: vals.slice(0, 2).map(show).join(", ") + (vals.length > 2 ? ` +${vals.length - 2}` : ""), clear: () => { delete st.colFilters[i]; paintHead(); reload(); }, open: (a) => openColFilter(a, +i) }); });
+        Object.entries(st.colContains).forEach(([i, t]) => { if (t) out.push({ k: plainHeads[+i] + " contains", v: `“${t}”`, clear: () => { delete st.colContains[i]; paintHead(); reload(); }, open: (a) => openColFilter(a, +i) }); });
+      }
       if (st.q) out.push({ k: "Search", v: `“${st.q}”`, clear: () => clearQ() });
       return out;
     };
@@ -269,26 +326,60 @@
       host.querySelectorAll("[data-pe]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); const c = ps[+b.dataset.pe]; if (c.open) c.open(b); else if (c.key && F) openField(b, c.key); });
       const ca = host.querySelector("[data-pclear]"); if (ca) ca.onclick = () => clearAll();
     };
-    const clearAll = () => { st.q = ""; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); st.colFilters = {}; if (F) F.clearAll(); else { paintHead(); reload(); } };
+    const clearAll = () => { st.q = ""; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); st.colFilters = {}; st.colContains = {}; if (F) F.clearAll(); else { paintHead(); reload(); } };
 
     /* ---------- column / field filters */
     const openField = (anchor, k, label) => {
       const d = F.field(k) || { label: label || k };
-      AQ.valuePop(anchor, { title: d.label, values: F.values(k), selected: F.get(k), single: d.single, mono: d.mono, gap: d.gap ? { not: F.isNot(k) } : false,
-        onApply: (vals, not) => F.set(k, vals, { not }), onReset: () => F.set(k, [], { not: false }) });
+      if (d.toggle) { F.set(k, F.get(k).length ? [] : [d.toggle]); return; }    // a yes/no filter flips in place
+      const load = F.load && F.loadable && F.loadable(k) ? (s) => F.load(k, s) : null;
+      const cOk = !!(F.setContains && F.containsOk && F.containsOk(k));
+      AQ.valuePop(anchor, { title: label || d.label, values: load ? null : F.values(k), load, selected: F.get(k), single: d.single, mono: d.mono, gap: d.gap ? { not: F.isNot(k) } : false,
+        contains: cOk ? F.getContains(k) : undefined, onContains: cOk ? (t) => F.setContains(k, t) : null,
+        onApply: (vals, not) => F.set(k, vals, { not }), onReset: () => (F.clearKey ? F.clearKey(k) : F.set(k, [], { not: false })) });
     };
     const openColFilter = (anchor, i) => {
       const k = colKey(i);
       if (F) { if (k) openField(anchor, k, plainHeads[i]); else toast(`${plainHeads[i]} cannot be filtered on this table — use the search box.`, true); return; }
-      const counts = {};
-      allBuilt.forEach((b) => new Set(fvals(b, i)).forEach((x) => { counts[x] = (counts[x] || 0) + 1; }));
-      (st.colFilters[i] || []).forEach((x) => { if (!(x in counts)) counts[x] = 0; });
-      const values = Object.keys(counts).sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" })).map((x) => ({ value: x, n: counts[x] }));
-      AQ.valuePop(anchor, { title: plainHeads[i], values, selected: st.colFilters[i] || [],
-        onApply: (vals) => { if (!vals.length) delete st.colFilters[i]; else st.colFilters[i] = vals; paintHead(); reload(); } });
+      let values = null, load = null;
+      if (!fetch_.client && fetch_.colValues && k) load = (s) => fetch_.colValues(k, s, st, srvParam(i));   // every value on the server
+      else {
+        const counts = {};
+        allBuilt.forEach((b) => new Set(fvals(b, i)).forEach((x) => { counts[x] = (counts[x] || 0) + 1; }));
+        values = Object.keys(counts).sort((a, c) => String(a).localeCompare(String(c), undefined, { numeric: true, sensitivity: "base" })).map((x) => ({ value: x, n: counts[x] }));
+      }
+      AQ.valuePop(anchor, { title: plainHeads[i], values, load, selected: st.colFilters[i] || [], contains: st.colContains[i] || "",
+        onContains: (t) => { if (t) st.colContains[i] = t; else delete st.colContains[i]; paintHead(); reload(); },
+        onApply: (vals) => { if (!vals.length) delete st.colFilters[i]; else st.colFilters[i] = vals; paintHead(); reload(); },
+        onReset: () => { delete st.colFilters[i]; delete st.colContains[i]; paintHead(); reload(); } });
+    };
+    /* "More filters": every filter of the table in one popover, grouped by section (exposure, network, asset, …) */
+    const openMore = (anchor) => {
+      const groups = F.groups();
+      const sum = (f) => { if (f.toggle) return ""; const vals = F.get(f.key), c = F.getContains ? F.getContains(f.key) : "";
+        return vals.length ? (vals.length === 1 ? (F.label ? F.label(f.key, vals[0]) : vals[0]) : `${vals.length} selected`) : c ? `contains “${c}”` : ""; };
+      const html = `<div class="aq-more"><div class="flex items-center gap-2 px-2.5 pt-1 pb-1.5"><span class="text-[13.5px] font-semibold flex-1">Filters</span><input data-mq placeholder="Find a filter" class="aq-search" style="width:180px;padding-left:10px"/></div>
+        <div class="grid sm:grid-cols-2 gap-x-2 max-h-[min(460px,70vh)] overflow-y-auto pb-1">${groups.map((g) => `<div data-mg><div class="sec">${esc(g.title)}</div>${g.fields.map((f) =>
+          `<button type="button" data-mf="${esc(f.key)}" data-ml="${esc(f.label.toLowerCase())}" class="fld"><span class="text-muted">${ph(f.icon || "funnel-simple", "text-[14px]")}</span><span class="truncate">${esc(f.label)}</span>${f.toggle ? `<span class="aq-sw ${f.on ? "on" : ""}"></span>` : `<span class="sum">${esc(sum(f))}</span>${ph("caret-right", "text-[11px] text-muted " + (sum(f) ? "" : "ml-auto"))}`}</button>`).join("")}</div>`).join("")}</div>
+        ${pills().length ? `<div class="border-t border-border mt-1 pt-1.5 px-2.5 pb-0.5 flex items-center justify-between"><span class="text-[12px] text-muted">${fmt(pills().length)} active</span><button type="button" data-mclear class="text-[12.5px] font-medium text-accent hover:underline">Clear all filters</button></div>` : ""}</div>`;
+      const pop = AQ.menu(anchor, html, 576);
+      const mq = pop.querySelector("[data-mq]"); setTimeout(() => mq.focus(), 0);
+      mq.oninput = () => { const t = mq.value.trim().toLowerCase(); pop.querySelectorAll("[data-mf]").forEach((b) => { b.style.display = !t || b.dataset.ml.includes(t) ? "" : "none"; });
+        pop.querySelectorAll("[data-mg]").forEach((g) => { g.style.display = [...g.querySelectorAll("[data-mf]")].some((b) => b.style.display !== "none") ? "" : "none"; }); };
+      pop.querySelectorAll("[data-mf]").forEach((b) => b.onclick = () => { const k = b.dataset.mf; const f = groups.flatMap((g) => g.fields).find((x) => x.key === k); pop.remove(); openField(anchor, k, f && f.label); });
+      const mc = pop.querySelector("[data-mclear]"); if (mc) mc.onclick = () => { pop.remove(); clearAll(); };
+    };
+    const paintQuick = () => {
+      const host = v.querySelector("[data-quick]"); if (!host || !F || !F.quick) return;
+      const ks = F.quick();
+      host.innerHTML = ks.map((k) => { const d = F.field(k) || { label: k }, n = F.get(k).length + (F.getContains && F.getContains(k) ? 1 : 0);
+        return `<button type="button" data-qk="${esc(k)}" class="aq-qchip ${n ? "on" : ""}">${esc(d.label)}${d.toggle ? "" : n ? `<span class="cnt tnum">${n}</span>` : ph("caret-down", "text-[11px] opacity-70")}</button>`; }).join("");
+      host.querySelectorAll("[data-qk]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openField(b, b.dataset.qk); });
+      const sep = v.querySelector("[data-pillsep]"); if (sep) sep.style.display = (F.chips().length || st.q) ? "" : "none";
     };
     const openAddFilter = (anchor) => {
-      const fields = F ? F.fields() : heads.map((_, i) => ({ key: "c" + i, label: plainHeads[i], i }));
+      if (F && F.groups) return openMore(anchor);
+      const fields = F ? F.fields() : heads.map((_, i) => ({ key: "c" + i, label: plainHeads[i], i })).filter((f) => canFilter(f.i));
       const pop = AQ.menu(anchor, `<div class="px-2 pt-1 pb-1.5"><input data-af placeholder="Find a field" class="aq-search" style="width:100%;padding-left:10px"/></div><div data-afl class="max-h-[320px] overflow-y-auto">${fields.map((f, n) => `<button type="button" data-afn="${n}" class="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-surface2 flex items-center gap-2"><span class="text-muted">${ph(f.icon || "funnel-simple", "text-[13px]")}</span><span class="flex-1 truncate">${esc(f.label)}</span>${f.on ? `<span class="aq-dot"></span>` : ""}</button>`).join("")}</div>`, 260);
       const fq = pop.querySelector("[data-af]"); setTimeout(() => fq.focus(), 0);
       fq.oninput = () => { const t = fq.value.trim().toLowerCase(); pop.querySelectorAll("[data-afn]").forEach((b) => { b.style.display = !t || fields[+b.dataset.afn].label.toLowerCase().includes(t) ? "" : "none"; }); };
@@ -312,14 +403,14 @@
     const applySaved = (s) => {
       setName(s.name);
       if (F && s.qs != null) { st.q = s.q || ""; st.sort = s.sort || null; st.hidden = s.hidden || {}; $("#q-q", v).value = st.q; $("#q-clear", v).classList.toggle("hidden", !st.q); applyHide(); F.apply(s.qs, s); return; }
-      st.q = s.q || ""; st.sort = s.sort || null; st.hidden = s.hidden || {}; st.colFilters = s.colFilters || {}; st.page = 1;
+      st.q = s.q || ""; st.sort = s.sort || null; st.hidden = s.hidden || {}; st.colFilters = s.colFilters || {}; st.colContains = s.colContains || {}; st.page = 1;
       $("#q-q", v).value = st.q; $("#q-clear", v).classList.toggle("hidden", !st.q); paintHead(); applyHide(); load();
     };
     const saveAs = async (existing) => {
       const name = existing ? existing.name : await askText({ title: "Save this view", label: "View name", placeholder: "e.g. Public hosts in AWS", verb: "Save view", icon: "bookmark-simple", hint: "Keeps the filters, search, sort and the columns you show." });
       if (!name) return;
       const l = getSv().filter((s) => s.name !== name);
-      l.unshift({ name, q: st.q, sort: st.sort, hidden: st.hidden, colFilters: st.colFilters, qs: F ? curQs() : null });
+      l.unshift({ name, q: st.q, sort: st.sort, hidden: st.hidden, colFilters: st.colFilters, colContains: st.colContains, qs: F ? curQs() : null });
       store.set(vk, l.slice(0, 30)); setName(name); toast(existing ? `View “${name}” updated` : `View “${name}” saved`);
     };
     const openViews = (anchor) => {
@@ -334,7 +425,7 @@
           <button type="button" data-vcols class="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-surface2 flex items-center gap-2">${ph("columns", "text-[13px]")}Manage columns</button>
           <button type="button" data-vreset class="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-surface2 flex items-center gap-2">${ph("arrow-counter-clockwise", "text-[13px]")}Reset view</button></div>`;
       const pop = AQ.menu(anchor, html, 290);
-      pop.querySelectorAll("[data-vb]").forEach((b) => b.onclick = () => { pop.remove(); const [n, qs] = builtins[+b.dataset.vb]; if (F) { setName(n); st.q = ""; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); F.apply(qs || "", { name: n, q: "", sort: null }); } else { setName(n); st.q = ""; st.colFilters = {}; st.sort = null; paintHead(); reload(); } });
+      pop.querySelectorAll("[data-vb]").forEach((b) => b.onclick = () => { pop.remove(); const [n, qs] = builtins[+b.dataset.vb]; if (F) { setName(n); st.q = ""; $("#q-q", v).value = ""; $("#q-clear", v).classList.add("hidden"); F.apply(qs || "", { name: n, q: "", sort: null }); } else { setName(n); st.q = ""; st.colFilters = {}; st.colContains = {}; st.sort = null; paintHead(); reload(); } });
       pop.querySelectorAll("[data-vs]").forEach((b) => b.onclick = () => { pop.remove(); applySaved(getSv()[+b.dataset.vs]); });
       pop.querySelectorAll("[data-vd]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); const l = getSv(); const gone = l.splice(+b.dataset.vd, 1)[0]; store.set(vk, l); pop.remove(); if (gone && gone.name === viewName) setName(builtins[0][0]); toast("View deleted"); });
       pop.querySelector("[data-vnew]").onclick = () => { pop.remove(); saveAs(); };
@@ -377,8 +468,9 @@
       try {
         if (fetch_.client) { let all = ((await fetch_(st)) || {}).all || []; lastTotalAll = all.length; const t = (st.q || "").trim().toLowerCase(); if (t) all = all.filter((r) => String(r._s || "").toLowerCase().includes(t)); built = all.map(mk); serverPaged = false; }
         else {
-          st.serverFilters = Object.fromEntries(Object.entries(st.colFilters || {}).filter(([ci, vals]) => vals && vals.length && (fetch_.colParams || {})[plainHeads[+ci]])
-            .map(([ci, vals]) => [fetch_.colParams[plainHeads[+ci]], vals.join("|")]));
+          st.serverFilters = Object.fromEntries(Object.entries(st.colFilters || {}).filter(([ci, vals]) => vals && vals.length && colKey(+ci))
+            .map(([ci, vals]) => [srvParam(+ci), vals.join("|")]));
+          Object.entries(st.colContains || {}).forEach(([ci, t]) => { if (t && colKey(+ci)) st.serverFilters["cq_" + colKey(+ci)] = t; });
           d0 = await fetch_(st); built = (d0.rows || []).map(mk); dispTotal = d0.total != null ? d0.total : built.length; serverPaged = true; lastTotalAll = d0.total_all != null ? d0.total_all : null; }
       } catch (e) { if (bodyEl.isConnected && my === seq) { bodyEl.style.opacity = ""; bodyEl.innerHTML = `<tr class="aq-empty"><td colspan="${heads.length + 2}" class="px-5 py-10 text-center text-crit text-[13px]">${esc(e.message)}</td></tr>`; } return; }
       if (!bodyEl.isConnected || bodyEl.closest("#view") !== v.closest("#view")) return;   // navigation replaced the view
@@ -386,6 +478,8 @@
       bodyEl.style.opacity = "";
       const cf = Object.entries(st.colFilters || {}).filter(([, vals]) => vals && vals.length);
       if (cf.length && !serverPaged) built = built.filter((b) => cf.every(([i, vals]) => fvals(b, +i).some((x) => vals.includes(x))));
+      const cc = Object.entries(st.colContains || {}).filter(([, t]) => t);
+      if (cc.length && !serverPaged) built = built.filter((b) => cc.every(([i, t]) => cellText(b, +i).toLowerCase().includes(String(t).toLowerCase())));
       // a server-paged table sorts on the server where it can; a column the server cannot sort sorts this page
       if (st.sort && (!serverPaged || !(fetch_.serverSorts && fetch_.serverSorts[st.sort.i]))) { const { i, dir } = st.sort; const sv = (b) => { const x = (b.svals && b.svals[i] != null) ? b.svals[i] : b.cells[i]; return x == null ? "" : x; }; built.sort((a, b) => qsCmp(sv(a), sv(b)) * dir); }
       if (!serverPaged) allBuilt = built;
@@ -415,10 +509,10 @@
       $("#q-count", v).textContent = "";
       const sEl = v.querySelector("[data-stamp]"); if (sEl) sEl.textContent = stamp();
       if (F) paintHead();
-      wireRows(); applyHide(); syncBulk(); paintPills();
+      wireRows(); applyHide(); syncBulk(); paintPills(); paintQuick();
       if (fetch_.afterRender) fetch_.afterRender();
     };
-    paintHead(); paintPills();
+    paintHead(); paintPills(); paintQuick();
     $("#q-ref", v).onclick = () => { if (fetch_.refresh) fetch_.refresh(); load(); };
     $("#q-clear", v).onclick = clearQ;
     const exportAll = () => (fetch_.csv ? fetch_.csv(st) : exportCsv(allBuilt));

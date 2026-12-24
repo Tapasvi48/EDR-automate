@@ -4035,9 +4035,10 @@ const VIEWS = {
     // Server mode over /explore/hosts: search, column filters, facets, sort, paging and CSV run in SQLite over every
     // host (explorer.js keeps them in the URL). The seed-scope deep links (ips / domain / target / cidr / new30) pass through.
     const ipsFetch = EX.qfetch({ v, route: "qips", key: "qips", path: "/explore/hosts", heads: QIP_HEADS, noun: "IP addresses",
-      colParams: { "Sources": "source", "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" },
+      colKeys: { "IP Address": "ip", "Sources": "source", "IP Version": "version", "Network": "netname", "ASN": "asn", "Owner / Organization": "org", "Operating System": "os",
+        "VirusTotal": "vt", "Attribution": "attribution", "Tags": "tag" }, quick: ["severity", "port", "asn", "target"],
       sortMap: { 0: "ip", 3: "netname", 4: "asn", 5: "org", 6: "os_guess", 10: "attribution" },
-      facets: ["severity", "kev", "port", "service", "asn", "country", "target", "web", "cert"], extraFacets: ["source", "os", "netname", "attribution", "tag"],
+      facets: ["severity", "kev", "port", "service", "asn", "country", "target", "web", "cert"], extraFacets: [],
       scope: ["ips", "domain", "cidr", "new30", "watched", "vt", "critical"] });
     v = ipsFetch.host;
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS", QIP_HEADS, "IP Address",
@@ -4067,9 +4068,10 @@ const VIEWS = {
     // exported in SQLite (explorer.js keeps the filters in the URL, so #qservices?port=3389 links straight to RDP).
     const SVC_HEADS = ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Sources", "Response", "Risk", "First Seen", "Last Seen"];
     const svcFetch = EX.qfetch({ v, route: "qservices", key: "qsvc", path: "/explore/services", heads: SVC_HEADS, noun: "services",
-      colParams: { "Port Number": "port", "Protocol": "proto", "ASN": "asn", "Service Name": "service", "Product / Version": "product", "Sources": "source" },
+      colKeys: { "IP Address": "ip", "ASN": "asn", "Port Number": "port", "Protocol": "proto", "Hostname": "hostname", "Service Name": "service", "Product / Version": "version",
+        "Sources": "source", "Response": "response", "Risk": "risk", "First Seen": "first_seen", "Last Seen": "last_seen" }, quick: ["port", "service", "severity", "target"],
       sortMap: { 0: "ip", 1: "asn", 2: "port", 3: "proto", 4: "hostname", 5: "service", 6: "product", 9: "risk", 10: "first_seen", 11: "last_seen" },
-      facets: ["severity", "kev", "port", "service", "product", "asn", "country", "target", "web", "cert"], extraFacets: ["proto", "source"],
+      facets: ["severity", "kev", "port", "service", "product", "asn", "country", "target", "web", "cert"], extraFacets: [],
       scope: ["state", "ip", "risky", "new", "evidence"] });
     const host_ = svcFetch.host;
     await qpage(host_, "qsvc", "All Network Services", "NETWORKSERVICE", SVC_HEADS, "Port Number",
