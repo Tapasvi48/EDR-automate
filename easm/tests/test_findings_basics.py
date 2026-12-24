@@ -415,6 +415,22 @@ class KevEpssTests(unittest.TestCase):
             sources._KEV_CACHE.update(at=saved["at"], data=saved["data"])
 
 
+    def test_epss_failure_pauses_requests_and_unknown_cves_score_zero(self):
+        from easm import sources
+        saved = dict(sources._EPSS_DOWN)
+        try:
+            sources._EPSS_DOWN["until"] = 0.0
+            with mock.patch("requests.get", side_effect=OSError("blocked")) as g:
+                self.assertEqual(sources._epss_batch(["CVE-2021-1"] * 1 + [f"CVE-2021-{i}" for i in range(2, 250)]), {})
+                self.assertEqual(sources._epss_batch(["CVE-2021-1"]), {})
+            self.assertEqual(g.call_count, 1, "one failed request, not one per chunk and per host")
+            sources._EPSS_DOWN["until"] = 0.0
+            ok = mock.Mock(status_code=200, json=lambda: {"data": [{"cve": "CVE-2021-1", "epss": "0.5"}]})
+            with mock.patch("requests.get", return_value=ok):
+                self.assertEqual(sources._epss_batch(["CVE-2021-1", "CVE-2021-2"]), {"CVE-2021-1": 0.5, "CVE-2021-2": 0.0})
+        finally:
+            sources._EPSS_DOWN.update(saved)
+
 class DedupTests(unittest.TestCase):
     def test_same_weakness_from_three_tls_engines_is_one_finding(self):
         dst = {"ports": [], "vulns": [], "web": []}

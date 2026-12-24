@@ -691,19 +691,33 @@ def _cvedb_lookup(cve):
         return None
 
 
+_EPSS_DOWN = {"until": 0.0}
+
+
 def _epss_batch(cves):
-    """EPSS for many CVEs in one request per 100 (FIRST's API takes a comma list). Returns {cve: score}."""
+    """EPSS for many CVEs in one request per 100 (FIRST's API takes a comma list). Returns {cve: score}; a CVE FIRST
+    answered for without a record scores 0 (and is cached like the others, instead of asked again on every host).
+
+    No answer (blocked, timed out, an error status) stops the batch and pauses EPSS requests for 10 minutes, as the KEV
+    download does: cvematch calls this once per host on every verify thread, and on a network that drops first.org
+    each host waited out the 20 s timeout again (2,000 hosts / 16 threads: ~40 minutes of a scan)."""
     import requests
     got = {}
+    if time.time() < _EPSS_DOWN["until"]:
+        return got
     for i in range(0, len(cves), 100):
         chunk = cves[i:i + 100]
         try:
             r = requests.get("https://api.first.org/data/v1/epss", params={"cve": ",".join(chunk)}, timeout=20)
-            if r.status_code == 200:
-                for rec in (r.json() or {}).get("data", []):
-                    got[str(rec.get("cve", "")).upper()] = float(rec.get("epss") or 0)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            for rec in (r.json() or {}).get("data", []):
+                got[str(rec.get("cve", "")).upper()] = float(rec.get("epss") or 0)
         except Exception:  # noqa: BLE001
-            pass
+            _EPSS_DOWN["until"] = time.time() + 600
+            break
+        for cve in chunk:
+            got.setdefault(cve, 0.0)
     return got
 
 
