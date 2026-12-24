@@ -41,8 +41,8 @@
     * { -webkit-font-smoothing: antialiased; }
     html { scroll-behavior: smooth; }
     body { background: #f4f6fa; color: #16202c; font-family: "Inter", ui-sans-serif, system-ui, sans-serif; }
-    h1, h2, h3, .font-display { letter-spacing: -0.015em; text-wrap: balance; }
-    p { text-wrap: pretty; }
+    h1, h2, h3, .font-display { letter-spacing: -0.015em; text-wrap-style: balance; }
+    p { text-wrap-style: pretty; }
     .mono, .font-mono { font-family: "JetBrains Mono", ui-monospace, monospace; letter-spacing: -0.01em; }
     .tnum { font-variant-numeric: tabular-nums; }
     .lbl { font-size: 12px; color: #77828f; font-weight: 500; }
@@ -72,10 +72,11 @@
     .btn-ghost:hover { border-color: #b9c3d0; color: #16202c; background: #f8fafc; }
     html { scroll-behavior: smooth; }
     /* no single orphaned word on the last line of descriptions; headings stay balanced */
-    p, .text-muted, [data-desc] { text-wrap: pretty; }
+    /* the longhand: the text-wrap shorthand also reset text-wrap-mode, so a .text-muted span inside a nowrap cell wrapped */
+    p, .text-muted, [data-desc] { text-wrap-style: pretty; }
     /* a utility asking for one line wins over the pretty-wrap rule above (it otherwise broke nowrap labels) */
     .whitespace-nowrap, .truncate { text-wrap: nowrap; }
-    h1, h2, h3, #page-title { text-wrap: balance; }
+    h1, h2, h3, #page-title { text-wrap-style: balance; }
     *:focus-visible { outline: 2px solid #2f6bed; outline-offset: 2px; border-radius: 8px; }
     /* utility `outline-none` must not hide the keyboard ring on buttons, links, menu items and form controls */
     button:focus-visible, a:focus-visible, [role="button"]:focus-visible, [data-bw]:focus-visible, [data-seed-scope]:focus-visible,
@@ -212,6 +213,60 @@
     .fc-tabn { display: inline-grid; place-items: center; min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; font-size: 11px; font-weight: 600; background: #eef0f3; color: #3c4048; }
     .fc-tab.active .fc-tabn { background: #fbe3dd; color: #b3261e; }
     @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+  </style>
+  <style id="ovf-css">
+    /* ---- overflow helpers (static/overflow.js): nothing pushes a page, card or table wider than it is ---- */
+    /* long unbroken strings (hashes, URLs, CPEs) wrap instead of spilling; single-line utilities are unaffected */
+    #app, .easm-drawer, .assetpage, [role="dialog"], .ovf-pop { overflow-wrap: break-word; }
+    .break-any { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
+    /* clip(text): one line with an ellipsis */
+    .clip-1 { display: inline-block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-wrap: nowrap; vertical-align: bottom; }
+    /* clip(text, {lines}): 2-3 line clamp, "Show more" toggle added by overflow.js when it is cut */
+    .clip-n { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; text-wrap: wrap; overflow-wrap: anywhere; min-width: 0; }
+    .clip-n.ovf-open { -webkit-line-clamp: unset !important; display: block; }
+    .clamp-2, .clamp-3 { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+    .clamp-2 { -webkit-line-clamp: 2; } .clamp-3 { -webkit-line-clamp: 3; }
+    .ovf-toggle { display: inline-block; margin-top: 2px; font-size: 11.5px; font-weight: 500; color: rgb(var(--c-accent)); white-space: nowrap; }
+    .ovf-toggle:hover { text-decoration: underline; }
+    /* clipList(items): chips, then "+N more" */
+    .clip-list { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; flex-wrap: nowrap; overflow: hidden; vertical-align: middle; }
+    .ovf-chip { display: inline-block; max-width: 180px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; height: 20px; line-height: 18px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg2)); flex-shrink: 1; }
+    .ovf-plus { flex-shrink: 0; display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; font-weight: 600; color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .08); white-space: nowrap; cursor: pointer; }
+    .ovf-plus:hover { background: rgb(var(--c-accent) / .16); }
+    .ovf-hid { display: none !important; }
+    /* table cells cut by the fitter: ellipsis + tooltip + an expand button */
+    html body table td.ovf-cut { overflow: hidden; text-overflow: ellipsis; padding-right: 26px !important; }
+    /* :where() keeps these at zero specificity, so a cell's own Tailwind classes (block, max-w-…) still win */
+    :where(td.ovf-cut) > :where(:not(.ovf-more):not(input):not(select):not(button):not(.ph):not(i):not(svg)) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+    :where(td.ovf-cut) > :where(span:not(.ph), a, code, b, strong) { display: inline-block; vertical-align: middle; }
+    :where(td.ovf-cut) :where(.flex, .inline-flex) { max-width: 100%; min-width: 0; }
+    :where(td.ovf-cut) :where(.flex, .inline-flex) > :where(:not(.ph):not(i):not(svg):not(img):not(input):not(button):not(.shrink-0):not(.flex-none)) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    td.ovf-cut .ovf-plus { flex-shrink: 0; }
+    /* a table too wide for its card lets long header labels wrap onto a second line (set by overflow.js) */
+    html body table th.ovf-thwrap, html body table th.ovf-thwrap * { white-space: normal; text-wrap: wrap; overflow-wrap: normal; word-break: normal; }
+    html body table th.ovf-thwrap { line-height: 1.2; }
+    html body table th.ovf-thwrap .aq-th { display: inline-flex; align-items: center; }
+    /* …and the sort / filter icons that only show on hover stop reserving room: they float over the label end */
+    th.ovf-thwrap .srt:not(.on), th.ovf-thwrap .aq-fbtn:not(.on), th.ovf-thwrap [data-col-filter]:not(.text-accent) { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); margin: 0; background: rgb(var(--c-thead, var(--c-surface2))); border-radius: 4px; }
+    th.ovf-thwrap .srt:not(.on) { right: 26px; display: none; }
+    th.ovf-thwrap:hover .srt:not(.on) { display: inline-flex; }
+    .ovf-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); opacity: 0; transition: opacity .12s; z-index: 2; }
+    tr:hover .ovf-more, .ovf-more:focus-visible, td:focus-within > .ovf-more { opacity: 1; }
+    .ovf-more:hover { color: rgb(var(--c-accent)); border-color: rgb(var(--c-accent) / .5); }
+    @media (hover: none) { .ovf-more { opacity: .9; } }
+    /* fixed-layout tables (a column the user resized) clip instead of painting over the next cell */
+    table[style*="table-layout: fixed"] td { overflow: hidden; text-overflow: ellipsis; }
+    /* the column-resize grip of the last header no longer sticks out of the table (a 4 px horizontal scrollbar) */
+    #view table th:last-child::after { right: 0; width: 5px; }
+    /* the "see more" popover */
+    .ovf-pop { position: fixed; z-index: 97; width: min(440px, calc(100vw - 16px)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); border-radius: 10px; box-shadow: 0 12px 32px -8px rgba(16,24,40,.28); font-size: 13px; color: rgb(var(--c-fg)); }
+    .ovf-pbody { max-height: 300px; overflow-y: auto; padding: 0 12px 12px; }
+    .ovf-ptext { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; line-height: 1.5; user-select: text; }
+    .ovf-pbody ul { margin: 0; padding: 0; list-style: none; }
+    .ovf-pbody li { padding: 4px 0; border-bottom: 1px solid rgb(var(--c-border) / .6); overflow-wrap: anywhere; font-size: 12.5px; }
+    .ovf-pbody li:last-child { border-bottom: 0; }
+    .ovf-pbtn { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: rgb(var(--c-fg2)); }
+    .ovf-pbtn:hover { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); }
   </style>
   <style id="theme-vars">
     /* ---- theme tokens: RGB triplets so Tailwind can add alpha (bg-crit/12). Light = default, html.dark = dark.
@@ -452,5 +507,6 @@
   <script src="/static/remed.js"></script>
   <script src="/static/query.js"></script>
   <script src="/static/ops.js"></script>
+  <script src="/static/overflow.js"></script>
 </body>
 </html>
