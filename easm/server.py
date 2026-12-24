@@ -85,6 +85,7 @@ app.include_router(ui_certweb.router)   # certificates + web exposure views (rea
 from . import ui_scanlive as _ui_scanlive; app.include_router(_ui_scanlive.router)   # scan timing per stage / tool / host
 from . import ui_logic as _ui_logic; app.include_router(_ui_logic.router)   # consistent counts: domain names list, consistency check
 from . import ui_overview as _ui_overview; app.include_router(_ui_overview.router)   # Overview insights, trend, since last scan
+from . import ui_dashboards as _ui_dashboards; app.include_router(_ui_dashboards.router)   # Dashboards page tabs (read-only aggregates)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -3959,7 +3960,8 @@ def dashboards():
         "non_ssh": n("SELECT COUNT(*) FROM ports WHERE state='open' AND risk>=80 AND port!=22"),
         "by_port": risky_by_port,
         "database": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service IN ('mysql','mssql','postgresql','oracle','redis','mongodb','memcached') OR port IN (3306,1433,5432,1521,6379,27017,11211))"),
-        "rdp": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service='rdp' OR port IN (3389,6000,5900))"),
+        # 5900 is VNC and 6000 is X11, not RDP
+        "rdp": n("SELECT COUNT(*) FROM ports WHERE state='open' AND (service IN ('rdp','ms-wbt-server') OR port=3389)"),
         "trend": _daily_series("ports.first_seen", where="state='open' AND risk>=80"),
     }
     app_counts = {"nginx": 0, "apache": 0, "iis": 0}
