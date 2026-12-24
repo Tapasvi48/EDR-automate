@@ -207,7 +207,7 @@ def _severity(c):
     return "critical" if c >= 9 else "high" if c >= 7 else "medium" if c >= 4 else "low" if c > 0 else "unknown"
 
 
-def match_ports(ports, s, max_cpes=40, errors=None):
+def match_ports(ports, s, max_cpes=40, errors=None, status=None):
     """CVE findings, one per (port, CVE), for every port whose service version maps to a CPE. `errors` (a dict)
     receives {cpe: reason} for this call's failed lookups: the module's `last_errors` is shared by every thread, and
     the scan verifies up to verify_workers hosts at once, so one host's call used to clear or report another's."""
@@ -228,6 +228,11 @@ def match_ports(ports, s, max_cpes=40, errors=None):
                     results[c] = f.result()[0]
                 except Exception as e:  # noqa: BLE001
                     errors[c] = f"error: {e}"[:200]
+    if status is not None:
+        # vulners answered none of this host's versions (NVD stood in, or both failed): nmap's vulners NSE script, which
+        # asks the same service, found nothing either — so its silence on this host proves nothing
+        by = [d.get("by") for d in results.values() if isinstance(d, dict)]
+        status["vulners_failed"] = bool(distinct) and "vulners" not in by
     found = {}   # port -> {cve: finding}
     for p, cs in per_port:
         for c in cs:
