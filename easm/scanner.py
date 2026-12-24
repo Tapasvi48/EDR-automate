@@ -33,7 +33,8 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
-from concurrent.futures import as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, as_completed, wait
 from .jobctx import JobPool as ThreadPoolExecutor   # pool tasks inherit the scan job (artifact attribution)
 
 from . import db, egress, enrich, evidence, intel, jobctx, notify, osmap, procutil, sources, takeover
@@ -2773,7 +2774,23 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 return
             tid = tgt_of(ip)
             STATUS["target_id"] = tid
-            _apply_host(sid, ip, r, s, fb(ip), partial=partial, target_id=tid)
+            # The connection is autocommit, so each of the host's ~20 statements used to be its own write
+            # transaction: that many trips through SQLite's single write lock per host, contended by the parallel
+            # targets, the passive side thread and the web console. A partial apply raises no alerts (no network
+            # I/O), so it runs as ONE short transaction — half the time, one lock hold. The final apply (which
+            # dispatches alerts) stays statement-by-statement so no lock is ever held across a webhook call.
+            conn = db.get_conn()
+            own_tx = partial and not conn.in_transaction
+            if own_tx:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _apply_host(sid, ip, r, s, fb(ip), partial=partial, target_id=tid)
+            except BaseException:
+                if own_tx and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            if own_tx and conn.in_transaction:
+                conn.execute("COMMIT")
             with _apply_lock:
                 STATUS.update(found_ports=sum(len(x["ports"]) for x in merged.values()),
                               found_vulns=sum(len(x["vulns"]) for x in merged.values()))
@@ -3135,7 +3152,6 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 is closed only after it is missed in port_close_misses (2) consecutive scans, which already absorbs a
                 lost packet."""
                 errs = []
-                STATUS.update(phase=f"active scan · nmap {ip} · {len(pset)} port(s)")
                 r1 = _nmap_detail(ip, pset, profile, s, lambda m: None, STATUS.get("cancel_event"), errors=errs)
                 if s.get("cve_match_enabled", "1") == "1" and r1:
                     # every open port's product + version matched to known CVEs in Python (vulners, then NVD), so
@@ -3175,6 +3191,172 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 tips = [ip for ip in dict.fromkeys(list(tips) + [ip for ip in known_by_ip if ip not in tips])
                         if ip not in cdn_ips]
                 tips = excl.filter(tips)
+                # The deep stage's switches, read once per seed. Each host flows from its own nmap verification
+                # straight into its crawl → nuclei → web & TLS pass (below), so they are needed before any host is done.
+                slow_on = any(s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
+                # a light policy (daily: httpx / tlsx only) is not a deep pass: it must not stamp the fingerprint
+                # that lets the next scan skip nuclei and the crawl
+                slow_full = s.get("policy_sweep") is None or all(
+                    s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
+                # Incremental deep pass: nuclei (108-224 s/host measured), web & TLS (54-168 s) and the crawl are the
+                # scan's whole cost, and on a repeat scan of an unchanged host they re-measure the same services.
+                # Skip only on an identical TCP service fingerprint within deep_recheck_hours — and record the skipped
+                # engines as "did not answer" so their old findings stay open instead of being closed on silence.
+                recheck_on = not deep and slow_on and int(s.get("deep_recheck_hours") or 0) > 0
+                crawl_on = s.get("katana_enabled", "1") == "1" and bool(sources.tool_exe("hakrawler"))
+                nuc_on = s.get("nuclei_enabled", "1") == "1"
+                enr_on = s.get("enrich_enabled", "1") == "1"
+                deep_workers = max(1, min(32, int(s.get("deep_workers") or 10) // inner_div))
+                skip_deep = set()
+                deep_hard = set()     # hosts whose slow engines did not answer at all — not a baseline to skip on
+                deep_fp = {}          # ip -> service fingerprint taken BEFORE the slow engines ran (like-for-like)
+                crawl_urls = {}
+                nuc_status = {}
+                enrich_dead = {}
+                planned = set()
+                deep_q = deque()      # hosts verified and waiting for a deep worker
+                deep_plans = []       # every host handed to the deep stage (progress counter)
+
+                def _merge_verified(recs):
+                    """Scan thread: merge nmap records, land them at once (partial apply — the versions show in the
+                    console while other hosts are still in nmap) and return the addresses they covered."""
+                    got = []
+                    for ip, rec in (recs or {}).items():
+                        if tgt_of(ip) is not None and not excl.excluded(ip):
+                            if rec.get("ports"):
+                                with _apply_lock:
+                                    active_seen.add(ip)
+                            merge_into(ip, rec)
+                            if ip not in tips:
+                                tips.append(ip)
+                            apply_ip(ip, partial=True)
+                            got.append(ip)
+                    return got
+
+                def _plan_deep(ip):
+                    """Scan thread, once the host's verification is merged: fingerprint it, decide which slow engines
+                    run on it and freeze the record they work from. Queues the host for a deep worker."""
+                    nonlocal shots_left
+                    if ip in planned:
+                        return
+                    planned.add(ip)
+                    with _apply_lock:
+                        r = merged.get(ip)
+                        ports = list(r["ports"]) if r else []
+                        rec_copy = dict(r, ports=ports) if r else None
+                        unverified = ip in unreliable_ips
+                    fp = deep_fingerprint(ports)
+                    deep_fp[ip] = fp
+                    # a host whose nmap verification failed has no measured fingerprint to call "unchanged" on
+                    if recheck_on and not unverified:
+                        due, _why = _slow_pass_due(ip, fp, s)
+                        if not due:
+                            skip_deep.add(ip)
+                            with _apply_lock:
+                                failed_by_ip.setdefault(ip, set()).update(_DEEP_ENGINES)
+                            return
+                    if not r:
+                        return
+                    web = enrich.web_targets(ports)
+                    plan = {"ip": ip, "ports": ports, "rec": rec_copy, "web": web, "crawl": crawl_on and bool(web),
+                            "nuc": nuc_on, "enr": enr_on and bool(web or enrich.tls_ports(ports, [])), "shot": False}
+                    if not (plan["crawl"] or plan["nuc"] or plan["enr"]):
+                        return
+                    if plan["enr"]:
+                        with _apply_lock:   # screenshot cap is shared across the parallel targets
+                            if shots_left > 0:
+                                shots_left -= 1
+                                plan["shot"] = True
+                    if plan["nuc"]:
+                        nuc_status[ip] = {}
+                    deep_q.append(plan)
+                    deep_plans.append(ip)
+
+                def _deep_run(plan):
+                    """Deep worker: crawl, then nuclei (fed the crawled pages), then web & TLS, one after the other on
+                    this host — both at once against the same host made nuclei judge it "unresponsive" and skip it.
+                    -> (ip, crawled urls | None, nuclei vulns | None, web/TLS record | None, web/TLS exception | None)"""
+                    ip = plan["ip"]
+                    urls = vulns = er = err = None
+                    if plan["crawl"]:
+                        try:
+                            bases = [f"{sch}://{ip}:{p}" for p, sch in plan["web"]]
+                            # scope guard: only this host's own pages go on to nuclei / mirror / screenshots
+                            urls = _same_host_urls(ip, enrich.katana_crawl(bases, s)) or None
+                        except ScanCancelled:
+                            raise
+                        except Exception:  # noqa: BLE001 - one crawl failing never aborts the scan
+                            urls = None
+                    if plan["nuc"]:
+                        try:
+                            vulns = _run_nuclei(ip, plan["ports"], lambda m: None, STATUS.get("cancel_event"),
+                                                urls, nuc_status[ip], s)
+                        except ScanCancelled:
+                            raise
+                        except Exception:  # noqa: BLE001 - one host failing never aborts the batch
+                            vulns = []
+                            nuc_status[ip]["status"] = "error"
+                    if plan["enr"]:
+                        try:
+                            er = enrich.enrich_host(ip, plan["rec"], s, profile, allow_shot=plan["shot"])
+                        except ScanCancelled:
+                            raise
+                        except Exception as e:  # noqa: BLE001
+                            err = e
+                    return ip, urls, vulns, er, err
+
+                def _deep_done(ip, urls, vulns, er, err):
+                    """Scan thread: record one host's deep results (the DB write stays on this thread)."""
+                    if urls:
+                        crawl_urls[ip] = urls
+                    if ip in nuc_status:
+                        st = nuc_status[ip].get("status")
+                        if st in ("timeout", "error"):
+                            # timed out / failed is not "0 findings": its silence must not fix nuclei findings,
+                            # and a host whose slow engines never answered has no fingerprint worth skipping on.
+                            with _apply_lock:
+                                failed_by_ip.setdefault(ip, set()).add("nuclei")
+                                nuclei_failed.append(f"{ip} {st}")
+                            deep_hard.add(ip)
+                        elif st == "partial":
+                            # nuclei dropped targets it judged unresponsive: its silence proves nothing about
+                            # exactly those ports, so closure is suppressed per port instead of per host.
+                            ports_ = skipped_port_set(nuc_status[ip].get("skipped") or ())
+                            with _apply_lock:
+                                nuclei_skipped_by_ip.setdefault(ip, set()).update(ports_)
+                                nuclei_partial.append(f"{ip} {len(ports_)}")
+                        if vulns:
+                            merge_into(ip, {"ports": [], "vulns": vulns})
+                    if err is not None:
+                        notes.append(f"web/TLS {ip}: {str(err)[:60]}")
+                        deep_hard.add(ip)
+                        with _apply_lock:
+                            failed_by_ip.setdefault(ip, set()).update(_ENRICH_ENGINES)
+                    elif er is not None:
+                        if er.get("intercepted"):
+                            with _apply_lock:
+                                for port_, proxy_ in er["intercepted"].items():
+                                    intercepted.setdefault(proxy_, set()).add((ip, port_))
+                        if er.get("silent"):
+                            with _apply_lock:
+                                for port_, why_ in er["silent"].items():
+                                    silent_web.setdefault(ip, {})[port_] = why_
+                        if er["ports"] or er["vulns"] or er["web"]:
+                            merge_into(ip, er)
+                        # The host's other engines can all return data while one of them died, and
+                        # `enrich_host` still returns normally. Without this the dead engine is credited as
+                        # having run, and last scan's nikto / TLS finding on this host takes an authoritative
+                        # "miss" and is auto-closed on a probe that never answered.
+                        dead = set(er.get("failed") or ()) & _ENRICH_ENGINES
+                        if dead:
+                            with _apply_lock:
+                                failed_by_ip.setdefault(ip, set()).update(dead)
+                            for t_ in dead:
+                                enrich_dead[t_] = enrich_dead.get(t_, 0) + 1
+                    apply_ip(ip, partial=True)
+
+                verify_jobs = []
+                recs = {}
                 if "fast" in phases:
                     # Version-scan ONLY the hosts the fast phase proved have open ports — never the whole CIDR.
                     # Because the -sV pass uses -Pn, handing nmap a /24 makes it service-probe all 256 addresses
@@ -3193,18 +3375,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         # one nmap run per live host, each probing only its own discovered ports (+ the major and telecom
                         # set). A single run over the range's UNION of ports probed every host on every port any host
                         # had open — ~hosts × union probes instead of ~sum(ports) — so it was slower and noisier.
-                        recs = {}
-                        vworkers = max(1, min(int(s.get("verify_workers") or 16), len(live_ips)))
-                        with ThreadPoolExecutor(max_workers=vworkers) as vx:
-                            vfuts = [vx.submit(_verify_host, ip, psets[ip], known_by_ip.get(ip, set())) for ip in live_ips]
-                            for ip_, vf in zip(live_ips, vfuts):
-                                try:
-                                    recs.update(vf.result() or {})
-                                except ScanCancelled:
-                                    raise
-                                except Exception:  # noqa: BLE001 — one host's verify failing must not sink the others
-                                    with _apply_lock:
-                                        unreliable_ips.add(ip_)
+                        verify_jobs = [(ip, psets[ip], known_by_ip.get(ip, set())) for ip in live_ips]
                         tips = live_ips  # downstream nuclei / katana / web+TLS enrich touch only proven-live hosts
                     elif ips is not None and 0 < len(ips) <= 64:
                         # a small / explicitly-chosen target with nothing found in discovery: still fingerprint the
@@ -3227,189 +3398,108 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                             unreliable_ips.update(tips)
                             unreliable_ips.update(known_by_ip)
                             unreliable_tids.add(tid)
-                for ip, rec in recs.items():
-                    if tgt_of(ip) is not None and not excl.excluded(ip):
-                        if rec.get("ports"):
-                            with _apply_lock:
-                                active_seen.add(ip)
-                        merge_into(ip, rec)
-                        if ip not in tips:
-                            tips.append(ip)
-                # Incremental deep pass: nuclei (108-224 s/host measured), web & TLS (54-168 s) and the crawl are the
-                # scan's whole cost, and on a repeat scan of an unchanged host they re-measure the same services.
-                # Skip only on an identical TCP service fingerprint within deep_recheck_hours — and record the skipped
-                # engines as "did not answer" so their old findings stay open instead of being closed on silence.
-                slow_on = any(s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
-                # a light policy (daily: httpx / tlsx only) is not a deep pass: it must not stamp the fingerprint
-                # that lets the next scan skip nuclei and the crawl
-                slow_full = s.get("policy_sweep") is None or all(
-                    s.get(k, "1") == "1" for k in ("nuclei_enabled", "katana_enabled", "enrich_enabled"))
-                skip_deep = set()
-                deep_hard = set()     # hosts whose slow engines did not answer at all — not a baseline to skip on
-                deep_fp = {ip: deep_fingerprint((merged.get(ip) or {}).get("ports") or []) for ip in tips}
-                if not deep and slow_on and int(s.get("deep_recheck_hours") or 0) > 0:
-                    for ip in tips:
-                        due, _why = _slow_pass_due(ip, deep_fp.get(ip) or "", s)
-                        if not due:
-                            skip_deep.add(ip)
-                            with _apply_lock:
-                                failed_by_ip.setdefault(ip, set()).update(_DEEP_ENGINES)
-                    if skip_deep:
-                        # Lead the notes: the scan summary keeps only the first few, and "the slow engines did not run"
-                        # is the one thing an operator must not miss — without this the run reads as a clean, complete
-                        # measurement (45.33.32.156's 21:35 scan showed only the BBOT notes).
-                        notes[:0] = [f"{len(skip_deep)} host(s) unchanged since the last deep pass · slow engines skipped"]
-                # UDP service discovery runs CONCURRENTLY with the deep TCP steps below (katana / nuclei / web+TLS).
-                # UDP is the slowest, wholly-independent step, so overlapping it instead of running it afterwards
-                # takes it off the critical path — the host's wall-clock becomes max(deep, udp), not deep + udp.
+                _merge_verified(recs)
+                # UDP service discovery runs CONCURRENTLY with the TCP steps (nmap -sV and the deep pass after it): it
+                # is the slowest, wholly-independent step, so it starts as soon as the host list is known — the seed's
+                # wall-clock becomes max(tcp, udp), not tcp + udp.
                 udp_ex = udp_future = None
+                udp_errs = []
                 if s.get("udp_enabled", "1") == "1" and tips:
                     udp_ex = ThreadPoolExecutor(max_workers=1)
-                    udp_errs = []
                     udp_future = udp_ex.submit(_nmap_udp, " ".join(tips), s, lambda m: None, STATUS.get("cancel_event"), udp_errs)
                     # recorded before the probe returns: a host with no UDP answer produces no record, and "we asked
                     # and nothing replied" is exactly the case where closing a previously-open UDP port is justified.
                     with _apply_lock:
                         udp_probe_ips.update(tips)
+                if not verify_jobs:
+                    for ip in list(tips):   # one batch nmap run already covered them: all go straight to deep
+                        _plan_deep(ip)
+
+                # Pipeline: each host's nmap verification and its deep pass are separate tasks, and a host is handed to
+                # a deep worker the moment its own nmap finishes — hosts no longer wait for the slowest host's nmap.
+                # One scheduler (this, the scan thread) submits every task and collects every result, so the DB
+                # writes stay on this thread. Concurrency stays within today's bounds: nmap runs at most
+                # verify_workers at once (and no more than the process-wide heavy-tool cap would let start anyway),
+                # the deep pass at most deep_workers, and both together never more than the larger of the two.
+                vworkers = max(1, min(int(s.get("verify_workers") or 16), len(verify_jobs) or 1))
+                vcap = max(1, min(vworkers, int(s.get("max_tool_procs") or 12)))
+                budget = max(vworkers, deep_workers)
+                vq = deque(verify_jobs)
+                n_verify = len(verify_jobs)
+                running = {}
+                nv = nd = v_done = d_done = 0
+                deep_names = " + ".join(n for n, on in (("crawl", crawl_on), ("nuclei", nuc_on), ("web & TLS", enr_on)) if on) or "deep"
+                if vq or deep_q:
+                    vx = ThreadPoolExecutor(max_workers=vcap, thread_name_prefix="easm-verify")
+                    dx = ThreadPoolExecutor(max_workers=deep_workers, thread_name_prefix="easm-deep")
+                    try:
+                        while vq or deep_q or running:
+                            _checkpoint(job)
+                            while vq and nv < vcap and nv + nd < budget:
+                                ip, pset, known_p = vq.popleft()
+                                running[vx.submit(_verify_host, ip, pset, known_p)] = ("v", ip)
+                                nv += 1
+                            while deep_q and nd < deep_workers and nv + nd < budget:
+                                plan = deep_q.popleft()
+                                running[dx.submit(_deep_run, plan)] = ("d", plan["ip"])
+                                nd += 1
+                            n_deep = len(deep_plans)
+                            STATUS.update(total=max(1, n_verify + n_deep), done=v_done + d_done,
+                                          phase=(f"active scan · nmap {v_done}/{n_verify} hosts · " if n_verify else "active scan · ")
+                                          + f"{deep_names} {d_done} done · {nv + nd} running")
+                            done_, _pending = wait(list(running), timeout=1.0, return_when=FIRST_COMPLETED)
+                            for f in done_:
+                                kind, ip = running.pop(f)
+                                if kind == "v":
+                                    nv -= 1
+                                    v_done += 1
+                                    try:
+                                        r_ = f.result() or {}
+                                    except ScanCancelled:
+                                        raise
+                                    except Exception:  # noqa: BLE001 — one host's verify failing must not sink the others
+                                        r_ = {}
+                                        with _apply_lock:
+                                            unreliable_ips.add(ip)
+                                    got = _merge_verified(r_)
+                                    # the host goes on to its deep pass even when nmap failed (on the ports discovery
+                                    # and passive sources know); it stays unreliable, so its silence closes nothing
+                                    for ip_ in [ip] + [x for x in got if x != ip]:
+                                        _plan_deep(ip_)
+                                else:
+                                    nd -= 1
+                                    d_done += 1
+                                    _deep_done(*f.result())
+                    except BaseException:
+                        if udp_ex is not None:   # cancelled / failed: the UDP pass has nobody to read it
+                            udp_ex.shutdown(wait=False, cancel_futures=True)
+                        raise
+                    finally:
+                        vx.shutdown(wait=True, cancel_futures=True)
+                        dx.shutdown(wait=True, cancel_futures=True)
+                if skip_deep:
+                    # Lead the notes: the scan summary keeps only the first few, and "the slow engines did not run"
+                    # is the one thing an operator must not miss — without this the run reads as a clean, complete
+                    # measurement (45.33.32.156's 21:35 scan showed only the BBOT notes).
+                    notes[:0] = [f"{len(skip_deep)} host(s) unchanged since the last deep pass · slow engines skipped"]
+                if enrich_dead:
+                    # One aggregated note, not one per host: the scan summary only shows the first few notes.
+                    notes.append("web/TLS · " + ", ".join(f"{k} no answer on {v} host(s)" for k, v in sorted(enrich_dead.items()))
+                                 + " · their findings stay open")
                 with _apply_lock:
                     n_done += 1
                     STATUS["done"] = n_done
-                db.get_conn().commit()
-                deep_workers = max(1, min(32, int(s.get("deep_workers") or 10) // inner_div))
-                # katana: crawl live web hosts for extra endpoints (concurrent), then feed them to nuclei
-                crawl_urls = {}
-                if s.get("katana_enabled", "1") == "1" and sources.tool_exe("hakrawler"):
-                    web_hosts = [ip for ip in tips if ip not in skip_deep and merged.get(ip)
-                                 and enrich.web_targets(merged[ip]["ports"])]
-                    if web_hosts:
-                        STATUS.update(total=max(1, len(web_hosts)), done=0, phase=f"crawl · hakrawler · {len(web_hosts)} hosts · {deep_workers} workers")
-                        def _crawl(ip):
-                            bases = [f"{sch}://{ip}:{p}" for p, sch in enrich.web_targets(merged[ip]["ports"])]
-                            return ip, enrich.katana_crawl(bases, s)
-                        nc = 0
-                        with ThreadPoolExecutor(max_workers=deep_workers) as ex:
-                            for f in as_completed([ex.submit(_crawl, ip) for ip in web_hosts]):
-                                _checkpoint(job)
-                                try:
-                                    ip, urls = f.result()
-                                except ScanCancelled:
-                                    raise
-                                except Exception:  # noqa: BLE001 - one crawl failing never aborts the scan
-                                    continue
-                                # scope guard: only this host's own pages go on to nuclei / mirror / screenshots
-                                urls = _same_host_urls(ip, urls)
-                                if urls:
-                                    crawl_urls[ip] = urls
-                                nc += 1
-                                STATUS["done"] = nc
-                # nuclei, then web & TLS, as ONE per-host pipeline with the hosts in parallel. They used to be two
-                # stages with a barrier between them: every host waited for the slowest host's nuclei pass before its own
-                # web / TLS pass could start. Per host they still run one after the other — both at once against the same
-                # host made nuclei judge it "unresponsive" and skip it. DB writes stay on this (the scan) thread.
-                nuc_on = s.get("nuclei_enabled", "1") == "1"
-                enr_on = s.get("enrich_enabled", "1") == "1"
-                nuc_hosts = [ip for ip in tips if ip not in skip_deep and merged.get(ip)] if nuc_on else []
-                enr_hosts = [ip for ip in tips if ip not in skip_deep and merged.get(ip) and (
-                    enrich.web_targets(merged[ip]["ports"]) or enrich.tls_ports(merged[ip]["ports"], []))] if enr_on else []
-                with _apply_lock:   # screenshot cap is shared across the parallel targets
-                    shot_allow = set(enr_hosts[:max(0, shots_left)])
-                    shots_left -= len(shot_allow)
-                nuc_status = {ip: {} for ip in nuc_hosts}
-                ports_snapshot = {ip: list(merged[ip]["ports"]) for ip in set(nuc_hosts) | set(enr_hosts)}
-                rec_snapshot = {ip: dict(merged[ip], ports=ports_snapshot[ip]) for ip in enr_hosts}
-
-                def _deep_host(ip):
-                    """-> (ip, nuclei vulns | None, web/TLS record | None, web/TLS exception | None)"""
-                    vulns = er = err = None
-                    if ip in nuc_status:
-                        try:
-                            vulns = _run_nuclei(ip, ports_snapshot[ip], lambda m: None, STATUS.get("cancel_event"),
-                                                crawl_urls.get(ip), nuc_status[ip], s)
-                        except ScanCancelled:
-                            raise
-                        except Exception:  # noqa: BLE001 - one host failing never aborts the batch
-                            vulns = []
-                            nuc_status[ip]["status"] = "error"
-                    if ip in rec_snapshot:
-                        try:
-                            er = enrich.enrich_host(ip, rec_snapshot[ip], s, profile, allow_shot=(ip in shot_allow))
-                        except ScanCancelled:
-                            raise
-                        except Exception as e:  # noqa: BLE001
-                            err = e
-                    return ip, vulns, er, err
-
-                deep_hosts = list(dict.fromkeys(nuc_hosts + enr_hosts))
-                if deep_hosts:
-                    workers = max(1, min(32, deep_workers))
-                    STATUS.update(total=len(deep_hosts), done=0,
-                                  phase=f"nuclei + web & TLS · {len(deep_hosts)} hosts · {workers} workers")
-                    n_deep = 0
-                    enrich_dead = {}
-                    with ThreadPoolExecutor(max_workers=workers) as ex:
-                        for f in as_completed([ex.submit(_deep_host, ip) for ip in deep_hosts]):
-                            _checkpoint(job)
-                            ip, vulns, er, err = f.result()
-                            if ip in nuc_status:
-                                st = nuc_status[ip].get("status")
-                                if st in ("timeout", "error"):
-                                    # timed out / failed is not "0 findings": its silence must not fix nuclei findings,
-                                    # and a host whose slow engines never answered has no fingerprint worth skipping on.
-                                    with _apply_lock:
-                                        failed_by_ip.setdefault(ip, set()).add("nuclei")
-                                        nuclei_failed.append(f"{ip} {st}")
-                                    deep_hard.add(ip)
-                                elif st == "partial":
-                                    # nuclei dropped targets it judged unresponsive: its silence proves nothing about
-                                    # exactly those ports, so closure is suppressed per port instead of per host.
-                                    ports_ = skipped_port_set(nuc_status[ip].get("skipped") or ())
-                                    with _apply_lock:
-                                        nuclei_skipped_by_ip.setdefault(ip, set()).update(ports_)
-                                        nuclei_partial.append(f"{ip} {len(ports_)}")
-                                if vulns:
-                                    merge_into(ip, {"ports": [], "vulns": vulns})
-                            if err is not None:
-                                notes.append(f"web/TLS {ip}: {str(err)[:60]}")
-                                deep_hard.add(ip)
-                                with _apply_lock:
-                                    failed_by_ip.setdefault(ip, set()).update(_ENRICH_ENGINES)
-                            elif er is not None:
-                                if er.get("intercepted"):
-                                    with _apply_lock:
-                                        for port_, proxy_ in er["intercepted"].items():
-                                            intercepted.setdefault(proxy_, set()).add((ip, port_))
-                                if er.get("silent"):
-                                    with _apply_lock:
-                                        for port_, why_ in er["silent"].items():
-                                            silent_web.setdefault(ip, {})[port_] = why_
-                                if er["ports"] or er["vulns"] or er["web"]:
-                                    merge_into(ip, er)
-                                # The host's other engines can all return data while one of them died, and
-                                # `enrich_host` still returns normally. Without this the dead engine is credited as
-                                # having run, and last scan's nikto / TLS finding on this host takes an authoritative
-                                # "miss" and is auto-closed on a probe that never answered.
-                                dead = set(er.get("failed") or ()) & _ENRICH_ENGINES
-                                if dead:
-                                    with _apply_lock:
-                                        failed_by_ip.setdefault(ip, set()).update(dead)
-                                    for t_ in dead:
-                                        enrich_dead[t_] = enrich_dead.get(t_, 0) + 1
-                            apply_ip(ip, partial=True)   # DB write stays in the scan thread
-                            n_deep += 1
-                            STATUS["done"] = n_deep
-                    if enrich_dead:
-                        # One aggregated note, not one per host: the scan summary only shows the first few notes.
-                        notes.append("web/TLS · " + ", ".join(f"{k} no answer on {v} host(s)" for k, v in sorted(enrich_dead.items()))
-                                     + " · their findings stay open")
                 # Remember what the slow engines just measured, so the next scan of an unchanged host can skip them.
                 # The fingerprint is the one taken BEFORE enrich ran, so the comparison is like-for-like. A pass with
-                # the slow engines switched off is not one, and a host whose nuclei or web/TLS pass never answered is
-                # not a baseline either — but one that skipped a target under load still is, or the speed-up would
-                # never apply to a busy host.
+                # the slow engines switched off is not one, a host whose nuclei or web/TLS pass never answered is
+                # not a baseline either, and neither is a host whose nmap verification failed (its ports were never
+                # measured) — but one that skipped a target under load still is, or the speed-up would never apply to
+                # a busy host.
                 hc = db.get_conn()
                 for ip in tips:
                     fp = deep_fp.get(ip) or ""
-                    if not fp or not slow_on or not slow_full or ip in skip_deep or ip in deep_hard:
+                    if (not fp or not slow_on or not slow_full or ip in skip_deep or ip in deep_hard
+                            or ip in unreliable_ips):
                         continue
                     hc.execute("UPDATE hosts SET deep_fp=?, deep_at=? WHERE ip=?", (fp, db.iso(), ip))
                 hc.commit()
