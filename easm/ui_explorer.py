@@ -300,6 +300,18 @@ def add_search(w, q, level):
     return toks
 
 
+def _colfilters(w, p, lst):
+    """Generic column filters (cf_<col> = values, cq_<col> = contains) of ui_filters, on this list's WHERE."""
+    from . import ui_filters
+    ui_filters.apply(w, p, lst)
+
+
+def _colvalues(p, lst, w):
+    """?values=<col>: the distinct values of one column over every other filter (ui_filters.values)."""
+    from . import ui_filters
+    return ui_filters.values(p, lst, w)
+
+
 # ------------------------------------------------------------------ shared host-level filters
 def _host_filters(w, p, level):
     """Facet filters that describe the HOST behind a row. For a service or finding row the port-level facets
@@ -576,6 +588,7 @@ def host_where(p):
     add_search(w, p.get("q"), "host")
     _host_filters(w, p, "host")
     _hosts_compat(w, p)
+    _colfilters(w, p, "hosts")
     return w
 
 
@@ -664,6 +677,8 @@ def explore_hosts(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w = host_where(p)
+    if p.get("values"):
+        return _colvalues(p, "hosts", w)
     s, prm = w.sql()
     col = _HOST_SORTS.get(str(p.get("sort") or ""), "h.risk")
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
@@ -716,6 +731,7 @@ def service_where(p):
     if eq:
         w.add("evidence", eq, ep)
     add_source_filter(w, p, lambda names: evidence.source_clause("p.source", names))
+    _colfilters(w, p, "services")
     return w
 
 
@@ -851,6 +867,8 @@ def explore_services(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w = service_where(p)
+    if p.get("values"):
+        return _colvalues(p, "services", w)
     s, prm = w.sql()
     col = _SVC_SORTS.get(str(p.get("sort") or ""), "p.risk")
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
@@ -946,6 +964,7 @@ def finding_where(p):
     if sevs:
         s, prm = _in("v.severity", sevs)
         w.add("severity", s, prm)
+    _colfilters(w, p, "findings")
     return w, st
 
 
@@ -1001,6 +1020,8 @@ def explore_findings(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w, st = finding_where(p)
+    if p.get("values"):
+        return _colvalues(p, "findings", w)
     s, prm = w.sql()
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
     order = _FIND_SORTS.get(str(p.get("sort") or ""), _FIND_SORTS["severity"]).format(d=d) + ", v.id DESC"
