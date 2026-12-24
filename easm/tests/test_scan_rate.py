@@ -57,8 +57,10 @@ class RateSettings(unittest.TestCase):
         self.assertEqual(ratebudget.discovery_rate({"fast_rate": "3000", "scan_rate_pps": "1000"}), 1000)
         self.assertEqual(ratebudget.discovery_rate({"fast_rate": "200", "scan_rate_pps": "1000"}), 200)
         # a full verify pool fits the ceiling exactly
-        self.assertEqual(ratebudget.probe_rate({"scan_rate_pps": "1000", "verify_workers": "16"}), 62)
-        self.assertEqual(ratebudget.probe_rate({"scan_rate_pps": "50", "verify_workers": "32"}), 1)
+        # at least 250/s per run (a lone host got 62/s before and its verify took 3x longer); the Budget keeps the sum
+        self.assertEqual(ratebudget.probe_rate({"scan_rate_pps": "1000", "verify_workers": "16"}), 250)
+        self.assertEqual(ratebudget.probe_rate({"scan_rate_pps": "4000", "verify_workers": "8"}), 500)
+        self.assertEqual(ratebudget.probe_rate({"scan_rate_pps": "50", "verify_workers": "32"}), 50)
 
     def test_setting_is_validated(self):
         self.assertEqual(server._validate_setting("scan_rate_pps", "50"), "50")
@@ -84,7 +86,7 @@ class Commands(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--min-rate") + 1], "300")
 
     def test_verify_and_udp_take_their_share(self):
-        s = {"scan_rate_pps": "400", "verify_workers": "8", "rate_limit": "1000"}
+        s = {"scan_rate_pps": "50", "verify_workers": "8", "rate_limit": "1000"}
         for cmd in (scanner._nmap_detail_cmd("198.51.100.1", [80], "standard", s), scanner._nmap_udp_cmd("198.51.100.1", s)[0]):
             self.assertEqual(cmd[cmd.index("--max-rate") + 1], "50")
             self.assertEqual(cmd[cmd.index("--min-rate") + 1], "50")   # never above --max-rate (nmap refuses)
@@ -107,7 +109,7 @@ class Commands(unittest.TestCase):
         self.assertIsNone(ratebudget.role(["nuclei", "-l", "x"]))
         # a verify built for a 32-host pool keeps its smaller share; one without --max-rate gets the default share
         self.assertEqual(ratebudget.wanted(["nmap", "-sV", "--max-rate", "31", "x"], {"scan_rate_pps": "1000"})[0], 31)
-        self.assertEqual(ratebudget.wanted(["nmap", "-sV", "x"], {"scan_rate_pps": "1000", "verify_workers": "16"})[0], 62)
+        self.assertEqual(ratebudget.wanted(["nmap", "-sV", "x"], {"scan_rate_pps": "1000", "verify_workers": "16"})[0], 250)
 
     def test_preview_shows_the_rate(self):
         from easm import policy
@@ -151,7 +153,8 @@ class BudgetTests(Base):
                 t.join()
         self.assertEqual(len(seen), 11)
         self.assertLessEqual(peak[0], 300)
-        self.assertEqual({r for tool, r in seen if tool == "nmap"}, {75})   # 300 / 4 verify workers
+        nm = [r for tool, r in seen if tool == "nmap"]
+        self.assertTrue(nm and all(62 <= r <= 250 for r in nm), nm)   # wants 250, starts with at least a quarter
         self.assertTrue(all(r <= 300 for tool, r in seen if tool == "masscan"))
         self.assertEqual(ratebudget.BUDGET.used, 0)
 

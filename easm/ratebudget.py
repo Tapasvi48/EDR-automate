@@ -51,7 +51,11 @@ def probe_rate(s):
         pool = int((s or {}).get("verify_workers") or 16)
     except (TypeError, ValueError):
         pool = 16
-    return max(1, total(s) // max(1, min(64, pool)))
+    t = total(s)
+    # an even split over the whole pool left a lone host at 1/16 of the ceiling (62 packets/s at 1,000: a single-host
+    # verify took 46 s instead of 13). Each run now asks for at least 250/s (or the whole ceiling when it is lower); the
+    # shared Budget still keeps the sum under scan_rate_pps, so with many hosts fewer run at once instead.
+    return max(1, max(t // max(1, min(64, pool)), min(t, 250)))
 
 
 def masscan_wait(s):
@@ -116,7 +120,7 @@ def wanted(cmd, s):
         return want, max(1, want // 4)
     own = _flag_value([str(x) for x in cmd], "--max-rate")   # a profile's larger verify pool asks for a smaller share
     want = max(1, min(t, int(own) if own else probe_rate(s)))
-    return want, max(1, want // 2)
+    return want, max(1, want // 4)
 
 
 def apply(cmd, granted):
