@@ -82,9 +82,14 @@ jobs:
         run: |
           docker run --rm --entrypoint sh "$U/aether-scan:latest" -c '
             set -e
-            for t in nmap masscan curl whatweb openssl sslscan testssl nikto dig assetfinder hakrawler gau chromium dnsmasq; do
+            for t in nmap masscan curl whatweb openssl sslscan testssl nikto dig assetfinder hakrawler gospider gau chromium dnsmasq; do
               command -v "$t" >/dev/null && echo "ok   $t" || { echo "MISSING $t"; exit 1; }
             done
+            # best effort (downloaded from GitHub releases / PyPI): reported, never fails the build
+            for t in findomain xnLinkFinder; do
+              command -v "$t" >/dev/null && echo "ok   $t" || echo "WARN missing (optional) $t"
+            done
+            python -c "from easm import cdnranges as c; assert len(c.summary()) >= 5" && echo "ok   CDN range lists" || { echo "MISSING CDN range lists"; exit 1; }
             for t in nuclei naabu httpx subfinder dnsx katana tlsx asnmap mapcidr cdncheck bbot amass interactsh-client; do
               command -v "$t" >/dev/null && { echo "PRESENT (should be gone) $t"; exit 1; } || echo "gone $t"
             done'

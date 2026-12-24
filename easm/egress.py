@@ -70,7 +70,8 @@ CALLBACK_TOOLS = frozenset({"nuclei", "interactsh", "interactsh-client", "intera
 # The user also asked (Dec 23) for every ProjectDiscovery tool to be replaced by an established tool from elsewhere:
 #   naabu → masscan + nmap · httpx → curl + whatweb (+ Chromium for screenshots) · tlsx → openssl + sslscan
 #   dnsx → dig · subfinder → assetfinder · katana → hakrawler · mapcidr → Python's ipaddress · asnmap → RIPEstat
-#   cdncheck, nuclei → no stand-in (see easm/docs/laptop-scanner.md)
+#   cdncheck → easm/cdnranges.py (the providers' published IP range lists) · nuclei → no stand-in (easm/docs/laptop-scanner.md)
+# Added later, none able to call back: findomain (passive sub-domains), gospider (crawler), xnLinkFinder (endpoints)
 PROJECTDISCOVERY = frozenset({
     "nuclei", "subfinder", "httpx", "httpx-toolkit", "dnsx", "naabu", "katana", "tlsx", "asnmap", "mapcidr",
     "cdncheck", "uncover", "notify", "alterx", "shuffledns", "pdtm", "chaos", "chaos-client", "cvemap", "vulnx",

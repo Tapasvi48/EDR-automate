@@ -348,7 +348,7 @@ DEFAULT_SETTINGS = {
     "theharvester_enabled": "0",           # theHarvester OSINT (sub-domains + emails) for domain targets (installed from GitHub)
     "wafw00f_enabled": "1",                # WAF fingerprint on web hosts (use if installed)
     "whatweb_enabled": "1",                # WhatWeb technology fingerprint on web hosts (use if installed)
-    "cdncheck_enabled": "1",               # cdncheck CDN/WAF classification (use if installed)
+    "cdncheck_enabled": "1",               # CDN / cloud-edge check from the providers' published IP ranges (easm/cdnranges.py; cdncheck removed)
     "mapcidr_enabled": "1",                # slice large CIDR/range seeds into shards so discovery runs in parallel
     # ---- concurrency (the effective deep-scan model) ----
     "scan_target_workers": "2",            # how many seed targets to scan in parallel (multi-seed speed)
@@ -407,6 +407,16 @@ DEFAULT_SETTINGS = {
     "gau_timeout": "60",                   # gau per domain (s)
     "dig_timeout": "60",                   # dig batch (s), plus 1 s per 4 names
     "screenshot_timeout": "25",            # Chromium per page (s)
+    # ---- tools added Dec 2026 (each switchable, each with its own time limit; Connectors page) ----
+    "findomain_enabled": "1",              # findomain passive sub-domains (CT logs, passive APIs) beside gau, in OSINT sources
+    "findomain_timeout": "60",             # findomain per domain (s); what it printed before the limit is kept
+    "gospider_enabled": "0",               # gospider crawl beside hakrawler (same site only, no archive sources); 0 keeps Standard fast
+    "gospider_timeout": "60",              # gospider per host (s); what it printed before the limit is kept
+    "xnlinkfinder_enabled": "0",           # xnLinkFinder endpoints from the crawled HTML / JS (pages fetched by the scanner, same host)
+    "xnlinkfinder_timeout": "60",          # xnLinkFinder per host (s), page fetches included
+    "xnlinkfinder_pages": "30",            # most crawled pages per host handed to xnLinkFinder
+    "cdn_ranges_refresh_days": "7",        # refresh the CDN / cloud-edge range lists (easm/cdnranges.py) this often; 0 = never
+    "cdn_ranges_timeout": "20",            # each provider's range-list download (s)
     # ---- per-step time limits: a step that runs out keeps what it found, is marked "no answer" (so it closes
     #      nothing) and the scan goes on. Each limit ends the tool's whole process group, helpers included. ----
     "nuclei_web_timeout": "300",           # one host's nuclei web pass (s)
@@ -433,7 +443,7 @@ DEFAULT_SETTINGS = {
     "artifact_retention_days": "30",       # prune stored command artifacts older than this; live scan view is unaffected
     "max_tool_procs": "12",                # process-wide cap on concurrent heavy scan tools (nmap/masscan/naabu/nuclei) across all scans
     "scan_exclusions": "",                 # never send packets here: comma/space list of IPs, CIDRs or a-b ranges (overrides any seed)
-    "cdn_skip_full_sweep": "1",            # cdncheck IPs before the sweep; CDN / shared-edge IPs get the top-port sweep only
+    "cdn_skip_full_sweep": "1",            # CDN-check IPs before the sweep; CDN / shared-edge IPs get the top-port sweep only
     # ---- scale (large ranges) ----
     "passive_max_ips": "8192",             # above this scope size the passive per-IP phase is skipped (it cannot do lakhs)
     "max_scope": "16777216",               # largest scope (addresses) a single target may hold (default /8 = 16.7M)

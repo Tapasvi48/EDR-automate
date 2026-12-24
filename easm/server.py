@@ -3249,6 +3249,7 @@ ENGINE_SWITCH = {
     "mapcidr": "mapcidr_enabled", "screenshot": "screenshot_enabled",
     "curl": "httpx_enabled", "openssl": "tlsx_enabled", "hakrawler": "katana_enabled", "assetfinder": "subfinder_enabled",
     "dig": "dnsx_enabled", "chromium": "screenshot_enabled",
+    "findomain": "findomain_enabled", "gospider": "gospider_enabled", "xnlinkfinder": "xnlinkfinder_enabled",
 }
 
 
@@ -3513,6 +3514,9 @@ _NUM_SETTINGS = {
     "port_close_misses": (1, 10), "max_tool_procs": (1, 64), "mirror_pages_per_host": (0, 2000),
     "siem_push_minutes": (0, 1440), "export_hours": (1, 720), "export_keep": (1, 365), "report_hours": (1, 720),
     "bbot_timeout": (10, 1800),             # read with int() per seed: an unvalidated value crashed every BBOT scan
+    "findomain_timeout": (5, 1800), "gospider_timeout": (5, 1800), "xnlinkfinder_timeout": (5, 1800),
+    "xnlinkfinder_pages": (1, 500), "cdn_ranges_refresh_days": (0, 365), "cdn_ranges_timeout": (3, 300),
+    "findomain_enabled": (0, 1), "gospider_enabled": (0, 1), "xnlinkfinder_enabled": (0, 1),
     "deep_recheck_hours": (0, 720),        # 0 = run the slow engines on every scan
     "artifact_max_kb": (0, 1024),          # 0 = the live feed still shows commands, nothing is written to the database
     "artifact_max_rows": (0, 20000), "artifact_max_mb": (0, 1024), "artifact_retention_days": (1, 3650),
@@ -3726,6 +3730,7 @@ def _passive_sources_detail(s):
         "osint": [src("hackertarget", "HackerTarget", "osint_hackertarget"), src("wayback", "Wayback Machine", "osint_wayback"),
                   src("certspotter", "Cert Spotter", "osint_certspotter"), src("anubis", "Anubis", "osint_anubis"),
                   src("rapiddns", "RapidDNS", "osint_rapiddns"), src("gau", "gau (URL archives)", "gau_enabled"),
+                  src("findomain", "findomain", "findomain_enabled"),
                   src("otx-dns", "OTX passive DNS", "osint_alienvault", needs="otx_key"),
                   src("urlscan", "urlscan.io", optional_key="urlscan_key"),
                   src("securitytrails", "SecurityTrails", needs="securitytrails_key"), src("chaos", "Chaos", needs="chaos_key")],

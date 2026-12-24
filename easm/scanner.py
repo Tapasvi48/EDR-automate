@@ -2413,23 +2413,25 @@ def _name_resolves_to(name, ip):
 
 
 def cdn_classify(ips, s, timeout=60):
-    """{ip: provider} for the IPs cdncheck places on a CDN / WAF / shared cloud edge. Those addresses front many
-    tenants: a 65,535-port sweep of them measures the provider, not you, and is exactly the traffic a provider's
-    abuse desk complains about — so they get the top-port sweep only and are recorded as CDN-fronted."""
-    exe = sources.tool_exe("cdncheck")
+    """{ip: provider} for the IPs on a CDN / WAF / shared cloud edge. Those addresses front many tenants: a
+    65,535-port sweep of them measures the provider, not you, and is exactly the traffic a provider's abuse desk
+    complains about — so they get the top-port sweep only and are recorded as CDN-fronted.
+
+    The check is local (easm/cdnranges.py): each provider's own published IP range list (Cloudflare, Fastly,
+    CloudFront, Google, Akamai), shipped with the code and refreshed at most weekly in the background. It replaced
+    ProjectDiscovery cdncheck (egress.py), so no packet and no tool run is involved. `timeout` is kept for callers."""
     ips = [ip for ip in dict.fromkeys(ips) if db.ip_to_num(ip) is not None]
-    if not exe or not ips or s.get("cdncheck_enabled", "1") != "1" or s.get("cdn_skip_full_sweep", "1") != "1":
+    if not ips or s.get("cdncheck_enabled", "1") != "1" or s.get("cdn_skip_full_sweep", "1") != "1":
         return {}
-    out = {}
-    for i in range(0, min(len(ips), 4096), 256):
-        chunk = ips[i:i + 256]
-        try:
-            p = subprocess.run([exe, "-silent", "-resp", "-duc", "-nc", "-i", ",".join(chunk)],
-                               capture_output=True, text=True, timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError):
-            continue
-        out.update(parse_cdncheck(p.stdout))
-    return out
+    from . import cdnranges
+    try:
+        cdnranges.maybe_refresh(s)   # background, at most once a week, never when EASM_OFFLINE=1
+    except Exception:  # noqa: BLE001 - the list in hand still classifies
+        pass
+    try:
+        return cdnranges.classify(ips)
+    except Exception:  # noqa: BLE001 - a broken list must not stop the sweep: nothing is CDN then
+        return {}
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -2962,7 +2964,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             # CDN / shared-edge addresses are classified BEFORE the sweep, so they never get a 65,535-port sweep
             pre = [ip for _t, ips in active_by_target.values() if ips for ip in ips]
             if pre:
-                STATUS.update(phase=f"cdncheck · {len(pre)} address(es)")
+                STATUS.update(phase=f"CDN ranges · {len(pre)} address(es)")
                 cdn_ips.update(cdn_classify(pre, s))
                 if cdn_ips:
                     notes.append(f"{len(cdn_ips)} CDN-fronted address(es): top-port sweep only")
@@ -3203,7 +3205,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 # Skip only on an identical TCP service fingerprint within deep_recheck_hours — and record the skipped
                 # engines as "did not answer" so their old findings stay open instead of being closed on silence.
                 recheck_on = not deep and slow_on and int(s.get("deep_recheck_hours") or 0) > 0
-                crawl_on = s.get("katana_enabled", "1") == "1" and bool(sources.tool_exe("hakrawler"))
+                crawl_on = enrich.crawl_ready(s)   # hakrawler, plus gospider / xnLinkFinder when switched on
                 nuc_on = s.get("nuclei_enabled", "1") == "1"
                 enr_on = s.get("enrich_enabled", "1") == "1"
                 deep_workers = max(1, min(32, int(s.get("deep_workers") or 10) // inner_div))
