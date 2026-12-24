@@ -383,7 +383,7 @@ const ic = Object.fromEntries(NAV.map((n) => [n[0], n[3]]));
 // routes still reachable from the overview / drawers but kept out of the rail
 Object.assign(ic, { findings: "clipboard-text", changes: "git-diff", map: "graph", ports: "plugs-connected", web: "globe-hemisphere-west", telecom: "cell-signal-high", qips: "wifi-high", qservices: "plugs-connected" });
 /* one full scan every time — the only choice is whether to add the deep scan (Connectors / Scan Console) */
-const state = { route: "dashboard", scan: null, charts: {}, deepScan: store.get("aether.deepScan", false), scanNode: store.get("aether.scanNode", ""), nodes: [], collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false) };
+const state = { route: "dashboard", scan: null, charts: {}, deepScan: store.get("aether.deepScan", false), scanNode: store.get("aether.scanNode", ""), scanProfile: store.get("aether.scanProfile", ""), nodes: [], collapsed: store.get("aether.collapsed", false), navCollapsed: new Set(store.get("aether.navCollapsed", [])), hideScanInd: store.get("aether.hideScanInd", false) };
 // Brand mark: a radar sweeping concentric rings (the external surface) with one orange "detected asset" blip —
 // brand-blue with a single accent, scales crisply at 24–32px. `s` sizes the square in px.
 const AETHER_LOGO = (s = 28) => `<svg width="${s}" height="${s}" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0" aria-hidden="true">
@@ -629,15 +629,31 @@ function renderProgress(s) {
   if (!jobs.length) state.livePillOff = false;
   state._wasRunning = jobs.length > 0;
 }
+/* scan profiles a run can pick (GET /scan/profiles); "" = the On-demand policy as saved on Scan Policies */
+const PROFILE_FALLBACK = [["fast", "Fast"], ["basic", "Basic"], ["medium", "Medium"], ["standard", "Standard"], ["complete", "Complete"]];
+function profileLabel(k) { const p = (state.scanProfiles || []).find((x) => x.key === k); return p ? p.label : ((PROFILE_FALLBACK.find(([x]) => x === k) || [])[1] || k); }
+async function loadScanProfiles() {   // fetched on each Scan Console visit: the On-demand policy's profile can change
+  try { const d = await api("/scan/profiles"); state.scanProfiles = d.profiles || []; state.ondemandProfile = d.ondemand_profile || ""; }
+  catch (_e) { if (!state.scanProfiles) state.scanProfiles = PROFILE_FALLBACK.map(([key, label]) => ({ key, label, note: "" })); }
+  return state.scanProfiles;
+}
+function paintProfileSelect(sel) {
+  if (!sel) return;
+  const pol = state.ondemandProfile && state.ondemandProfile !== "custom" ? ` (${profileLabel(state.ondemandProfile)})` : "";
+  sel.innerHTML = `<option value="">On-demand policy${esc(pol)}</option>` + (state.scanProfiles || []).map((p) => `<option value="${esc(p.key)}" title="${esc(p.note || "")}">${esc(p.label)} profile</option>`).join("");
+  sel.value = (state.scanProfiles || []).some((p) => p.key === state.scanProfile) ? state.scanProfile : "";
+  if (sel.value !== (state.scanProfile || "")) { state.scanProfile = sel.value; store.set("aether.scanProfile", sel.value); }
+}
 async function startScan(targetId) {
   try {
     const node = state.scanNode ? +state.scanNode : null;
     if (node && !targetId) { toast("Choose a seed to scan on a chosen scanner — an all-seed scan goes to the default scanner", true); return; }
     const body = { mode: "full", deep: !!state.deepScan };
+    if (state.scanProfile) body.profile = state.scanProfile;   // this run only; empty = the On-demand policy
     if (targetId) body.target_id = targetId;
     if (node) body.node_id = node;
     const r = await api("/scan", { method: "POST", body });
-    const label = r.message || (node ? "Scan queued on the remote scanner" : `Full scan started${state.deepScan ? " + deep scan" : ""}`);
+    const label = r.message || (node ? "Scan queued on the remote scanner" : `Full scan started${r.profile ? ` (${profileLabel(r.profile)} profile)` : ""}${state.deepScan ? " + deep scan" : ""}`);
     toast(r.ok ? label : r.message, !r.ok);
     state._etaHist = null; pollStatus(); if (state.route !== "dashboard") location.hash = "#dashboard";
   } catch (e) { toast(e.message, true); }
@@ -2125,7 +2141,7 @@ async function scanIpsNow(ips) {
   if (!ips.length) { toast("Select at least one address.", true); return; }
   try {
     // ips may hold domains too: the server resolves each asset to its seed and starts one scan per seed
-    const r = await api("/scan", { method: "POST", body: { mode: "full", ips, deep: !!state.deepScan } });
+    const r = await api("/scan", { method: "POST", body: { mode: "full", ips, deep: !!state.deepScan, ...(state.scanProfile ? { profile: state.scanProfile } : {}) } });
     const many = r.started > 1 ? ` — ${plural(r.started, "scan")} (one per seed)` : "";
     toast(r.ok ? `Full scan started for ${plural(ips.length, "asset")}${many}${r.message ? ". Not started: " + r.message : ""}` : (r.message || "Scan not started"), !r.ok);
     if (r.ok && typeof pollStatus === "function") pollStatus();
@@ -2836,6 +2852,7 @@ const VIEWS = {
           <div class="ml-auto flex items-center gap-2 pb-3">
             <label class="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-border bg-white text-[12.5px] text-fg2 cursor-pointer select-none" title="The full scan always runs. Turn this on to also run the deep vulnerability scan (Nessus / OpenVAS) with it.">
               <input id="sc-deep" type="checkbox" class="size-4 accent-[#2b4bf2]" ${state.deepScan ? "checked" : ""}/>Include deep scan</label>
+            <select id="sc-profile" title="Scan profile for Run now / Scan all seeds (this run only). On-demand policy = the steps saved on Scan Policies." class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <select id="sc-node" title="Run the selected scan on this server or on a remote scanner" class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
         <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1080px] w-full"><thead><tr class="border-b border-border text-left text-muted">
@@ -2867,7 +2884,7 @@ const VIEWS = {
       $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
         const dur = r.started_at ? fmtDur(Math.round(((r.finished_at ? new Date(r.finished_at) : new Date()) - new Date(r.started_at)) / 1000)) : "—";
         const st = (r.status || "").toLowerCase();
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
+        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}${r.scan_profile ? `<span class="normal-case text-muted"> · ${esc(profileLabel(r.scan_profile))}</span>` : ""}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
       }).join("") : emptyRow(7, "No scans have run yet.");
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
       v.querySelectorAll("[data-sc-tab]").forEach((b) => b.onclick = () => { state.scTab = b.dataset.scTab; paint(); });
@@ -2897,6 +2914,8 @@ const VIEWS = {
     };
     $("#sc-deep", v).onchange = (e) => { state.deepScan = e.target.checked; store.set("aether.deepScan", state.deepScan); };
     $("#sc-node", v).onchange = (e) => { state.scanNode = e.target.value; store.set("aether.scanNode", state.scanNode); };
+    $("#sc-profile", v).onchange = (e) => { state.scanProfile = e.target.value; store.set("aether.scanProfile", state.scanProfile); };
+    loadScanProfiles().then(() => paintProfileSelect($("#sc-profile", v)));
     $("#sc-run-all", v).onclick = () => startScan(null);
     await load();
     if (state._scTimer) clearInterval(state._scTimer);
