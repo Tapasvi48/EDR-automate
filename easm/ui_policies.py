@@ -89,11 +89,11 @@ def _limits(s):
     return out
 
 
-def _commands(pol, s, limits):
+def _commands(pol, s, limits, profile=None):
     by_tool = {}
     for lim in limits:
         by_tool.setdefault((lim["step"], lim["tool"]), []).append(lim)
-    raw = scanner.command_preview(pol, s)
+    raw = scanner.command_preview(pol, s, profile=profile)
     out = {}
     for step, cmds in raw.items():
         if step in ("engines", "nmap_mode"):   # duplicates of ports / verify
@@ -176,25 +176,32 @@ def _nmap_modes(s):
 
 
 def _profile_matches(pols):
-    return {k: policy.profile_of(pols[k]) for k in policy.CADENCES}
+    return {k: policy.cadence_profiles().get(k) or policy.profile_of(pols[k]) for k in policy.CADENCES}
 
 
-def preview(which="all", steps=None):
+def preview(which="all", steps=None, tuning_profile=None):
     base = db.get_settings()
     limits = _limits(base)
     pols = policy.get_all()
     current = _profile_matches(pols)
     items = []
+    notes = {}
     if steps is not None:
         targets = [("custom", "Edited policy", steps)]
     elif which in policy.CADENCES:
         targets = [(which, policy.CADENCE_LABEL[which], pols[which])]
-    else:
+    elif which in ("all", "", None) or which in policy.PROFILES:
         names = list(policy.PROFILES) if which in ("all", "", None) else [which]
         targets = [(n, policy.PROFILE_LABEL[n], policy.PROFILES[n]) for n in names]
+    else:   # a saved profile
+        prof = policy.get_profile(which)
+        targets = [(prof["key"], prof["name"], prof["steps"])]
+        notes[prof["key"]] = prof["description"]
     for key, label, pol in targets:
+        tune = tuning_profile if steps is not None else (key if policy.is_profile(key) else
+                                                         policy.cadence_profiles().get(key))
         items.append({
-            "key": key, "label": label, "note": policy.PROFILE_NOTE.get(key, ""),
+            "key": key, "label": label, "note": notes.get(key) or policy.PROFILE_NOTE.get(key, ""),
             "steps": json.loads(json.dumps(pol)),
             "current_for": [c for c, p in current.items() if p == key],
             "cells": _cells(pol, base),
@@ -203,7 +210,7 @@ def preview(which="all", steps=None):
             "speed": SPEED.get(key, ""),
             "designed_for": DESIGNED_FOR.get(key, ""),
             "time_1000_ips": NOT_MEASURED,
-            "commands": _commands(pol, base, limits),
+            "commands": _commands(pol, base, limits, tune),
         })
     return {
         "preview": True,
@@ -221,8 +228,8 @@ def preview(which="all", steps=None):
 
 @router.get("/api/easm/policies/preview")
 def get_policy_preview(profile: str = "all", steps: str = ""):
-    """Read-only. profile = all | basic | standard | complete | ondemand | weekly; or steps = a policy as JSON (an
-    unsaved edit) — validated, never stored."""
+    """Read-only. profile = all | a built-in (fast, basic, medium, standard, complete) | a saved profile's key |
+    ondemand | weekly; or steps = a policy as JSON (an unsaved edit) — validated, never stored."""
     if steps:
         try:
             raw = json.loads(steps)
@@ -232,8 +239,9 @@ def get_policy_preview(profile: str = "all", steps: str = ""):
         if errs:
             raise HTTPException(400, errs[0])
         return preview(steps=clean)
-    if profile not in ("all", *policy.PROFILES, *policy.CADENCES):
-        raise HTTPException(400, "profile must be all, " + ", ".join([*policy.PROFILES, *policy.CADENCES]))
+    if profile not in ("all", *policy.PROFILES, *policy.CADENCES) and not policy.is_profile(profile):
+        raise HTTPException(400, "profile must be all, " + ", ".join([*policy.PROFILES, *policy.CADENCES])
+                            + " or a saved profile's key")
     return preview(profile)
 
 

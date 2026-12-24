@@ -145,9 +145,10 @@ def pick_node():
 
 
 def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual", profile=None):
-    """Queue one scan for a node. Returns (remote_job_id, scan_id). `profile` (a policy.PROFILES key) runs that
-    profile's steps instead of the policy's for this scan only; the scanner receives them in the job's settings."""
-    profile = profile if profile in _policy_mod.PROFILES else None
+    """Queue one scan for a node. Returns (remote_job_id, scan_id). `profile` (a built-in or saved profile key) runs
+    that profile's steps instead of the policy's for this scan only; the scanner receives them in the job's settings
+    (resolved here when it claims the job, so a saved profile never has to exist on the scanner)."""
+    profile = str(profile).strip().lower() if profile and _policy_mod.is_profile(profile) else None
     node = db.one("SELECT * FROM scanner_nodes WHERE id=?", (int(node_id),))
     if not node:
         raise ValueError("No such scanner")
@@ -216,8 +217,7 @@ def next_job(node, meta=None, ip=""):
         "asset_ips": asset_ips,
         "cancel_requested": bool(row.get("cancel_requested")),
         "target": target,
-        "settings": policy.effective_settings(db.get_settings(), policy.for_run(row.get("policy") or "ondemand", row.get("profile")),
-                                              row.get("profile")),
+        "settings": policy.run_settings(db.get_settings(), row.get("policy") or "ondemand", row.get("profile")),
     }
 
 
@@ -661,7 +661,9 @@ def push(node, body):
     label = t.get("label") or value
     scope = label if not asset_ips else (", ".join(asset_ips[:3]) + (f" +{len(asset_ips) - 3} more" if len(asset_ips) > 3 else ""))
     pushed_profile = str(body.get("scan_profile") or "").strip().lower()
-    pushed_profile = pushed_profile if pushed_profile in _policy_mod.PROFILES else None   # the profile it ran there
+    # the profile it ran there: a built-in, or a profile saved on that console (recorded by key even when this console
+    # has no profile of that name)
+    pushed_profile = pushed_profile if _policy_mod.KEY_RX.match(pushed_profile) else None
     sid = c.execute("""INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
                                          scan_profile)
                        VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?, ?)""",

@@ -285,13 +285,19 @@ def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=
             return None
         t = db.one("SELECT * FROM targets WHERE id=?", (tid,))
         try:
+            prof = scan_profile or (_policy_mod().seed_profile(t) if mode == "full" else None)   # the seed's own
             rid, _sid = remote.dispatch(node["id"], t, mode=mode, deep=deep, asset_ips=asset_ips,
-                                        policy=policy or "ondemand", trigger=trigger, profile=scan_profile)
+                                        policy=policy or "ondemand", trigger=trigger, profile=prof)
         except ValueError as exc:
             _REMOTE_REFUSED[target_id] = str(exc)
             continue
         first = first or -rid
     return first
+
+
+def _policy_mod():
+    from . import policy as _p   # lazy: policy imports this module for command_preview
+    return _p
 
 
 def refusal_reason(target_id=None):
@@ -3356,10 +3362,20 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
     seeds this way, so 2,000 one-address seeds are a handful of scans, not 2,000.
     `scan_profile` (a policy.PROFILES key: fast / basic / medium / standard / complete) runs that profile's steps
     instead of the stored policy's, for this run only (Scan now / Run now / re-run with a chosen profile); it is
-    recorded on the scan row (scans.scan_profile). It applies to a full scan, like `policy`."""
+    recorded on the scan row (scans.scan_profile). It applies to a full scan, like `policy`.
+    Without a chosen `scan_profile`, a full scan of a seed that names its own profile (targets.scan_profile) runs
+    that profile; seeds of a batch or of "all seeds" that name different profiles are scanned as one job per
+    profile."""
     target_ids = sorted({int(x) for x in (target_ids or [])}) if not target_id else []
     if len(target_ids) == 1:
         target_id, target_ids = target_ids[0], []
+    if mode == "full" and not scan_profile and trigger != "remote" and (target_id or target_ids):
+        groups = _policy_mod().profiles_of_seeds(target_ids or [int(target_id)])
+        if len(groups) > 1:   # a batch whose seeds name different profiles: one job per profile
+            started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids, scan_profile=key or None)
+                       for key, ids in groups.items()]
+            return next((j for j in started if j is not None), None)
+        scan_profile = next(iter(groups), "") or None
     if target_ids and trigger != "remote" and (remote_only() or any(_bound_node(t) for t in target_ids)):
         # a batch is a local optimisation; a remote-only console (or a pinned seed) scans seed by seed remotely
         started = [run_scan(t, profile, trigger, mode, None, deep, policy, scan_profile=scan_profile) for t in target_ids]
@@ -3373,6 +3389,14 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
             started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy, scan_profile=scan_profile)
                        for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")]
             return next((j for j in started if j is not None), None)
+        if tid_ is None and mode == "full" and not scan_profile and \
+                db.one("SELECT 1 FROM targets WHERE enabled=1 AND COALESCE(scan_profile,'')<>''"):
+            # "scan all seeds" with some seeds on their own profile: one job per profile
+            groups = _policy_mod().profiles_of_seeds([t["id"] for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")])
+            if len(groups) > 1 or "" not in groups:
+                started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids,
+                                    scan_profile=key or None) for key, ids in groups.items()]
+                return next((j for j in started if j is not None), None)
     cap = int(db.get_settings().get("max_concurrent_scans") or 3)
     target_id = int(target_id) if target_id else None
     scope = db.one("SELECT label FROM targets WHERE id=?", (target_id,)) if target_id else None
@@ -3521,7 +3545,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         # engines ran and may close their findings, sweep stamps, deep fingerprints) follows the policy. A profile
         # chosen for this run (Scan now / re-run) replaces the stored policy's steps for this run only.
         from . import policy as _policy
-        s = _policy.effective_settings(s, _policy.for_run(policy or "ondemand", scan_profile), scan_profile)
+        s = _policy.run_settings(s, policy or "ondemand", scan_profile)
     profile = "standard"   # one full scan every time — there is no profile choice
     # a batch scan (the scheduler packs small due seeds into one run, see scheduler_tick) carries its seeds here
     target_ids = sorted({int(x) for x in (job.get("scope_target_ids") or [])}) if not target_id else []
@@ -5558,18 +5582,26 @@ def scheduler_tick(now=None):
     if everything:
         return []   # an all-seeds job covers every seed
     due = [t for t in due_targets(now) if t["id"] not in busy]
-    items = plan_batches(due, s)
+    # a seed on its own profile is batched only with seeds on the same profile (one job runs one set of steps)
+    by_prof, known = {}, (policy.profile_keys() if any(t.get("scan_profile") for t in due) else set())
+    for t in due:
+        by_prof.setdefault(policy.seed_profile(t, known) or "", []).append(t)
+    items, item_prof = [], []
+    for key, group in by_prof.items():
+        for it in plan_batches(group, s):
+            items.append(it)
+            item_prof.append(key or None)
     quota = _spread_quota(sum(_seed_size(t) for t in due), s, now)
     sent = 0
-    for item in items:
+    for item, prof in zip(items, item_prof):
         if quota is not None and sent >= quota:
             break
-        # every recurring run gets the weekly policy
+        # every recurring run gets the weekly policy, or the seed's own profile
         pol = policy.cadence_for(item[0], s, now)
         if len(item) == 1:
-            jid = run_scan(item[0]["id"], trigger="scheduled", policy=pol)
+            jid = run_scan(item[0]["id"], trigger="scheduled", policy=pol, scan_profile=prof)
         else:
-            jid = run_scan(None, trigger="scheduled", policy=pol, target_ids=[t["id"] for t in item])
+            jid = run_scan(None, trigger="scheduled", policy=pol, target_ids=[t["id"] for t in item], scan_profile=prof)
         if jid is not None:
             started.append(jid)
             sent += sum(_seed_size(t) for t in item)
@@ -5639,13 +5671,13 @@ def start_scheduler():
 
 
 # ------------------------------------------------------------------ Scan Policies: what each step will run
-def command_preview(pol, s=None):
+def command_preview(pol, s=None, profile=None):
     """{step: [{tool, cmd, kind, note}]} — the commands a scan under this policy runs, built by the SAME builders the
     pipeline calls (_disc_cmd, _ping_cmd, _nmap_detail_cmd, _nmap_udp_cmd, nuclei_cmd) with the policy's effective
     settings, against documentation-range example targets. The web / TLS / crawl commands mirror easm/enrich.py.
     kind: "cmd" = a process the scanner starts, "http" = an API call (no packets to the target)."""
     from . import policy as _policy
-    s = _policy.effective_settings(dict(s or db.get_settings()), pol)
+    s = _policy.effective_settings(dict(s or db.get_settings()), pol, profile)   # profile: whose tuning applies
     rng, host, url = "198.51.100.0/24", "198.51.100.10", "https://198.51.100.10:443"
     top = f"<top-{s.get('warm_top_ports') or 1000}+major+known-open-ports>"
     rate = max(100, int(s.get("fast_rate") or 3000))

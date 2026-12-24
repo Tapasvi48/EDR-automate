@@ -44,6 +44,7 @@ app.include_router(integrations.router)
 app.include_router(attribution.router)
 from . import ui_exposure; app.include_router(ui_exposure.router)  # noqa: E402,E702  Exposure dashboard
 from . import ui_policies; app.include_router(ui_policies.router)   # noqa: E702 Scan Policies preview + Settings catalog (read-only)
+from . import ui_profiles; app.include_router(ui_profiles.router)   # noqa: E702 named scan profiles: list / create / edit / delete
 from .ui_explorer import router as _explorer_router  # noqa: E402  explorer: server-side search, facets, CSV export
 app.include_router(_explorer_router)
 
@@ -494,6 +495,7 @@ def _scan_queue():
     # newest row (possibly still 'running', which the console has no pill for → "Never run") next to targets.last_scan_at
     # (stamped by a different, older run) showed "Never run · 3h ago" and "Failed · 3h ago" for a run that failed 14m ago.
     rows = db.rows(f"""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at, t.scanner_id,
+                      t.scan_profile, t.last_attempt_at,
                       lr.id last_scan_id, lr.status last_scan_status, lr.started_at last_run_started_at,
                       COALESCE(lr.finished_at, lr.started_at) last_run_at,
                       (SELECT MAX(COALESCE(o.finished_at, o.started_at)) FROM scans o
@@ -516,13 +518,16 @@ def _scan_queue():
             st, phase = "idle", "manual"
         row = {**{k: t[k] for k in ("id", "label", "value", "profile", "enabled", "schedule_minutes",
                                     "last_scan_at", "last_scan_status", "last_scan_id", "scanner_id",
-                                    "last_run_at", "last_run_started_at", "last_ok_at")},
+                                    "last_run_at", "last_run_started_at", "last_ok_at", "scan_profile", "last_attempt_at")},
                "status": st, "phase": phase,
                "recurring": bool(t["schedule_minutes"] and t["enabled"])}
         if job:
             row.update({"overall": job.get("overall"), "eta": job.get("eta"),
                         "mode": job.get("mode"), "started_at": job.get("started_at"), "job_id": job.get("job_id")})
         out.append(row)
+    policy.seed_schedule(out)
+    for r in out:
+        r.pop("last_attempt_at", None)
     counts = {"running": 0, "pending": 0, "scheduled": 0, "idle": 0, "blocked": 0}
     for r in out:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -738,6 +743,11 @@ def _target_fields(data, keys):
             out[k] = n
         elif k == "profile":
             out[k] = str(v) if str(v) in scanner.PROFILES else "standard"
+        elif k == "scan_profile":   # the seed's own scan profile (built-in or saved key); empty = the cadence policy
+            try:
+                out[k] = policy.check_profile(v) or ""
+            except ValueError as exc:
+                raise HTTPException(400, f"scan_profile: {exc}")
         elif k == "surface":
             if str(v) not in ("external", "internal"):
                 raise HTTPException(400, "surface must be external or internal")
@@ -777,6 +787,7 @@ def targets():
     for r in rows:
         _, _, n = db.parse_scope(r["value"])
         r["scope_size"] = n
+    policy.seed_schedule(rows)   # scan_profile(_name), ondemand_profile, scheduled_profile(_name), next_scan_at
     return {"rows": rows}
 
 
@@ -829,7 +840,7 @@ def add_target(request: Request, data: dict = Body(...)):
     auth.set_audit(request, target=value)
     s = db.get_settings()
     v = _target_fields({"schedule_minutes": 10080, "max_ips": 1024, **data},
-                       ("label", "owner", "tags", "lob", "note", "schedule_minutes", "max_ips", "surface"))
+                       ("label", "owner", "tags", "lob", "note", "schedule_minutes", "max_ips", "surface", "scan_profile"))
     # who added the seed is the signed-in caller, never a value the request body claims
     data = {**data, **v, "created_by": auth.actor_name(request)[:120]}
     kind, _, size = db.parse_scope(value)
@@ -872,6 +883,8 @@ def add_target(request: Request, data: dict = Body(...)):
                                    str(data.get("created_by") or "aether.admin"),
                                    _target_fields({"scanner_id": data.get("scanner_id")}, ("scanner_id",)).get("scanner_id")))
                     created.append(cur.lastrowid)
+                    if data.get("scan_profile"):
+                        db.get_conn().execute("UPDATE targets SET scan_profile=? WHERE id=?", (data["scan_profile"], cur.lastrowid))
                     if cidr in to_scan:
                         scan_ids.append(cur.lastrowid)
                 except sqlite3.IntegrityError:
@@ -907,6 +920,8 @@ def add_target(request: Request, data: dict = Body(...)):
         crit = _target_fields({"criticality": data["criticality"]}, ("criticality",)) if data.get("criticality") else {}
         if crit:
             db.get_conn().execute("UPDATE targets SET criticality=? WHERE id=?", (crit["criticality"], tid))
+        if data.get("scan_profile"):
+            db.get_conn().execute("UPDATE targets SET scan_profile=? WHERE id=?", (data["scan_profile"], tid))
         db.get_conn().commit()
     except sqlite3.IntegrityError:
         raise HTTPException(400, "That target is already added")
@@ -923,7 +938,7 @@ def edit_target(tid: int, data: dict = Body(...)):
     if not db.one("SELECT 1 FROM targets WHERE id=?", (tid,)):
         raise HTTPException(404, "No such target")
     fields = _target_fields(data, ("label", "owner", "tags", "lob", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface",
-                                   "scanner_id", "criticality"))
+                                   "scanner_id", "criticality", "scan_profile"))
     if not fields:
         return {"ok": True}
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -933,6 +948,35 @@ def edit_target(tid: int, data: dict = Body(...)):
     db.get_conn().commit()
     _OV_CACHE["at"] = 0   # the Scan Console reads seeds from /overview: show the change on its next poll
     return {"ok": True}
+
+
+@app.post("/api/easm/targets/scan-profile")
+def bulk_scan_profile(request: Request, data: dict = Body(...)):
+    """Set the scan profile of several seeds at once. Body: {ids: [seed id, …], scan_profile: key | ""} ("" or
+    "default" = back to the cadence policy). Returns {ok, updated, scan_profile, scan_profile_name, missing: [ids]}."""
+    ids = data.get("ids")
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(400, "ids must be a non-empty list of seed ids")
+    if len(ids) > 20000:
+        raise HTTPException(400, "Too many seeds in one request (max 20000)")
+    try:
+        ids = sorted({int(x) for x in ids})
+    except (TypeError, ValueError):
+        raise HTTPException(400, "ids must be seed ids (whole numbers)")
+    if "scan_profile" not in data:
+        raise HTTPException(400, "send scan_profile: a profile key, or \"\" for the default")
+    key = _target_fields({"scan_profile": data.get("scan_profile")}, ("scan_profile",))["scan_profile"]
+    c = db.get_conn()
+    found = set()
+    for i in range(0, len(ids), 500):
+        ch = ids[i:i + 500]
+        found |= {r["id"] for r in db.rows(f"SELECT id FROM targets WHERE id IN ({','.join('?' * len(ch))})", ch)}
+        c.execute(f"UPDATE targets SET scan_profile=? WHERE id IN ({','.join('?' * len(ch))})", [key] + ch)
+    c.commit()
+    _OV_CACHE["at"] = 0
+    request.state.audit_target = f"{len(found)} seed(s) → {key or 'default'}"
+    return {"ok": True, "updated": len(found), "scan_profile": key, "scan_profile_name": policy.profile_name(key),
+            "missing": [i for i in ids if i not in found]}
 
 
 @app.delete("/api/easm/targets/{tid}")
@@ -1351,6 +1395,8 @@ def start_scan(request: Request, data: dict = Body(default={})):
         raise HTTPException(400, str(exc))
     if scan_profile and mode != "full":
         raise HTTPException(400, "A scan profile applies to a full scan; leave profile out for a passive, fast or deep-only scan")
+    if not scan_profile and tid and mode == "full":   # the seed's own profile, when it names one
+        scan_profile = policy.seed_profile(tid)
     node_id = data.get("node_id")
     if node_id not in (None, "", 0):
         if groups:
@@ -1405,7 +1451,7 @@ def start_scan(request: Request, data: dict = Body(default={})):
 def scan_profiles():
     """The profiles a Scan now / Run now / re-run can pick, fastest first, and the profile the On-demand policy matches
     (what a run without a profile does). Each scan row's scan_profile says which one a past run used."""
-    return {"profiles": policy.profiles_brief(), "ondemand_profile": policy.profile_of(policy.get("ondemand"))}
+    return {"profiles": policy.profiles_brief(), "ondemand_profile": policy.cadence_profile_key("ondemand")}
 
 
 # weighted pipeline phases → a monotonic overall progress and a real ETA (per scan job)
@@ -4101,6 +4147,8 @@ def put_policies(request: Request, data: dict = Body(...)):
         db.set_settings({"weekly_scan_enabled": "1" if data["weekly_enabled"] else "0"})
         targets.append("weekly-schedule")
     updates = data.get("policies") if isinstance(data.get("policies"), dict) else {k: v for k, v in data.items() if k in policy.CADENCES}
+    if isinstance(data.get("cadence_profiles"), dict):   # {cadence: profile key | ""}: follow a profile, or stop
+        updates = {**(updates or {}), **{k: str(v or "") for k, v in data["cadence_profiles"].items()}}
     if updates:
         saved, errors = policy.save(updates, who=who)
         if errors:
@@ -4108,7 +4156,8 @@ def put_policies(request: Request, data: dict = Body(...)):
             raise HTTPException(400, f"{first[0]}: {first[1][0]}" if first[0] != "_" else first[1][0])
         targets += sorted(updates)
     elif not targets:
-        raise HTTPException(400, "send {policies: {ondemand|weekly: {step: value}}} and/or {weekly_enabled: true|false}")
+        raise HTTPException(400, "send {policies: {ondemand|weekly: {step: value}}}, {cadence_profiles: {ondemand|weekly: "
+                                 "profile key}} and/or {weekly_enabled: true|false}")
     request.state.audit_target = ",".join(targets)
     return policy.overview()
 
