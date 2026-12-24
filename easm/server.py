@@ -91,6 +91,7 @@ from . import ui_assetpage as _ui_assetpage; app.include_router(_ui_assetpage.ro
 from . import ui_risks as _ui_risks; app.include_router(_ui_risks.router)   # Risks: findings and exposures grouped by risk type (read-only)
 from . import ui_home as _ui_home; app.include_router(_ui_home.router)   # Overview home: coverage grid, program rings, emergent threats
 from . import ui_seeds as _ui_seeds; app.include_router(_ui_seeds.router)   # Discovery Seeds: seeds, assets per seed, validation, dynamic queries, discoveries review
+from . import ui_asset as _ui_asset; app.include_router(_ui_asset.router)   # asset side panel (per-source properties) + relationship graph per IP
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
