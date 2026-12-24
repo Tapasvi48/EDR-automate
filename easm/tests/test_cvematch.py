@@ -145,6 +145,34 @@ class MatchTests(Base):
         self.assertEqual(len(out), 2)
         self.assertEqual(sum(v == "time budget" for v in cvematch.last_errors.values()), 4)
 
+    def test_errors_are_per_thread(self):
+        """Two hosts' calls on two verify threads: one host's error list is neither cleared by nor mixed into the
+        other's (a shared dict raised 'changed size during iteration' and lost a host's nmap result)."""
+        import threading
+        self.get.return_value = (None, "timed out")
+        gate_a, gate_b = threading.Event(), threading.Event()
+        seen = {}
+
+        def host_a():
+            cvematch.match_ports([APACHE], {})
+            gate_a.set()
+            gate_b.wait(5)                 # host B's call runs (and starts with an empty list) in between
+            seen["a"] = dict(cvematch.last_errors)
+
+        def host_b():
+            gate_a.wait(5)
+            cvematch.match_ports([{"port": 22, "product": "OpenSSH", "version": "1.0"}], {})
+            seen["b"] = dict(cvematch.last_errors)
+            gate_b.set()
+        ts = [threading.Thread(target=host_a), threading.Thread(target=host_b)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(list(seen["a"]), ["cpe:/a:apache:http_server:2.4.7"])
+        self.assertEqual(list(seen["b"]), ["cpe:/a:openbsd:openssh:1.0"])
+        self.assertEqual(dict(cvematch.last_errors), {})   # this (test) thread made no call
+
     def test_cache_used_and_list_value_accepted(self):
         self.cache.side_effect = lambda ns, key, ttl, fn, neg_ttl=0: [
             {"by": "vulners", "cves": [["CVE-2017-15715", 8.1]]}, None]

@@ -3704,9 +3704,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
                     rec.setdefault("vulns", []).extend(
                         v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
-                    if cvematch.last_errors:
+                    errs_now = dict(cvematch.last_errors)   # this thread's call only
+                    if errs_now:
                         with _apply_lock:
-                            cve_errs.extend(sorted(set(cvematch.last_errors.values()))[:2])
+                            cve_errs.extend(sorted(set(errs_now.values()))[:2])
             if errs:
                 with _apply_lock:
                     unreliable_ips.add(ip)

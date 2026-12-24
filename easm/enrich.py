@@ -507,7 +507,7 @@ def httpx_probe(ip, targets, hostname=None, s=None):
             r = _curl_one(url + "/")
             scheme = "https" if r is not None else scheme
         if r is None:
-            why = _CURL_FAIL.get(url + "/", "")
+            why = _CURL_FAIL.pop(url + "/", "")   # read once: the dict would otherwise keep every failed URL forever
             if why.startswith("timed out") or why.startswith("TLS handshake failed") or why.startswith("empty reply"):
                 _silent(ip, port, f"curl: {why.split(' (')[0]}")
             continue
