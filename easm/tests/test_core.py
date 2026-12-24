@@ -2,6 +2,7 @@
     python -m unittest discover -s easm/tests -t .
 from the repository root (or inside the container with `python -m unittest easm.tests.test_core`)."""
 import subprocess
+import json
 import unittest
 from datetime import timedelta
 from unittest import mock
@@ -163,6 +164,64 @@ class TestsslParsingTests(unittest.TestCase):
             self.assertEqual(enrich.testssl_probe("45.33.32.156", 443), [])
         enrich._engine_sink.set(None)
         self.assertEqual(sink, {"testssl"})
+
+
+class TestsslShapesTests(unittest.TestCase):
+    """testssl.sh --jsonfile-pretty nests the check rows under one record per target; read as flat it gave nothing."""
+    PRETTY = {"Invocation": "testssl ...", "scanResult": [{
+        "targetHost": "127.0.77.11", "ip": "127.0.77.11", "port": "8443", "service": "HTTP",
+        "protocols": [{"id": "SSLv3", "severity": "OK", "finding": "not offered"},
+                      {"id": "TLS1", "severity": "LOW", "finding": "offered (deprecated)"}],
+        "serverDefaults": [{"id": "cert_keySize", "severity": "MEDIUM", "finding": "RSA 1024 bits"},
+                           {"id": "cert_expirationStatus", "severity": "OK", "finding": ">= 60 days"}],
+        "vulnerabilities": [{"id": "SWEET32", "cve": "CVE-2016-2183", "severity": "LOW",
+                             "finding": "uses 64 bit block ciphers"},
+                            {"id": "heartbleed", "severity": "OK", "finding": "not vulnerable, no heartbeat extension"}],
+        "rating": [{"id": "overall_grade", "severity": "CRITICAL", "finding": "T"}]}]}
+
+    def test_pretty_and_flat_shapes_give_the_same_findings(self):
+        flat = [r for t in self.PRETTY["scanResult"] for k, v in t.items() if isinstance(v, list) for r in v]
+        a = enrich.testssl_items(self.PRETTY, "127.0.77.11", 8443)
+        b = enrich.testssl_items(flat, "127.0.77.11", 8443)
+        self.assertEqual([r["vuln_id"] for r in a], [r["vuln_id"] for r in b])
+        self.assertIn("tls-weak-key", [r["vuln_id"] for r in a])
+        self.assertIn("testssl-sweet32", [r["vuln_id"] for r in a])
+        self.assertNotIn("testssl-heartbleed", [r["vuln_id"] for r in a])
+
+    def test_certificate_rows_take_the_house_finding_and_grade(self):
+        rows = [{"id": "cert_chain_of_trust", "severity": "CRITICAL", "finding": "failed (self signed)."},
+                {"id": "cert_expirationStatus", "severity": "CRITICAL", "finding": "expired"},
+                {"id": "cert_notAfter", "severity": "CRITICAL", "finding": "2021-01-01 00:00"},
+                {"id": "cert_trust", "severity": "HIGH", "finding": "certificate does not match supplied URI"},
+                {"id": "cert_revocation", "severity": "HIGH", "finding": "Neither CRL nor OCSP URI provided"},
+                {"id": "cipherlist_aNULL", "severity": "CRITICAL", "finding": "offered"},
+                {"id": "TLS1", "severity": "LOW", "finding": "offered (deprecated)"},
+                {"id": "TLS1_1", "severity": "LOW", "finding": "offered (deprecated)"},
+                {"id": "BEAST_CBC_TLS1", "severity": "MEDIUM", "finding": "AES128-SHA"},
+                {"id": "BEAST", "severity": "LOW", "finding": "VULNERABLE -- but also supports higher protocols"}]
+        got = {r["vuln_id"]: r["severity"] for r in enrich.testssl_items(rows, "127.0.77.11", 443)}
+        self.assertEqual(got, {"tls-self-signed": "medium", "tls-expired-cert": "high", "testssl-cert-revocation": "low",
+                               "ssl-weak-cipher": "medium", "ssl-proto-tls10": "medium", "testssl-beast": "low"})
+
+    def test_probe_runs_the_finding_sections_into_a_flat_file(self):
+        seen = {}
+
+        def fake_run(cmd, timeout=None, engine=None, **kw):
+            seen["cmd"] = cmd
+            path = cmd[cmd.index("--jsonfile") + 1]
+            with open(path, "w") as fh:
+                json.dump([{"id": "TLS1", "severity": "LOW", "finding": "offered (deprecated)"}], fh)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(enrich.sources, "tool_exe", return_value="/usr/bin/testssl"), \
+             mock.patch.object(enrich, "_run", side_effect=fake_run):
+            rows = enrich.testssl_probe("127.0.77.11", 8443)
+        self.assertEqual([r["vuln_id"] for r in rows], ["ssl-proto-tls10"])
+        cmd = seen["cmd"]
+        self.assertNotIn("--fast", cmd)
+        self.assertNotIn("--jsonfile-pretty", cmd)
+        for flag in ("-p", "-s", "-f", "-S", "-U", "--overwrite"):
+            self.assertIn(flag, cmd)
+        self.assertNotIn("-c", cmd)   # client simulation: half the run, read by nothing
 
 
 class LeakIXParsingTests(unittest.TestCase):

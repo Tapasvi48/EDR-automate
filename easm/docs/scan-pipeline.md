@@ -165,7 +165,7 @@ tlsx / sslscan / testssl run on TLS ports only. scanme.nmap.org has **no TLS ser
 ```
 $ tlsx -u 45.33.32.156:443 -json -silent -tv -cipher -ex -ss -mm -timeout 8 -retry 1      → (no answer on 443)
 $ sslscan --no-colour --no-failed --xml=- host:443
-$ testssl --fast --quiet --warnings off --jsonfile-pretty report.json host:443
+$ testssl --quiet --warnings off --nodns min -p -s -f -S -U --overwrite --jsonfile report.json host:443
 ```
 
 On a TLS host they give: TLS version and cipher, expired / self-signed / host-mismatch flags (tlsx); every accepted

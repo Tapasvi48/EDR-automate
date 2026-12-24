@@ -725,6 +725,14 @@ def sslscan_probe(ip, port):
 
 
 TESTSSL_TIMEOUT = 90
+# testssl.sh sections: protocols, cipher categories, forward secrecy, server defaults (certificate) and every
+# vulnerability check. Not client simulation (-c), server cipher order (-P), HTTP headers (-h, the curl probe reads
+# them) or the rating: those took more than half of a run (60-70 s on one port, measured) and no finding reads them.
+# --fast is gone: testssl.sh itself warns it "can have some undesired side effects". --nodns min: no rDNS / MX
+# lookups that wait out a resolver on a network without outside DNS. The flat --jsonfile is one row per check
+# (id / severity / finding), the shape testssl_items reads.
+TESTSSL_ARGS = ["--quiet", "--warnings", "off", "--nodns", "min", "--connect-timeout", "5", "--openssl-timeout", "5",
+                "-p", "-s", "-f", "-S", "-U", "--overwrite"]
 
 
 def testssl_probe(ip, port, timeout=None):
@@ -745,9 +753,7 @@ def testssl_probe(ip, port, timeout=None):
     try:
         # through `_run` rather than a bare subprocess.run: a testssl that timed out must be named as an engine that
         # did not answer, or its silence reads as a completed measurement and last scan's finding on this port is closed
-        _run([exe, "--fast", "--quiet", "--warnings", "off", "--connect-timeout", "5", "--openssl-timeout", "5",
-              "--jsonfile-pretty", path, f"{ip}:{port}"],
-             timeout=timeout, engine="testssl")
+        _run([exe, *TESTSSL_ARGS, "--jsonfile", path, f"{ip}:{port}"], timeout=timeout, engine="testssl")
         try:
             with open(path) as fh:
                 data = json.load(fh)
@@ -758,14 +764,57 @@ def testssl_probe(ip, port, timeout=None):
             os.unlink(path)
         except OSError:
             pass
-    data = data if isinstance(data, list) else (data.get("scanResult") or data.get("results") or []) if isinstance(data, dict) else []
     return testssl_items(data, ip, port)
 
 
+def testssl_rows(data):
+    """testssl.sh's check rows from either JSON shape: the flat --jsonfile array ([{id, severity, finding}, ...]) or the
+    --jsonfile-pretty object, whose scanResult holds ONE record per target with the rows grouped under section keys
+    ({"protocols": [...], "vulnerabilities": [...], ...}). The pretty shape used to be read as if it were flat: the
+    one target record has no id, so every testssl run (60-70 s per host) produced no finding at all."""
+    if isinstance(data, dict):
+        data = data.get("scanResult") or data.get("results") or []
+    rows = []
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            rows.append(item)
+        elif "id" in item:
+            rows.append(item)
+        else:   # a pretty target record: its sections' rows
+            for val in item.values():
+                if isinstance(val, list):
+                    rows += [x for x in val if isinstance(x, dict)]
+    return rows
+
+
+SEV_ORDER = ["info", "low", "medium", "high", "critical"]
+# testssl.sh grades certificate facts much harder than the other TLS engines do (a self-signed certificate is
+# CRITICAL, no OCSP / CRL URI is HIGH), and the merge keeps the worse grade of two engines, so a port would read
+# critical for the same fact openssl calls medium. Certificate rows that state a fact the openssl / sslscan probe
+# already reports become that finding, with its grade; identity rows that only mean "scanned by IP address" go.
+_TESTSSL_CERT_CAP = {"cert_subjectaltname": "low", "cert_revocation": "low", "cert_extlifespan": "low",
+                     "cert_chain_of_trust": "medium"}
+_TESTSSL_DROP = {"cert_notafter", "cert_notbefore"}   # the expiration status row says it (beast_cbc_*: BEAST's cipher list)
+
+
+def _testssl_house_id(test_id, finding):
+    tid = test_id.lower()
+    if tid == "cert_chain_of_trust" and re.search(r"self.?signed", finding, re.I):
+        return "tls-self-signed"
+    if tid == "cert_expirationstatus" and re.search(r"\bexpired\b", finding, re.I):
+        return "tls-expired-cert"
+    try:   # the merge's own alias table (testssl-tls1 -> ssl-proto-tls10, ...); lazy: scanner imports this module
+        from .scanner import VULN_ALIASES
+    except ImportError:
+        return None
+    return VULN_ALIASES.get("testssl-" + re.sub(r"[^a-z0-9]+", "-", tid).strip("-")[:60])
+
+
 def testssl_items(data, ip, port):
-    """testssl.sh's JSON array as finding records."""
+    """testssl.sh's JSON (flat or pretty) as finding records."""
     out = []
-    for item in data:
+    by_ip = bool(re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", str(ip or "")))
+    for item in testssl_rows(data):
         if not isinstance(item, dict):
             continue
         severity = str(item.get("severity") or "").lower()
@@ -785,14 +834,32 @@ def testssl_items(data, ip, port):
             severity = "info"
         if re.search(r"not vulnerable|not offered|not present|not supported|no vulnerability", finding, re.I):
             continue
-        vid = "testssl-" + re.sub(r"[^a-z0-9]+", "-", test_id.lower()).strip("-")[:60]
-        out.append({"port": port, "vuln_id": vid, "name": finding[:160], "severity": severity, "cvss": 0,
-                    "source": "testssl", "category": "TLS configuration", "kev": 0, "epss": 0,
-                    "remediation": "Review the TLS setting reported by testssl.sh and disable obsolete protocols or weak cryptography.",
-                    "info": {"test": test_id, "ip": ip, "port": port}})
+        low_id = test_id.lower()
+        if low_id in _TESTSSL_DROP or low_id.startswith("beast_cbc_") or (low_id == "cert_trust" and by_ip):
+            continue   # cert_trust: "does not match supplied URI" — the URI was an IP address, never a name
+        vid = "testssl-" + re.sub(r"[^a-z0-9]+", "-", low_id).strip("-")[:60]
+        house = _testssl_house_id(test_id, finding)
+        if house in META:   # the other engines' finding of the same fact: its id, name and grade
+            name, sev, cvss, cat, fix = META[house]
+            out.append({"port": port, "vuln_id": house, "name": name, "severity": sev, "cvss": cvss, "source": "testssl",
+                        "category": cat, "kev": 0, "epss": 0, "remediation": fix,
+                        "info": {"test": test_id, "finding": finding[:160], "ip": ip, "port": port}})
+        else:
+            cap = _TESTSSL_CERT_CAP.get(low_id)
+            if cap and SEV_ORDER.index(severity) > SEV_ORDER.index(cap):
+                severity = cap
+            out.append({"port": port, "vuln_id": vid, "name": finding[:160], "severity": severity, "cvss": 0,
+                        "source": "testssl", "category": "TLS configuration", "kev": 0, "epss": 0,
+                        "remediation": "Review the TLS setting reported by testssl.sh and disable obsolete protocols or weak cryptography.",
+                        "info": {"test": test_id, "ip": ip, "port": port}})
         if len(out) >= 30:
             break
-    return out
+    seen, uniq = set(), []
+    for r in out:   # TLS 1.0 and TLS 1.1 rows are one house finding
+        if r["vuln_id"] not in seen:
+            seen.add(r["vuln_id"])
+            uniq.append(r)
+    return uniq
 
 
 def _grade(expired, self_signed, ssl23, heartbleed, tls10, weak):
