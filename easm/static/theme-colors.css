@@ -233,6 +233,7 @@ html.dark .hover\:bg-crit\/5:hover { background-color: rgb(var(--c-crit) / 0.05)
 html.dark .hover\:bg-crit\/10:hover { background-color: rgb(var(--c-crit) / 0.1); }
 html.dark .hover\:bg-crit\/20:hover { background-color: rgb(var(--c-crit) / 0.2); }
 html.dark .hover\:bg-elevated:hover { background-color: rgb(var(--c-elevated) / 1); }
+html.dark .hover\:bg-good\/10:hover { background-color: rgb(var(--c-good) / 0.1); }
 html.dark .hover\:bg-good\/20:hover { background-color: rgb(var(--c-good) / 0.2); }
 html.dark .hover\:bg-serious\/20:hover { background-color: rgb(var(--c-serious) / 0.2); }
 html.dark .hover\:bg-surface2\/30:hover { background-color: rgb(var(--c-surface2) / 0.3); }

@@ -90,6 +90,7 @@ from . import ui_dashboards as _ui_dashboards; app.include_router(_ui_dashboards
 from . import ui_assetpage as _ui_assetpage; app.include_router(_ui_assetpage.router)   # asset page: certs, related hosts, logbook, commands per IP
 from . import ui_risks as _ui_risks; app.include_router(_ui_risks.router)   # Risks: findings and exposures grouped by risk type (read-only)
 from . import ui_home as _ui_home; app.include_router(_ui_home.router)   # Overview home: coverage grid, program rings, emergent threats
+from . import ui_seeds as _ui_seeds; app.include_router(_ui_seeds.router)   # Discovery Seeds: seeds, assets per seed, validation, dynamic queries, discoveries review
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 

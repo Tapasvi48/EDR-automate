@@ -373,6 +373,7 @@ const NAV = [
   ["screenshots", "Screenshots", "Inventory", "camera", "Site mirror of every web service — each page with its screenshot and the HTML it served."],
   ["technologies", "Technologies", "Inventory", "stack", "Web servers, frameworks, CMS and libraries across the surface — with the assets that expose them."],
   ["identities", "Identities", "Inventory", "users-three", "E-mail identities from OSINT recon and accounts from imported breach data — no directory source."],
+  ["seeds", "Discovery Seeds", "External Attack Surface", "crosshair", "The domains, IP ranges and addresses discovery starts from — and what they led to."],
   ["vulns", "Vulnerabilities", "Risk", "warning", "Findings from passive and active scans, ranked by risk."],
   ["takeover", "Takeover Risk", "Risk", "link-break", "Dangling sub-domains that point at claimable third-party services."],
   ["events", "Events", "Risk", "eye", "Alerts and deviations in one stream — open and closed."],
