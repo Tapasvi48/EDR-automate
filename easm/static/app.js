@@ -380,6 +380,7 @@ const NAV = [
   ["reports", "Reports & SLA", "Risk", "file-text", "Change digest, executive summary, exports, certificate expiry, finding SLA and bulk seed import."],
   ["workspace", "Query Builder", "Queries & Automation", "terminal-window", "Build a query across every asset type."],
   ["savedqueries", "Saved Queries", "Queries & Automation", "bookmark-simple", "Query definitions your team has reused."],
+  ["widgets", "Widgets", "Queries", "squares-four", "Chart any saved query or filter and pin it to My dashboard."],
   ["referencelists", "Reference Lists", "Queries & Automation", "list-bullets", "Curated value lists that queries can match against."],
   ["workflows", "Workflows", "Queries & Automation", "flow-arrow", "Automations that act on query results."],
   ["importfeeds", "Import Feeds", "Administration", "download-simple", "Scheduled imports that enrich the surface."],
