@@ -408,7 +408,8 @@ DEFAULT_SETTINGS = {
     "cve_match_budget": "120",             # seconds of CVE lookups per host at most
     "cve_match_max_per_port": "25",        # CVE findings kept per port (highest CVSS first)
     "verify_workers": "16",                # nmap verification runs at once (one per live host)
-    "identity_workers": "8",               # RDAP / whois owner lookups at once at the end of a scan
+    "identity_workers": "8",               # RDAP / whois owner lookups at once (they start as each host is verified)
+    "identity_wait": "20",                 # at the end of a scan, wait at most this long (s) for owner lookups still running; the rest finish in the background
     "curl_timeout": "8",                   # curl web probe per URL (s)
     "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
     "openssl_timeout": "15",               # openssl s_client certificate read per port (s)

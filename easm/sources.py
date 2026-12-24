@@ -435,6 +435,9 @@ def passive_lookup(ip, s, sources=None):
     want = {str(x).strip().lower() for x in sources} if sources is not None else \
            {x.strip().lower() for x in (s.get("passive_sources") or "internetdb").split(",") if x.strip()}
     out = {"ports": [], "vulns": [], "hostnames": [], "source": "passive", "errors": {}}
+    from . import intel
+    if intel.is_ip(ip) and not intel.is_public(ip):
+        return out   # a private / loopback / reserved address has no internet-database record: nothing is asked
     seen_ports, seen_cves = set(), set()
 
     def add_ports(plist, via):

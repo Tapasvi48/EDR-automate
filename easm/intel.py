@@ -51,6 +51,25 @@ def _get(url, timeout=20, params=None, retries=2):
     return None, last or "request failed"
 
 
+# addresses no outside registry or internet database knows: private (RFC 1918 / ULA), loopback, link-local, CGNAT,
+# "this network", multicast and reserved. (The documentation ranges stay "public": they appear only in examples.)
+_NON_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"))
+
+
+def is_public(value):
+    """False for an address no RDAP / routing / InternetDB service has a record of (private, loopback, link-local,
+    CGNAT, multicast, reserved): such an address is never sent to an outside service."""
+    try:
+        a = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return not any(a.version == n.version and a in n for n in _NON_PUBLIC)
+
+
 def is_ip(value):
     try:
         ipaddress.ip_address(value)
@@ -197,8 +216,8 @@ def routing(ip):
 def host_identity(ip):
     """{asn, asn_holder, netname, country, org} for one IP — the 'who owns this / where is it routed' summary used to
     group hosts on the dashboard and the host page. Cached per /24 so a whole range costs one pair of lookups."""
-    if not is_ip(ip):
-        return {}
+    if not is_public(ip):
+        return {}   # no registry record outside the public address space: nothing to ask
     try:
         key = ".".join(ip.split(".")[:3]) if "." in ip else ip
     except Exception:  # noqa: BLE001
@@ -206,8 +225,11 @@ def host_identity(ip):
     with _IDENT_LOCK:
         if key in _IDENT_CACHE:
             return _IDENT_CACHE[key]
-    route, rerr = routing(ip)
-    whois, werr = rdap_ip(ip)
+    # the two lookups are independent: side by side, a cold host costs the slower one, not both
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fr, fw = ex.submit(routing, ip), ex.submit(rdap_ip, ip)
+        (route, rerr), (whois, werr) = fr.result(), fw.result()
     if not route and not whois:
         # both lookups failed (a certificate error, a blocked network): nothing to cache, ask again next time
         return {"errors": {"routing": rerr or "no answer", "whois": werr or "no answer"}}
@@ -258,6 +280,9 @@ def passive_profile(ip_or_host, settings=None):
            "passive": {"ports": [], "vulns": [], "hostnames": [], "cpes": [], "tags": []}, "errors": {}}
     if not ip:
         out["errors"]["resolve"] = "could not resolve host name"
+        return out
+    if not is_public(ip):
+        out["errors"]["scope"] = "private / reserved address: no public registry or internet-database record"
         return out
     # the three lookups are independent remote calls — run them together so a cold profile costs the slowest one,
     # not the sum (sequentially this took ~25s and the host drawer looked frozen)
