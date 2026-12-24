@@ -2674,114 +2674,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
 }
 
 const VIEWS = {
-  /* ---------- Attack Surface overview — spec §1 (r7_1): hero + ratio bar + priority actions + external cards ---------- */
-  async overview(v) {
-    const [ov, dash, dm, ai, idres] = await Promise.all([
-      api("/overview"), api("/dashboards").catch(() => null), api("/domains").catch(() => ({ rows: [], total: 0 })), api("/ai/summary").catch(() => null),
-      api("/identities").catch(() => ({ rows: [] })),
-    ]);
-    const S = (dash && dash.summary) || {};
-    const ORANGE = "#F04E23";
-    const nIps = S.external_ips ?? ov.hosts_up, nSvc = S.network_services ?? ov.open_ports, nCerts = S.certs ?? (ov.tls_stats || {}).total ?? 0;
-    const nDoms = (S.domains ?? dm.total ?? 0) + (S.subdomains ?? 0);
-    const CLOUDY = /amazon|\baws\b|google|azure|microsoft|cloudflare|oracle|alibaba|digitalocean|hetzner|ibm/i;
-    let cloudN = 0; (ov.by_owner || []).forEach((r) => { if (CLOUDY.test(r.org || "")) cloudN += r.hosts; });
-    cloudN = Math.min(cloudN, ov.hosts_up || 0);
-    const onPrem = Math.max(0, (ov.hosts_up || 0) - cloudN);
-    const tot = Math.max(1, ov.hosts_up || 1);
-    const pctOn = Math.max(4, Math.min(96, Math.round((onPrem / tot) * 100))), pctCloud = 100 - pctOn;
-    // identities come from what recon actually collected — OSINT e-mails and imported breach accounts, nothing inferred
-    const idRows = (idres && idres.rows) || [];
-    const PRIV_LOCAL = ["root", "admin", "administrator", "postmaster", "webmaster", "hostmaster", "abuse", "sysadmin", "devops", "security"];
-    const nIds = idRows.length, nAdm = idRows.filter((r) => r.privileged || PRIV_LOCAL.includes(String(r.name || "").split("@")[0].toLowerCase())).length;
-    const tls = ov.tls_stats || {};
-    const chev = `<span class="ml-1">›</span>`;
-    const statLink = (n, l, go, cap) => `<button data-ovgo="${go}" class="text-right group shrink-0"><div class="text-[26px] leading-none font-semibold tnum text-[#17181c]">${fmt(n)}</div><div class="text-[14px] text-[#6b7280] mt-1.5 inline-flex items-center group-hover:text-accent transition-colors">${l}${chev}</div>${cap ? `<div class="text-[11.5px] text-muted mt-0.5">${cap}</div>` : ""}</button>`;
-    const prioCard = (i, num, label, desc, href) => `<a href="${href}" class="r7card block p-6 hover:shadow-md transition-shadow">
-      <div class="flex items-center gap-2.5 flex-wrap"><span style="color:${ORANGE}">${ph(i, "text-[22px]")}</span><span class="text-[28px] leading-none font-bold tnum text-[#17181c]">${fmt(num)}</span><span class="text-[15px] text-[#6b7280]">${label}</span></div>
-      <div class="text-[14px] text-[#3c4048] mt-3 leading-snug">${desc}</div></a>`;
-    const extCard = (i, num, label, desc, go) => `<button data-ovgo="${go}" class="r7card p-6 text-left hover:shadow-md transition-shadow">
-      <div class="flex items-center gap-2.5 flex-wrap"><span style="color:${ORANGE}">${ph(i, "text-[22px]")}</span><span class="text-[26px] leading-none font-bold tnum text-[#17181c]">${fmt(num)}</span><span class="text-[15px] text-[#6b7280]">${label}</span></div>
-      <div class="text-[14px] text-[#3c4048] mt-3 leading-snug">${desc}</div></button>`;
-    const scoreColor = (s) => (s >= 80 ? "#b3261e" : s >= 55 ? "#ea580c" : s >= 30 ? "#c77700" : "#1e7f4f");
-    const INK = "#17181c", INK2 = "#3c4048";
-    const aiCol = scoreColor((ai && ai.score) || 0);
-    const SF = ov.surfaces || { external: {}, internal: {} };
-    const EDR = ov.edr || { configured: false, total: 0, protected: 0, missing: 0, rows: [] };
-    const covPct = EDR.total ? Math.round((EDR.protected || 0) / EDR.total * 100) : 0;
-    // Compact EDR coverage strip — one headline number, same visual weight as the boxes around it.
-    const covTone = covPct >= 80 ? "#1e7f4f" : covPct >= 50 ? "#c77700" : "#b3261e";
-    // EDR coverage as a compact box — one headline number, same shape as the surface tiles beside it.
-    const edrStrip = () => {
-      if (!EDR.configured) return `<button data-ovgo="connectors" class="r7card p-6 text-left hover:shadow-md transition-shadow">
-        <div class="flex items-center gap-2.5 flex-wrap"><span style="color:${ORANGE}">${ph("shield-half", "text-[22px]")}</span><span class="text-[26px] leading-none font-bold tnum text-[#6b7280]">—</span><span class="text-[15px] text-[#6b7280]">EDR coverage</span></div>
-        <div class="text-[14px] text-[#3c4048] mt-3 leading-snug">Connect the console inventory on the Connectors page</div></button>`;
-      return `<button data-ovgo="assets" class="r7card p-6 text-left hover:shadow-md transition-shadow">
-        <div class="flex items-center gap-2.5 flex-wrap"><span style="color:${ORANGE}">${ph("shield-half", "text-[22px]")}</span><span class="text-[26px] leading-none font-bold tnum" style="color:${covTone}">${covPct}%</span><span class="text-[15px] text-[#6b7280]">EDR coverage</span></div>
-        <div class="text-[14px] text-[#3c4048] mt-3 leading-snug">${fmt(EDR.protected)} of ${fmt(EDR.total)} live assets protected${EDR.missing ? ` · ${fmt(EDR.missing)} without an agent` : ""}</div></button>`;
-    };
-    const surfCard = (surf) => `<div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-6">
-        ${extCard("crosshair", surf.targets || 0, "Seeds", "Active scopes feeding this surface", "attacksurface?tab=seeds")}
-        ${extCard("hard-drives", surf.hosts || 0, "Live hosts", "Reachable assets on this surface", "assets")}
-        ${extCard("plugs-connected", surf.open_ports || 0, "Open ports", "Listening services discovered", "qservices")}
-        ${extCard("warning", surf.vulns || 0, "Open findings", "Unresolved vulnerabilities", "vulns")}</div>`;
-    // Active scanning is truth; passive intelligence is an unverified delta — stated once, up front.
-    const ev = ov.evidence || {};
-    const evNum = (n, unit) => `<span class="font-semibold tnum">${fmt(n || 0)}</span> <span class="text-[#6b7280]">${unit}</span>`;
-    const evStrip = `<div class="r7card px-5 py-3 flex flex-wrap items-center gap-x-7 gap-y-2 text-[12.5px] text-[#3c4048]">
-        <span class="eyebrow">Source</span>
-        <button data-ev="active" class="inline-flex items-center gap-1.5 text-good hover:underline" title="Open the services we proved with an active scan">${ph("check-circle", "text-[14px]")} Active · measured by our scans · ${evNum((ev.ports || {}).active, "services")} · ${evNum((ev.vulns || {}).active, "findings")}</button>
-        <button data-ev="passive" class="inline-flex items-center gap-1.5 text-info hover:underline" title="Open the services only a third-party database claims">${ph("binoculars", "text-[14px]")} Passive · claimed by a database, not confirmed by us · ${evNum((ev.ports || {}).passive, "services")} · ${evNum((ev.vulns || {}).passive, "findings")}</button>
-        <span class="ml-auto text-muted">${ph("hard-drives", "text-[13px]")} ${plural((ev.hosts || {}).active || 0, "host")} proved live · ${plural((ev.hosts || {}).passive || 0, "host")} known only from databases</span></div>`;
-    v.innerHTML = `<div class="space-y-4 anim">
-      <div class="r7card relative overflow-hidden">
-        <div class="absolute inset-0 pointer-events-none" style="background:linear-gradient(105deg,#ffffff 0%,#fdf1ea 55%,rgba(245,198,165,.3) 100%)"></div>
-        <div class="relative p-6">
-          <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
-            <div class="flex items-center gap-2.5"><span style="color:${ORANGE}">${ph("hexagon-three", "text-[22px]")}</span><span class="text-[20px]">Your Attack Surface</span></div>
-            <div class="flex items-center gap-3.5">
-              <button id="ov-info" class="inline-flex items-center gap-1.5 text-[13px] text-[#6b7280] hover:text-[#17181c]">${ph("info", "text-[14px]")}Understanding your data</button>
-              <button id="ov-query" class="h-8 px-3 rounded text-[12px] text-white" style="background:#3d4451">Query your Attack Surface</button></div></div>
-          <div class="flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
-            <div class="min-w-[300px] flex-1 max-w-[680px]">
-              <div class="flex items-end justify-between text-[30px] font-bold tnum text-[#17181c]">
-                <span class="inline-flex items-center gap-2">${ph("building", "text-[18px] font-normal text-[#3c4048]")}${fmt(onPrem)}</span>
-                <span class="inline-flex items-center gap-2">${ph("cloud", "text-[18px] font-normal text-[#3c4048]")}${fmt(cloudN)}</span></div>
-              <div class="mt-3 h-[10px] rounded-full overflow-hidden flex gap-[2px]" style="background:#ece7e1">
-                <div class="h-full rounded-l-full" style="width:${pctOn}%;background:#f04e23"></div>
-                <div class="h-full rounded-r-full" style="width:${pctCloud}%;background:#8c3a1b"></div></div>
-              <div class="mt-2 flex justify-between text-[13px] text-[#3c4048]"><span>On-Premises Assets</span><span>Cloud Assets</span></div></div>
-            <div class="flex items-start gap-10 flex-wrap">
-              ${statLink(ov.hosts_up, "Total Assets", "assets", "measured by scans")}
-              ${statLink(nIds, "Total Identities", "identities", "claimed, not verified")}
-              ${statLink(nAdm, "Privileged Identities", "identities", "claimed, not verified")}
-            </div></div></div></div>
-      ${evStrip}
-      <div class="flex items-center justify-between mt-7"><div class="text-[20px] font-semibold text-[#17181c]">Priority Actions</div><a href="#dashboards" class="r7btn">View Dashboards</a></div>
-      <div class="grid md:grid-cols-2 xl:grid-cols-4 gap-6">
-        ${prioCard("shield-warning", (ov.vulns || {}).kev || 0, "Known-exploited vulnerabilities", "Confirmed by an active scan — CISA KEV findings on your surface, remediate these first", "#vulns?kev=1")}
-        ${prioCard("plugs-connected", ov.risky_ports || 0, "High-risk services exposed", "Confirmed open services with a high risk score — review and restrict", "#qservices")}
-        ${prioCard("certificate", (tls.expired || 0) + (tls.month || 0), "Certificates expired or expiring", "TLS certificates expired or expiring within 30 days — renew them", "#certificates")}
-        ${prioCard("git-diff", ov.changes_7d || 0, "Changes / deviations (7d)", "Ports, hosts and findings that moved since the baseline — review the deltas", "#changes")}
-      </div>
-      <div class="flex items-center justify-between mt-7"><div class="text-[20px] font-semibold text-[#17181c]">External Attack Surface</div><a href="#attacksurface" class="r7btn">View All</a></div>
-      <div class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-6">
-        ${extCard("globe-hemisphere-west", nDoms, "Domains", "Externally accessible domains and subdomains", "domains")}
-        ${extCard("wifi-high", nIps, "IP Addresses", "Externally accessible hosts", "qips")}
-        ${extCard("certificate", nCerts, "Certificates", "SSL Certificates on external hosts", "certificates")}
-        ${extCard("plugs-connected", nSvc, "Services", "Running services exposed on external hosts", "qservices")}
-        ${edrStrip()}
-      </div>
-      <div class="flex items-center justify-between mt-7"><div class="text-[20px] font-semibold text-[#17181c]">Internal Attack Surface</div><a href="#assets" class="r7btn">View All</a></div>
-      ${surfCard(SF.internal || {})}
-      <div class="flex flex-wrap items-center justify-between gap-3 pt-6 mt-4 border-t border-[#e4e6eb]">
-        <div class="flex items-center gap-3 text-[14px] text-[#3c4048]">Need assistance?<a href="#settings" class="r7btn !rounded-[14px]">Open platform settings</a></div></div></div>`;
-    v.querySelectorAll("[data-ovgo]").forEach((b) => b.onclick = () => { location.hash = b.dataset.ovgo; });
-    v.querySelectorAll("[data-aigo]").forEach((b) => b.onclick = () => { location.hash = b.dataset.aigo; });
-    $("#ov-query", v).onclick = () => { location.hash = "qips"; };
-    v.querySelectorAll("[data-ev]").forEach((b) => b.onclick = () => { location.hash = `#ports?evidence=${b.dataset.ev}`; });
-    $("#ov-info", v).onclick = () => toast("How these numbers are counted", false, "Total assets are hosts an active scan proved live. Identities are e-mail addresses found by reconnaissance or imported breach data — claimed, not verified. Active counts were measured by our own engines; passive counts are what third-party databases report and are not confirmed.");
-  },
+  /* overview(v): the Rapid7-style landing page lives in overview.js (VIEWS.overview) */
 
   async dashboard(v) {
     /* Scan Console (Dashboard 2) — Rapid7 Tasks layout: status tabs over a live task list, one task per seed. */
@@ -3745,7 +3638,17 @@ const VIEWS = {
     }
   },
 
-  async changes(v) { await tableView(v, "changes", "/changes", [
+  async changes(v) {
+    // deep links from the Overview: #changes?kind=new_port|port_open&scan=2|3 (server-side filters, shown as a chip)
+    const _cq = state.routeQuery || {}, cx = {};
+    if (/^[a-z_|-]+$/.test(_cq.kind || "")) cx.kind = _cq.kind;
+    if (/^[\d|]+$/.test(_cq.scan || "")) cx.scan = _cq.scan;
+    if (/^\d+$/.test(_cq.days || "")) cx.days = _cq.days;
+    const cxOn = !!(cx.kind || cx.scan || cx.days);
+    if (cxOn && state.tbl_changes) state.tbl_changes.page = 1;
+    const cxChip = (vv) => { if (vv.querySelector("[data-chfilter]")) return; const what = cx.kind ? devStyle(cx.kind.split("|")[0]).tag : "All changes";
+      vv.firstElementChild.insertAdjacentHTML("afterbegin", `<div data-chfilter class="card px-4 py-2.5 flex flex-wrap items-center gap-2 text-[12.5px]"><span class="text-muted">Showing</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(what)}</span>${cx.scan ? `<span class="text-muted">from scan ${cx.scan.split("|").map((x) => "#" + esc(x)).join(", ")}</span>` : ""}${cx.days ? `<span class="text-muted">in the last ${plural(+cx.days, "day")}</span>` : ""}<a href="#changes" class="ml-auto text-accent font-medium hover:underline">Show all changes</a></div>`); };
+    await tableView(v, "changes", "/changes", [
     ["at", "When", (r) => `<span class="text-fg2 whitespace-nowrap">${rel(r.at)}</span>`],
     ["kind", "Change", (r) => { const m = devStyle(r.kind); return `<span class="inline-block rounded-md px-2 py-1 text-[11.5px] font-medium leading-tight ${m.cls}">${esc(m.tag)}</span>`; }],
     ["ip", "Host", (r) => ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")],
@@ -3756,7 +3659,7 @@ const VIEWS = {
       <span class="block text-[12.5px] text-muted mt-0.5 truncate" title="${esc(r.detail)}">${esc(eventLine(r))} <button type="button" data-open-event="C${esc(r.id)}" class="text-[12px] font-medium text-accent hover:underline">Details</button></span></div>`; }],
     ["evidence", "Source", (r) => `<span class="flex flex-wrap items-center gap-1.5 max-w-[210px]">${srcCell(r)}</span>`],
     ["severity", "Severity", (r) => badge(r.severity)],
-  ], [], null, "Nothing has changed since the baseline.", ["Run a scan", "#dashboard"]); },
+  ], [], cxOn ? cxChip : null, cxOn ? "No changes match this filter." : "Nothing has changed since the baseline.", ["Run a scan", "#dashboard"], cx); },
 
   async alerts(v) {
     const tab = state.alertTab || "open";
