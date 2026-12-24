@@ -673,9 +673,6 @@ def _nmap_cmd(ip_or_net, profile):
     return cmd
 
 
-VULNERS_MAX_PER_PORT = 60
-
-
 # More vulnerability NSE scripts for the verify pass (user ask, Dec 23). Each one is in nmap's "safe" + "vuln"
 # categories and in none of intrusive / dos / brute / exploit / external, its code talks only to the scanned port (read
 # in nmap 7.94's scripts), and nmap runs it only where its port rule matches, so a host without SMB or TLS pays nothing.
@@ -758,33 +755,12 @@ def _nse_vulns_lib(scr, port, sid):
 
 
 def _nse_findings(scr, port, svc):
-    """Findings from the vulnerability NSE scripts of one port (see _nmap_detail_cmd). vulners lists the CVEs known for
-    the exact product + version nmap identified — a version match, not an exploit attempt, so each finding says so."""
+    """Findings from the vulnerability NSE scripts of one port (see _nmap_detail_cmd). Only scripts that test the
+    service count: nmap's vulners script (CVEs listed for a product version) is no longer run, and its output in an
+    older or imported nmap XML is ignored, because a version alone does not prove a vulnerability (easm/vulnview.py)."""
     sid, out = scr.get("id"), []
-    product = " ".join(x for x in ((svc.get("product") or "") if svc is not None else "", (svc.get("version") or "") if svc is not None else "") if x)
     if sid == "vulners":
-        for cpe_t in scr.findall("table"):
-            cpe = cpe_t.get("key") or ""
-            for t in cpe_t.findall("table"):
-                e = {x.get("key"): (x.text or "") for x in t.findall("elem")}
-                vid = (e.get("id") or "").upper()
-                if (e.get("type") or "").lower() != "cve" or not re.fullmatch(r"CVE-\d{4}-\d{4,7}", vid):
-                    continue
-                try:
-                    cvss = float(e.get("cvss") or 0)
-                except ValueError:
-                    cvss = 0.0
-                sev = "critical" if cvss >= 9 else "high" if cvss >= 7 else "medium" if cvss >= 4 else "low"
-                exploit = (e.get("is_exploit") or "").lower() == "true"
-                out.append({"port": port, "vuln_id": vid, "name": f"{vid} in {product or cpe}", "severity": sev, "cvss": cvss,
-                            "source": "nmap-vulners", "category": "Known CVE for the detected version",
-                            "kev": 0, "epss": 0, "remediation": f"Upgrade {product or 'the service'} to a release that fixes {vid}.",
-                            "info": {"cpe": cpe, "product": product, "exploit_public": exploit,
-                                     "confidence": "version match — nmap identified the version; the CVE was not exploited"}})
-        # publicly exploitable first, then by score: a version can carry hundreds of CVEs and the cap must keep the ones
-        # an attacker would actually use
-        out.sort(key=lambda v: (not v["info"]["exploit_public"], -v["cvss"], v["vuln_id"]))
-        return out[:VULNERS_MAX_PER_PORT]
+        return out
     text = scr.get("output") or ""
     if sid == "ssl-heartbleed" and "VULNERABLE" in text:
         out.append({"port": port, "vuln_id": "CVE-2014-0160", "name": "OpenSSL Heartbleed (CVE-2014-0160)", "severity": "high",
@@ -1923,8 +1899,8 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
         cmd += ["-O", "--osscan-guess", "--max-os-tries", "1"]
     # Version probing: nmap's default intensity sends every probe to a port that answers none of them (tcpwrapped /
     # custom services), measured 115 s for 4 such ports against 11 s with --version-light. "light" (the default for
-    # the fast and standard profiles) still names ssh / http / smtp / tls and the other common services that the
-    # vulners script needs; "full" keeps nmap's default, which the thorough profile uses.
+    # the fast and standard profiles) still names ssh / http / smtp / tls and the other common services;
+    # "full" keeps nmap's default, which the thorough profile uses.
     vi = (s.get("nmap_version_intensity") or ("full" if mode == "thorough" else "light")).lower()
     if vi == "light":
         cmd += ["--version-light"]
@@ -1940,7 +1916,7 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
         cmd += ["--top-ports", "1000"]
     # One explicit --script list, so the command shows every script that runs. "default" is what -sC ran; the rest are
     # NSE scripts in the "safe" category, none of which logs in:
-    #   vulners        product + version -> known CVEs with CVSS (asks vulners.com about the CPE, not the target)
+    #   (no vulners: a CVE listed for a product version is not a finding — easm/vulnview.py)
     #   ssl-heartbleed CVE-2014-0160 on TLS ports      smb-protocols  flags SMBv1 still offered
     # "default" without its "external" scripts: http-open-proxy and socks-open-proxy make the target fetch an outside
     # site through itself, and nothing in a scan may make a target contact an outside host (egress.py)
@@ -1948,19 +1924,16 @@ def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     # fast mode: no "banner" (it waits out a timeout on every silent port: 33 s against 13 s on two ports, measured)
     scripts += ["ssl-cert", "http-title", "http-headers"] if mode != "fast" else ["ssl-cert", "http-title"]
     if s.get("nmap_vuln_scripts", "1") == "1":
-        scripts += ["vulners", "ssl-heartbleed", "smb-protocols", *NSE_VULN_SCRIPTS]
+        scripts += ["ssl-heartbleed", "smb-protocols", *NSE_VULN_SCRIPTS]
     if s.get("nmap_exposure_scripts", "1") == "1":
         # services that answer without authentication (redis / mongodb / memcached / vnc / ftp-anon / x11 ...): safe
         # scripts whose portrule limits them to their own service, so a host without one pays nothing (findings.py)
         scripts += list(findings.NSE_EXPOSURE_SCRIPTS)
     cmd += ["--script", ",".join(dict.fromkeys(scripts))]
-    # cap each script's time per port: vulners asks vulners.com directly, and where the network only lets traffic out
-    # through a proxy that call hangs until --host-timeout and drops the whole host's results
+    # cap each script's time per port:
     # 20-30 s killed the slower vulnerability checks on internet hosts (ssl-dh-params, ssl-poodle, the http-vuln-* set
     # on a slow server) before they printed anything, so a verify pass could list ports but no NSE finding
     cmd += ["--script-timeout", f"{int(s.get('nmap_script_timeout') or SCRIPT_TIMEOUT.get(mode, 45))}s"]
-    if "vulners" in scripts:
-        cmd += ["--script-args", f"vulners.mincvss={float(s.get('vulners_min_cvss') or 4.0):g}"]
     cmd += value.split()
     return cmd
 
@@ -1991,7 +1964,6 @@ def _nmap_detail(value, ports, profile, s, phase, cancel_event=None, retries=1, 
             errors.append(ip)
         for p in rec["ports"]:
             p["source"] = "nmap"
-    _enrich_version_cves(recs, s)
     return recs
 
 
@@ -2007,13 +1979,12 @@ def _nmap_ident_cmd(ip, ports, s):
     """Second look at the ports the verify pass could not identify: version probes up to rarity 5 (SIP OPTIONS on a
     non-standard port, RTSP, X11, Java RMI and the other probes the light pass skips; intensity 9 measured 154 s on
     three silent lab ports against 74 s at 5, which already named the SIP server), the banner script to keep whatever
-    the port sends, and vulners for a version this pass finds. Only these few ports."""
+    the port sends. Only these few ports."""
     host_to = int(s.get("ident_host_timeout") or 120)
     vi = str(s.get("ident_version_intensity") or "5")
     cmd = ["nmap", *(["-sS"] if os.geteuid() == 0 else []), "-sV", "--version-intensity", vi, "-Pn", "-T4", "--open",
            "-oX", "-", "--host-timeout", f"{host_to}s", "--max-retries", "1", "-p", ",".join(str(p) for p in sorted(set(ports))),
-           "--script", "banner,ssl-cert,vulners", "--script-timeout", "20s",
-           "--script-args", f"vulners.mincvss={float(s.get('vulners_min_cvss') or 4.0):g}", ip]
+           "--script", "banner,ssl-cert", "--script-timeout", "20s", ip]
     return cmd
 
 
@@ -2095,30 +2066,6 @@ def screenshot_note(errs):
         return f"no screenshots: Chromium is not installed in this image ({len(errs)} web page(s))"
     top = sorted(reasons.items(), key=lambda kv: -kv[1])[0][0]
     return f"no screenshot of {len(errs)} web page(s) ({top})"
-
-
-def _enrich_version_cves(recs, s):
-    """KEV, EPSS and a plain summary for the version-matched CVEs (vulners gives only the id and the CVSS)."""
-    cves = sorted({v["vuln_id"] for r in recs.values() for v in r.get("vulns", []) if v.get("source") == "nmap-vulners"})
-    if not cves:
-        return
-    try:
-        enr = sources._kev_epss_nvd(cves, s, nvd=False)
-    except Exception:  # noqa: BLE001 - enrichment is a bonus; the finding stands without it
-        return
-    for r in recs.values():
-        for v in r.get("vulns", []):
-            e = enr.get(v["vuln_id"]) if v.get("source") == "nmap-vulners" else None
-            if not e:
-                continue
-            v["kev"] = e.get("kev") or 0
-            v["epss"] = e.get("epss") or 0
-            if v["kev"] and v.get("severity") in ("low", "medium", "unknown"):
-                v["severity"] = "high"   # exploited in the wild (CISA KEV), whatever the base score says
-            if e.get("description"):
-                v["info"]["summary"] = e["description"][:600]
-            if e.get("remediation"):
-                v["remediation"] = e["remediation"]
 
 
 def _nmap_xml_complete(xml_text):
@@ -2668,6 +2615,11 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
         rec["vulns"].append(v)
     # an exposure finding a probe on the same port surpassed (exposed-database-nosql + redis-unauthenticated) is one
     # issue: drop it from the record and fold a row an earlier apply stored into the stronger finding's row
+    # a CVE claimed only from a product version (nmap vulners / the old CVE matcher — an older remote scanner may still
+    # send them) is not a finding (easm/vulnview.py): such records are dropped here, and the token is dropped from a
+    # record another engine also reported
+    rec["vulns"] = [dict(v, source=evidence.merge(v.get("source"))) for v in rec["vulns"]
+                    if not (evidence.tokens(v.get("source")) and all(t in evidence.VERSION_ONLY for t in evidence.tokens(v.get("source"))))]
     rec["vulns"], subsumed_by = findings.subsumed(rec["vulns"])
     # one certificate weakness per certificate: the copies on other ports serving the same certificate fold into one
     rec["vulns"] = fold_cert_findings(ip, rec["vulns"], {p["port"]: p.get("tls") for p in rec["ports"]
@@ -3575,8 +3527,6 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                   if s.get(f"{p}_enabled", "1") == "1"] or ["active"]
     notes = []
     silent_web = {}    # ip -> {port: reason}: ports that accepted a connection but sent nothing (a proxy holding it)
-    cve_errs = []      # why a version -> CVE lookup failed (vulners / NVD unreachable), for the scan notes
-    vulners_down = set()   # hosts whose versions vulners.com did not answer for (nmap's vulners script found nothing)
     shot_errs = {}     # url -> why Chromium left no screenshot of it
     if not use_nmap and any(p in phases for p in ("fast", "active")):
         notes.append("Nmap is unavailable or disabled; active service checks were skipped (no simulated findings created)")
@@ -4327,35 +4277,6 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             fp_stamped.add(ip)
             db.get_conn().execute("UPDATE hosts SET deep_fp=?, deep_at=? WHERE ip=?", (fp, db.iso(), ip))
 
-        def _cve_match(recs):
-            """Every port's product + version matched to known CVEs in Python (vulners, then NVD), so versions get
-            CVEs even when nmap's own vulners script cannot reach vulners.com. Adds to each record in place."""
-            if s.get("cve_match_enabled", "1") != "1" or not recs:
-                return
-            from . import cvematch
-            for rip, rec in recs.items():
-                m_errs = {}   # this host's own lookup errors (verify workers run side by side)
-                m_stat = {}
-                try:
-                    got = cvematch.match_ports(rec.get("ports") or [], s, errors=m_errs, status=m_stat)
-                except Exception as e:  # noqa: BLE001 - a lookup problem must not lose the host's nmap result
-                    got = []
-                    with _apply_lock:
-                        cve_errs.append(sources.net_reason(e))
-                have_ids = {(v.get("port"), str(v.get("vuln_id")).upper()) for v in rec.get("vulns") or []}
-                rec.setdefault("vulns", []).extend(
-                    v for v in got if (v["port"], v["vuln_id"].upper()) not in have_ids)
-                errs_now = dict(cvematch.last_errors)   # this thread's call only
-                if errs_now:
-                    with _apply_lock:
-                        cve_errs.extend(sorted(set(errs_now.values()))[:2])
-                if m_stat.get("vulners_failed"):
-                    # vulners.com did not answer for this host's versions: nmap's vulners script got nothing either,
-                    # and its silence must not close the CVEs an earlier scan found (they read as "fixed" before)
-                    with _apply_lock:
-                        failed_by_ip.setdefault(rip, set()).add("nmap-vulners")
-                        vulners_down.add(rip)
-
         idpass = {"pool": None, "futs": []}   # the second identification pass, beside the deep pass
 
         def _ident_bg(ip, rec):
@@ -4375,8 +4296,6 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 return
             for p in got["ports"]:
                 p["source"] = "nmap"
-            _enrich_version_cves({ip: got}, s)
-            _cve_match({ip: {"ports": [p for p in got["ports"] if p["port"] in named], "vulns": got["vulns"]}})
             merge_into(ip, got)
             apply_ip(ip, partial=True)
 
@@ -4399,7 +4318,6 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                                 idpass["pool"] = ThreadPoolExecutor(max_workers=max(1, _int("ident_workers", 4)),
                                                                     thread_name_prefix=f"easm-idpass-{sid}")
                             idpass["futs"].append(idpass["pool"].submit(_ident_bg, rip, rec))
-            _cve_match(r1)
             if errs:
                 with _apply_lock:
                     unreliable_ips.add(ip)
@@ -5133,9 +5051,6 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             ran |= {e for e in chosen if have(e)} or ({"nmap"} if use_nmap else set())
         if use_nmap and "active" in phases:
             ran |= {"nmap", "discovery", "active", "telecom"}
-            # vulners findings are only provable by a scan that actually ran the script
-            if s.get("nmap_vuln_scripts", "1") == "1":
-                ran.add("nmap-vulners")
             # an engine that is not installed (or has no templates) did not run, whatever its toggle says
             if s.get("nuclei_enabled", "1") == "1" and have("nuclei") and sources.nuclei_templates():
                 ran.add("nuclei")
@@ -5189,13 +5104,6 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             notes.append(f"{n_p} web port(s) accepted the connection but sent no data")
         if shot_errs:
             notes.append(screenshot_note(shot_errs))
-        if cve_errs:
-            # one short reason: the back-off detail in brackets ("failed 108 s ago; next try in 192 s") is dropped
-            short = sorted({re.sub(r"\s*\([^)]*\)?", "", e).strip()[:120] for e in cve_errs})
-            notes.append("CVE match by version incomplete: " + short[0])
-        elif vulners_down:
-            notes.append(f"vulners.com did not answer for {len(vulners_down)} host(s): version CVEs came from NVD only, "
-                         "and earlier vulners findings there stay open")
         if unreliable_ips:
             degraded.append(f"nmap verification incomplete on {len(unreliable_ips)} host(s) — their ports were not closed")
         if nuclei_failed:
@@ -5297,9 +5205,11 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         total_ips = scope_total
         total_up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND up=1", (sid,))["n"]
         total_ports = db.one("SELECT COUNT(*) n FROM ports WHERE last_scan_id=? AND state='open'", (sid,))["n"]
-        # the scan summary counts the findings this scan CONFIRMED (an active engine measured them), the same definition
-        # the overview and Vulnerabilities page use — passive claims are stored and shown, but not counted as findings
-        total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source', with_likely=True)}", (sid,))["n"]
+        # the scan summary counts the ACTIVE findings of this scan (easm/vulnview.py: open, measured by our engines or
+        # confirmed / likely), the definition every page uses; vulns_found_all keeps every open finding it stored
+        from . import vulnview
+        vt_scan = vulnview.totals("v.last_scan_id=?", (sid,))
+        total_vulns = vt_scan["active"]
         total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
         msg = "Baseline captured" if first_baseline else f"{total_changes} change(s)"
         if job.get("cancel_requested"):
@@ -5316,8 +5226,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         # explicitly asked for a deep-only scan. In a full/fast/passive scan the deep stage is optional, so the
         # scan still succeeds (the skip is recorded as a note) instead of the whole run turning red.
         final_status = "error" if (nessus_failed and mode in ("nessus", "openvas")) else "ok"
-        c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, changes=?, message=? WHERE id=?""",
-                  (final_status, db.iso(), total_ips, total_up, total_ports, total_vulns, total_changes, msg, sid))
+        c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, vulns_found_all=?, changes=?, message=? WHERE id=?""",
+                  (final_status, db.iso(), total_ips, total_up, total_ports, total_vulns, vt_scan["all"], total_changes, msg, sid))
         c.commit()
         db.backfill_os()   # the web/TLS phase learned banners the port phase never saw
         c.commit()

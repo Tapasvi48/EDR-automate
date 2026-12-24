@@ -58,7 +58,7 @@ class Base(unittest.TestCase):
 
     def vulns(self, **q):
         req = mock.MagicMock()
-        req.query_params = {"evidence": "", **q}
+        req.query_params = {"evidence": "all", **q}   # these tests are about the other filters: every finding kind
         return server.vulns(req)
 
 

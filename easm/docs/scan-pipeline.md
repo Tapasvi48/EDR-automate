@@ -11,7 +11,7 @@ Seed (IPs / ranges / domains)
   │      (API calls only — no packet reaches the target)  ──► claimed ports, CVEs, names, reputation
   ├─ 2  Port discovery ....... masscan: top ports across a range → all 65,535 ports on the hosts that answered   ──► open TCP ports (unverified)
   ├─ 4  Service verification . nmap -sV + safe NSE on: masscan ports ∪ passive-claimed ports ∪ ports open before ∪ 89 major ports
-  │                                                          ──► confirmed services, versions, OS, version-matched CVEs
+  │                                                          ──► confirmed services, versions, OS, probe-proven weaknesses
   ├─ 5  UDP .................. nmap -sU on 36 major UDP services (runs alongside steps 6–7)
   ├─ 6  Web & TLS ............ httpx · tlsx · sslscan · testssl · nikto · whatweb · wafw00f · katana (on confirmed web/TLS ports)
   ├─ 7  Vulnerability scan ... nuclei: web pass on web URLs + crawled pages, network pass (-pt tcp,ssl,javascript) on other services
@@ -88,8 +88,7 @@ every port claimed or seen before — that safety net is deliberate.
 $ nmap -sS -sV -Pn -T4 --open -oX - --host-timeout 420s --min-rate 1000 --max-retries 1 --max-rtt-timeout 3s
        -O --osscan-guess
        -p 21,22,23,25,53,80,110,111,123,…,9929,…,31337            ← masscan ports + passive ports + known + major
-       --script default,ssl-cert,http-title,http-headers,vulners,ssl-heartbleed,smb-protocols
-       --script-args vulners.mincvss=4
+       --script (default and not external),ssl-cert,http-title,http-headers,ssl-heartbleed,smb-protocols,<safe vuln checks>
        45.33.32.156
 ```
 
@@ -102,9 +101,10 @@ $ nmap -sS -sV -Pn -T4 --open -oX - --host-timeout 420s --min-rate 1000 --max-re
 
 NSE scripts used (all in nmap's **safe** category, none logs in):
 
-- `vulners` — CVEs for the exact product + version, with CVSS. Real output for this host: **53 version-matched CVEs**, e.g.
-  `CVE-2023-38408` (CVSS 9.8, EPSS 0.80) and `CVE-2016-1908` (9.8) on OpenSSH 6.6.1p1; `CVE-2022-22720` (9.8) on Apache 2.4.7.
-  Publicly exploited CVEs are kept first (max 60 per port).
+- No `vulners` (Dec 24): a CVE listed for a product version is not a finding, because a version alone does not prove
+  the vulnerability exists (distributions back-port fixes). The console's own CPE → CVE matcher is gone too. Rows those
+  two engines left are **retired** at start-up (status `retired`, a remark says why, history kept, never counted); see
+  `easm/vulnview.py`.
 - `ssl-heartbleed` — CVE-2014-0160 on TLS ports. `smb-protocols` — flags SMBv1.
 
 ## 5 · UDP — nmap -sU (3 s)
@@ -233,9 +233,9 @@ Example: InternetDB claimed 22, 80, 123 and 31337. nmap confirmed 22 and 80, UDP
 - **Key:** IP + port + finding id; `cve-2021-x` and `CVE-2021-x` are the same.
 - **Different names for the same weakness** (Nessus plugin vs nuclei template) fold into one row through an alias table,
   e.g. `nessus-71049` = `ssh-weak-mac-algo`.
-- **Port-less passive CVE:** an InternetDB CVE has no port. When nmap/vulners, nuclei or Nessus reports it on a port, the
+- **Port-less passive CVE:** an InternetDB CVE has no port. When an nmap NSE check, nuclei or Nessus reports it on a port, the
   claim moves onto that port. Every later InternetDB report updates that same row; it never creates a second one.
-- **Sources** are merged on the row (`internetdb+nmap-vulners`, `nessus+nuclei`). The row keeps the worse severity and
+- **Sources** are merged on the row (`internetdb+nuclei`, `nessus+nuclei`). The row keeps the worse severity and
   the highest CVSS / KEV / EPSS.
 
 ### Deltas → events (every scan is compared with the last)
@@ -247,7 +247,7 @@ Example: InternetDB claimed 22, 80, 123 and 31337. nmap confirmed 22 and 80, UDP
 | Port closed | a confirmed port is missed in *N* consecutive scans |
 | Service change | product version changed on a port |
 | New finding | a finding not seen before |
-| **Confirmed** | a passive claim that one of our engines has now reproduced (InternetDB → nmap-vulners) |
+| **Confirmed** | a passive claim that one of our engines has now reproduced (InternetDB → nuclei / an NSE check) |
 | **Fixed** | the engine that reported a finding ran again and no longer sees it (*N* scans) |
 | Reopened | a fixed finding is back |
 | Certificate | TLS certificate expired / expiring |
@@ -257,7 +257,7 @@ Silence from an engine that did not run (or failed) never closes anything.
 
 Verified on 27 Oct:
 
-- scan #44 raised 51 new version-matched CVEs and 1 *Confirmed*;
+- scan #44 raised 51 new version-matched CVEs and 1 *Confirmed* (version-matched CVEs are no longer findings since Dec 24);
 - after the merge fix, scan #45 raised 54 *Confirmed* events;
 - scan #46, a repeat on the unchanged host, raised **0 changes**.
 
@@ -320,8 +320,11 @@ Kept on purpose:
 - **Slow engines are reused when a host is unchanged.** nuclei, nikto, testssl etc. are skipped when the host's
   services are identical to the last deep pass **and** that pass is younger than `deep_recheck_hours` (Settings). That
   keeps a repeat scan at ~1.5 min instead of ~8; any port or version change re-runs them.
-- **vulners matches versions, not exploits.** A distribution may have back-ported a fix (Ubuntu does), so treat these as
-  "probably affected; patch level unknown". nuclei / Nessus are the stronger proof.
+- **No CVE is claimed from a version.** A distribution may have back-ported a fix (Ubuntu does), so a version match
+  proves nothing; only probes (NSE VULNERABLE checks, nuclei, testssl ...) and scanner reports create findings. InternetDB
+  / Shodan CVE lists are kept as passive claims, shown with `evidence=passive|all`, never in an active total.
+- **Every count is "active" by default** (`easm/vulnview.py`): open findings measured by our engines or rated confirmed /
+  likely. Each endpoint takes `?evidence=active|passive|all` and returns the active and the full total side by side.
 - nikto prints a harmless update-check warning (`Failed to check for updates: 400`).
 - scanme.nmap.org is a shared public server; under nuclei's web pass it times out on port 80 (nuclei marks it skipped,
   and its findings are kept open rather than closed).

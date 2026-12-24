@@ -226,13 +226,14 @@ def _overall(phase, done, total):
 def _live(sid):
     if not sid:
         return {"hosts": 0, "ports": [], "vulns": []}
+    from . import vulnview   # the live feed lists the scan's active findings (easm/vulnview.py)
     try:
         return {
             "hosts": db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND up=1", (sid,))["n"],
             "ports": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports
                                  WHERE last_scan_id=? AND state='open' ORDER BY risk DESC, last_seen DESC LIMIT 10""", (sid,)),
-            "vulns": db.rows("""SELECT ip, port, vuln_id, name, severity, kev FROM vulns WHERE last_scan_id=?
-                                 ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3
+            "vulns": db.rows(f"""SELECT ip, port, vuln_id, name, severity, kev FROM vulns v WHERE last_scan_id=?
+                                 AND {vulnview.sql('active', 'v')} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3
                                          WHEN 'low' THEN 2 ELSE 1 END DESC, id DESC LIMIT 10""", (sid,)),
         }
     except Exception:  # noqa: BLE001
@@ -273,8 +274,6 @@ def _ran_engines(settings, mode):
             ran.add("discovery")
     if "active" in phases and s.get("active_enabled") == "1" and _installed("nmap"):
         ran |= {"nmap", "discovery", "active", "telecom"}
-        if s.get("nmap_vuln_scripts", "1") == "1":
-            ran.add("nmap-vulners")
         if (s.get("nuclei_enabled", "1") == "1" and _installed("nuclei") and sources.nuclei_templates()):
             ran.add("nuclei")
         if s.get("enrich_enabled", "1") == "1":

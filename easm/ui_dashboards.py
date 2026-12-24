@@ -17,7 +17,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import db, evidence
+from . import db, evidence, vulnview
 from .ui_explorer import NOT_TELCO, SEV_RANK, Where, _host_filters, _multi, finding_where, host_where, service_where
 
 router = APIRouter()
@@ -167,11 +167,11 @@ def _cumulative_daily(sql_from_where, prm, col, days=30):
 
 
 # ------------------------------------------------------------------ Summary
-def tab_summary(sc):
+def tab_summary(sc, kind="active"):
     hs, hp = host_where(sc).sql()
     ss, sp = service_where(sc).sql()
     svc_from = "FROM ports p LEFT JOIN hosts h ON h.ip=p.ip"
-    fw, _st = finding_where(sc)
+    fw, _st = finding_where(dict(sc, vuln_evidence=kind))
     fs, fp = fw.sql()
     f_from = "FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip"
     ws, wp = _ip_scope(sc, "w.ip")
@@ -184,6 +184,8 @@ def tab_summary(sc):
                               SUM(p.risk>=40 AND p.risk<{RISKY_MIN}) medium, SUM(COALESCE(p.risk,0)<40) low
                               {svc_from} WHERE {ss}""", sp)
     month_ago = db.iso(db.now() - timedelta(days=30))
+    _vs, _vp = _ip_scope(sc, "v.ip")
+    _vt = vulnview.totals(_vs, _vp)
     kpis = {
         "external_ips": _n(f"SELECT COUNT(*) FROM hosts h WHERE {hs}", hp),
         "new_ips_30d": _n(f"SELECT COUNT(*) FROM hosts h WHERE {hs} AND h.first_seen>=?", hp + [month_ago]),
@@ -192,6 +194,7 @@ def tab_summary(sc):
         "risky_services": (risk_bands["critical"] or 0) + (risk_bands["high"] or 0),
         "web_services": _n(f"SELECT COUNT(*) FROM web w WHERE {ws}", wp),
         "open_findings": sum(sev.values()),
+        "open_findings_active": _vt["active"], "open_findings_all": _vt["all"],
         "critical_high": sev["critical"] + sev["high"],
         "kev": kev,
     }
@@ -220,7 +223,7 @@ def tab_summary(sc):
     ]
     # new findings per week by severity (every status, so a finding fixed since still counts in the week it appeared)
     weeks = _weeks(12)
-    fa, fap = finding_where(dict(sc, status="open|in-progress|fixed|accepted"))[0].sql()
+    fa, fap = finding_where(dict(sc, status="open|in-progress|fixed|accepted", vuln_evidence=kind))[0].sql()
     wi, wip = _week_index(weeks, "v.first_seen")
     series = {k: [0] * len(weeks) for k in SEVS}
     for r in db.rows(f"SELECT {wi} w, {_SEV_CASE} s, COUNT(*) n {f_from} WHERE {fa} AND v.first_seen>=? GROUP BY 1, 2",
@@ -229,8 +232,8 @@ def tab_summary(sc):
             series[r["s"]][r["w"]] += r["n"]
     top_hosts = db.rows(f"""SELECT h.ip, h.hostname, h.risk, h.asn, h.country,
                               (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open') ports,
-                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND {NOT_TELCO}) findings,
-                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical' AND {NOT_TELCO}) critical
+                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vulnview.sql(kind, 'v')}) findings,
+                              (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.severity='critical' AND {vulnview.sql(kind, 'v')}) critical
                             FROM hosts h WHERE {hs} ORDER BY h.risk DESC, critical DESC, findings DESC, h.ip_num LIMIT 8""", hp)
     return {
         "kpis": kpis,
@@ -253,8 +256,8 @@ def _engine(token):
     return re.sub(r"-(udp|tcp)$", "", token)
 
 
-def tab_vulns(sc):
-    fw, _st = finding_where(sc)
+def tab_vulns(sc, kind="active"):
+    fw, _st = finding_where(dict(sc, vuln_evidence=kind))
     fs, fp = fw.sql()
     f_from = "FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip"
     tot = db.one(f"""SELECT COUNT(*) n, COUNT(DISTINCT v.ip) hosts, SUM(v.kev=1) kev,
@@ -307,7 +310,7 @@ def tab_vulns(sc):
                             GROUP BY v.ip ORDER BY critical DESC, high DESC, n DESC LIMIT 8""", fp)
     # opened vs fixed per week (fixed = last seen while still open, the scan that stopped finding it)
     weeks = _weeks(12)
-    fa, fap = finding_where(dict(sc, status="open|in-progress|fixed|accepted"))[0].sql()
+    fa, fap = finding_where(dict(sc, status="open|in-progress|fixed|accepted", vuln_evidence=kind))[0].sql()
     wi, wip = _week_index(weeks, "v.first_seen")
     opened = [0] * len(weeks)
     for r in db.rows(f"SELECT {wi} w, COUNT(*) n {f_from} WHERE {fa} AND v.first_seen>=? GROUP BY 1", wip + fap + [weeks[0][1]]):
@@ -319,8 +322,10 @@ def tab_vulns(sc):
                      wip2 + fap + [weeks[0][1]]):
         if r["w"] is not None:
             fixed[r["w"]] += r["n"]
+    vt = vulnview.totals(_ip_scope(sc, "v.ip")[0], _ip_scope(sc, "v.ip")[1])
     return {
-        "kpis": {"open": tot["n"] or 0, "hosts": tot["hosts"] or 0, "kev": tot["kev"] or 0, "likely": tot["likely"] or 0,
+        "totals": vt,
+        "kpis": {"open": tot["n"] or 0, "open_active": vt["active"], "open_all": vt["all"], "hosts": tot["hosts"] or 0, "kev": tot["kev"] or 0, "likely": tot["likely"] or 0,
                  "cves": tot["cves"] or 0, "critical": sev["critical"]["n"], "high": sev["high"]["n"],
                  "mean_age_days": round(tot["age"]) if tot["age"] is not None else None},
         "by_severity": [{"key": k, "n": sev[k]["n"], "kev": sev[k]["kev"]} for k in SEVS],
@@ -583,7 +588,7 @@ def tab_certs(sc):
 def tab_changes(sc):
     cs, cp = _ip_scope(sc, "c.ip")
     fam_labels = {k: lab for k, lab, _ in _CHANGE_FAMILIES}
-    scans = db.rows("""SELECT id, kind, status, profile, started_at, finished_at, ips_total, ips_up, ports_found, vulns_found,
+    scans = db.rows("""SELECT id, kind, status, profile, started_at, finished_at, ips_total, ips_up, ports_found, vulns_found, vulns_found_all,
                          target_id FROM scans ORDER BY COALESCE(started_at,'') DESC, id DESC LIMIT 12""")
     sids = [s["id"] for s in scans]
     per = {}
@@ -643,13 +648,16 @@ _TAB_FN = {"summary": tab_summary, "vulns": tab_vulns, "risky": tab_risky, "apps
 
 @router.get("/api/easm/dashboards/tabs/{tab}")
 def dashboard_tab(tab: str, request: Request):
-    """One dashboard tab. Query: target, asn, country (| for several) narrow every widget to those hosts."""
+    """One dashboard tab. Query: target, asn, country (| for several) narrow every widget to those hosts; evidence
+    (active — the default — | passive | all, easm/vulnview.py) chooses which findings the Summary and Vulnerabilities
+    tabs count."""
     if tab not in _TAB_FN:
         raise HTTPException(404, f"unknown dashboard tab — one of {', '.join(TABS)}")
     t0 = time.perf_counter()
     sc = scope_params(dict(request.query_params))
-    out = _TAB_FN[tab](sc)
-    out.update({"tab": tab, "scope": sc, "options": _options(), "generated_at": db.iso(),
+    kind = vulnview.kind(dict(request.query_params))
+    out = _TAB_FN[tab](sc, kind) if tab in ("summary", "vulns") else _TAB_FN[tab](sc)
+    out.update({"tab": tab, "scope": sc, "evidence_kind": kind, "options": _options(), "generated_at": db.iso(),
                 "last_scan": db.one("SELECT id, status, started_at, finished_at FROM scans ORDER BY COALESCE(started_at,'') DESC, id DESC LIMIT 1"),
                 "took_ms": round((time.perf_counter() - t0) * 1000, 1)})
     return out

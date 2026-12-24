@@ -148,11 +148,15 @@ class DigestTests(Base):
         self.assertEqual(sm["closed_ports"], 1, "the 5-day-old closure is outside a daily window")
         self.assertEqual(sm["hosts_down"], 1)
         self.assertEqual(sm["fixed_findings"], 1)
-        self.assertEqual(sm["new_findings"], 3)
-        self.assertEqual(sm["new_findings_confirmed"], 2, "the InternetDB claim is listed but not counted as confirmed")
+        self.assertEqual(sm["new_findings"], 2, "active by default: the InternetDB claim is not listed")
+        self.assertEqual((sm["new_findings_active"], sm["new_findings_all"]), (2, 3))
+        self.assertEqual(sm["new_findings_confirmed"], 2, "the InternetDB claim is not counted as confirmed")
+        d_all = self.ok(self.client.get("/api/easm/reports/digest?period=daily&evidence=all")).json()
+        self.assertEqual(d_all["summary"]["new_findings"], 3)
+        self.assertIn("CVE-2023-9999", {f["vuln_id"] for f in d_all["new_findings"]})
         self.assertEqual(sm["new_kev"], 1)
         self.assertEqual(d["new_kev"][0]["vuln_id"], "CVE-2024-3400")
-        self.assertEqual(sm["new_cves"], 2)
+        self.assertEqual(sm["new_cves"], 1)   # active: the InternetDB CVE is not counted
         self.assertEqual(sm["certs_expired"], 1)
         self.assertEqual(sm["certs_expiring"], 1)
         self.assertIn("CVE-2024-3400", d["text"])
@@ -210,9 +214,9 @@ class DigestTests(Base):
         """An InternetDB CVE first seen weeks ago that an active engine reproduced today: the vuln_confirmed change
         ('<id> confirmed by nmap ...', no colon after the id) puts it in the digest."""
         self.host("203.0.113.30")
-        self.vuln("203.0.113.30", "CVE-2022-0001", "high", first=ago(days=30), source="internetdb+nmap-vulners")
+        self.vuln("203.0.113.30", "CVE-2022-0001", "high", first=ago(days=30), source="internetdb+nuclei")
         self.change("203.0.113.30", "vuln_confirmed", 443,
-                    detail="CVE-2022-0001 confirmed by nmap-vulners (was a passive claim): x (high)")
+                    detail="CVE-2022-0001 confirmed by nuclei (was a passive claim): x (high)")
         d = reports.digest(period="daily")
         self.assertEqual([f["vuln_id"] for f in d["new_findings"]], ["CVE-2022-0001"])
 
@@ -294,13 +298,15 @@ class ExecutiveTests(Base):
 class ExportTests(Base):
     def test_each_kind_as_csv_and_json(self):
         self.surface()
-        for kind, n in (("hosts", 3), ("ports", 4), ("findings", 4), ("certificates", 2)):
+        # findings: the active ones by default (the InternetDB claim needs evidence=all)
+        for kind, n in (("hosts", 3), ("ports", 4), ("findings", 3), ("certificates", 2)):
             r = self.ok(self.client.get(f"/api/easm/reports/export/{kind}?fmt=csv"))
             rows = list(csv.DictReader(io.StringIO(r.text)))
             self.assertEqual(len(rows), n, kind)
             self.assertEqual(list(rows[0].keys()), reports.EXPORT_COLS[kind])
             j = self.ok(self.client.get(f"/api/easm/reports/export/{kind}?fmt=json")).json()
             self.assertEqual(j["count"], n)
+        self.assertEqual(self.ok(self.client.get("/api/easm/reports/export/findings?fmt=json&evidence=all")).json()["count"], 4)
         self.assertEqual(self.client.get("/api/easm/reports/export/secrets").status_code, 404)
         self.assertEqual(self.client.get("/api/easm/reports/export/hosts?fmt=xls").status_code, 400)
 
@@ -311,7 +317,9 @@ class ExportTests(Base):
         self.assertEqual({r["vuln_id"] for r in get("findings?fmt=json&severity=critical|medium")}, {"CVE-2024-3400", "ssl-weak-cipher"})
         self.assertEqual({r["vuln_id"] for r in get("findings?fmt=json&evidence=passive")}, {"CVE-2023-9999"})
         self.assertEqual({r["vuln_id"] for r in get(f"findings?fmt=json&seed={self.tb}")}, {"CVE-2019-0001"})
-        self.assertEqual({r["vuln_id"] for r in get("findings?fmt=json&since_days=1")}, {"CVE-2024-3400", "ssl-weak-cipher", "CVE-2023-9999"})
+        self.assertEqual({r["vuln_id"] for r in get("findings?fmt=json&since_days=1")}, {"CVE-2024-3400", "ssl-weak-cipher"})
+        self.assertEqual({r["vuln_id"] for r in get("findings?fmt=json&since_days=1&evidence=all")},
+                         {"CVE-2024-3400", "ssl-weak-cipher", "CVE-2023-9999"})
         self.assertEqual({(r["ip"], r["port"]) for r in get("ports?fmt=json&port=22,3389")}, {("203.0.113.5", 3389), ("203.0.113.6", 22)})
         self.assertEqual({r["port"] for r in get("ports?fmt=json&min_risk=80")}, {3389})
         self.assertEqual({r["ip"] for r in get(f"hosts?fmt=json&seed={self.ta}")}, {"203.0.113.5", "203.0.113.6"})

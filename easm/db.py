@@ -383,9 +383,8 @@ DEFAULT_SETTINGS = {
     "gau_enabled": "1",                    # gau: hostnames from Wayback/CommonCrawl/OTX/urlscan URL archives (slow, ~100 s)
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
-    "nmap_vuln_scripts": "1",              # nmap verify also runs vulners / ssl-heartbleed / smb-protocols (safe NSE)
+    "nmap_vuln_scripts": "1",              # nmap verify also runs ssl-heartbleed / smb-protocols / the safe vuln NSE checks
     "nmap_exposure_scripts": "1",          # nmap verify also asks redis / mongodb / memcached / vnc / ftp ... whether they need auth (safe NSE)
-    "vulners_min_cvss": "4.0",             # vulners lists CVEs at or above this CVSS for a detected version
     "vt_key": "",                          # optional free VirusTotal API v3 key; the on/off switch is passive_sources
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key
     "chaos_key": "",                       # optional free ProjectDiscovery Chaos API key
@@ -416,12 +415,9 @@ DEFAULT_SETTINGS = {
     "ident_max_ports": "8",                # at most this many unidentified ports per host get the second pass
     "ident_host_timeout": "120",           # its nmap --host-timeout (s)
     "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
-    "outside_connect_timeout": "5",        # outside lookups (RDAP, InternetDB, CVEDB, KEV, EPSS, NVD, vulners, feeds): connect limit (s)
+    "outside_connect_timeout": "5",        # outside lookups (RDAP, InternetDB, CVEDB, KEV, EPSS, NVD, feeds): connect limit (s)
     "outside_backoff_seconds": "300",      # after a lookup service fails to connect / answer, skip it this long (doubling, max 30 min) for every scan
     "outside_tls_insecure": "1",           # 1 = outside lookups (RDAP, RIPEstat, InternetDB, crt.sh, feeds) skip certificate checks, for a network that re-signs HTTPS (Zscaler); 0 = verify (put the proxy root CA in easm/certs)
-    "cve_match_enabled": "1",              # match every open port's version to CVEs (vulners, then NVD), beside nmap's vulners script
-    "cve_match_budget": "120",             # seconds of CVE lookups per host at most
-    "cve_match_max_per_port": "25",        # CVE findings kept per port (highest CVSS first)
     "verify_workers": "16",                # nmap verification runs at once (one per live host)
     "identity_workers": "8",               # RDAP / whois owner lookups at once (they start as each host is verified)
     "identity_wait": "20",                 # at the end of a scan, wait at most this long (s) for owner lookups still running; the rest finish in the background
@@ -576,7 +572,9 @@ def init_db(recover=True):
     c.executescript(SCHEMA)
     # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
     for dead in ("shodan_key", "censys_id", "censys_secret", "sn1per_enabled", "sn1per_path", "sn1per_mode",
-                 "reconng_enabled", "osint_urlscan", "osint_virustotal", "scan_profile", "hibp_key"):
+                 "reconng_enabled", "osint_urlscan", "osint_virustotal", "scan_profile", "hibp_key",
+                 # a CVE claimed from a product version is not a finding (easm/vulnview.py): the version matchers are gone
+                 "cve_match_enabled", "cve_match_budget", "cve_match_max_per_port", "vulners_min_cvss"):
         c.execute("DELETE FROM settings WHERE key=?", (dead,))
     # the campaign access key was never read by any engine, so a pasted credential sat in a plaintext column and came
     # back on every list call; the form no longer asks, and values saved before that are dropped
@@ -641,6 +639,8 @@ def init_db(recover=True):
         c.execute("ALTER TABLE scans ADD COLUMN target_ids TEXT")
     if "interrupted_at" not in scols:   # set when a restart found the scan still 'running' (it stays status 'error')
         c.execute("ALTER TABLE scans ADD COLUMN interrupted_at TEXT")
+    if "vulns_found_all" not in scols:   # every open finding a scan stored; vulns_found counts its active ones (vulnview.py)
+        c.execute("ALTER TABLE scans ADD COLUMN vulns_found_all INTEGER")
     if "last_attempt_at" not in tcols:   # when a scan that covers this seed last STARTED (batch scans included)
         c.execute("ALTER TABLE targets ADD COLUMN last_attempt_at TEXT")
     if "last_attempt_scan_id" not in tcols:
@@ -742,6 +742,10 @@ def init_db(recover=True):
             if fixed and fixed != val and len(fixed.split("+")) < len(parts):
                 c.execute(f"UPDATE {table} SET source=? WHERE rowid=?", (fixed, rid))
     backfill_os()
+    # a CVE claimed only from a product version (nmap vulners / the old CVE matcher) is not a finding: retire such
+    # rows (status 'retired' + a remark, history kept) and drop the version-only token from mixed rows (vulnview.py)
+    from . import vulnview   # lazy: vulnview reads the db at call time
+    vulnview.retire_version_only(commit=False)
     # findings stored before the confidence model (or by an older build): assess them once, so the default view and
     # the priority order are right before the next scan
     from . import confidence, priority   # lazy: both import db
