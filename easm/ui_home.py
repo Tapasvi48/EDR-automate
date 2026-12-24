@@ -28,7 +28,7 @@ _NOT_TELCO = "vuln_id NOT LIKE 'telco-exposure-%'"
 
 # (key, title, icon, one line, [(tool key, label), ...]) — tool keys are server._policy_tool_status keys
 CATEGORIES = [
-    ("discovery", "Port discovery", "radar", "Find open ports across every seed range",
+    ("discovery", "Port discovery", "crosshair-simple", "Find open ports across every seed range",
      [("masscan", "masscan"), ("naabu", "naabu"), ("mapcidr", "mapcidr")]),
     ("verify", "Service verification", "seal-check", "Confirm each port and name its service from the banner",
      [("nmap", "nmap (service / version)"), ("dnsx", "dnsx"), ("dig", "dig")]),
