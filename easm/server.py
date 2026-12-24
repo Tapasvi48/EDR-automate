@@ -3529,6 +3529,15 @@ _NUM_SETTINGS = {
     "deep_recheck_hours": (0, 720),        # 0 = run the slow engines on every scan
     "artifact_max_kb": (0, 1024),          # 0 = the live feed still shows commands, nothing is written to the database
     "artifact_max_rows": (0, 20000), "artifact_max_mb": (0, 1024), "artifact_retention_days": (1, 3650),
+    "verify_workers": (1, 64), "identity_workers": (1, 32),
+    # scale settings (batch scans, streamed discovery, resume). scan_batch_seeds stays within 4,096: the laptop sync
+    # gives each seed of a batch the push id BATCH_BASE + scan id * 4,096 + its index (easm/sync.py)
+    "scan_batch_ips": (0, 65536), "scan_batch_seeds": (1, 4096), "daily_spread": (0, 1),
+    "discovery_batch_ips": (0, 65536), "discovery_stream_ips": (0, 16777216), "discovery_parallel": (1, 16),
+    "discovery_stream_hosts": (0, 4096), "udp_batch_hosts": (1, 1024), "udp_workers": (1, 16),
+    "silent_verify_batch": (1, 4096), "post_workers": (1, 32), "resume_interrupted_minutes": (0, 10080),
+    "resume_window_hours": (0, 720), "full_sweep_batch_one_stage": (0, 1),
+    "web_exposure_checks": (0, 1), "nmap_exposure_scripts": (0, 1), "tls_legacy_probe": (0, 1),
 }
 _ENUM_SETTINGS = {
     "sso_provider": ("entra", "adfs", "okta", "keycloak", "oidc"),

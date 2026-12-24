@@ -126,3 +126,25 @@ class SelectValueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScaleSettingBoundTests(unittest.TestCase):
+    """The scale and finding settings the overhaul added are read with int() by the scheduler and the pipeline;
+    without a server range an operator could save 100,000 UDP workers, or more seeds per batch than the laptop
+    sync's push ids hold (4,096)."""
+    KEYS = ("scan_batch_ips", "scan_batch_seeds", "daily_spread", "discovery_batch_ips", "discovery_stream_ips",
+            "discovery_parallel", "discovery_stream_hosts", "udp_batch_hosts", "udp_workers", "silent_verify_batch",
+            "post_workers", "resume_interrupted_minutes", "resume_window_hours", "full_sweep_batch_one_stage",
+            "web_exposure_checks", "nmap_exposure_scripts", "tls_legacy_probe", "verify_workers", "identity_workers")
+
+    def test_defaults_are_inside_their_range(self):
+        for k in self.KEYS:
+            with self.subTest(key=k):
+                self.assertIn(k, server._NUM_SETTINGS)
+                self.assertEqual(server._validate_setting(k, db.DEFAULT_SETTINGS[k]), db.DEFAULT_SETTINGS[k])
+
+    def test_out_of_range_is_refused(self):
+        with self.assertRaises(server.HTTPException):
+            server._validate_setting("scan_batch_seeds", "5000")
+        with self.assertRaises(server.HTTPException):
+            server._validate_setting("udp_workers", "abc")

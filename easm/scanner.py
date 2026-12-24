@@ -4777,7 +4777,7 @@ def plan_batches(due, s):
     is remote-only, is a list of its own."""
     try:
         cap_ips = max(0, int(s.get("scan_batch_ips") or 0))
-        cap_seeds = max(1, int(s.get("scan_batch_seeds") or 256))
+        cap_seeds = max(1, min(4096, int(s.get("scan_batch_seeds") or 256)))   # sync push ids hold 4,096 per batch
     except (TypeError, ValueError):
         cap_ips, cap_seeds = 0, 256
     if cap_ips <= 0 or remote_only():
