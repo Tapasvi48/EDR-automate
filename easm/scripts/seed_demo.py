@@ -421,6 +421,7 @@ def seed_ops_extras(c, rnd, now, s2, sid=2):
                         (at, kind, sev, ip, port, title, f"{kind.replace('_', ' ')} on {ip}:{port}", cid)).lastrowid
         for ch, st, dt in (("webhook", "sent", "HTTP 200"), ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
             c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)", (aid, ch, st, dt, at))
+    c.execute("UPDATE scans SET changes=(SELECT COUNT(*) FROM changes WHERE scan_id=?) WHERE id=?", (sid, sid))   # the run's own total
     # landing-page screenshots of the latest scan (PNG files beside the database, like the real screenshot step)
     shots = os.path.join(os.path.dirname(db.DB_PATH), "screenshots")
     os.makedirs(shots, exist_ok=True)
