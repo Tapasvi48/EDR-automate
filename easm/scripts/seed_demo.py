@@ -303,6 +303,124 @@ def seed_risk_extras(c, rnd, now, s2):
                                                      conf, state, ev, iso(first), iso(s2)))
 
 
+# ------------------------------------------------------------------ ops pages: scan records, logbook, rules, domain security
+OPS_DNS = {
+    # demo.example: SPF soft-fail, DMARC monitoring only, two MX, no CAA -> a mix of passes and warnings
+    "demo.example": [("A", "198.18.0.10"), ("MX", "10 mx1.demo.example"), ("MX", "20 mx2.demo.example"),
+                     ("NS", "ns1.demo.example"), ("NS", "ns2.demo.example"),
+                     ("TXT", "v=spf1 include:_spf.mailhost.example include:spf.protection.example ip4:198.18.0.0/22 ~all"),
+                     ("TXT", "demo-site-verification=4f1c2a9e")],
+    "_dmarc.demo.example": [("TXT", "v=DMARC1; p=none; rua=mailto:dmarc-reports@demo.example; pct=100")],
+    "mail.demo.example": [("A", "198.18.0.25"), ("MX", "10 mail.demo.example"), ("TXT", "v=spf1 +all")],
+    "billing.demo.example": [("A", "198.18.1.40"), ("MX", "10 mx1.demo.example")],
+    "partners.demo.example": [("CNAME", "partners.saas-portal.example"), ("TXT", "v=spf1 a mx ?all")],
+    "www.demo.example": [("CNAME", "demo.example")],
+    "vpn.demo.example": [("A", "198.18.2.7")],
+    # demo-shop.example: a parked brand domain done right (null MX, SPF -all, DMARC reject, CAA)
+    "demo-shop.example": [("A", "198.18.4.50"), ("NS", "ns1.dnshost.example"), ("NS", "ns2.dnshost.example"),
+                          ("MX", "0 ."), ("TXT", "v=spf1 -all"), ("CAA", '0 issue "letsencrypt.org"'),
+                          ("CAA", '0 iodef "mailto:security@demo-shop.example"')],
+    "_dmarc.demo-shop.example": [("TXT", "v=DMARC1; p=reject; rua=mailto:dmarc@demo-shop.example")],
+    "www.demo-shop.example": [("A", "198.18.4.50")],
+}
+
+
+def _demo_png(path, title, host, rnd):
+    """A small fake web-page screenshot (header bar, title, a few text lines), so the screenshot viewer has pictures."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return False
+    w, h = 960, 600
+    bg = rnd.choice([(246, 247, 249), (255, 255, 255), (243, 240, 233)])
+    accent = rnd.choice([(47, 88, 240), (22, 101, 52), (180, 40, 30), (40, 40, 48), (199, 119, 0)])
+    im = Image.new("RGB", (w, h), bg)
+    d = ImageDraw.Draw(im)
+    d.rectangle([0, 0, w, 64], fill=accent)
+    d.text((28, 24), host, fill=(255, 255, 255))
+    d.text((60, 120), title, fill=(30, 30, 36))
+    d.rectangle([60, 150, 60 + rnd.randint(220, 520), 158], fill=(205, 208, 214))
+    y = 200
+    for _ in range(rnd.randint(4, 8)):
+        d.rectangle([60, y, 60 + rnd.randint(380, 820), y + 8], fill=(222, 225, 230))
+        y += 26
+    if "Login" in title or "admin" in title.lower():
+        d.rectangle([330, 300, 630, 340], outline=(170, 175, 185))
+        d.rectangle([330, 356, 630, 396], outline=(170, 175, 185))
+        d.rectangle([330, 414, 630, 450], fill=accent)
+    im.save(path, "PNG", optimize=True)
+    return True
+
+
+def seed_ops_extras(c, rnd, now, s2, sid=2):
+    """What Scan Records, the Logbook, Rules & alerts and Domain security need on top of the rows above (own RNG, so
+    every other demo row stays as it was): two domain seeds with their DNS records, alerts with delivery results,
+    engine failures and unanswered hosts in the latest scan, and landing-page screenshots."""
+    for tid, label, value in ((5, "Corporate domain", "demo.example"), (6, "Brand shop", "demo-shop.example")):
+        c.execute("INSERT OR IGNORE INTO targets(id,label,kind,value,owner,authorized,enabled,profile,created_at,last_scan_at,last_scan_id) "
+                  "VALUES(?,?,'host',?,'secops',1,1,'standard',?,?,?)", (tid, label, value, iso(now - timedelta(days=60)), iso(s2), sid))
+    for host, recs in OPS_DNS.items():
+        tid = 6 if host.endswith("demo-shop.example") else 5
+        for typ, val in recs:
+            first = now - timedelta(days=rnd.randint(1, 90), hours=rnd.randint(0, 23))
+            c.execute("INSERT OR IGNORE INTO dns_records(target_id,host,type,value,first_seen,last_seen) VALUES(?,?,?,?,?,?)",
+                      (tid, host, typ, val, iso(first), iso(s2)))
+    # the latest scan: a few hosts that answered before and not now, and engines that failed on some addresses
+    ips = [r[0] for r in c.execute("SELECT ip FROM hosts ORDER BY ip_num")]
+    for ip in rnd.sample(ips, 6):
+        c.execute("INSERT INTO changes(at,ip,port,kind,severity,detail,scan_id) VALUES(?,?,NULL,'host_down','low',?,?)",
+                  (iso(s2 + timedelta(minutes=rnd.randint(30, 40))), ip, f"Host {ip} was reachable before but did not answer in 2 consecutive scans", sid))
+    for ip, eng, err in [(rnd.choice(ips), "internetdb", "HTTP 429 Too Many Requests"), (rnd.choice(ips), "nuclei", "timed out after 300 s"),
+                         (rnd.choice(ips), "testssl", "handshake aborted by peer"), (rnd.choice(ips), "crtsh", "HTTP 502 Bad Gateway")]:
+        tid = c.execute("SELECT target_id FROM hosts WHERE ip=?", (ip,)).fetchone()[0]
+        c.execute("INSERT OR IGNORE INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,attempts,created_at,updated_at) "
+                  "VALUES(?,?,?,?,?,'failed',2,?,?)", (sid, tid, ip, eng, err, iso(s2 + timedelta(minutes=12)), iso(s2 + timedelta(minutes=20))))
+    # alerts over the last two weeks, each with what every channel did with it
+    c.execute("UPDATE settings SET value='https://hooks.demo.invalid/aether-alerts' WHERE key='webhook_url'")
+    ports = c.execute("SELECT ip, port FROM ports WHERE state='open' ORDER BY ip, port").fetchall()
+    cves = ["CVE-2024-6387", "CVE-2023-44487", "CVE-2021-41773", "CVE-2023-20198", "CVE-2022-0778"]
+    for i in range(46):
+        kind = rnd.choice(["new_port"] * 5 + ["new_vuln"] * 4 + ["vuln_reopened", "host_down", "cert_expiring", "cert_expiring"])
+        ip, port = rnd.choice(ports)
+        at = now - timedelta(days=rnd.random() * 13.5, hours=rnd.randint(0, 3))
+        if kind == "new_port":
+            sev, title, detail = rnd.choice(["high", "medium", "low"]), f"Port {port} opened on {ip}", f"{port}/tcp open"
+        elif kind in ("new_vuln", "vuln_reopened"):
+            cve = rnd.choice(cves)
+            sev = rnd.choice(["critical", "high", "medium"])
+            title = f"{cve} {'came back' if kind == 'vuln_reopened' else 'found'} on {ip}"
+            detail = f"{cve}: confirmed by nmap-vulners on {ip}:{port}"
+        elif kind == "host_down":
+            sev, port, title, detail = "low", None, f"Host offline: {ip}", "Reachable before, unreachable now"
+        else:
+            dl = rnd.choice([3, 9, 14, 21, -2])
+            sev = "high" if dl <= 7 else "medium"
+            title = f"TLS certificate {'expired' if dl < 0 else f'expires in {dl} days'} on {ip}:{port}"
+            detail = f"portal.demo.example: certificate {'expired' if dl < 0 else f'expires in {dl} days'}; issuer R11 (Let's Encrypt)"
+        status = rnd.choice(["open"] * 5 + ["ack", "closed"])
+        aid = c.execute("INSERT INTO alerts(at,kind,severity,ip,port,title,detail,status,acked_at,remark) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (iso(at), kind, sev, ip, port, title, detail, status, iso(at + timedelta(hours=2)) if status != "open" else None,
+                         "Expected change: new load balancer" if status == "closed" else None)).lastrowid
+        ok = rnd.random() < .9
+        for ch, st, dt in (("webhook", "sent" if ok else "failed", "HTTP 200" if ok else "HTTP 503 from webhook"),
+                           ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
+            c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)",
+                      (aid, ch, st, dt, iso(at + timedelta(seconds=2))))
+    # landing-page screenshots of the latest scan (PNG files beside the database, like the real screenshot step)
+    shots = os.path.join(os.path.dirname(db.DB_PATH), "screenshots")
+    os.makedirs(shots, exist_ok=True)
+    web = c.execute("SELECT ip, port, scheme, url, title FROM web WHERE status IN (200, 403) ORDER BY ip, port").fetchall()
+    for n, (ip, port, scheme, url, title) in enumerate(rnd.sample(web, min(24, len(web)))):
+        name = f"demo-shot-{n:02d}.png"
+        host = c.execute("SELECT hostname FROM hosts WHERE ip=?", (ip,)).fetchone()[0] or ip
+        if not _demo_png(os.path.join(shots, name), title or "Untitled", host, rnd):
+            break
+        at = iso(s2 + timedelta(minutes=rnd.randint(20, 38)))
+        c.execute("UPDATE web SET screenshot=? WHERE ip=? AND port=?", (name, ip, port))
+        c.execute("INSERT OR REPLACE INTO page_shots(url,ip,port,file,title,status,first_seen,last_seen,last_scan_id) VALUES(?,?,?,?,?,200,?,?,?)",
+                  (url, ip, port, name, title, at, at, sid))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--hosts", type=int, default=1500)
@@ -396,6 +514,7 @@ def main(argv=None):
                   (iso(now - timedelta(days=2)), iso(now - timedelta(days=2) + timedelta(minutes=26)), len(infra), len(infra) * 2))
         seed_artifacts(c, random.Random(a.seed + 3), 4, s3, infra, "198.18.12.0/22", until=now)
     seed_risk_extras(c, random.Random(a.seed + 4), now, s2)
+    seed_ops_extras(c, random.Random(a.seed + 5), now, s2)
     c.commit()
     print(f"demo data: {a.hosts} hosts, {nports} open ports, {nvulns} findings in {db.DB_PATH}")
 
