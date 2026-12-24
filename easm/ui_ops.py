@@ -1090,3 +1090,221 @@ def channels():
         matrix.append({"group": g, "rows": items})
     return {"channels": out, "destinations": other, "matrix": matrix,
             "columns": [{"key": "app", "name": "In app"}] + [{"key": k, "name": n.split(" (")[0]} for k, n, *_ in CHANNELS]}
+
+
+# ================================================================== domain security (from stored DNS records only)
+DS_CHECKS = [("SPF", "SPF"), ("DMARC", "DMARC"), ("MX", "MX"), ("CAA", "CAA"), ("DNSSEC", "DNSSEC")]
+_SEV_RANK = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1, "": 0, None: 0}
+_STATUS_RANK = {"fail": 3, "warn": 2, "unknown": 1, "pass": 0}
+
+
+def _unq(v):
+    s = str(v or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] == '"':
+        s = s[1:-1]
+    return s.replace('" "', "")
+
+
+def _det(check, status, severity, title, description, recommendation=""):
+    return {"check": check, "status": status, "severity": severity if status in ("fail", "warn") else ("info" if status == "unknown" else ""),
+            "title": title, "description": description, "recommendation": recommendation}
+
+
+def spf_check(txt, mx, has_records):
+    """Evaluate the SPF TXT record(s) of one name. Returns (detection, the SPF values)."""
+    spf = [_unq(t) for t in txt if _unq(t).lower().startswith("v=spf1")]
+    if not has_records:
+        return _det("SPF", "unknown", "", "No DNS records recorded", "The scan recorded no DNS records for this name, so SPF could not be judged."), []
+    if not spf:
+        if mx:
+            return _det("SPF", "fail", "high", "No SPF record", "The domain receives mail (it has MX records) but publishes no SPF record, so "
+                        "receivers cannot tell which servers may send mail for it.", "Publish a TXT record such as v=spf1 mx include:<your mail provider> -all."), []
+        return _det("SPF", "warn", "medium", "No SPF record", "The name publishes no SPF record. A name that sends no mail should say so, or "
+                    "anyone can send mail that appears to come from it.", "Publish v=spf1 -all for names that never send mail."), []
+    if len(spf) > 1:
+        return _det("SPF", "fail", "high", "Multiple SPF records", "More than one v=spf1 record is published; receivers treat this as a "
+                    "permanent error and ignore SPF entirely (RFC 7208 section 4.5).", "Merge them into one record."), spf
+    rec = spf[0]
+    toks = rec.split()[1:]
+    lookups = sum(1 for t in toks if re.match(r"^[+?~-]?(include:|a\b|a:|a/|mx\b|mx:|mx/|ptr|exists:)", t, re.I) or t.lower().startswith("redirect="))
+    alls = [t for t in toks if re.fullmatch(r"[+?~-]?all", t, re.I)]
+    if alls and alls[-1].lstrip("+").lower() == "all" and not alls[-1].startswith(("?", "~", "-")):
+        return _det("SPF", "fail", "high", "SPF allows any sender (+all)", "The record ends in +all, which authorises every server on the "
+                    "internet to send mail as this domain.", "End the record in -all (or ~all while testing)."), spf
+    if lookups > 10:
+        return _det("SPF", "warn", "medium", "Too many DNS lookups in SPF", f"The record needs {lookups} DNS lookups; more than 10 is a "
+                    "permanent error and receivers ignore SPF.", "Flatten includes or drop unused mechanisms."), spf
+    if not alls and not any(t.lower().startswith("redirect=") for t in toks):
+        return _det("SPF", "warn", "medium", "SPF has no all mechanism", "Without an all mechanism the record ends neutral: mail from "
+                    "unlisted servers is neither accepted nor rejected by SPF.", "End the record in -all."), spf
+    if alls and alls[-1].startswith("?"):
+        return _det("SPF", "warn", "medium", "SPF is neutral (?all)", "?all tells receivers nothing about unlisted senders.", "End the record in -all."), spf
+    if any(t.lower().lstrip("+?~-").startswith("ptr") for t in toks):
+        return _det("SPF", "warn", "low", "SPF uses the deprecated ptr mechanism", "ptr is slow, unreliable and deprecated by RFC 7208.",
+                    "Replace ptr with ip4 / ip6 / include mechanisms."), spf
+    if alls and alls[-1].startswith("~"):
+        return _det("SPF", "warn", "low", "SPF soft-fails unlisted senders (~all)", "~all asks receivers to accept but mark mail from "
+                    "unlisted servers; with an enforcing DMARC policy this is usually fine.", "Move to -all once every sender is listed."), spf
+    return _det("SPF", "pass", "", "SPF rejects unlisted senders (-all)", "The record lists the allowed senders and fails everything else."), spf
+
+
+def dmarc_check(values, has_dmarc_data, inherited_from=None):
+    recs = [_unq(v) for v in values if _unq(v).lower().startswith("v=dmarc1")]
+    if not values and not has_dmarc_data:
+        return _det("DMARC", "unknown", "", "DMARC not recorded", "The scan does not record _dmarc names yet, so DMARC could not be judged."), []
+    if not recs:
+        return _det("DMARC", "fail", "high", "No DMARC record", "No v=DMARC1 record is published at _dmarc of this domain, so receivers have "
+                    "no instruction for mail that fails SPF and DKIM.", "Publish v=DMARC1; p=none; rua=mailto:<reports address> and tighten to quarantine / reject."), [_unq(v) for v in values]
+    tags = {}
+    for part in recs[0].split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            tags[k.strip().lower()] = v.strip()
+    p = tags.get("p", "").lower()
+    via = f" (inherited from {inherited_from})" if inherited_from else ""
+    if p not in ("none", "quarantine", "reject"):
+        return _det("DMARC", "fail", "high", "DMARC record without a valid policy", f"The record has no valid p= tag{via}.", "Set p=quarantine or p=reject."), recs
+    if p == "none":
+        return _det("DMARC", "warn", "medium", "DMARC policy is monitoring only (p=none)", f"Receivers report but still deliver spoofed mail{via}.",
+                    "Move to p=quarantine, then p=reject, once the reports show every sender passes."), recs
+    try:
+        pct = int(tags.get("pct", "100"))
+    except ValueError:
+        pct = 100
+    if pct < 100:
+        return _det("DMARC", "warn", "low", f"DMARC applies to {pct}% of mail", f"pct={pct} leaves the rest of the failing mail unenforced{via}.", "Raise pct to 100."), recs
+    if not tags.get("rua"):
+        return _det("DMARC", "warn", "low", "DMARC sends no aggregate reports", f"Without rua= nobody sees who sends mail as this domain{via}.",
+                    "Add rua=mailto:<reports address>."), recs
+    return _det("DMARC", "pass", "", f"DMARC enforces p={p}", f"Mail that fails SPF and DKIM alignment is {'rejected' if p == 'reject' else 'quarantined'}{via}."), recs
+
+
+def mx_check(mx, has_records, apex):
+    if not has_records:
+        return _det("MX", "unknown", "", "No DNS records recorded", "The scan recorded no DNS records for this name."), []
+    vals = [str(v).strip() for v in mx]
+    if any(re.fullmatch(r"0\s+\.?", v) for v in vals):
+        return _det("MX", "pass", "", "Null MX: the domain accepts no mail", "A null MX (RFC 7505) tells senders not to try."), vals
+    if not vals:
+        if apex:
+            return _det("MX", "warn", "low", "No MX and no null MX", "Senders fall back to the A record and may try to deliver mail here.",
+                        "Publish a null MX (0 .) if the domain receives no mail."), []
+        return _det("MX", "pass", "", "No MX record", "The name receives no mail."), []
+    hosts = [v.split()[-1].rstrip(".") for v in vals]
+    if any(re.fullmatch(r"[0-9.]+|[0-9a-f:]+", h, re.I) for h in hosts):
+        return _det("MX", "fail", "high", "MX points at an IP address", "MX targets must be host names (RFC 5321); many senders will not deliver.",
+                    "Point the MX record at a host name."), vals
+    if any(h.lower() in ("localhost", "") for h in hosts):
+        return _det("MX", "fail", "medium", "MX points at localhost", "Mail for this name cannot be delivered.", "Fix or remove the MX record."), vals
+    if len(hosts) == 1:
+        return _det("MX", "warn", "low", "A single mail server", "Only one MX is published; mail queues elsewhere while it is down.", "Add a second MX if mail matters here."), vals
+    return _det("MX", "pass", "", f"{len(hosts)} mail servers", "Mail is accepted by more than one server."), vals
+
+
+def caa_check(caa, collected):
+    if not collected:
+        return _det("CAA", "unknown", "", "CAA not recorded", "The scan does not record CAA records yet, so certificate-issuance limits could not be judged."), []
+    vals = [str(v) for v in caa]
+    if not vals:
+        return _det("CAA", "warn", "low", "No CAA record", "Any certificate authority may issue certificates for this domain.",
+                    'Publish CAA records naming the authorities you use, e.g. 0 issue "letsencrypt.org".'), []
+    cas = [re.sub(r'^\d+\s+issue(wild)?\s+', "", v).strip('"') for v in vals if re.search(r"\sissue", v)]
+    return _det("CAA", "pass", "", "CAA limits certificate issuance", f"Only {', '.join(cas) or 'the listed authorities'} may issue certificates."), vals
+
+
+def dnssec_check(rows, collected):
+    if not collected:
+        return _det("DNSSEC", "unknown", "", "DNSSEC not recorded", "The scan does not record DS / DNSKEY records yet, so DNSSEC could not be judged."), []
+    if not rows:
+        return _det("DNSSEC", "warn", "medium", "DNSSEC not enabled", "No DS or DNSKEY record was recorded; answers for this zone can be forged on the path.",
+                    "Sign the zone and publish the DS record at the registrar."), []
+    return _det("DNSSEC", "pass", "", "DNSSEC is enabled", "The zone publishes DS / DNSKEY records."), [f"{r['type']} {r['value']}" for r in rows]
+
+
+def domain_security_rows():
+    """One detection per (name, check) for every domain seed and its sub-domains that publish mail records."""
+    seeds = [t for t in db.rows("SELECT id, label, value, kind FROM targets") if _is_domain(str(t["value"] or "").strip().lower())]
+    if not seeds:
+        return [], set()
+    by_host = {}
+    for r in db.rows("SELECT host, type, value, first_seen, last_seen FROM dns_records"):
+        by_host.setdefault(str(r["host"] or "").lower().rstrip("."), []).append(r)
+    types = {r["type"] for rs in by_host.values() for r in rs}
+    has_dmarc = any(h.startswith("_dmarc.") for h in by_host)
+    subs = {}
+    for r in db.rows("SELECT DISTINCT LOWER(host) h FROM subdomains"):
+        subs[r["h"]] = True
+    out = []
+    for seed in seeds:
+        apex = str(seed["value"]).strip().lower().rstrip(".")
+        names = {apex} | {h for h in list(by_host) + list(subs) if h.endswith("." + apex) and not h.split(".")[0].startswith("_")}
+        for name in sorted(names, key=lambda n: (n != apex, n)):
+            recs = by_host.get(name, [])
+            txt = [r["value"] for r in recs if r["type"] == "TXT"]
+            mx = [r["value"] for r in recs if r["type"] == "MX"]
+            is_apex = name == apex
+            mailish = bool(mx) or any(_unq(t).lower().startswith("v=spf1") for t in txt)
+            if not is_apex and not mailish:
+                continue
+            dm_host = f"_dmarc.{name}"
+            dm = by_host.get(dm_host, [])
+            inherited = None
+            if not dm and not is_apex and by_host.get(f"_dmarc.{apex}"):
+                dm, inherited, dm_host = by_host[f"_dmarc.{apex}"], apex, f"_dmarc.{apex}"
+            checks = [(spf_check(txt, mx, bool(recs)), name, [r for r in recs if r["type"] == "TXT"]),
+                      (dmarc_check([r["value"] for r in dm], has_dmarc, inherited), dm_host, dm),
+                      (mx_check(mx, bool(recs), is_apex), name, [r for r in recs if r["type"] == "MX"])]
+            if is_apex:
+                caa = [r for r in recs if r["type"] == "CAA"]
+                sec = [r for r in recs if r["type"] in ("DS", "DNSKEY")]
+                checks += [(caa_check([r["value"] for r in caa], "CAA" in types), name, caa),
+                           (dnssec_check(sec, bool({"DS", "DNSKEY"} & types)), name, sec)]
+            for (det, values), ident, ev in checks:
+                firsts = [r["first_seen"] for r in ev if r.get("first_seen")] or [r["first_seen"] for r in recs if r.get("first_seen")]
+                lasts = [r["last_seen"] for r in ev if r.get("last_seen")] or [r["last_seen"] for r in recs if r.get("last_seen")]
+                out.append({**det, "id": f"{det['check']}:{name}", "domain": apex, "seed_id": seed["id"], "seed": seed["label"] or apex,
+                            "name": name, "identifier": ident, "apex": is_apex, "result": values,
+                            "evidence": [{"host": r["host"], "type": r["type"], "value": r["value"], "first_seen": r["first_seen"],
+                                          "last_seen": r["last_seen"]} for r in ev],
+                            "first_seen": min(firsts) if firsts else None, "last_seen": max(lasts) if lasts else None})
+    return out, types
+
+
+@router.get("/api/easm/ops/domain-security")
+def domain_security(request: Request):
+    """SPF / DMARC / MX / CAA / DNSSEC detections for domain seeds and their mail-sending sub-domains, judged only from
+    the DNS records the scans stored (no lookups here). ?q= · ?check= · ?status=fail|warn|pass|unknown|findings ·
+    ?severity= · ?domain= · ?limit (≤500) · ?offset. A check whose record type the scan does not record is "unknown"."""
+    p = request.query_params
+    rows, types = domain_security_rows()
+    allrows = rows
+    if p.get("domain"):
+        d = str(p["domain"]).lower()
+        rows = [r for r in rows if r["domain"] == d or r["name"] == d]
+    summary_base = rows
+    if p.get("q"):
+        q = str(p["q"]).lower()
+        rows = [r for r in rows if q in r["name"] or q in r["title"].lower() or q in r["identifier"]]
+    if p.get("check"):
+        rows = [r for r in rows if r["check"] == str(p["check"]).upper()]
+    st = str(p.get("status") or "")
+    if st == "findings":
+        rows = [r for r in rows if r["status"] in ("fail", "warn")]
+    elif st:
+        rows = [r for r in rows if r["status"] == st]
+    if p.get("severity"):
+        rows = [r for r in rows if r["severity"] == p["severity"]]
+    rows.sort(key=lambda r: (-_STATUS_RANK.get(r["status"], 0), -_SEV_RANK.get(r["severity"], 0), not r["apex"], r["domain"], r["name"], r["check"]))
+    limit, offset = _int(p.get("limit"), 100, 1, 500), _int(p.get("offset"), 0, 0, 10**6)
+    by_check = {k: {"pass": 0, "fail": 0, "warn": 0, "unknown": 0} for k, _ in DS_CHECKS}
+    by_sev, by_status = {}, {"pass": 0, "fail": 0, "warn": 0, "unknown": 0}
+    for r in summary_base:
+        by_check[r["check"]][r["status"]] += 1
+        by_status[r["status"]] += 1
+        if r["status"] in ("fail", "warn"):
+            by_sev[r["severity"]] = by_sev.get(r["severity"], 0) + 1
+    return {"rows": rows[offset:offset + limit], "total": len(rows),
+            "summary": {"findings": by_status["fail"] + by_status["warn"], "checks": len(summary_base), "by_check": by_check,
+                        "by_status": by_status, "by_severity": by_sev,
+                        "domains": sorted({r["domain"] for r in allrows}), "names": len({r["name"] for r in summary_base})},
+            "collected_types": sorted(types)}
