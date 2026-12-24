@@ -503,3 +503,299 @@ def scan_evidence_one(sid: int, aid: int):
     if not r:
         raise HTTPException(404, "No such command in this scan")
     return r
+
+
+# ================================================================== activity logbook
+LOG_TYPES = [("general", "General"), ("certificate", "Certificate"), ("vulnerability", "Vulnerability"),
+             ("host_cert", "Host/Cert association"), ("host", "Host"), ("host_risk", "Host risk"), ("port", "Port"),
+             ("protocol", "Protocol"), ("software", "Software"), ("domain", "Domain")]
+LOG_LABEL = dict(LOG_TYPES)
+_ADDED = ("new_port", "new_host", "host_back_up", "vuln_reopened", "subdomain-takeover")
+_REMOVED = ("closed_port", "port_closed", "host_down", "vuln_fixed")
+# change kinds another source already logs (the finding rows themselves, the sub-domain table)
+_SKIP_KINDS = ("new_vuln", "vuln_fixed", "new-subdomain")
+
+
+def _events_sql():
+    """Every observation change as one row shape: cat, act (added / removed / changed), at, subject (address or name),
+    port, a, b, c, sev, rid. Built from changes, alerts, findings, ports, web services, sub-domains, DNS and scans."""
+    ch_cat = """CASE WHEN kind IN ('new_port','closed_port','port_closed') THEN 'port'
+                     WHEN kind IN ('new_host','host_down','host_back_up') THEN 'host'
+                     WHEN kind='cert_change' THEN 'host_cert' WHEN kind='cert_expiring' THEN 'certificate'
+                     WHEN kind IN ('vuln_reopened','vuln_confirmed') THEN 'vulnerability'
+                     WHEN kind='subdomain-takeover' THEN 'domain' ELSE 'general' END"""
+    ch_act = f"""CASE WHEN kind IN ({','.join(repr(k) for k in _ADDED)}) THEN 'added'
+                      WHEN kind IN ({','.join(repr(k) for k in _REMOVED)}) THEN 'removed' ELSE 'changed' END"""
+    return f"""
+      SELECT {ch_cat} cat, {ch_act} act, at, ip subject, port, kind a, detail b, CAST(scan_id AS TEXT) c, severity sev,
+             'chg:' || id rid FROM changes WHERE kind NOT IN ({','.join(repr(k) for k in _SKIP_KINDS)})
+      UNION ALL
+      SELECT 'host_risk', CASE WHEN status='open' THEN 'added' ELSE 'changed' END, at, ip, port, kind, title, status, severity,
+             'alert:' || id FROM alerts
+      UNION ALL
+      SELECT 'vulnerability', 'added', first_seen, ip, port, vuln_id, name, CAST(cvss AS TEXT), LOWER(severity), 'vuln:' || id || ':a'
+        FROM vulns WHERE vuln_id NOT LIKE 'telco-exposure-%' AND first_seen IS NOT NULL
+      UNION ALL
+      SELECT 'vulnerability', 'removed', last_seen, ip, port, vuln_id, name, CAST(cvss AS TEXT), LOWER(severity), 'vuln:' || id || ':r'
+        FROM vulns WHERE status='fixed' AND vuln_id NOT LIKE 'telco-exposure-%' AND last_seen IS NOT NULL
+      UNION ALL
+      SELECT 'certificate', 'added', first_seen, ip, port, json_extract(tls,'$.subject'), json_extract(tls,'$.issuer'),
+             json_extract(tls,'$.expires'), NULL, 'cert:' || ip || ':' || port || ':a'
+        FROM ports WHERE tls IS NOT NULL AND tls<>'' AND json_valid(tls) AND first_seen IS NOT NULL
+      UNION ALL
+      SELECT 'certificate', 'changed', json_extract(tls,'$.expires'), ip, port, json_extract(tls,'$.subject'),
+             json_extract(tls,'$.issuer'), json_extract(tls,'$.expires'), 'medium', 'cert:' || ip || ':' || port || ':x'
+        FROM ports WHERE tls IS NOT NULL AND tls<>'' AND json_valid(tls) AND json_extract(tls,'$.expires') <= :now
+      UNION ALL
+      SELECT 'protocol', 'added', first_seen, ip, port, scheme, title, CAST(status AS TEXT), NULL, 'web:' || ip || ':' || port
+        FROM web WHERE first_seen IS NOT NULL
+      UNION ALL
+      SELECT 'software', 'added', first_seen, ip, port, product, version, service, NULL, 'sw:' || ip || ':' || port || ':' || proto
+        FROM ports WHERE COALESCE(product,'')<>'' AND first_seen IS NOT NULL
+      UNION ALL
+      SELECT 'domain', 'added', first_seen, host, NULL, 'subdomain', source, ips, NULL, 'sub:' || target_id || ':' || host
+        FROM subdomains WHERE first_seen IS NOT NULL
+      UNION ALL
+      SELECT 'domain', 'added', first_seen, host, NULL, 'dns:' || type, value, NULL, NULL, 'dns:' || target_id || ':' || host || ':' || type || ':' || value
+        FROM dns_records WHERE first_seen IS NOT NULL
+      UNION ALL
+      SELECT 'general', CASE WHEN finished_at IS NULL THEN 'added' ELSE 'changed' END, COALESCE(finished_at, started_at), scope, NULL,
+             'scan', CAST(id AS TEXT), status, NULL, 'scan:' || id FROM scans WHERE started_at IS NOT NULL"""
+
+
+_DNS_WORD = {"MX": "Mail exchange server", "NS": "Name server", "A": "Address record", "AAAA": "IPv6 address record",
+             "CNAME": "Alias (CNAME)", "TXT": "TXT record", "CAA": "CAA record", "DS": "DNSSEC delegation record",
+             "DNSKEY": "DNSSEC key"}
+
+
+def _cn(subject):
+    m = re.search(r"CN=([^,/]+)", str(subject or ""))
+    return m.group(1) if m else (str(subject or "").strip() or "a certificate")
+
+
+def _event(r, scans):
+    cat, act, subj, port, a, b, c = r["cat"], r["act"], r["subject"] or "", r["port"], r["a"] or "", r["b"] or "", r["c"] or ""
+    at_port = f"{subj}:{port}" if port else subj
+    new = old = None
+    link = {"host": subj} if re.fullmatch(r"[0-9a-fA-F:.]+", subj or "") and ("." in subj or ":" in subj) else {}
+    if cat == "vulnerability":
+        val = f"{a} · {b} · {(r['sev'] or 'info').title()}" + (f" · CVSS {c}" if c and c not in ("None", "0.0") else "") + f" on {at_port}"
+        if a in ("vuln_reopened", "vuln_confirmed"):
+            text = f"{_cve(b) or 'A finding'} {'came back on' if a == 'vuln_reopened' else 'confirmed on'} {subj}"
+            new, old = b, ("fixed" if a == "vuln_reopened" else "unconfirmed")
+        elif act == "added":
+            text, new, old = f"{a} added to {subj}", val, None
+        else:
+            text, new, old = f"{a} removed from {subj}", None, val
+    elif cat == "port":
+        text = f"Port {port} {'opened' if act == 'added' else 'closed' if act == 'removed' else 'changed'} on {subj}"
+        val = f"{port} · {b}" if b else str(port)
+        new, old = (val, None) if act == "added" else (None, val) if act == "removed" else (b, None)
+    elif cat == "host":
+        text = {"new_host": f"Host {subj} added", "host_down": f"Host {subj} stopped answering",
+                "host_back_up": f"Host {subj} answering again"}.get(a, f"Host {subj} changed")
+        new, old = (("up", "down") if act == "added" else ("down", "up")) if a != "new_host" else ("up", None)
+    elif cat == "host_cert":
+        text = f"Certificate changed on {at_port}"
+        new, old = b, None
+        link["cert"] = True
+    elif cat == "certificate":
+        if a == "cert_expiring":
+            text, new = f"Certificate about to expire on {at_port}", b
+        elif act == "changed":
+            text, new, old = f"Certificate {_cn(a)} expired on {at_port}", f"expired {str(c)[:10]}", f"valid until {str(c)[:10]}"
+        else:
+            text, new = f"Certificate {_cn(a)} observed on {at_port}", f"{_cn(a)} · issued by {b or 'unknown'} · expires {str(c)[:10] or '—'}"
+        link["cert"] = True
+    elif cat == "host_risk":
+        text = f"{b or a} (alert)"
+        new, old = f"{b} · {(r['sev'] or '').title()} · {c}", None
+    elif cat == "protocol":
+        text = f"{a.upper() or 'HTTP'} service added on {at_port}"
+        new = f"HTTP {c}" + (f" · {b}" if b else "")
+    elif cat == "software":
+        text = f"{a}{(' ' + b) if b else ''} observed on {at_port}"
+        new = f"{a} {b}".strip() + (f" ({c})" if c else "")
+    elif cat == "domain":
+        if a == "subdomain":
+            parent = subj.split(".", 1)[1] if subj.count(".") >= 2 else subj
+            ips = ", ".join(re.findall(r"[0-9a-fA-F:.]*[.:][0-9a-fA-F:.]+", c)[:4])
+            text, new = f"Subdomain {subj} added to {parent}", f"{subj} · found by {b or 'recon'}" + (f" · resolves to {ips}" if ips else "")
+        elif a.startswith("dns:"):
+            typ = a[4:]
+            text, new = f"{_DNS_WORD.get(typ, typ + ' record')} added to {subj}", f"{typ} {b}"
+        else:
+            text, new = (b or f"{a} on {subj}"), b
+        link = {"domain": subj.split(".", 1)[-1] if subj.startswith("_") else subj}
+    elif a == "scan":
+        sc = scans.get(int(b)) if str(b).isdigit() else None
+        verb = "started" if act == "added" else ("finished" if c in _DONE else f"ended ({c})")
+        text = f"Scan #{b} {verb} on {subj}"
+        if sc:
+            new = f"{int(sc.get('ips_up') or 0):,} of {int(sc.get('ips_total') or 0):,} addresses answered · {int(sc.get('ports_found') or 0):,} open ports · {int(sc.get('vulns_found') or 0):,} findings"
+        link = {"scan": b}
+    else:
+        text, new = (b or f"{a} on {at_port}"), b
+    return {"id": r["rid"], "cat": cat, "type": LOG_LABEL.get(cat, cat), "act": act, "at": r["at"], "text": text,
+            "subject": subj, "port": port, "severity": r["sev"], "kind": a,
+            "diff": {"new": new, "old": old}, "link": link}
+
+
+def _cve(s):
+    m = re.search(r"CVE-\d{4}-\d{4,}", str(s or ""), re.I)
+    return m.group(0).upper() if m else ""
+
+
+def _log_filter(p, with_type=True):
+    w, prm = ["at IS NOT NULL", "at<>''"], {}
+    if with_type and p.get("types"):
+        cats = [c for c in str(p["types"]).split(",") if c in LOG_LABEL]
+        if cats:
+            w.append(f"cat IN ({','.join(':t%d' % i for i in range(len(cats)))})")
+            prm.update({f"t{i}": c for i, c in enumerate(cats)})
+    if with_type and p.get("actions"):
+        acts = [a for a in str(p["actions"]).split(",") if a in ("added", "removed", "changed")]
+        if acts:
+            w.append(f"act IN ({','.join(':a%d' % i for i in range(len(acts)))})")
+            prm.update({f"a{i}": a for i, a in enumerate(acts)})
+    if p.get("q"):
+        w.append("(subject LIKE :q OR a LIKE :q OR b LIKE :q)")
+        prm["q"] = f"%{str(p['q'])[:120]}%"
+    if p.get("ip"):
+        w.append("subject=:ip")
+        prm["ip"] = str(p["ip"])[:255]
+    if p.get("domain"):
+        d = str(p["domain"]).strip().lower().strip(".")[:255]
+        w.append("(LOWER(subject)=:d OR LOWER(subject) LIKE :dl)")
+        prm.update(d=d, dl=f"%.{d}")
+    if p.get("since"):
+        w.append("at>=:since")
+        prm["since"] = str(p["since"])[:25]
+    if p.get("until"):
+        w.append("at<=:until")
+        prm["until"] = str(p["until"])[:25]
+    return " AND ".join(w), prm
+
+
+def logbook_rows(p, limit=50, offset=0):
+    now = db.iso()
+    where, prm = _log_filter(p)
+    prm.update(now=now, lim=limit, off=offset)
+    sql = _events_sql()
+    rows = db.rows(f"WITH ev AS ({sql}) SELECT * FROM ev WHERE {where} AND at<=:nowplus ORDER BY at DESC, rid DESC LIMIT :lim OFFSET :off",
+                   {**prm, "nowplus": db.iso(db.now() + timedelta(days=1))})
+    scans = {}
+    sids = [int(r["b"]) for r in rows if r["a"] == "scan" and str(r["b"]).isdigit()]
+    if sids:
+        scans = {s["id"]: s for s in db.rows(f"SELECT id, ips_up, ips_total, ports_found, vulns_found FROM scans WHERE id IN ({_marks(len(sids))})", sids)}
+    return [_event(r, scans) for r in rows]
+
+
+@router.get("/api/easm/ops/logbook")
+def logbook(request: Request):
+    """?types=port,vulnerability,… · ?actions=added,removed,changed · ?q= · ?ip= · ?domain= · ?since= · ?until= ·
+    ?limit (≤200) · ?offset. Counts per type (and per type and action) follow every filter except the type and action."""
+    p = dict(request.query_params)
+    limit, offset = _int(p.get("limit"), 50, 1, 200), _int(p.get("offset"), 0, 0, 10**7)
+    rows = logbook_rows(p, limit, offset)
+    where, prm = _log_filter(p, with_type=False)
+    prm.update(now=db.iso(), nowplus=db.iso(db.now() + timedelta(days=1)))
+    counts = {k: {"total": 0, "added": 0, "removed": 0, "changed": 0} for k, _ in LOG_TYPES}
+    for r in db.rows(f"WITH ev AS ({_events_sql()}) SELECT cat, act, COUNT(*) n FROM ev WHERE {where} AND at<=:nowplus GROUP BY cat, act", prm):
+        if r["cat"] in counts:
+            counts[r["cat"]][r["act"]] = r["n"]
+            counts[r["cat"]]["total"] += r["n"]
+    where2, prm2 = _log_filter(p)
+    prm2.update(now=db.iso(), nowplus=db.iso(db.now() + timedelta(days=1)))
+    total = (db.one(f"WITH ev AS ({_events_sql()}) SELECT COUNT(*) n FROM ev WHERE {where2} AND at<=:nowplus", prm2) or {}).get("n", 0)
+    return {"rows": rows, "total": total, "types": [{"key": k, "label": l, **counts[k]} for k, l in LOG_TYPES]}
+
+
+# ------------------------------------------------------------------ changes overview card
+_CARD_BADGE = {"port": "Port", "host": "IP", "vulnerability": "Vulnerability", "host_cert": "Certificate",
+               "certificate": "Certificate", "domain": "Domain", "general": "Change"}
+
+
+@router.get("/api/easm/ops/changes-card")
+def changes_card(days: int = 7):
+    """Latest 50 changes, plus what is new in the last ?days (1-90): technologies, IP addresses and opened ports."""
+    days = _int(days, 7, 1, 90)
+    since = db.iso(db.now() - timedelta(days=days))
+    latest = []
+    for r in db.rows("SELECT id, at, ip, port, kind, severity, detail FROM changes ORDER BY at DESC, id DESC LIMIT 50"):
+        k = r["kind"] or ""
+        cat = ("port" if k in ("new_port", "closed_port", "port_closed") else "host" if k in ("new_host", "host_down", "host_back_up")
+               else "vulnerability" if "vuln" in k else "host_cert" if k == "cert_change" else "certificate" if k == "cert_expiring"
+               else "domain" if "subdomain" in k else "general")
+        title = str(r["port"]) if cat == "port" and r["port"] else (_cve(r["detail"]) if cat == "vulnerability" and _cve(r["detail"]) else (r["ip"] or ""))
+        verb = {"new_port": "Opened on", "closed_port": "Closed on", "port_closed": "Closed on", "new_host": "New host",
+                "host_down": "Stopped answering", "host_back_up": "Answering again", "new_vuln": "Found on", "vuln_fixed": "Fixed on",
+                "vuln_reopened": "Came back on", "cert_change": "Certificate changed on", "cert_expiring": "Expiring on"}.get(k)
+        sub = f"{verb} {r['ip']}" if verb and cat != "host" else (verb or (r["detail"] or k))
+        latest.append({"id": r["id"], "at": r["at"], "title": title, "sub": sub, "badge": _CARD_BADGE.get(cat, "Change"),
+                       "ip": r["ip"], "port": r["port"], "severity": r["severity"]})
+    ports = db.rows("""SELECT port, COUNT(DISTINCT ip) n, MAX(at) at FROM changes WHERE kind='new_port' AND at>=? AND port IS NOT NULL
+                       GROUP BY port ORDER BY at DESC LIMIT 100""", (since,))
+    ips = db.rows("""SELECT ip, MAX(at) at, MAX(kind) kind FROM changes WHERE kind IN ('new_host','host_back_up') AND at>=?
+                     GROUP BY ip ORDER BY at DESC LIMIT 100""", (since,))
+    techs = db.rows("""SELECT j.value tech, COUNT(*) n, MAX(w.first_seen) at
+                       FROM web w, json_each(CASE WHEN json_valid(w.tech) THEN w.tech ELSE '[]' END) j
+                       WHERE w.first_seen>=? AND j.type='text' GROUP BY 1 ORDER BY at DESC LIMIT 100""", (since,))
+    return {"days": days, "latest": latest,
+            "ports": [{"title": str(r["port"]), "sub": f"Opened on {r['n']} host{'s' if r['n'] != 1 else ''}", "badge": "Port",
+                       "at": r["at"], "port": r["port"]} for r in ports],
+            "ips": [{"title": r["ip"], "sub": "Answering again" if r["kind"] == "host_back_up" else "New host", "badge": "IP",
+                     "at": r["at"], "ip": r["ip"]} for r in ips],
+            "techs": [{"title": r["tech"], "sub": f"Seen on {r['n']} web service{'s' if r['n'] != 1 else ''}", "badge": "Tech",
+                       "at": r["at"]} for r in techs]}
+
+
+# ------------------------------------------------------------------ one domain's activity
+def _is_domain(v):
+    return bool(re.fullmatch(r"(?=.{3,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", str(v or "").lower()))
+
+
+@router.get("/api/easm/ops/domain-activity")
+def domain_activity(domain: str = ""):
+    """Overview (seed, registrar / expiry when already looked up, name servers, mail servers, addresses), discovery
+    path with the reason the name belongs to the surface, and its recent activity (the domain and its sub-domains)."""
+    d = str(domain or "").strip().lower().strip(".")
+    if not _is_domain(d):
+        raise HTTPException(400, "domain must be a domain name")
+    seed = db.one("SELECT id, label, value, kind, created_at FROM targets WHERE LOWER(value)=?", (d,))
+    subs = db.rows("SELECT target_id, host, ips, source, first_seen, last_seen FROM subdomains WHERE LOWER(host)=?", (d,))
+    recs = db.rows("SELECT host, type, value, first_seen, last_seen FROM dns_records WHERE LOWER(host)=? ORDER BY type, value", (d,))
+    if not seed and not subs and not recs and not db.one("SELECT 1 FROM subdomains WHERE LOWER(host) LIKE ? LIMIT 1", (f"%.{d}",)):
+        raise HTTPException(404, "This domain is not in the inventory")
+    n_subs = (db.one("SELECT COUNT(DISTINCT host) n FROM subdomains WHERE LOWER(host) LIKE ?", (f"%.{d}",)) or {}).get("n", 0)
+    reg = {}
+    try:
+        from . import attribution, cache
+        got = cache.peek("rdap-domain", attribution.registrable(d) or d)
+        if isinstance(got, (list, tuple)) and got and isinstance(got[0], dict):
+            reg = got[0]
+    except Exception:  # noqa: BLE001 — registration data is a bonus, never a lookup from here
+        reg = {}
+    ips = sorted({x for s in subs for x in re.split(r"[,\s\"\[\]]+", str(s.get("ips") or "")) if re.fullmatch(r"[0-9a-fA-F:.]{3,}", x)}
+                 | {r["value"] for r in recs if r["type"] in ("A", "AAAA")})
+    path, reason = [], ""
+    if seed:
+        path = [{"name": seed["value"], "kind": "Domain", "tag": "Seed", "seed_id": seed["id"]}]
+        reason = f"{d} was added as a discovery seed ({seed['label'] or seed['value']}) on {str(seed['created_at'] or '')[:10] or 'an unknown date'}."
+    elif subs:
+        s = subs[0]
+        t = db.one("SELECT id, label, value, kind FROM targets WHERE id=?", (s["target_id"],)) or {}
+        path = [{"name": d, "kind": "Domain"}, {"name": t.get("value") or "seed", "kind": "CIDR" if "/" in str(t.get("value") or "") else "Domain",
+                                                "tag": "Seed", "seed_id": t.get("id")}]
+        reason = (f"The name {d} was found by {s['source'] or 'passive recon'} while mapping seed {t.get('label') or t.get('value') or '?'}"
+                  f" on {str(s['first_seen'] or '')[:10]}" + (f", and resolves to {', '.join(ips[:3])}" if ips else "") + ".")
+    first = min([x for x in [seed and seed.get("created_at")] + [s["first_seen"] for s in subs] + [r["first_seen"] for r in recs] if x] or [None])
+    return {
+        "domain": d, "seed": seed, "subdomains": n_subs, "addresses": ips[:20],
+        "overview": {"registrar": reg.get("registrar") or "", "expiry": reg.get("expiry") or "", "created": reg.get("created") or "",
+                     "name_servers": [r["value"] for r in recs if r["type"] == "NS"] or reg.get("nameservers") or [],
+                     "mail_servers": [r["value"] for r in recs if r["type"] == "MX"], "first_seen": first},
+        "discovery": {"path": path, "reason": reason, "added": first},
+        "records": recs,
+        "events": logbook_rows({"domain": d}, 50, 0),
+    }
