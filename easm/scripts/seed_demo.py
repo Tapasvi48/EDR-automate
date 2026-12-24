@@ -39,11 +39,176 @@ def iso(d):
     return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+NMAP_XML = ('<?xml version="1.0" encoding="UTF-8"?>\n<nmaprun scanner="nmap" args="{args}" version="7.94">\n<host><status state="up" reason="user-set"/>'
+            '<address addr="{ip}" addrtype="ipv4"/><ports>{ports}</ports>{os}</host>\n<runstats><finished elapsed="{el:.2f}" exit="success"/></runstats></nmaprun>')
+
+
+def _pool(rnd, jobs, workers, t0):
+    """Schedule (duration, payload) jobs on a pool of workers from t0 (seconds); returns [(start, dur, payload)]."""
+    free = [t0 + rnd.uniform(0, 2) for _ in range(max(1, workers))]
+    out = []
+    for dur, payload in jobs:
+        i = min(range(len(free)), key=free.__getitem__)
+        st = free[i] + rnd.uniform(.05, .6)
+        out.append((st, dur, payload))
+        free[i] = st + dur
+    return out
+
+
+def seed_artifacts(c, rnd, sid, t0, ips, scope, scale=1.0, until=None):
+    """Insert a realistic command ledger for scan `sid` that started at `t0`: recon, host and port discovery, the nmap
+    service scan (16 workers), UDP, web & TLS checks, crawling, nuclei / ZAP, screenshots and identity look-ups, each
+    stage on its own worker pool with lognormal durations, a few failures and time-outs. `until` (a datetime) keeps
+    only the commands that had finished by then, for a scan that is still running. Returns when the last one ended."""
+    ports_by_ip = {}
+    for r in c.execute("SELECT ip, port, proto, service, product, version FROM ports WHERE state='open'"):
+        ports_by_ip.setdefault(r[0], []).append(r[1:])
+    ipset = set(ips)
+    web = [r for r in c.execute("SELECT ip, port, url FROM web ORDER BY ip, port") if r[0] in ipset]
+    tls = [r for r in c.execute("SELECT ip, port FROM ports WHERE tls IS NOT NULL ORDER BY ip, port") if r[0] in ipset]
+    rnd.shuffle(web)
+    rnd.shuffle(tls)
+    n = lambda k: max(1, int(k * scale))  # noqa: E731
+    logn = lambda mu, sigma, lo, hi: min(hi, max(lo, rnd.lognormvariate(mu, sigma)))  # noqa: E731
+    net = ipaddress.ip_network(scope)
+    shards = list(net.subnets(new_prefix=min(32, max(net.prefixlen, 24))))
+    rows = []
+
+    def add(stage_t, dur, tool, cmd, ip, phase, out, exit_code=0, timed_out=0, err=""):
+        rows.append((stage_t, dur, tool, cmd, ip, phase, out, exit_code, timed_out, err))
+
+    # passive recon + reverse DNS (alongside the sweep)
+    jobs = [(logn(3.4, .6, 8, 140), ("assetfinder", d)) for d in ("demo.example", "portal.demo.example", "mail.demo.example")]
+    jobs += [(logn(3.0, .5, 5, 90), ("findomain", d)) for d in ("demo.example", "demo-telco.example")]
+    jobs += [(logn(-1.2, .8, .05, 3), ("dig", f"edge-{i}.demo.example")) for i in range(n(30))]
+    for st, dur, (tool, d) in _pool(rnd, jobs, 4, 0):
+        if tool == "dig":
+            add(st, dur, tool, f"dig +short +time=2 +tries=1 A {d}", "", "passive recon · sub-domains + BBOT (in parallel)",
+                f"198.18.{rnd.randint(0, 15)}.{rnd.randint(1, 254)}\n")
+        else:
+            subs = "".join(f"{w}.{d}\n" for w in rnd.sample(["www", "vpn", "mail", "portal", "api", "sso", "cdn", "dev", "test", "m"], 5))
+            add(st, dur, tool, f"{tool} --subs-only {d}" if tool == "assetfinder" else f"findomain -t {d} -q", "",
+                "passive recon · sub-domains + BBOT (in parallel)", subs)
+    # host discovery: one ping sweep per /22
+    sweep = _pool(rnd, [(logn(3.4, .3, 15, 70), str(b)) for b in net.subnets(new_prefix=min(32, max(net.prefixlen, 22)))], 4, 0)
+    for st, dur, block in sweep:
+        up = [ip for ip in ips if ipaddress.ip_address(ip) in ipaddress.ip_network(block)]
+        add(st, dur, "nmap", f"nmap -sn -n -T4 --max-retries 1 -PE -PP -PS21,22,25,80,443,445,3389,8080,8443 -PA80,443 -oX - {block}",
+            block, "fast ports · host discovery (ping sweep)",
+            "".join(f'<host><status state="up" reason="echo-reply"/><address addr="{ip}" addrtype="ipv4"/></host>\n' for ip in up[:60]))
+    t_sweep = max(st + dur for st, dur, _b in sweep)
+    # port discovery: masscan shards
+    disc = _pool(rnd, [(logn(5.5, .25, 120, 420), (k, str(b))) for k, b in enumerate(shards, 1)], 4, t_sweep)
+    for st, dur, (k, block) in disc:
+        lines = [f"open {p[1]} {p[0]} {ip} 17000{rnd.randint(10000, 99999)}" for ip in ips if ipaddress.ip_address(ip) in ipaddress.ip_network(block)
+                 for p in ports_by_ip.get(ip, [])][:600]
+        add(st, dur, "masscan", f"masscan {block} -p 1-65535 --rate 20000 --wait 10 -oL -", block,
+            f"fast ports · masscan · shard {k}/{len(shards)}", "\n".join(lines) + "\n",
+            err=f"rate: 19.98-kpps, 100.00% done, waiting 0-secs, found={len(lines)}")
+    t_disc = max(st + dur for st, dur, _p in disc)
+    # service scan: nmap per host on the ports the sweep found
+    vhosts = [ip for ip in ips if ports_by_ip.get(ip)][: n(600)]
+    vjobs = []
+    for ip in vhosts:
+        slow = rnd.random() < .015
+        vjobs.append((300 if slow else logn(3.0, .65, 4, 240), (ip, slow)))
+    verify = _pool(rnd, vjobs, 16, t_disc + 3)
+    for k, (st, dur, (ip, slow)) in enumerate(sorted(verify), 1):
+        plist = ",".join(str(p[0]) for p in ports_by_ip[ip])
+        xports = "".join(f'<port protocol="{p[1]}" portid="{p[0]}"><state state="open" reason="syn-ack"/><service name="{p[2]}"'
+                         + (f' product="{p[3]}"' if p[3] else "") + (f' version="{p[4]}"' if p[4] else "") + "/></port>" for p in ports_by_ip[ip])
+        args = f"nmap -sV -Pn -T4 --open -oX - --host-timeout 300s --version-light --script-timeout 30s -p {plist} {ip}"
+        add(st, dur, "nmap", args, ip, f"active scan · nmap {k}/{len(vhosts)} hosts · ",
+            NMAP_XML.format(args=args, ip=ip, ports="" if slow else xports, os="", el=dur), None if slow else 0, int(slow))
+    t_ver = max(st + dur for st, dur, _p in verify)
+    # UDP on a sample, overlapping the service scan
+    udp = _pool(rnd, [(logn(3.8, .4, 15, 180), ip) for ip in rnd.sample(vhosts, min(len(vhosts), n(40)))], 4, t_disc + 200)
+    for st, dur, ip in udp:
+        add(st, dur, "nmap", f"nmap -sU -sV --version-intensity 0 -Pn -T4 --open -oX - -p 53,123,161,500,1900 {ip}", ip,
+            f"udp scan · {n(40)} host(s)", NMAP_XML.format(args="nmap -sU", ip=ip, ports='<port protocol="udp" portid="161"><state state="open" reason="udp-response"/><service name="snmp" product="net-snmp"/></port>' if rnd.random() < .3 else "", os="", el=dur))
+    # web & TLS: curl + whatweb per URL, sslscan + openssl per TLS port
+    t_web = t_disc + (t_ver - t_disc) * .55
+    wj = []
+    for ip, port, url in web[: n(250)]:
+        wj.append((logn(-.2, .8, .15, 8), ("curl", ip, port, url)))
+        wj.append((logn(1.5, .5, 1.5, 25), ("whatweb", ip, port, url)))
+    for ip, port in tls[: n(150)]:
+        wj.append((logn(2.4, .5, 3, 45), ("sslscan", ip, port, "")))
+        wj.append((logn(-.5, .6, .2, 6), ("openssl", ip, port, "")))
+    rnd.shuffle(wj)
+    for st, dur, (tool, ip, port, url) in _pool(rnd, wj, 8, t_web):
+        ph = "web & tls · checks"
+        if tool == "curl":
+            r = rnd.random()
+            if r < .03:
+                add(st, dur, tool, f"curl -sk -L --max-redirs 3 --max-time 8 -D - -o /dev/null {url}", ip, ph, "", 7, err="curl: (7) Failed to connect: Connection refused")
+            elif r < .05:
+                add(st, 8.0, tool, f"curl -sk -L --max-redirs 3 --max-time 8 -D - -o /dev/null {url}", ip, ph, "", 28, err="curl: (28) Operation timed out after 8001 milliseconds with 0 bytes received")
+            else:
+                code = rnd.choice([200, 200, 200, 301, 403, 404])
+                add(st, dur, tool, f"curl -sk -L --max-redirs 3 --max-time 8 -D - -o /dev/null {url}", ip, ph,
+                    f"HTTP/1.1 {code} {'OK' if code == 200 else 'Moved Permanently' if code == 301 else 'Forbidden' if code == 403 else 'Not Found'}\nServer: nginx\nContent-Type: text/html\nX-Frame-Options: SAMEORIGIN\n")
+        elif tool == "whatweb":
+            plug = rnd.sample(["Bootstrap", "JQuery", "PHP", "WordPress", "Apache", "Nginx", "Cookies", "Script"], 3)
+            add(st, dur, tool, f"whatweb --log-json=- --no-errors -a 1 {url}", ip, ph,
+                '[{"target":"%s","http_status":200,"plugins":{"HTTPServer":{"string":["nginx"]},%s}}]\n' % (url, ",".join('"%s":{}' % p for p in plug)))
+        elif tool == "sslscan":
+            bad = rnd.random() < .03
+            add(st, dur, tool, f"sslscan --xml=- --no-colour {ip}:{port}", ip, ph,
+                "" if bad else f'<document><ssltest host="{ip}" port="{port}"><protocol type="tls" version="1.2" enabled="1"/><protocol type="tls" version="1.3" enabled="1"/>'
+                f'<cipher status="preferred" sslversion="TLSv1.3" bits="256" cipher="TLS_AES_256_GCM_SHA384"/></ssltest></document>\n',
+                1 if bad else 0, err="ERROR: Could not open a connection to host" if bad else "")
+        else:
+            add(st, dur, tool, f"openssl s_client -connect {ip}:{port} -servername {ip} -showcerts", ip, ph,
+                "CONNECTED(00000003)\ndepth=0 CN = demo.example\nverify return:1\n---\nProtocol  : TLSv1.3\nCipher    : TLS_AES_256_GCM_SHA384\n")
+    # crawl + vulnerability checks + screenshots
+    t_vuln = t_ver - 120
+    urls = [u for _i, _p, u in web]
+    for st, dur, url in _pool(rnd, [(logn(3.0, .6, 5, 120), u) for u in urls[: n(40)]], 4, t_vuln):
+        add(st, dur, "hakrawler", f"hakrawler -d 2 -t 8 -insecure -u -timeout 20", url.split("/")[2].split(":")[0],
+            "web & tls · crawl", "\n".join(f"{url}{p}" for p in rnd.sample(["login", "static/app.js", "api/v1/health", "about", "contact", "admin/"], 3)) + "\n")
+    vj = [(480 if rnd.random() < .05 else logn(4.2, .7, 15, 470), ("nuclei", ip)) for ip in sorted({w[0] for w in web})[: n(120)]]
+    vj += [(logn(5.3, .3, 90, 320), ("zap", u)) for u in urls[: n(8)]]
+    for st, dur, (tool, tgt) in _pool(rnd, vj, 5, t_vuln + 30):
+        if tool == "nuclei":
+            to = dur >= 480
+            sev = rnd.choice(["info", "low", "medium", "medium", "high"])
+            add(st, dur, tool, f"nuclei -jsonl -nc -severity low,medium,high,critical -ni -etags oast,interactsh -timeout 10 -u {tgt}", tgt,
+                f"nuclei {tgt}", "" if to or rnd.random() < .6 else '{"template-id":"http-missing-security-headers","severity":"%s","host":"%s","matched-at":"https://%s/"}\n' % (sev, tgt, tgt),
+                None if to else 0, int(to))
+        else:
+            ip = tgt.split("/")[2].split(":")[0]
+            add(st, dur, tool, f"java -Xmx512m -jar /opt/zap/zap-2.15.0.jar -cmd -autorun /tmp/zap-plan.yaml -host 127.0.0.1 {tgt}", ip,
+                "web & tls · ZAP baseline", f"Job spider found {rnd.randint(12, 140)} URLs\nJob passiveScan-wait finished\n")
+    t_shot = t_ver + 60
+    for st, dur, url in _pool(rnd, [(logn(1.3, .5, 1.2, 15), u) for u in urls[: n(150)]], 6, t_shot):
+        add(st, dur, "chromium", f"chromium --headless=new --no-sandbox --disable-gpu --window-size=1366,768 --screenshot=/tmp/shot.png {url}",
+            url.split("/")[2].split(":")[0], f"page screenshots · {n(150)} pages", "", err="Written to file /tmp/shot.png.")
+    shots_end = max(r[0] + r[1] for r in rows)
+    for st, dur, ip in _pool(rnd, [(logn(-1.5, .7, .05, 2.5), ip) for ip in vhosts[: n(120)]], 8, shots_end + 5):
+        add(st, dur, "dig", f"dig +short -x {ip}", ip, f"identity · ASN / whois · {n(120)} hosts",
+            f"edge-{ip.split('.')[-1]}.demo.example.\n" if rnd.random() < .4 else "")
+
+    cutoff = (until - t0).total_seconds() if until else None
+    last = 0
+    for st, dur, tool, cmd, ip, phase, out, rc, to, err in sorted(rows, key=lambda r: r[0] + r[1]):
+        end = st + dur
+        if cutoff is not None and end > cutoff:
+            continue
+        last = max(last, end)
+        text = (f"stdout:\n{out}" if out else "") + (("\n" if out else "") + f"stderr:\n{err}\n" if err else "")
+        c.execute("INSERT INTO scan_artifacts(scan_id,job_id,target_id,ip,phase,tool,command,exit_code,duration_ms,bytes_out,timed_out,output,created_at) "
+                  "VALUES(?,NULL,1,?,?,?,?,?,?,?,?,?,?)",
+                  (sid, ip, phase, tool, cmd, rc, int(dur * 1000), len(text.encode()), to, text, iso(t0 + timedelta(seconds=end))))
+    return t0 + timedelta(seconds=last)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--hosts", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--no-running", action="store_true", help="leave out the demo scan that is still running")
     a = ap.parse_args(argv)
     rnd = random.Random(a.seed)
     db.init_db()
@@ -104,13 +269,22 @@ def main(argv=None):
             kind = rnd.choice(["new_port", "new_host", "port_closed", "new_vuln", "cert_change"])
             c.execute("INSERT INTO changes(at,ip,port,kind,severity,detail,scan_id) VALUES(?,?,?,?,?,?,2)",
                       (iso(s2 + timedelta(minutes=rnd.randint(1, 40))), ip, port, kind, rnd.choice(["high", "medium", "low"]), f"{kind.replace('_', ' ')} on {ip}:{port}"))
-    for i, (tool, phase, ms) in enumerate([("masscan", "discovery", 182000), ("nmap", "verify", 640000), ("sslscan", "tls", 91000),
-                                            ("whatweb", "web", 120000), ("curl", "web", 30000), ("dig", "dns", 4000), ("zap", "web-vuln", 300000)]):
-        for j in range(4):
-            ip = ips[(i * 4 + j) % len(ips)]
-            c.execute("INSERT INTO scan_artifacts(scan_id,job_id,target_id,ip,phase,tool,command,exit_code,duration_ms,bytes_out,output,created_at) "
-                      "VALUES(2,NULL,1,?,?,?,?,0,?,?,?,?)", (ip, phase, tool, f"{tool} --demo {ip}", ms // (j + 1), 2048, f"demo output from {tool} for {ip}\n",
-                                                             iso(s2 + timedelta(seconds=i * 300 + j * 20))))
+    # the command ledger: every stage of a real run, on many hosts, with worker-pool timings (Scan Artifacts, Run details)
+    t_end2 = seed_artifacts(c, random.Random(a.seed + 2), 2, s2, ips, "198.18.0.0/20")
+    c.execute("UPDATE scans SET finished_at=? WHERE id=2", (iso(t_end2 + timedelta(seconds=35)),))
+    t_end1 = seed_artifacts(c, random.Random(a.seed + 1), 1, s1, ips, "198.18.0.0/20", scale=.45)
+    c.execute("UPDATE scans SET finished_at=? WHERE id=1", (iso(t_end1 + timedelta(seconds=40)),))
+    if not a.no_running:
+        # a scan still running on the Infra block: its first stages are done, the service scan is under way
+        s3 = now - timedelta(minutes=13)
+        infra = [ip for ip in ips if ipaddress.ip_address(ip) in ipaddress.ip_network("198.18.12.0/22")]
+        c.execute("INSERT OR IGNORE INTO scans(id,target_id,scope,kind,profile,status,started_at,ips_total,ips_up,ports_found,vulns_found,changes,tool,trigger) "
+                  "VALUES(4,4,'198.18.12.0/22','full','standard','running',?,1022,?,?,0,0,'masscan+nmap','schedule')",
+                  (iso(s3), len(infra), len(infra) * 2))
+        c.execute("INSERT OR IGNORE INTO scans(id,target_id,scope,kind,profile,status,started_at,finished_at,ips_total,ips_up,ports_found,vulns_found,changes,tool,trigger) "
+                  "VALUES(3,4,'198.18.12.0/22','full','standard','ok',?,?,1022,?,?,40,3,'masscan+nmap','schedule')",
+                  (iso(now - timedelta(days=2)), iso(now - timedelta(days=2) + timedelta(minutes=26)), len(infra), len(infra) * 2))
+        seed_artifacts(c, random.Random(a.seed + 3), 4, s3, infra, "198.18.12.0/22", until=now)
     c.commit()
     print(f"demo data: {a.hosts} hosts, {nports} open ports, {nvulns} findings in {db.DB_PATH}")
 
