@@ -43,6 +43,7 @@ app.add_middleware(gzipbody.GzipRequestBody)
 app.include_router(integrations.router)
 app.include_router(attribution.router)
 from . import ui_exposure; app.include_router(ui_exposure.router)  # noqa: E402,E702  Exposure dashboard
+from . import ui_policies; app.include_router(ui_policies.router)   # noqa: E702 Scan Policies preview + Settings catalog (read-only)
 
 
 # ------------------------------------------------------------------ security headers + optional API token
