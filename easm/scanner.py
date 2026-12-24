@@ -1988,6 +1988,91 @@ def _raise_scan_alerts(scan_id, ip, settings, failed=()):
         _raise_alert(kind, sev, ip, port, title, detail, c["id"])
 
 
+# What a port's certificate and a site's technology list were before the current scan touched them, per (scan, ip):
+# a scan applies one host several times (progressive phases, a remote worker's partial uploads) and each apply
+# overwrites the stored record, so the comparison must be against the state the scan started from.
+_PRE = {}
+_PRE_LOCK = threading.Lock()
+
+
+def _pre_scan(scan_id, ip):
+    with _PRE_LOCK:
+        if len(_PRE) > 50000:   # scans that never reached a final apply (cancelled, crashed) leave entries behind
+            _PRE.clear()
+        return _PRE.setdefault((scan_id, ip), {"tls": {}, "tech": {}})
+
+
+def _pre_scan_done(scan_id, ip):
+    with _PRE_LOCK:
+        _PRE.pop((scan_id, ip), None)
+
+
+def _change_once(scan_id, ip, port, kind, severity, detail):
+    """_change, unless this scan already recorded the same kind of change on the same ip / port: the progressive
+    applies of one scan see the same record several times."""
+    if scan_id is not None and db.one("SELECT 1 FROM changes WHERE scan_id=? AND ip=? AND COALESCE(port,-1)=COALESCE(?,-1) AND kind=?",
+                                      (scan_id, ip, port, kind)):
+        return None
+    return _change(scan_id, ip, port, kind, severity, detail)
+
+
+def _jload(v, default=None):
+    if isinstance(v, (dict, list)):
+        return v
+    try:
+        out = json.loads(v) if v else default
+    except (TypeError, ValueError):
+        return default if default is not None else {}
+    return out if out is not None else ({} if default is None else default)
+
+
+def _svc_text(service, product, version):
+    return " ".join(x for x in (product or service or "", version or "") if x).strip() or (service or "unknown")
+
+
+def _svc_changed(was, p):
+    """True when a field both observations name differs: a blank field (one engine printed no version) is not a change."""
+    for f in ("service", "product", "version"):
+        a, b = str(was.get(f) or "").strip().lower(), str(p.get(f) or "").strip().lower()
+        if a and b and a != b and not (f == "service" and {a, b} <= {"http", "https", "ssl/http", "http-alt", "http-proxy"}):
+            return True
+    return False
+
+
+def _tech_name(t):
+    """'nginx:1.18.0' / 'PHP/7.4' / 'WordPress 6.1' -> 'nginx' / 'php' / 'wordpress' (the version is not a new tech)."""
+    t = str(t.get("name") if isinstance(t, dict) else t or "").strip().lower()
+    t = re.split(r"[:/]", t, maxsplit=1)[0]
+    return re.sub(r"\s+v?\d[\w.\-]*$", "", t).strip()
+
+
+def _cert_names(t):
+    names = {str(x).strip().lower().lstrip("*.") for x in (t.get("sans") or []) if x}
+    if t.get("subject"):
+        names.add(str(t["subject"]).strip().lower().lstrip("*."))
+    return names
+
+
+def cert_change(old, new):
+    """(kind, detail) when the certificate on a port is another one: cert_changed (other names or issuer) or
+    cert_renewed (same names, later expiry); None when it is the same or either record is too thin to tell."""
+    if not isinstance(old, dict) or not isinstance(new, dict) or old.get("intercepted") or new.get("intercepted"):
+        return None
+    on, nn = _cert_names(old), _cert_names(new)
+    oi, ni = str(old.get("issuer") or "").strip(), str(new.get("issuer") or "").strip()
+    if on and nn and on != nn:
+        gone, came = sorted(on - nn), sorted(nn - on)
+        what = "; ".join(x for x in ((f"names added {', '.join(came[:5])}" if came else ""),
+                                     (f"names dropped {', '.join(gone[:5])}" if gone else "")) if x)
+        return "cert_changed", f"Certificate replaced: {what}" + (f" (issuer {ni})" if ni else "")
+    if oi and ni and oi != ni:
+        return "cert_changed", f"Certificate replaced: issuer {oi} -> {ni}"
+    oe, ne = str(old.get("expires") or ""), str(new.get("expires") or "")
+    if oe and ne and ne[:10] > oe[:10]:
+        return "cert_renewed", f"Certificate renewed: expires {ne[:10]} (was {oe[:10]})"
+    return None
+
+
 def _change(scan_id, ip, port, kind, severity, detail):
     cur = db.get_conn().execute("INSERT INTO changes(at, ip, port, kind, severity, detail, scan_id) VALUES (?,?,?,?,?,?,?)",
                                 (db.iso(), ip, port, kind, severity, detail, scan_id))
@@ -2072,7 +2157,7 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
         key = (p["port"], p.get("proto") or "tcp")
         p["proto"] = key[1]
         seen.add(key)
-        was = db.one("SELECT baselined, state, service, version, source FROM ports WHERE ip=? AND port=? AND proto=?", (ip, p["port"], p["proto"]))
+        was = db.one("SELECT baselined, state, service, product, version, source, tls FROM ports WHERE ip=? AND port=? AND proto=?", (ip, p["port"], p["proto"]))
         tls_val, http_val = p.get("tls"), p.get("http")
         # A closed port's old source must not vote on the new observation: merging `nmap` from the row that was just
         # closed made a later passive claim classify as active, store the port `open` and raise a false "new port".
@@ -2084,6 +2169,11 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
             continue
         if state == "open":
             risk = max(risk, port_risk(p["port"], p.get("service") or ""))
+        banner = [p.get("service") or "", p.get("product") or "", p.get("version") or ""]
+        if was and was["state"] == "open" and evidence.classify(p.get("source") or "") == "passive":
+            # a third-party database's banner never overwrites what our own engine read off the port (it is often
+            # weeks old), so the service / version shown — and the next measured change — stay ours
+            banner = ["" if was[f] else banner[i] for i, f in enumerate(("service", "product", "version"))]
         c.execute("""INSERT INTO ports(ip, port, proto, service, product, version, extrainfo, tls, http, risk, baselined, first_seen, last_seen, last_scan_id, source, state, miss_count)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
                      ON CONFLICT(ip, port, proto) DO UPDATE SET
@@ -2096,7 +2186,7 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                      risk=MAX(excluded.risk, ports.risk),
                      state=excluded.state, last_seen=excluded.last_seen, last_scan_id=excluded.last_scan_id, miss_count=0,
                      source=CASE WHEN COALESCE(excluded.source,'')='' THEN ports.source ELSE excluded.source END""",
-                  (ip, p["port"], p["proto"], p.get("service") or "", p.get("product") or "", p.get("version") or "",
+                  (ip, p["port"], p["proto"], *banner,
                    p.get("extrainfo") or "",
                    json.dumps(tls_val) if tls_val else None, json.dumps(http_val) if http_val else None,
                    port_risk(p["port"], p.get("service") or ""), 1 if first_baseline else (was["baselined"] if was else 0),
@@ -2113,8 +2203,29 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
             sev = "high" if pr >= 80 else "medium" if pr >= 40 else "low"
             svc = p.get("service") or label or "service"
             _change(scan_id, ip, p["port"], "new_port", sev, f"Port {p['port']}/{p['proto']} opened — {svc}")
-        elif was and was["version"] and p.get("version") and was["version"] != p["version"]:
-            _change(scan_id, ip, p["port"], "service_change", "low", f"{p.get('service')} version {was['version']} -> {p['version']}")
+        elif was and was["state"] == "open" and state == "open" and evidence.classify(p.get("source") or "") == "active":
+            # the service, product or version on a port that stays open changed — measured by our own engine, never on
+            # a third-party claim (InternetDB's banner of last month is not a change). Once per port per scan.
+            old_s = _svc_text(was.get("service"), was.get("product"), was.get("version"))
+            new_s = _svc_text(p.get("service"), p.get("product"), p.get("version"))
+            if _svc_changed(was, p):
+                _change_once(scan_id, ip, p["port"], "service_change", "low", f"{p['port']}/{p['proto']}: {old_s} -> {new_s}")
+        # certificate replaced (other names / issuer) or renewed (same names, later expiry) on a port we measured.
+        # Compared at the final apply against the certificate stored BEFORE this scan: a progressive apply stores
+        # nmap's bare ssl-cert record first and the TLS probe's full one later, and neither is a change.
+        tls_before = _pre_scan(scan_id, ip)["tls"]
+        tkey = f"{p['port']}/{p['proto']}"
+        if tkey not in tls_before:
+            tls_before[tkey] = was["tls"] if was else None
+        if not partial and isinstance(p.get("tls"), dict) and tls_before.get(tkey) \
+                and evidence.classify(p.get("source") or "") == "active":
+            kind_detail = cert_change(_jload(tls_before[tkey]), p["tls"])
+            if kind_detail:
+                kind, detail = kind_detail
+                _change_once(scan_id, ip, p["port"], kind, "low" if kind == "cert_changed" else "info", detail)
+                if kind == "cert_renewed":   # the expiry warning about the old certificate is answered
+                    c.execute("UPDATE changes SET acknowledged=1, remark=COALESCE(NULLIF(remark,''),'certificate renewed') "
+                              "WHERE ip=? AND port=? AND kind='cert_expiring' AND acknowledged=0", (ip, p["port"]))
         # certificate expiry is recorded as a change, not an alert: the deviation feed only alerts on a new
         # port, a new/reopened vulnerability and a host that goes offline.
         if not partial and p.get("tls") and isinstance(p["tls"], dict) and p["tls"].get("days_left") is not None:
@@ -2220,7 +2331,16 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
             _change(scan_id, ip, v["port"], "vuln_reopened", sev, f"{v['vuln_id']} is back after being fixed: {v.get('name')} ({sev}){tag}")
     # web fingerprints
     for w in rec.get("web", []):
-        was_web = db.one("SELECT source FROM web WHERE ip=? AND port=?", (ip, w["port"]))
+        was_web = db.one("SELECT source, tech FROM web WHERE ip=? AND port=?", (ip, w["port"]))
+        # a technology the fingerprint did not list before (a new framework, CMS or server on the same site), against
+        # the list stored before this scan (the fingerprint grows over the scan's phases) and at the final apply only
+        tech_before = _pre_scan(scan_id, ip)["tech"]
+        if w["port"] not in tech_before:
+            tech_before[w["port"]] = _jload(was_web.get("tech"), []) if was_web else []
+        if not partial and not first_baseline and w.get("tech") and tech_before[w["port"]]:
+            added = sorted(set(map(_tech_name, w["tech"])) - set(map(_tech_name, tech_before[w["port"]])) - {""})
+            if added:
+                _change_once(scan_id, ip, w["port"], "new_tech", "info", f"New technology on port {w['port']}: {', '.join(added[:8])}")
         if not isinstance(w.get("status"), int) or w["status"] <= 0:
             # No response code: nothing measured an HTTP answer on that port. BBOT's non-active modules report a URL
             # they only heard of with status None, and storing one made a site that never reply into "web surface",
@@ -2330,6 +2450,8 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                1 if alive else 0, 1 if alive else 0))
     # per-finding priority needs the host row (its seed's criticality and surface), so it is computed after the upsert
     priority.refresh([ip], commit=False, s=settings)
+    if not partial:
+        _pre_scan_done(scan_id, ip)
     if not first_baseline and not partial:
         if not was_host:
             _change(scan_id, ip, None, "new_host", "info", f"New host {ip} discovered" + (f" ({rec.get('hostname')})" if rec.get("hostname") else ""))

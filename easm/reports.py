@@ -1,8 +1,9 @@
 """Operator reports: the change digest, the executive summary, filtered exports and the certificate inventory.
 
 Digest            what changed in a window (last 24 h, last 7 days, since a date, or since each seed's latest scan):
-                  new hosts, hosts gone offline / back, new open ports, closed ports, service version changes, new /
-                  fixed / re-opened findings, new CVEs and the KEV ones among them, and certificates that expire within
+                  new hosts, hosts gone offline / back, new open ports, closed ports, service / version changes,
+                  certificates replaced / renewed, new technologies, attribution changes, new / fixed / re-opened findings
+                  (with their confidence and priority), new CVEs and the KEV ones among them, and certificates that expire within
                   N days. JSON, CSV or a self-contained HTML page. `digest_enabled` sends it through the alert channels
                   the owner configured (notify.dispatch: webhook / Teams / Splunk) every `digest_hours`.
 Executive summary one printable HTML page (no external assets) for one seed or for everything.
@@ -328,8 +329,12 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
                             ORDER BY p.risk DESC, p.ip, p.port""", [since_iso, since_iso, *prm])
     closed_ports = changes(["closed_port"])
     service_changes = changes(["service_change"])
+    cert_changes = changes(["cert_changed", "cert_renewed"])
+    new_tech = changes(["new_tech"])
+    attribution_changes = changes(["attribution_changed"])
     vsql = f"""SELECT v.id, v.ip, v.port, v.vuln_id, v.name, v.severity, v.cvss, v.epss, v.kev, v.source, v.status,
-                      v.category, v.first_seen, h.hostname FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
+                      v.category, v.first_seen, v.confidence, v.confidence_why, COALESCE(v.priority,0) priority, h.hostname
+               FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
                WHERE v.vuln_id NOT LIKE 'telco-exposure-%' AND v.status<>'fixed'
                  AND NOT EXISTS (SELECT 1 FROM finding_workflow w WHERE w.vid=v.id AND v.status='accepted'
                                  AND w.resolution='false_positive')
@@ -342,6 +347,10 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
     new_findings = db.rows(vsql, [since_iso, since_iso, *prm])
     for f in new_findings:
         f["evidence"] = evidence.classify(f.get("source"))
+        f["confidence"] = f.get("confidence") or "possible"
+    # highest priority first within the list (the order above is severity; priority adds KEV / EPSS / exposure /
+    # confidence / criticality)
+    new_findings.sort(key=lambda f: -(f.get("priority") or 0))
     fixed = changes(["vuln_fixed"])
     fixed_manual = db.rows(f"""SELECT l.at, v.ip, v.port, v.vuln_id, v.name, v.severity, l.actor FROM finding_workflow_log l
                                JOIN vulns v ON v.id=l.vid WHERE l.field='status' AND l.new='fixed' AND l.at>=?{scoped('v.ip')}
@@ -355,7 +364,8 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
                                s.finished_at, s.ips_up, s.ports_found, s.vulns_found FROM scans s LEFT JOIN targets t ON t.id=s.target_id
                         WHERE s.started_at>=? {('AND ' + db.SCAN_COVERS_SEED) if target else ''} ORDER BY s.id DESC""",
                      [since_iso] + ([target["id"], target["id"]] if target else []))
-    confirmed = [f for f in new_findings if f["evidence"] == "active"]
+    # counted = measured by our engines, or confirmed / likely by the confidence model (easm/confidence.py)
+    confirmed = [f for f in new_findings if f["evidence"] == "active" or f["confidence"] in ("confirmed", "likely")]
     sev_counts = {k: 0 for k in SEV_ORDER[:5]}
     for f in confirmed:
         k = (f.get("severity") or "info").lower()
@@ -363,6 +373,7 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
     summary = {
         "new_hosts": len(new_hosts), "hosts_down": len(hosts_down), "hosts_back": len(hosts_back),
         "new_ports": len(new_ports), "closed_ports": len(closed_ports), "service_changes": len(service_changes),
+        "cert_changes": len(cert_changes), "new_tech": len(new_tech), "attribution_changes": len(attribution_changes),
         "new_findings": len(new_findings), "new_findings_confirmed": len(confirmed), "new_by_severity": sev_counts,
         "fixed_findings": len(fixed) + len(fixed_manual), "reopened_findings": len(reopened),
         "new_cves": len(new_cves), "new_kev": len(new_kev),
@@ -371,12 +382,14 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
         "scans_failed": sum(1 for x in scans if (x["status"] or "").lower() in ("error", "failed")),
     }
     summary["total_changes"] = sum(summary[k] for k in ("new_hosts", "hosts_down", "hosts_back", "new_ports", "closed_ports",
-                                                         "service_changes", "new_findings", "fixed_findings", "reopened_findings"))
+                                                         "service_changes", "cert_changes", "new_tech", "attribution_changes",
+                                                         "new_findings", "fixed_findings", "reopened_findings"))
     cut = lambda xs: xs[:limit]  # noqa: E731
     return {"generated": db.iso(), "since": since_iso, "until": db.iso(), "window": label,
             "seed": target, "cert_days": cert_days, "summary": summary,
             "new_hosts": cut(new_hosts), "hosts_down": cut(hosts_down), "hosts_back": cut(hosts_back),
             "new_ports": cut(new_ports), "closed_ports": cut(closed_ports), "service_changes": cut(service_changes),
+            "cert_changes": cut(cert_changes), "new_tech": cut(new_tech), "attribution_changes": cut(attribution_changes),
             "new_findings": cut(new_findings), "new_cves": cut(new_cves), "new_kev": cut(new_kev),
             "fixed_findings": cut([{"at": x["at"], "ip": x["ip"], "port": x["port"], "detail": x["detail"], "by": "scan"} for x in fixed]
                                   + [{"at": x["at"], "ip": x["ip"], "port": x["port"], "by": x["actor"],
@@ -390,7 +403,9 @@ def digest_text(d):
     scope = f"seed {d['seed']['label']} ({d['seed']['value']})" if d.get("seed") else "all seeds"
     lines = [f"Window: {d['window']} — {scope}. Scans: {sm['scans']} ({sm['scans_failed']} failed).",
              f"Hosts: {sm['new_hosts']} new, {sm['hosts_down']} offline, {sm['hosts_back']} back online.",
-             f"Ports: {sm['new_ports']} newly open, {sm['closed_ports']} closed, {sm['service_changes']} version changes.",
+             f"Ports: {sm['new_ports']} newly open, {sm['closed_ports']} closed, {sm['service_changes']} service / version changes.",
+             f"Certificates changed / renewed: {sm['cert_changes']}. New technologies: {sm['new_tech']}. "
+             f"Attribution changes: {sm['attribution_changes']}.",
              f"Findings: {sm['new_findings']} new ({sev}), {sm['fixed_findings']} fixed, {sm['reopened_findings']} re-opened.",
              f"CVEs: {sm['new_cves']} new, {sm['new_kev']} on the CISA KEV list.",
              f"Certificates: {sm['certs_expired']} expired, {sm['certs_expiring']} expire within {d['cert_days']} days."]
@@ -436,15 +451,17 @@ def digest_csv(d):
          "severity": sev or "", "item": item or "", "detail": det or ""})
     for h in d["new_hosts"]:
         add("new_host", h["first_seen"], h["ip"], None, h.get("hostname"), "", h.get("os_guess"), f"{h.get('open_ports') or 0} open ports, risk {h.get('risk') or 0}")
-    for sec in ("hosts_down", "hosts_back", "closed_ports", "service_changes", "reopened_findings"):
-        for c in d[sec]:
+    for sec in ("hosts_down", "hosts_back", "closed_ports", "service_changes", "cert_changes", "new_tech",
+                "attribution_changes", "reopened_findings"):
+        for c in d.get(sec) or []:
             add(sec, c["at"], c["ip"], c.get("port"), c.get("hostname"), c.get("severity"), c.get("kind"), c.get("detail"))
     for p in d["new_ports"]:
         add("new_port", p["first_seen"], p["ip"], p["port"], p.get("hostname"), "", f"{p['port']}/{p['proto']} {p.get('service') or ''}".strip(),
             " ".join(x for x in (p.get("product"), p.get("version")) if x) + f" (risk {p.get('risk') or 0})")
     for f in d["new_findings"]:
         add("new_finding" + ("_kev" if f.get("kev") else ""), f["first_seen"], f["ip"], f["port"], f.get("hostname"), f["severity"],
-            f["vuln_id"], f"{f['name']} [cvss {f.get('cvss') or 0}, {f['evidence']}]")
+            f["vuln_id"], f"{f['name']} [cvss {f.get('cvss') or 0}, {f['evidence']}, {f.get('confidence') or 'possible'}, "
+                          f"priority {f.get('priority') or 0}]")
     for f in d["fixed_findings"]:
         add("fixed_finding", f["at"], f["ip"], f["port"], "", "", f.get("by"), f["detail"])
     for c in d["certificates"]:
@@ -511,7 +528,8 @@ def digest_html(d):
     body += "<h2>New findings</h2>" + _table(
         [("Severity", lambda f: _sev(f["severity"]) + (' <span class="sev kev">KEV</span>' if f.get("kev") else "")),
          ("Asset", ipport), ("Host", lambda f: _e(f.get("hostname") or "")), ("Finding", lambda f: _e(f["vuln_id"])),
-         ("Name", lambda f: _e(f["name"])), ("Evidence", lambda f: _e(f["evidence"])), ("First seen", lambda f: _e(f["first_seen"]))],
+         ("Name", lambda f: _e(f["name"])), ("Confidence", lambda f: _e(f.get("confidence") or "")),
+         ("Priority", lambda f: _e(f.get("priority") or 0)), ("First seen", lambda f: _e(f["first_seen"]))],
         d["new_findings"])
     body += "<h2>Fixed and re-opened findings</h2>" + _table(
         [("When", lambda c: _e(c["at"])), ("Asset", ipport), ("What", lambda c: _e(c["detail"]))],
@@ -527,9 +545,13 @@ def digest_html(d):
         [("Asset", ipport), ("Service", lambda p: _e(p.get("service"))),
          ("Product", lambda p: _e(" ".join(x for x in (p.get("product"), p.get("version")) if x))),
          ("Risk", lambda p: _e(p.get("risk"))), ("First seen", lambda p: _e(p["first_seen"]))], d["new_ports"])
-    body += "<h2>Closed ports and version changes</h2>" + _table(
+    body += "<h2>Closed ports and service / version changes</h2>" + _table(
         [("When", lambda c: _e(c["at"])), ("Asset", ipport), ("What", lambda c: _e(c["detail"]))],
         d["closed_ports"] + d["service_changes"])
+    body += "<h2>Certificates replaced or renewed, new technologies, attribution changes</h2>" + _table(
+        [("When", lambda c: _e(c["at"])), ("Asset", ipport), ("Kind", lambda c: _e(str(c["kind"]).replace("_", " "))),
+         ("What", lambda c: _e(c["detail"]))],
+        d.get("cert_changes", []) + d.get("new_tech", []) + d.get("attribution_changes", []), "None in this window.")
     body += f"<h2>Certificates expired or expiring within {d['cert_days']} days</h2>" + _table(
         [("Asset", ipport), ("Host", lambda c: _e(c["hostname"])), ("Subject", lambda c: _e(c["subject"])),
          ("Issuer", lambda c: _e(c["issuer"])), ("Expires", lambda c: _e(c["expires"][:10])),

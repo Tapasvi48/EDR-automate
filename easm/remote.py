@@ -480,6 +480,12 @@ def ingest(job, payload, cancelled=False):
             applied += 1
         except Exception as exc:  # noqa: BLE001 - one bad host must not lose the rest of the run
             errors.append(f"{ip}: {exc}")
+    if not partial and recs:
+        try:   # why each measured host belongs to the organisation, as a local scan's tail does
+            from . import attribution
+            attribution.refresh_hosts(sorted(recs), scan_id=sid, s=settings)
+        except Exception as exc:  # noqa: BLE001 - attribution is context; it must not fail the ingest
+            errors.append(f"attribution: {str(exc)[:120]}")
     offline = 0
     if (not partial and not first_baseline and not payload.get("asset_ips") and close_ports
             and (job.get("mode") or "full") in ("full", "fast")):

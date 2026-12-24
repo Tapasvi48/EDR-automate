@@ -4126,6 +4126,14 @@ def _event_type(kind):
         return "Certificate"
     if "new_port" in k or "port" in k:
         return "New Exposure"
+    if k.startswith("vuln_"):
+        return "Network Vulnerability"
+    if k == "service_change":
+        return "Service Change"
+    if k == "new_tech":
+        return "New Technology"
+    if k == "attribution_changed":
+        return "Attribution Change"
     return "Configuration Change"
 
 
