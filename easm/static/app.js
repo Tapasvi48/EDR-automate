@@ -7,9 +7,18 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const fmt = (n) => (n ?? 0).toLocaleString();
 const api = async (path, opts) => {
   // auth.js adds the CSRF header to writes and sends the reader back to the sign-in page when the session ends
-  const r = await fetch("/api/easm" + path, { headers: { "Content-Type": "application/json", ...(typeof authHeaders === "function" ? authHeaders() : {}) }, ...opts, body: opts?.body ? JSON.stringify(opts.body) : undefined });
+  let r;
+  try { r = await fetch("/api/easm" + path, { headers: { "Content-Type": "application/json", ...(typeof authHeaders === "function" ? authHeaders() : {}) }, ...opts, body: opts?.body ? JSON.stringify(opts.body) : undefined }); }
+  catch (e) { throw new Error("The console server did not answer — check that it is running and that this computer can reach it"); }
   if (r.status === 401 && typeof onAuthLost === "function") onAuthLost();
-  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  if (!r.ok) {
+    const det = (await r.json().catch(() => ({}))).detail;
+    // FastAPI validation errors arrive as a list of {loc, msg}: say which field and why, not "[object Object]"
+    const msg = Array.isArray(det) ? det.map((x) => `${(x.loc || []).slice(-1)[0] || "value"}: ${x.msg}`).join("; ")
+      : typeof det === "string" && det ? det
+      : r.status >= 500 ? `The server hit an error (${r.status}) — see the console log for the cause` : r.status === 403 ? "Your role does not allow this" : r.statusText || `Request failed (${r.status})`;
+    throw new Error(msg);
+  }
   return r.json();
 };
 const rel = (iso) => { if (!iso) return "—"; const s = (Date.now() - new Date(iso)) / 1000; if (s < 60) return "just now"; if (s < 3600) return Math.floor(s / 60) + "m ago"; if (s < 86400) return Math.floor(s / 3600) + "h ago"; return Math.floor(s / 86400) + "d ago"; };
@@ -565,6 +574,7 @@ function shell() {
   });
   applySidebar();
   pollStatus();
+  if (typeof paintVersion === "function") paintVersion();   // the version may have arrived before the shell existed
 }
 const FOLDED = { findings: ["Findings & report", "A prioritised assessment you can hand to the owners."], changes: ["Changes", "Everything that moved since the baseline."], map: ["Attack map", "How the perimeter looks from the outside in."], ports: ["Ports & services", "Open ports with service, version and TLS state."], web: ["Web apps", "Fingerprinted HTTP(S) services, headers and TLS grade."], telecom: ["Telecom exposure", "Signalling, core and OAM services reachable from the internet."], attacksurface: ["External Attack Surface", "Seeds, discoveries, services and certificates — the tabbed overview."], hosts: ["Live hosts", "Every host the engines proved is up right now."], assetgraph: ["Relationship graph", "How a discovered asset connects to networks, ASNs and services."], pentest: ["AI Pentest", "Evidence review — attack paths built from proven scan results. Sends no traffic to targets."], alerts: ["Alerts", "Deviation alerts raised by scans — acknowledge, close with a remark, or reopen."], nlquery: ["Ask the surface", "Plain-language questions turned into a structured findings query."], surface: ["Surface inventory", "Per-seed domains, sub-domains, addresses, ports, web apps, DNS and leaks."] };
 /* pages kept out of the rail light up the rail item they belong to, so the reader always knows where they are */
@@ -4942,10 +4952,14 @@ window.addEventListener("hashchange", () => { document.querySelectorAll(".easm-d
 if (typeof authBoot === "function") authBoot(() => { shell(); parseHash(); render(); }); else { shell(); parseHash(); render(); }
 
 /* the running build, beside the product name: makes a stale image obvious */
+/* The shell (and #easm-ver in it) is drawn only after sign-in, which can take longer than the version request: keep
+   the version and paint it whenever the element exists — now, on every shell() draw, and on a short retry loop. */
+function paintVersion() { const e = document.getElementById("easm-ver"); if (e && window.EASM_VERSION && e.textContent !== window.EASM_VERSION) { e.textContent = window.EASM_VERSION; e.title = "Running build " + window.EASM_VERSION; } return !!e; }
 (function easmVersion() {
   fetch("/api/easm/version", { credentials: "same-origin" }).then((r) => r.ok ? r.json() : null).then((d) => {
-    const el = document.getElementById("easm-ver");
-    if (d && el) el.textContent = d.version;
-    else if (d) setTimeout(() => { const e2 = document.getElementById("easm-ver"); if (e2) e2.textContent = d.version; }, 1500);
+    if (!d || !d.version) return;
+    window.EASM_VERSION = String(d.version);
+    let n = 0; const tick = () => { if (!paintVersion() && ++n < 120) setTimeout(tick, 500); };
+    tick();
   }).catch(() => {});
 })();

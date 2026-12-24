@@ -7,7 +7,7 @@
   async function syncView(v) {
     let cfg, st;
     try { [cfg, st] = await Promise.all([api("/sync/config"), api("/sync/status")]); }
-    catch (e) { v.innerHTML = `<div class="card p-6 text-crit text-[13px]">${esc(e.message)}</div>`; return; }
+    catch (e) { v.innerHTML = typeof viewError === "function" ? viewError(e) : `<div class="card p-6 text-crit text-[13px]">${esc(e.message)}</div>`; return; }
     if (typeof viewStale === "function" && viewStale(v)) return;
     const isAdmin = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
     const locked = !!cfg.env_locked, dis = locked || !isAdmin;
