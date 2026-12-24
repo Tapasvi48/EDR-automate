@@ -149,11 +149,11 @@
       return `<div class="border-t border-border/60 first:border-t-0 ${on ? "" : "bg-surface2/40"}">
         <div class="flex flex-wrap md:flex-nowrap items-center gap-x-3 gap-y-1.5 px-3 ${wide && on ? "pt-2 pb-1.5" : "py-1.5"} min-h-[40px]">
           ${sw_}
-          <button type="button" data-exp="${r.key}" class="flex items-center gap-2 min-w-0 ${wide ? "flex-1" : "md:w-[440px] shrink-0"} text-left group" aria-expanded="${open}">
+          <button type="button" data-exp="${r.key}" class="flex items-center gap-2 min-w-0 ${wide ? "flex-1" : "flex-1 md:flex-none md:w-[440px] md:shrink-0"} text-left group" aria-expanded="${open}">
             ${ph(r.icon, `text-[15px] shrink-0 ${on ? "text-accent" : "text-muted"}`)}
             <span class="min-w-0 flex items-baseline gap-2"><span class="shrink-0 inline-flex items-center gap-1.5 text-[13px] font-medium ${on ? "text-fg" : "text-muted"}">${esc(r.label)}${on ? dot(st) : ""}</span>
               <span class="min-w-0 text-[11.5px] text-muted truncate" title="${esc(step.what || r.short)}">${esc(r.short)}</span></span></button>
-          ${wide ? "" : `<div class="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">${opts || (on ? "" : `<span class="text-[12px] text-muted">Off</span>`)}</div>`}
+          ${wide ? "" : `<div class="${opts ? "" : "hidden md:flex"} flex flex-wrap items-center gap-1.5 order-last w-full pl-[42px] md:order-none md:w-auto md:pl-0 md:flex-1 min-w-0">${opts || (on ? "" : `<span class="text-[12px] text-muted">Off</span>`)}</div>`}
           <button type="button" data-exp="${r.key}" class="size-7 grid place-items-center rounded-md text-muted hover:bg-surface2 hover:text-fg2 shrink-0" aria-label="Details for ${esc(r.label)}" title="Details and commands">${ph("caret-down", `text-[13px] transition-transform ${open ? "rotate-180" : ""}`)}</button></div>
         ${wide && on ? `<div class="flex flex-wrap items-center gap-1.5 pl-[42px] pr-3 pb-2">${opts}</div>` : ""}
         ${r.rate && on ? rateLine() : ""}
@@ -215,7 +215,12 @@
 </div>
 
         <div class="grid lg:grid-cols-[230px_minmax(0,1fr)] gap-3 items-start">
-          <nav class="card p-1.5 lg:sticky lg:top-[72px]" aria-label="Profiles">
+          <label class="lg:hidden card px-3 py-2 flex items-center gap-2"><span class="text-[12px] text-muted shrink-0">Profile</span>
+            <select data-picksel class="h-8 flex-1 min-w-0 rounded-md border border-border bg-surface px-2 text-[13px] font-medium text-fg outline-none">
+              <optgroup label="Templates">${d.builtin.map((p) => `<option value="${esc(p.key)}" ${p.key === selKey ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</optgroup>
+              ${d.custom.length ? `<optgroup label="Saved profiles">${d.custom.map((p) => `<option value="${esc(p.key)}" ${p.key === selKey ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</optgroup>` : ""}</select>
+            ${canEdit ? `<button type="button" data-new class="btn btn-ghost h-8 px-2.5 shrink-0" aria-label="New profile">${ph("plus", "text-[13px]")}</button>` : ""}</label>
+          <nav class="hidden lg:block card p-1.5 lg:sticky lg:top-[72px]" aria-label="Profiles">
             <div class="px-2.5 pt-1.5 pb-1 text-[10.5px] font-semibold uppercase tracking-[.06em] text-muted">Templates</div>
             ${d.builtin.map(listItem).join("")}
             <div class="px-2.5 pt-3 pb-1 text-[10.5px] font-semibold uppercase tracking-[.06em] text-muted flex items-center">Saved profiles <span class="ml-auto tnum normal-case tracking-normal">${d.custom.length}</span></div>
@@ -367,11 +372,13 @@
     function bind() {
       fillCmds();
       const on = (sel, fn, ev = "onclick") => v.querySelectorAll(sel).forEach((x) => { x[ev] = (e) => fn(x, e); });
-      on("[data-pick]", async (b) => {
-        if (b.dataset.pick === selKey) return;
-        if (dirty() && !(await askConfirm({ title: "Discard your changes?", body: `The changes to ${cur().label} are not saved.`, verb: "Discard", icon: "warning" }))) return;
-        load(b.dataset.pick); paint();
-      });
+      const pick = async (k, sel) => {
+        if (k === selKey) return;
+        if (dirty() && !(await askConfirm({ title: "Discard your changes?", body: `The changes to ${cur().label} are not saved.`, verb: "Discard", icon: "warning" }))) { if (sel) sel.value = selKey; return; }
+        load(k); paint();
+      };
+      on("[data-pick]", (b) => pick(b.dataset.pick));
+      on("[data-picksel]", (s_) => pick(s_.value, s_), "onchange");
       on("[data-exp]", (b) => { S.open[b.dataset.exp] = !S.open[b.dataset.exp]; paint(); });
       on("details[data-grp]", (x) => { S.open["g:" + x.dataset.grp] = x.open; }, "ontoggle");
       on("details[data-adv]", (x) => { S.adv = x.open; }, "ontoggle");
