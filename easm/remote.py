@@ -563,7 +563,7 @@ def ingest(job, payload, cancelled=False):
 
     total_up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND up=1", (sid,))["n"]
     total_ports = db.one("SELECT COUNT(*) n FROM ports WHERE last_scan_id=? AND state='open'", (sid,))["n"]
-    total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source')}", (sid,))["n"]
+    total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source', with_likely=True)}", (sid,))["n"]
     total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
     state = "cancelled" if cancelled else ("error" if scan_status == "error" else "ok")
     summary = "Baseline captured" if first_baseline else f"{total_changes} change(s)"

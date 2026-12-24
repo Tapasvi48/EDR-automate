@@ -37,7 +37,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, as_completed, wait
 from .jobctx import JobPool as ThreadPoolExecutor   # pool tasks inherit the scan job (artifact attribution)
 
-from . import db, egress, enrich, evidence, findings, intel, jobctx, notify, osmap, procutil, sources, takeover
+from . import confidence, db, egress, enrich, evidence, findings, intel, jobctx, notify, osmap, priority, procutil, sources, takeover
 from .cache import cached_call
 
 # ---- port risk weighting: which exposed services matter most on the public internet ----
@@ -1261,7 +1261,7 @@ def recompute_host_risks():
     port_r, vulns = {}, {}
     for r in db.rows("SELECT ip, risk FROM ports WHERE state='open'"):
         port_r.setdefault(r["ip"], []).append(r["risk"] or 0)
-    for r in db.rows("SELECT ip, severity, cvss, kev, epss, source FROM vulns WHERE status IN ('open','in-progress')"):
+    for r in db.rows("SELECT ip, severity, cvss, kev, epss, source, confidence FROM vulns WHERE status IN ('open','in-progress')"):
         vulns.setdefault(r["ip"], []).append(r)
     n = 0
     for h in db.rows("SELECT ip, risk FROM hosts"):
@@ -2293,10 +2293,13 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                 c.execute("DELETE FROM web WHERE ip=? AND port=?", (ip, row["port"]))
             else:
                 c.execute("UPDATE web SET miss_count=? WHERE ip=? AND port=?", (mc, ip, row["port"]))
+    # confidence (confirmed / likely / possible) of every finding on the host, from its engines and the banner of the
+    # port it sits on — a version-only CVE on a distro build reads as possible (confidence.assess)
+    confidence.refresh([ip], commit=False)
     # host risk: the most exposed open service and the open findings (severity, KEV, EPSS, how many), findings.host_risk
     risk = findings.host_risk(
         [r["risk"] for r in db.rows("SELECT risk FROM ports WHERE ip=? AND state='open'", (ip,))] + [risk],
-        db.rows("SELECT severity, cvss, kev, epss, source FROM vulns WHERE ip=? AND status IN ('open','in-progress')", (ip,)))
+        db.rows("SELECT severity, cvss, kev, epss, source, confidence FROM vulns WHERE ip=? AND status IN ('open','in-progress')", (ip,)))
     num = ipaddress_num(ip)
     was_host = db.one("SELECT up, first_seen FROM hosts WHERE ip=?", (ip,))
     # An OS is only ever learned, never un-learned: a scan that got no fingerprint keeps the previous one instead of
@@ -2325,6 +2328,8 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                  last_scan_id=excluded.last_scan_id, open_ports=excluded.open_ports, risk=excluded.risk""",
               (ip, num, target_id, rec.get("hostname", ""), osv, os_src, t, t, scan_id, n_open, risk,
                1 if alive else 0, 1 if alive else 0))
+    # per-finding priority needs the host row (its seed's criticality and surface), so it is computed after the upsert
+    priority.refresh([ip], commit=False, s=settings)
     if not first_baseline and not partial:
         if not was_host:
             _change(scan_id, ip, None, "new_host", "info", f"New host {ip} discovered" + (f" ({rec.get('hostname')})" if rec.get("hostname") else ""))
@@ -4650,7 +4655,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         total_ports = db.one("SELECT COUNT(*) n FROM ports WHERE last_scan_id=? AND state='open'", (sid,))["n"]
         # the scan summary counts the findings this scan CONFIRMED (an active engine measured them), the same definition
         # the overview and Vulnerabilities page use — passive claims are stored and shown, but not counted as findings
-        total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source')}", (sid,))["n"]
+        total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source', with_likely=True)}", (sid,))["n"]
         total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
         msg = "Baseline captured" if first_baseline else f"{total_changes} change(s)"
         if job.get("cancel_requested"):

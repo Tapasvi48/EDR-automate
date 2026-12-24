@@ -255,6 +255,15 @@ CREATE INDEX IF NOT EXISTS ix_remote_jobs_target ON remote_jobs(target_id, statu
 """
 
 DEFAULT_SETTINGS = {
+    # ---- prioritisation (easm/priority.py): weights and factors in percent ----
+    "prio_w_cvss": "55", "prio_w_threat": "30", "prio_w_exposure": "15",
+    "prio_conf_confirmed": "100", "prio_conf_likely": "85", "prio_conf_possible": "50",
+    "prio_crit_high": "125", "prio_crit_normal": "100", "prio_crit_low": "70",
+    "prio_internal_factor": "80", "prio_kev_floor": "70",
+    # ---- asset attribution (easm/attribution.py explain_host): the organisation's own names, ASNs and domains ----
+    "org_names": "",                       # comma-separated legal / brand names RDAP and certificates may carry
+    "org_asns": "",                        # comma-separated ASNs the organisation announces (AS9498, 45609)
+    "org_domains": "",                     # comma-separated owned registrable domains beyond the domain seeds
     # ---- pipeline ----
     "passive_enabled": "1",                # phase 1: passive lookup from internet databases (no packets to the target)
     "passive_sources": "internetdb,crtsh,alienvault,virustotal,abuseipdb,leakix,urlhaus",  # which passive sources to try
@@ -578,7 +587,10 @@ def init_db(recover=True):
             c.execute("UPDATE settings SET value=? WHERE key='passive_sources'", (normalized,))
     # lightweight migrations for columns added after a DB was first created
     cols = {r[1] for r in c.execute("PRAGMA table_info(vulns)")}
-    for col, decl in [("category", "TEXT"), ("kev", "INTEGER DEFAULT 0"), ("epss", "REAL DEFAULT 0"), ("remediation", "TEXT"), ("remark", "TEXT")]:
+    # confidence (confirmed | likely | possible) + its plain-English reason, and the 0-100 priority (easm/confidence.py,
+    # easm/priority.py): computed from stored rows, so they are filled by the scan and back-filled below
+    for col, decl in [("category", "TEXT"), ("kev", "INTEGER DEFAULT 0"), ("epss", "REAL DEFAULT 0"), ("remediation", "TEXT"), ("remark", "TEXT"),
+                      ("confidence", "TEXT"), ("confidence_why", "TEXT"), ("priority", "INTEGER")]:
         if col not in cols:
             c.execute(f"ALTER TABLE vulns ADD COLUMN {col} {decl}")
     # NOTE: 'accepted' (risk accepted) and 'in-progress' are distinct triage states the API and UI both offer. An older
@@ -606,6 +618,8 @@ def init_db(recover=True):
         c.execute("ALTER TABLE targets ADD COLUMN lob TEXT DEFAULT ''")
     if "created_by" not in tcols:  # who added the seed (distinct from `owner`, which is the asset's business owner)
         c.execute("ALTER TABLE targets ADD COLUMN created_by TEXT DEFAULT 'aether.admin'")
+    if "criticality" not in tcols:  # business criticality of the seed's assets (low | normal | high), weights priority
+        c.execute("ALTER TABLE targets ADD COLUMN criticality TEXT DEFAULT 'normal'")
     if "scanner_id" not in tcols:  # the remote scanner every scan of this seed runs on (NULL = the default choice)
         c.execute("ALTER TABLE targets ADD COLUMN scanner_id INTEGER")
     scols = {r[1] for r in c.execute("PRAGMA table_info(scans)")}
@@ -668,6 +682,11 @@ def init_db(recover=True):
         c.execute("ALTER TABLE hosts ADD COLUMN miss_count INTEGER DEFAULT 0")
     if "cdn" not in hcols:  # CDN / shared-edge provider (cdncheck) — such IPs are not given full-port sweeps
         c.execute("ALTER TABLE hosts ADD COLUMN cdn TEXT")
+    if "criticality" not in hcols:  # per-asset criticality override (low | normal | high); NULL = the seed's
+        c.execute("ALTER TABLE hosts ADD COLUMN criticality TEXT")
+    for col, decl in (("attr_score", "INTEGER"), ("attr_confidence", "TEXT"), ("attr_reasons", "TEXT"), ("attr_flag", "TEXT")):
+        if col not in hcols:  # why the asset belongs to the organisation (easm/attribution.py explain_host)
+            c.execute(f"ALTER TABLE hosts ADD COLUMN {col} {decl}")
     if "tags" not in hcols:  # user-assigned custom tags (comma separated), shown as an optional table column
         c.execute("ALTER TABLE hosts ADD COLUMN tags TEXT DEFAULT ''")
     sdcols = {r[1] for r in c.execute("PRAGMA table_info(subdomains)")}
@@ -711,6 +730,13 @@ def init_db(recover=True):
             if fixed and fixed != val and len(fixed.split("+")) < len(parts):
                 c.execute(f"UPDATE {table} SET source=? WHERE rowid=?", (fixed, rid))
     backfill_os()
+    # findings stored before the confidence model (or by an older build): assess them once, so the default view and
+    # the priority order are right before the next scan
+    from . import confidence, priority   # lazy: both import db
+    todo = [r[0] for r in c.execute("SELECT DISTINCT ip FROM vulns WHERE confidence IS NULL OR priority IS NULL").fetchall()]
+    if todo:
+        confidence.refresh(todo, commit=False)
+        priority.refresh(todo, commit=False)
     c.commit()
     try:
         from . import auth   # users / sessions / audit_log live with the auth module (imported late: auth imports db)

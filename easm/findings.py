@@ -235,7 +235,11 @@ def finding_score(v):
     elif epss >= 0.1:
         score += 6
     srcs = {t.strip().lower() for t in re.split(r"[+,]", str(v.get("source") or "")) if t.strip()}
-    if srcs and srcs <= _VERSION_ONLY and not v.get("kev"):
+    if str(v.get("confidence") or "") == "possible" and not v.get("kev"):
+        # a version match on a distro build / an imprecise version, or a third-party claim (easm/confidence.py): a
+        # lead that must not make the host read as critical on its own
+        score = int(score * 0.6)
+    elif srcs and srcs <= _VERSION_ONLY and not v.get("kev"):
         score -= 10
     return max(0, min(100, score))
 
@@ -264,7 +268,7 @@ def rescore_hosts(ips):
         if not h:
             continue
         ports = [r["risk"] or 0 for r in db.rows("SELECT risk FROM ports WHERE ip=? AND state='open'", (ip,))]
-        vulns = db.rows("SELECT severity, cvss, kev, epss, source FROM vulns WHERE ip=? AND status IN ('open','in-progress')", (ip,))
+        vulns = db.rows("SELECT severity, cvss, kev, epss, source, confidence FROM vulns WHERE ip=? AND status IN ('open','in-progress')", (ip,))
         new = host_risk(ports, vulns)
         if new != (h["risk"] or 0):
             c.execute("UPDATE hosts SET risk=? WHERE ip=?", (new, ip))

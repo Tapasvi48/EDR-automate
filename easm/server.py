@@ -24,10 +24,10 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import attribution, auth, db, evidence, integrations, intel, ml, notify, policy, remote, scanner, sources, sso
+from . import attribution, auth, confidence, db, evidence, integrations, intel, ml, notify, policy, priority, remote, scanner, sources, sso
 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
-CONF = evidence.counted_sql("source")
+CONF = evidence.counted_sql("source", with_likely=True)
 from .cache import cached_call
 from . import gzipbody, nettrust, sync
 
@@ -214,6 +214,34 @@ def _annotate_evidence(rows):
     for r in rows:
         r["engines"] = evidence.tokens(r.get("source"))
         r["evidence"] = evidence.classify(r.get("source"))
+    return rows
+
+
+def _vuln_evidence_clause(p):
+    """`?evidence=` for the vulns table. `active` is what the default view shows: findings an engine of ours measured
+    plus every finding the confidence model rates confirmed or likely (a CVE matched on an exact version by the
+    console's own CVE matcher used to sit under `unverified`, so the default view showed no vulnerabilities).
+    `passive` / `unverified` keep their meaning minus those."""
+    kind = str(p.get("evidence") or "").strip().lower()
+    if kind not in ("active", "passive", "unverified"):
+        return None, []
+    sql, params = evidence.clause("v.source", kind)
+    shown = confidence.sql_shown("v.confidence")
+    if kind == "active":
+        return f"(({sql}) OR {shown})", params
+    return f"(({sql}) AND NOT {shown})", params
+
+
+def _annotate_confidence(rows):
+    """confidence / confidence_why / priority (+ band) on finding rows; assessed on the fly for a row stored before
+    the confidence columns existed."""
+    for r in rows:
+        if r.get("confidence") not in confidence.LEVELS:
+            r["confidence"], r["confidence_why"] = confidence.assess(r)
+        r["shown_by_default"] = r["confidence"] in confidence.SHOWN_BY_DEFAULT \
+            or evidence.classify(r.get("source")) == "active"
+        r["priority"] = int(r.get("priority") or 0)
+        r["priority_band"] = priority.band(r["priority"])
     return rows
 
 
@@ -659,6 +687,10 @@ def _target_fields(data, keys):
             if str(v) not in ("external", "internal"):
                 raise HTTPException(400, "surface must be external or internal")
             out[k] = str(v)
+        elif k == "criticality":   # business criticality: weights the priority of the seed's findings
+            if str(v or "").strip().lower() not in priority.CRITICALITY:
+                raise HTTPException(400, "criticality must be low, normal or high")
+            out[k] = str(v).strip().lower()
         elif k == "scanner_id":   # pin the seed to a remote scanner; empty / 0 = the default (this server or any)
             if v in (None, "", 0, "0"):
                 out[k] = None
@@ -813,6 +845,9 @@ def add_target(request: Request, data: dict = Body(...)):
                                "standard", data.get("note", ""), db.iso(), "internal" if data.get("surface") == "internal" else "external",
                                str(data.get("created_by") or "aether.admin"), pin))
         tid = cur.lastrowid
+        crit = _target_fields({"criticality": data["criticality"]}, ("criticality",)) if data.get("criticality") else {}
+        if crit:
+            db.get_conn().execute("UPDATE targets SET criticality=? WHERE id=?", (crit["criticality"], tid))
         db.get_conn().commit()
     except sqlite3.IntegrityError:
         raise HTTPException(400, "That target is already added")
@@ -828,11 +863,14 @@ def add_target(request: Request, data: dict = Body(...)):
 def edit_target(tid: int, data: dict = Body(...)):
     if not db.one("SELECT 1 FROM targets WHERE id=?", (tid,)):
         raise HTTPException(404, "No such target")
-    fields = _target_fields(data, ("label", "owner", "tags", "lob", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface", "scanner_id"))
+    fields = _target_fields(data, ("label", "owner", "tags", "lob", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface",
+                                   "scanner_id", "criticality"))
     if not fields:
         return {"ok": True}
     sets = ", ".join(f"{k}=?" for k in fields)
     db.get_conn().execute(f"UPDATE targets SET {sets} WHERE id=?", list(fields.values()) + [tid])
+    if "criticality" in fields or "surface" in fields:   # both weight the priority of the seed's findings
+        priority.refresh([r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE target_id=?", (tid,))], commit=False)
     db.get_conn().commit()
     _OV_CACHE["at"] = 0   # the Scan Console reads seeds from /overview: show the change on its next poll
     return {"ok": True}
@@ -1692,9 +1730,16 @@ def vulns(request: Request):
         if str(p.get(key) or "").isdigit():   # seen within the last N days
             w.append(f"{col}>=?")
             prm.append(db.iso(db.now() - timedelta(days=int(p[key]))))
+    confs = [x for x in str(p.get("confidence") or "").lower().split("|") if x in confidence.LEVELS]
+    if confs:   # confirmed | likely | possible, several separated by |
+        w.append(f"COALESCE(v.confidence,'possible') IN ({','.join('?' * len(confs))})")
+        prm += confs
+    if str(p.get("priority_min") or "").isdigit():
+        w.append("COALESCE(v.priority,0)>=?")
+        prm.append(int(p["priority_min"]))
     # counts on the same slice without the evidence filter, so the filter chips show real totals
     base_where, base_prm = list(w), list(prm)
-    eq, ep = _evidence_clause(p, "v.source")
+    eq, ep = _vuln_evidence_clause(p)
     if eq:
         w.append(eq)
         prm += ep
@@ -1703,14 +1748,23 @@ def vulns(request: Request):
     if sevs:
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
+    sev_order = "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC"
+    order = f"COALESCE(v.priority,0) DESC, {sev_order}" if str(p.get("sort") or "") == "priority" else sev_order
     out = _paged(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
-                 "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC")
+                 order)
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
     _annotate_evidence(out["rows"])
     _wf.decorate(out["rows"])   # workflow status (false_positive / accepted_risk ...), assignee, SLA due date
-    out["evidence"] = evidence.summary(db.rows(f"SELECT v.source FROM vulns v WHERE {' AND '.join(base_where)}", base_prm))
+    _annotate_confidence(out["rows"])
+    # the chips count what each filter shows: `active` = measured, or confirmed / likely by the confidence model
+    ev_rows = db.rows(f"SELECT v.source, v.confidence FROM vulns v WHERE {' AND '.join(base_where)}", base_prm)
+    out["evidence"] = {"active": 0, "passive": 0, "unverified": 0}
+    out["confidence"] = {k: 0 for k in confidence.LEVELS}
+    for r in ev_rows:
+        out["evidence"][confidence.view_class(evidence.classify(r["source"]), r["confidence"])] += 1
+        out["confidence"][r["confidence"] if r["confidence"] in confidence.LEVELS else "possible"] += 1
     out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(v.severity='critical') critical, SUM(v.severity='high') high,
                               SUM(v.severity='medium') medium, SUM(v.severity='low') low,
                               SUM(v.severity IN ('info','unknown')) info, SUM(v.kev=1) kev FROM vulns v
@@ -2070,7 +2124,7 @@ def host_detail(ip: str):
     h["scan_history"] = sorted({r["id"]: r for r in scans}.values(), key=lambda r: r["id"], reverse=True)[:20]
     # seed context (owner / LOB / tags / surface) so the asset view never shows blanks for what the operator typed
     if h.get("target_id"):
-        t = db.one("SELECT label, value, owner, lob, tags, surface, profile FROM targets WHERE id=?", (h["target_id"],))
+        t = db.one("SELECT label, value, owner, lob, tags, surface, profile, criticality FROM targets WHERE id=?", (h["target_id"],))
         h["seed"] = t
         for k in ("label", "value", "owner", "lob", "surface", "profile"):
             if t and t.get(k) and not h.get(k):
@@ -2087,7 +2141,12 @@ def host_detail(ip: str):
     h["scan_sources"] = sorted({t.split("-", 1)[0] for t in sources if t}, key=str.casefold)
     _annotate_evidence(h["ports"])
     _annotate_evidence(h["vulns"])
+    _annotate_confidence(h["vulns"])
+    h["vulns"].sort(key=lambda r: (r.get("status") not in ("open", "in-progress"), -(r.get("priority") or 0)))
     _annotate_evidence(h["web"])
+    h["priority"] = priority.host_rollups([ip]).get(ip) or priority.rollup([])
+    h["criticality_effective"] = priority.criticality_of(h.get("criticality"), (h.get("seed") or {}).get("criticality"))
+    h["attribution_detail"] = _attr_detail(h)
     h["evidence"] = {
         "ports": evidence.summary(h["ports"]),
         "vulns": evidence.summary([r for r in h["vulns"] if not str(r.get("vuln_id", "")).startswith("telco-exposure-")]),
@@ -2099,6 +2158,17 @@ def host_detail(ip: str):
     h["nessus_last_scan"] = _nessus_status(ip, h.get("target_id"))
     h["nessus_status"] = h["nessus_last_scan"].get("status", "unknown")
     return h
+
+
+def _attr_detail(h):
+    """{score, confidence, flag, reasons[]} — why the asset belongs to the organisation (attribution.explain_host),
+    from the stored columns."""
+    try:
+        reasons = json.loads(h.get("attr_reasons") or "[]")
+    except (ValueError, TypeError):
+        reasons = []
+    return {"score": h.get("attr_score"), "confidence": h.get("attr_confidence"), "flag": h.get("attr_flag") or "",
+            "reasons": reasons if isinstance(reasons, list) else []}
 
 
 # ------------------------------------------------------------------ tag library (custom tags for seeds and assets)
@@ -2157,6 +2227,58 @@ def host_owner(ip: str, data: dict = Body(...)):
                  (str(data.get("owner") or "").strip()[:120] or None, str(data.get("lob") or "").strip()[:120] or None, ip))
     conn.commit()
     return {"ok": True}
+
+
+@app.put("/api/easm/host/{ip}/criticality")
+def host_criticality(ip: str, data: dict = Body(...)):
+    """Business criticality of one asset: low | normal | high, or empty to inherit the seed's. It weights the
+    priority of every finding on the asset (easm/priority.py), which is recomputed at once."""
+    crit = str(data.get("criticality") or "").strip().lower()
+    if crit and crit not in priority.CRITICALITY:
+        raise HTTPException(400, "criticality must be low, normal, high or empty (inherit the seed's)")
+    conn = db.get_conn()
+    if not conn.execute("UPDATE hosts SET criticality=? WHERE ip=?", (crit or None, ip)).rowcount:
+        raise HTTPException(404, "Unknown host")
+    priority.refresh([ip], commit=False)
+    conn.commit()
+    return {"ok": True, "criticality": crit or None}
+
+
+@app.get("/api/easm/priorities/rollup")
+def priority_rollup(request: Request):
+    """Per-seed (by=seed, default) or per-host (by=host) priority rollups: the worst open finding's 0-100 priority
+    plus a little for each further serious one, and counts per band. possible=1 also counts possible findings."""
+    p = dict(request.query_params)
+    poss = str(p.get("possible") or "") == "1"
+    if str(p.get("by") or "seed") == "host":
+        roll = priority.host_rollups(include_possible=poss)
+        hosts = {h["ip"]: h for h in db.rows("SELECT ip, hostname, target_id, criticality, risk FROM hosts")}
+        rows = [{"ip": ip, "hostname": (hosts.get(ip) or {}).get("hostname"), "target_id": (hosts.get(ip) or {}).get("target_id"),
+                 "criticality": (hosts.get(ip) or {}).get("criticality"), "risk": (hosts.get(ip) or {}).get("risk"), **r}
+                for ip, r in roll.items()]
+        rows.sort(key=lambda x: (-x["priority"], -x["critical"], -x["high"], x["ip"]))
+        limit = _int_param(p.get("size"), 100, 1, 5000)
+        return {"by": "host", "rows": rows[:limit], "total": len(rows)}
+    return {"by": "seed", "rows": priority.seed_rollups(include_possible=poss)}
+
+
+@app.get("/api/easm/vulns/{vid}/priority")
+def vuln_priority(vid: int):
+    """How one finding's priority was computed: every input and factor (the formula is in easm/priority.py)."""
+    r = db.one("""SELECT v.*, h.criticality hc, t.criticality tc, t.surface FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
+                  LEFT JOIN targets t ON t.id=h.target_id WHERE v.id=?""", (vid,))
+    if not r:
+        raise HTTPException(404, "No such finding")
+    exp = None
+    if r["port"]:
+        pr = db.one("SELECT MAX(risk) r FROM ports WHERE ip=? AND port=? AND state='open'", (r["ip"], r["port"]))
+        exp = pr["r"] if pr and pr["r"] is not None else scanner.port_risk(r["port"])
+    if r.get("confidence") not in confidence.LEVELS:
+        r["confidence"], r["confidence_why"] = confidence.assess(r)
+    sc, parts = priority.score(r, exp, priority.criticality_of(r["hc"], r["tc"]), r["surface"] or "external",
+                               db.get_settings(), explain=True)
+    return {"id": vid, "priority": sc, "band": priority.band(sc), "confidence": r["confidence"],
+            "confidence_why": r["confidence_why"], "parts": parts}
 
 
 @app.put("/api/easm/host/{ip}/tags")
@@ -3666,7 +3788,11 @@ def put_settings(data: dict = Body(...)):
     kept = {k: v for k, v in data.items() if k in allowed and not (k in db.SECRET_SETTINGS and str(v) == db.SECRET_MASK)}
     # validate everything first, then write: one bad field must not leave the others half-applied
     clean = {k: _validate_setting(k, v) for k, v in kept.items()}
+    before = db.get_settings()
     db.set_settings(clean)
+    if any(k.startswith("prio_") and str(before.get(k)) != str(v) for k, v in clean.items()):
+        # the weights changed: every stored priority is re-scored (in the background on a large inventory)
+        threading.Thread(target=lambda: _quiet(priority.refresh), daemon=True, name="priority-refresh").start()
     return get_settings()
 
 
@@ -4460,6 +4586,7 @@ from . import opsapi, reports as _reports, workflow as _wf  # noqa: E402
 
 app.include_router(opsapi.router)
 _NUM_SETTINGS.update(opsapi.NUM_SETTINGS)
+_NUM_SETTINGS.update(priority.NUM_SETTINGS)
 
 
 @app.on_event("startup")

@@ -40,9 +40,9 @@ _OPEN_VULN_ANY = "COALESCE(v.status,'open') NOT IN ('closed','fixed','resolved',
 # (a version-banner guess by a third party) is shown in the UI but must not rank an asset as the most exploitable —
 # the same definition the overview and Vulnerabilities page use (evidence.counted_sql).
 _OPEN_VULN = ("COALESCE(v.status,'open') NOT IN ('closed','fixed','resolved','gone','remediated') AND "
-              + evidence.counted_sql("v.source"))
+              + evidence.counted_sql("v.source", with_likely=True))
 _OPEN_VULN_NOALIAS = ("COALESCE(status,'open') NOT IN ('closed','fixed','resolved','gone','remediated') AND "
-                      + evidence.counted_sql("source"))
+                      + evidence.counted_sql("source", with_likely=True))
 
 # RFC1918 / loopback / link-local / CGNAT — anything else is treated as internet-reachable
 _PRIVATE_RE = re.compile(

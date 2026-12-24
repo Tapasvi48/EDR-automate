@@ -613,7 +613,7 @@ def build_report(hours=168):
     since = db.iso(db.now() - timedelta(hours=hours))
     one = lambda sql, p=(): (db.one(sql, p) or {}).get("n") or 0  # noqa: E731
     sev = {r["severity"]: r["n"] for r in db.rows(
-        f"SELECT lower(severity) severity, COUNT(*) n FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {evidence.counted_sql('source')} GROUP BY 1")}
+        f"SELECT lower(severity) severity, COUNT(*) n FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {evidence.counted_sql('source', with_likely=True)} GROUP BY 1")}
     new_sev = {r["severity"]: r["n"] for r in db.rows(
         "SELECT lower(severity) severity, COUNT(*) n FROM vulns WHERE first_seen>=? AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY 1", (since,))}
     changes = {r["kind"]: r["n"] for r in db.rows("SELECT kind, COUNT(*) n FROM changes WHERE at>=? GROUP BY kind ORDER BY n DESC", (since,))}
