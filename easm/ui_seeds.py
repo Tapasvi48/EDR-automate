@@ -325,7 +325,7 @@ def validate_entries(text, max_ips=1024):
             canon = str(data)
             if str(data.network_address) != raw.split("/")[0].strip() or canon != raw:
                 rec["suggested"] = canon
-                issue("warn", f"Host bits are set: the network is {canon}")
+                issue("warn", f"Host bits are set — it will be added as the network {canon}")
             rec["value"] = canon
         if kind in ("cidr", "range", "ip"):
             if kind == "cidr":

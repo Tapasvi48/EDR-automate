@@ -324,8 +324,9 @@
             <td class="px-2 py-2"><span class="font-mono text-[12px] text-fg break-all">${esc(fixed || r.input)}</span>${fixed ? `<div class="text-[11px] text-good">using ${esc(fixed)}</div>` : ""}${r.addresses > 1 ? `<div class="text-[11px] text-muted tnum">${plural(r.addresses, "address", "addresses")}</div>` : ""}</td>
             <td class="px-2 py-2 text-fg2 whitespace-nowrap">${esc(r.type)}</td>
             <td class="pl-2 pr-3 py-2 whitespace-normal">${r.issues.length ? r.issues.map((x) => `<div class="text-[12px] ${x.level === "error" ? "text-crit" : x.level === "warn" ? "text-warn" : "text-fg2"}">${esc(x.text)}</div>`).join("") : '<span class="text-[12px] text-good">Ready to add</span>'}
-              ${r.suggested && !fixed ? `<button data-fix="${i}" class="mt-1 inline-flex items-center gap-1 h-6 px-2 rounded-md border border-border text-[11.5px] text-accent hover:border-accent">${ph("magic-wand", "text-[12px]")}Use ${esc(r.suggested)}</button>` : ""}</td></tr>`; }).join("")}</tbody></table></div>` : "";
-      $("#ad-check", B).querySelectorAll("[data-fix]").forEach((x) => x.onclick = () => { const r = rows[+x.dataset.fix]; fixes[r.input] = r.suggested; drawCheck(); });
+              ${r.suggested && !fixed ? `<button data-fix="${i}" class="mt-1 inline-flex items-center gap-1 h-6 px-2 rounded-md border border-border text-[11.5px] text-accent hover:border-accent">${ph("magic-wand", "text-[12px]")}Replace with ${esc(r.suggested)}</button>` : ""}</td></tr>`; }).join("")}</tbody></table></div>` : "";
+      $("#ad-check", B).querySelectorAll("[data-fix]").forEach((x) => x.onclick = () => { const r = rows[+x.dataset.fix]; fixes[r.input] = r.suggested;
+        const ta = $("#ad-txt", B); ta.value = ta.value.split(/\n/).map((ln) => ln.split(/([,;\s]+)/).map((tok) => tok.trim() === r.input ? r.suggested : tok).join("")).join("\n"); drawCheck(); });
       const ok = rows.filter((r) => r.level !== "error"), c = (res && res.counts) || {};
       $("#ad-sum", B).textContent = rows.length ? `${plural(ok.length, "seed")} ready${c.warn ? ` · ${plural(c.warn, "warning")}` : ""}${c.error ? ` · ${fmt(c.error)} not addable` : ""}` : "";
       const go = $("#ad-go", B); go.disabled = !ok.length; go.querySelector("span").textContent = ok.length ? `Add ${plural(ok.length, "seed")}` : "Add seeds";
@@ -346,7 +347,7 @@
       const o = {}; B.querySelectorAll("[data-o]").forEach((x) => { o[x.dataset.o] = x.type === "checkbox" ? x.checked : x.type === "number" ? +x.value : x.value.trim(); });
       let added = 0, scans = 0; const errs = [];
       for (const r of rows) {
-        const value = fixes[r.input] || (r.type === "ASN" ? r.value : r.input);
+        const value = fixes[r.input] || r.value || r.input;   // the canonical form: a CIDR's network address, a lower-case name
         const body = { value, label: value, owner: o.owner, tags: o.tags, note: o.note, max_ips: o.max_ips || 1024, autoscan: !!o.autoscan, surface: "external" };
         $("#ad-sum", B).textContent = `Adding ${value}…`;
         try {
