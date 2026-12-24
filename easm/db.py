@@ -161,6 +161,8 @@ CREATE INDEX IF NOT EXISTS ix_changes_ip ON changes(ip);
 CREATE INDEX IF NOT EXISTS ix_changes_ip_at ON changes(ip, at);
 CREATE INDEX IF NOT EXISTS ix_changes_scan ON changes(scan_id);
 CREATE INDEX IF NOT EXISTS ix_scans_target ON scans(target_id, id);
+-- start-up recovery and the scheduler look scans up by status ('running' rows left by a restart, interrupted runs)
+CREATE INDEX IF NOT EXISTS ix_scans_status ON scans(status, id);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, severity TEXT, ip TEXT, port INTEGER, title TEXT, detail TEXT,
@@ -260,6 +262,9 @@ DEFAULT_SETTINGS = {
     "full_sweep_days": "30",               # every seed/host gets a full 1-65535 TCP sweep this often; other scans sweep the top ports
     "full_sweep_one_stage_max": "256",     # a range up to this many addresses gets ONE masscan pass of all 65,535 ports on every address
     "full_sweep_live_only": "1",           # on a range, give the 65,535-port sweep only to hosts that answer a top port or are already known (0 = every address)
+    "full_sweep_batch_one_stage": "0",     # small seeds swept together (a batch) are judged as one range: top ports
+                                           # first, all 65,535 only on hosts that answer or are known. 1 = every
+                                           # seed keeps its own one-stage rule above (~22 s per address at 3,000 pps)
     "weekly_scan_enabled": "0",            # the Weekly scan policy: re-scan every enabled seed 7 days after its last scan
     "nuclei_template_update": "1",         # refresh nuclei's detection templates on a schedule (they are baked into the image at build)
     "nuclei_template_days": "7",           # how often the nuclei templates are refreshed
@@ -456,6 +461,33 @@ DEFAULT_SETTINGS = {
     "page_shots_per_host": "8",            # extra screenshots of crawled pages per web host (0 = service landing page only)
     "mirror_pages_per_host": "100",        # pages the site mirror keeps per web host (the mirror stores each page's HTML)
     "max_concurrent_scans": "3",           # how many scans may run at the same time
+    # ---- daily capacity (1,000-2,000 addresses a day from one scanner; easm/scanner.py scheduler + pipeline) ----
+    "scan_batch_ips": "512",               # the scheduler packs due seeds of up to this many addresses each into one
+                                           # batch scan of at most this many addresses (one masscan, one shared
+                                           # nmap / deep pool) instead of one scan per seed; 0 = one scan per seed
+    "scan_batch_seeds": "256",             # most seeds in one batch scan
+    "daily_spread": "0",                   # 1 = spread the seeds due today over the day: each scheduler tick starts at
+                                           # most its share (due seeds / ticks left until midnight), within
+                                           # max_concurrent_scans; 0 = start every due seed as soon as a slot is free
+    "discovery_batch_ips": "1024",         # in one scan, small seeds are swept together, this many addresses per
+                                           # masscan run (one run's 10 s wait and start-up instead of one per seed)
+    "discovery_stream_ips": "4096",        # a large range is swept in blocks of this many addresses, one after another,
+                                           # and each block's live hosts go on to nmap while the next block is swept
+                                           # (0 = sweep the whole range before nmap starts)
+    "discovery_parallel": "1",             # discovery sweeps (masscan / naabu runs) at once across ALL scans; each
+                                           # sends fast_rate / this, so the wire rate is fast_rate whatever runs
+    "discovery_stream_hosts": "16",        # a 65,535-port sweep of many hosts runs in groups of this many, and each
+                                           # group's hosts go on to nmap as soon as it is done (0 = one run)
+    "udp_batch_hosts": "32",               # hosts per nmap UDP run (nmap probes them in parallel)
+    "udp_workers": "2",                    # nmap UDP runs at once in one scan
+    "silent_verify_batch": "64",           # small seeds whose sweep found nothing are still nmap-checked on the major
+                                           # ports, this many addresses per nmap run (one run per seed before)
+    "post_workers": "4",                   # page snapshots / site mirror / page screenshots at once, across the scan
+    "resume_interrupted_minutes": "15",    # a seed whose last scan was interrupted (service restart) is due again
+                                           # this many minutes later, not after its whole repeat interval; 0 = off
+    "resume_window_hours": "24",           # the scan that resumes an interrupted one skips the slow engines (crawl /
+                                           # nuclei / web & TLS) on hosts the interrupted scan already finished, when
+                                           # their services are unchanged and it started within this window; 0 = off
     # ---- passive internet databases ----
     "nvd_max_lookups": "10",               # CVEs per scan scored by a NIST NVD CVSS lookup (its limit: 5 req/30s keyless, 50 with a key); answers cache for a day, so later scans pick up the rest
     "nvd_api_key": "",                     # optional NIST NVD API key (higher rate limits, otherwise 5 req / 30s)
@@ -568,6 +600,14 @@ def init_db():
     scols = {r[1] for r in c.execute("PRAGMA table_info(scans)")}
     if "asset_ips" not in scols:
         c.execute("ALTER TABLE scans ADD COLUMN asset_ips TEXT")
+    if "target_ids" not in scols:   # a batch scan's seeds (JSON list); target_id is NULL on a batch, as on all-seeds
+        c.execute("ALTER TABLE scans ADD COLUMN target_ids TEXT")
+    if "interrupted_at" not in scols:   # set when a restart found the scan still 'running' (it stays status 'error')
+        c.execute("ALTER TABLE scans ADD COLUMN interrupted_at TEXT")
+    if "last_attempt_at" not in tcols:   # when a scan that covers this seed last STARTED (batch scans included)
+        c.execute("ALTER TABLE targets ADD COLUMN last_attempt_at TEXT")
+    if "last_attempt_scan_id" not in tcols:
+        c.execute("ALTER TABLE targets ADD COLUMN last_attempt_scan_id INTEGER")
     from . import policy   # scan policies: their table and scans.policy (lazy import: policy imports db)
     policy.init_schema(c)
     hcols = {r[1] for r in c.execute("PRAGMA table_info(hosts)")}
@@ -643,8 +683,7 @@ def init_db():
         c.execute("DELETE FROM subdomains WHERE host=?", (h,))
     for k, v in DEFAULT_SETTINGS.items():
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?,?)", (k, v))
-    # Jobs are process-local; a running row after restart has no worker left to finish it.
-    c.execute("UPDATE scans SET status='error', message=COALESCE(NULLIF(message,''), 'Interrupted when the scan service restarted') WHERE lower(status)='running'")
+    recover_interrupted(c)
     # Older builds appended the engine to a row's `source` on every scan without de-duplicating, so a port can read
     # "internetdb+internetdb+masscan+naabu+internetdb+masscan+naabu+nessus". The token list is a set, so rewrite any
     # stored string that still repeats (or malforms) a token — the writers are fixed, the rows are not.
@@ -741,6 +780,22 @@ def _seal_existing(c):
         if r["value"] and not str(r["value"]).startswith("enc:"):
             c.execute("UPDATE settings SET value=? WHERE key=?", (_seal(r["value"]), r["key"]))
     c.commit()
+
+
+def recover_interrupted(c=None):
+    """Jobs are process-local: a scan row still 'running' when the service starts has no worker left to finish it.
+    Mark it as an interrupted error (never left 'running', which blocked the seed's history and read as live in the
+    console) and stamp interrupted_at, which lets the scheduler run its seeds again soon and lets the next run skip
+    the slow engines on hosts the interrupted run had already finished. Returns the scan ids marked."""
+    c = c or get_conn()
+    ids = [r[0] for r in c.execute("SELECT id FROM scans WHERE lower(status)='running'").fetchall()]
+    t = iso()
+    for sid in ids:
+        c.execute("""UPDATE scans SET status='error', finished_at=COALESCE(finished_at, ?), interrupted_at=?,
+                     message=CASE WHEN COALESCE(message,'')='' THEN 'Interrupted when the scan service restarted'
+                                  ELSE 'Interrupted when the scan service restarted · ' || message END
+                     WHERE id=?""", (t, t, sid))
+    return ids
 
 
 def get_settings():
