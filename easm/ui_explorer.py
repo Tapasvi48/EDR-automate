@@ -256,7 +256,10 @@ def _host_filters(w, p, level):
         w.add("country", s, prm)
     tg = [int(x) for x in _multi(p, "target") if x.isdigit()]
     if tg:
-        s, prm = _in("h.target_id", tg)
+        # a seed's assets: scanned under it, inside its IP / CIDR / range, or under its domain (db.seed_match_sql) —
+        # a subnet seed listed only the hosts it had scanned itself, not those a batch or another seed found in it
+        seeds = db.rows(f"SELECT id, value FROM targets WHERE id IN ({','.join('?' * len(tg))})", tg)
+        s, prm = db.seed_match_sql(seeds, "h") if seeds else _in("h.target_id", tg)
         w.add("target", s, prm)
     ports = _ports_list(_multi(p, "port"))
     if ports:

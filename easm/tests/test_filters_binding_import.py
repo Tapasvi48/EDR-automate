@@ -197,10 +197,12 @@ class RangeFullSweep(Base):
 
     def test_a_small_range_gets_one_full_pass_over_every_address(self):
         """Up to full_sweep_one_stage_max addresses: no top-port stage that could skip a host listening only on 30000."""
+        db.set_settings({"full_sweep_one_stage_secs": "0"})   # the address-count rule alone (no time rule)
         top, full = self.sweep(256)
         self.assertEqual(top, [])
         self.assertEqual(len(full), 1)
-        self.assertEqual(set(full[0].split()), {"45.33.32.1", "45.33.32.2"})   # the range's usable addresses, every port
+        # every address of the range (network and broadcast too: a seed /30 is often a slice of a routed block)
+        self.assertEqual(set(full[0].split()), {"45.33.32.0", "45.33.32.1", "45.33.32.2", "45.33.32.3"})
 
     def test_a_large_range_still_sweeps_the_hosts_it_already_knows(self):
         """Above the limit it is two-stage; a known host with no top port open must still get the full sweep."""

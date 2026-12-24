@@ -571,6 +571,7 @@ def overview(s=None):
         "meta": meta(), "seeds": seeds, "week_days": WEEK_DAYS,
         "weekly_enabled": s.get("weekly_scan_enabled") == "1",
         "commands": _commands(pols, s),
-        "settings": {k: s.get(k) for k in ("full_sweep_days", "warm_top_ports", "bbot_enabled", "bbot_active", "fast_rate", "full_sweep_one_stage_max",
+        "settings": {k: s.get(k) for k in ("full_sweep_days", "warm_top_ports", "bbot_enabled", "bbot_active", "scan_rate_pps", "fast_rate",
+                                           "masscan_wait", "full_sweep_one_stage_max", "full_sweep_one_stage_secs", "full_sweep_max_minutes",
                                            "auto_scan_minutes", "first_scan_deep", "deep_scan_biweekly", "deep_scan_engine")},
     }

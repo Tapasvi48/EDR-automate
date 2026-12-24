@@ -37,7 +37,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, as_completed, wait
 from .jobctx import JobPool as ThreadPoolExecutor   # pool tasks inherit the scan job (artifact attribution)
 
-from . import confidence, db, egress, enrich, evidence, findings, intel, jobctx, notify, osmap, priority, procutil, sources, takeover
+from . import confidence, db, egress, enrich, evidence, findings, intel, jobctx, notify, osmap, priority, procutil, ratebudget, sources, takeover
 from .cache import cached_call
 
 # ---- port risk weighting: which exposed services matter most on the public internet ----
@@ -578,7 +578,23 @@ def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
         while not sem.acquire(timeout=0.5):
             if cancel_event is not None and cancel_event.is_set():
                 raise ScanCancelled("Cancelled by user while waiting for a scanner slot")
+        granted = 0
         try:
+            # the packet-rate ceiling (Settings -> scan_rate_pps) is shared by every scanner running at once: take this
+            # run's share and write it into the command (ratebudget.py)
+            if ratebudget.role(cmd):
+                s_now = db.get_settings()
+                want, least = ratebudget.wanted(cmd, s_now)
+                own = ratebudget.asked(cmd) or want
+                try:
+                    granted = ratebudget.BUDGET.acquire(want, least, lambda: ratebudget.total(db.get_settings()),
+                                                        cancel_event)
+                except ratebudget.Cancelled:
+                    raise ScanCancelled("Cancelled by user while waiting for packet-rate budget") from None
+                cmd = ratebudget.apply(cmd, granted)
+                if granted < own and timeout and ratebudget.role(cmd) == "discovery":
+                    # the caller sized the limit for the rate it asked for; a sweep sent slower needs longer
+                    timeout = int(timeout * own / max(1, granted)) + 1
             try:
                 proc = _run_cancellable_inner(cmd, timeout, cancel_event, **kw)
             except subprocess.TimeoutExpired as e:
@@ -593,6 +609,8 @@ def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
             _record_artifact(cmd, started, proc.returncode, proc.stdout or "", proc.stderr or "")
             return proc
         finally:
+            if granted:
+                ratebudget.BUDGET.release(granted)
             sem.release()
     finally:
         jobctx.set_cancel(prev)
@@ -650,6 +668,18 @@ def port_risk(port, service="", product=""):
 _HOST_TIMEOUT = {"fast": 45, "standard": 120, "thorough": 300}
 
 
+def _probe_rate_flags(s):
+    """--min-rate / --max-rate of one verify / UDP / identification nmap. Its --max-rate is its share of the scan's
+    packet-rate ceiling (Settings -> scan_rate_pps, split over the verify pool), and --min-rate (rate_limit) never
+    exceeds it: 16-32 verifies at --min-rate 1,000 each sent well over 10,000 packets/s and took a home router down."""
+    cap = ratebudget.probe_rate(s)
+    try:
+        floor = int(s.get("rate_limit") or 1000)
+    except (TypeError, ValueError):
+        floor = 1000
+    return ["--min-rate", str(max(1, min(floor, cap))), "--max-rate", str(cap)]
+
+
 def _nmap_cmd(ip_or_net, profile):
     prof = PROFILES.get(profile, PROFILES["standard"])
     s = db.get_settings()
@@ -660,7 +690,7 @@ def _nmap_cmd(ip_or_net, profile):
     #   --max-rtt-timeout 3s → cap retransmit-time accounting so dead space is dropped sooner.
     host_to = int(s.get("host_timeout") or _HOST_TIMEOUT.get(profile, 120))
     cmd = ["nmap", "-sV", "-Pn", "-T4", "--open", "-oX", "-", "--host-timeout", f"{host_to}s",
-           "--min-rate", str(int(s.get("rate_limit") or 1000)),
+           *_probe_rate_flags(s),
            "--max-retries", "1", "--min-parallelism", "10", "--max-rtt-timeout", "3s"]
     if profile != "thorough":
         cmd += ["--version-light"]
@@ -1576,10 +1606,12 @@ def _single_host(shard):
     return shard.count(".") == 3 and "-" not in shard and "/" not in shard and " " not in shard
 
 
-def _disc_cmd(engine, shard, full, plist, rate, exclude=None, listfile=None):
+def _disc_cmd(engine, shard, full, plist, rate, exclude=None, listfile=None, wait=None):
     """The discovery command one lane runs — shared by the scan and the Scan Policies preview. `listfile` is naabu's
-    target file for a multi-address shard; masscan returns None when the shard holds no address (a name only)."""
-    rate = str(rate)
+    target file for a multi-address shard; masscan returns None when the shard holds no address (a name only).
+    `rate` is this lane's packets/s (its share of scan_rate_pps); `wait` is masscan's --wait (Settings ->
+    masscan_wait, default 5 s)."""
+    rate = str(max(1, int(float(rate))))
     if engine == "naabu":
         cmd = ["naabu", "-silent", "-c", "100", "-rate", rate, "-warm-up-time", "1", "-retries", "1"]
         cmd += ["-p", "-"] if full else ["-p", plist]
@@ -1593,13 +1625,15 @@ def _disc_cmd(engine, shard, full, plist, rate, exclude=None, listfile=None):
         addrs = [t for t in shard.split() if db.parse_scope(t)[0] in ("ip", "cidr", "range")]
         if not addrs:
             return None
-        cmd = ["masscan", *addrs, "-p", "1-65535" if full else plist, "--rate", rate, "--wait", "10", "-oL", "-"]
+        # --retries 0 (masscan's default, stated): one SYN per port; nmap re-checks what it finds
+        cmd = ["masscan", *addrs, "-p", "1-65535" if full else plist, "--rate", rate, "--retries", "0",
+               "--wait", str(int(wait if wait is not None else 5)), "-oL", "-"]
         if exclude and exclude.tool_list():
             cmd += ["--exclude", exclude.tool_list()]
         return cmd
     # -n: no reverse DNS for every address; -sS when root: half-open SYN, the fastest nmap sweep
     cmd = ["nmap", *(["-sS"] if os.geteuid() == 0 else []), "-n", "-Pn", "-T4", "--open", "-oX", "-", "--min-rate", rate,
-           "--max-retries", "1", "--min-parallelism", "10", "--max-rtt-timeout", "1s"]
+           "--max-rate", rate, "--max-retries", "1", "--min-parallelism", "10", "--max-rtt-timeout", "1s"]
     cmd += ["-p-"] if full else ["-p", plist]
     if exclude and exclude.tool_list(ranges=False):
         cmd += ["--exclude", exclude.tool_list(ranges=False)]
@@ -1613,6 +1647,41 @@ def _ping_cmd(value, exclude=None):
     if exclude and exclude.tool_list(ranges=False):
         cmd += ["--exclude", exclude.tool_list(ranges=False)]
     return cmd + str(value).split()
+
+
+def full_sweep_secs_per_addr(s):
+    """Seconds one address's 65,535-port sweep takes at the discovery rate (both engines each sweep every port)."""
+    n_eng = 2 if (s.get("tcp_discovery_engine") or "masscan").lower() == "both" else 1
+    return 65535.0 * n_eng / max(1, ratebudget.discovery_rate(s))
+
+
+def full_sweep_one_stage_ok(n_addr, s):
+    """(one pass of all 65,535 ports on every address fits the time rule?, its estimated seconds). The address-count
+    rule (full_sweep_one_stage_max) is checked by the caller; this is the time rule full_sweep_one_stage_secs."""
+    try:
+        limit = int(s.get("full_sweep_one_stage_secs") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    secs = n_addr * full_sweep_secs_per_addr(s)
+    return (limit <= 0 or secs <= limit), secs
+
+
+def full_sweep_fit(hosts, s, swept_before=None):
+    """(hosts to give the 65,535-port sweep now, hosts deferred to the next scan) under full_sweep_max_minutes. Hosts
+    never full-swept come first (swept_before(ip) -> bool), so a deferred host is first in line next time."""
+    hosts = list(hosts)
+    try:
+        minutes = int(s.get("full_sweep_max_minutes") or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    if minutes <= 0 or not hosts:
+        return hosts, []
+    fit = max(1, int(minutes * 60 // max(1.0, full_sweep_secs_per_addr(s))))
+    if len(hosts) <= fit:
+        return hosts, []
+    if swept_before is not None:
+        hosts = sorted(hosts, key=lambda ip: 1 if swept_before(ip) else 0)
+    return hosts[:fit], hosts[fit:]
 
 
 def _count_addrs(value):
@@ -1678,7 +1747,7 @@ def _fast_discover(value, profile, s, phase, cancel_event=None, ports=None, erro
             raise ScanCancelled("Cancelled by user while waiting for a discovery slot")
     try:
         if slots > 1:
-            s = dict(s, fast_rate=str(max(100, int(s.get("fast_rate") or 5000) // slots)))
+            s = dict(s, fast_rate=str(max(1, ratebudget.discovery_rate(s) // slots)))
         if notes is None:   # the scan's own list (the job's), so the worker's notes say why a lane fell back
             job = _job_for_event(cancel_event)
             notes = job.setdefault("disc_notes", []) if job is not None else None
@@ -1698,7 +1767,9 @@ def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, 
     given) so the caller knows this sweep is not a complete measurement and must not close anything on its silence."""
     full = ports is None
     plist = None if full else ",".join(str(p) for p in sorted(set(int(p) for p in ports)))
-    rate = max(100, int(s.get("fast_rate") or 5000))
+    # every lane of this sweep shares fast_rate, itself capped by the scan_rate_pps ceiling (ratebudget.py)
+    rate = ratebudget.discovery_rate(s)
+    mwait = ratebudget.masscan_wait(s)
     # TCP discovery engine is configurable: masscan, naabu or both (Settings → Scan pipeline). nmap is only the
     # fallback when the chosen engine(s) are not installed — on a healthy install it is reserved for verification.
     choice = (s.get("tcp_discovery_engine") or "both").lower()
@@ -1722,13 +1793,13 @@ def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, 
     shards = _shard_scope(value, shard_ips, s, phase) if shard_ips else [value]
     lanes = len(engines) * len(shards)
     workers = max(1, min(lanes, int(s.get("scan_target_workers") or 4) * len(engines)))
-    per_engine_rate = str(max(100, rate // max(1, workers)))
+    per_engine_rate = str(max(1, rate // max(1, workers)))
     if status is not None:
         # a real duration for the progress bar: probes = addresses x ports, sent at the lane rate (the fixed phase
         # weights used to claim ~16 min for a /24 full sweep that actually needed hours at 1,000 pps)
         nports = 65535 if full else max(1, len(plist.split(",")))
         par = max(1, min(len(shards), workers // max(1, len(engines))))
-        secs = _count_addrs(value) * nports / (int(per_engine_rate) * par) + 12
+        secs = _count_addrs(value) * nports / (int(per_engine_rate) * par) + mwait + 2
         status["disc_eta_end"] = max(status.get("disc_eta_end") or 0, time.time() + secs)
 
     def run_one(engine, shard):
@@ -1755,11 +1826,17 @@ def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, 
         phase(f"fast ports · {engine}" + (f" · {shard}" if len(shards) > 1 else ""))
         listfile = None
 
-        def lane(cmd, timeout=3600, failed=None):
+        # the lane's time limit follows its probe count and rate: a fixed hour cut a sweep at a low scan_rate_pps
+        # short (16 hosts x 65,535 ports at 50 packets/s need ~6 h), and gave a 2-second top-port sweep an hour
+        lane_limit = int(max(600.0, 1.5 * ratebudget.eta_secs(_count_addrs(shard), 65535 if full else len(plist.split(",")),
+                                                               int(per_engine_rate), mwait) + 120))
+
+        def lane(cmd, timeout=None, failed=None):
             """Run one discovery command. On timeout / non-zero exit the output it did print is kept: those are real
             sightings (the scan already records the lane as failed, so its silence still cannot close anything).
             `failed` (a list): a non-zero exit is reported there instead of in the scan's errors (the caller falls
             back to another engine)."""
+            timeout = timeout or lane_limit
             try:
                 proc = _run_cancellable(cmd, timeout, cancel_event)
             except subprocess.TimeoutExpired as e:
@@ -1796,7 +1873,7 @@ def _fast_discover_run(value, profile, s, phase, cancel_event=None, ports=None, 
             elif engine == "masscan":
                 # masscan speaks addresses only — given a host name it exits rc=1 in ~10 ms (measured). naabu, which
                 # does resolve names, is already running as a parallel lane, so skipping the name costs no coverage.
-                mcmd = _disc_cmd("masscan", shard, full, plist, per_engine_rate, exclude)
+                mcmd = _disc_cmd("masscan", shard, full, plist, per_engine_rate, exclude, wait=mwait)
                 if mcmd is None:
                     return {}
                 nmap_ok = have("nmap") and s.get("nmap_enabled") == "1"
@@ -1903,11 +1980,11 @@ def detail_port_set(ports, s):
 def _nmap_detail_cmd(value, ports, profile, s, retries=1):
     """The nmap service/version command for these ports — shared by the scan and the Scan Policies preview."""
     prof = PROFILES.get(profile, PROFILES["standard"])
-    rate = str(int(s.get("rate_limit") or 1000))
     # Detail pass runs -sV over the already-known open ports, so full version fidelity is kept here;
     # --max-retries 1 + a bounded per-profile host-timeout stop a single filtered host stalling the whole pass.
     host_to = int(s.get("host_timeout") or _HOST_TIMEOUT.get(profile, 120))
-    cmd = ["nmap", "-sV", "-Pn", "-T4", "--open", "-oX", "-", "--host-timeout", f"{host_to}s", "--min-rate", rate, "--max-retries", str(retries), "--max-rtt-timeout", "3s"]
+    cmd = ["nmap", "-sV", "-Pn", "-T4", "--open", "-oX", "-", "--host-timeout", f"{host_to}s", *_probe_rate_flags(s),
+           "--max-retries", str(retries), "--max-rtt-timeout", "3s"]
     if os.geteuid() == 0:   # raw sockets: an explicit SYN scan gives nmap -O the probes it needs
         cmd.insert(1, "-sS")
     # OS fingerprint (device/OS detection): only on the already-small live-host set, so it adds little time.
@@ -2011,7 +2088,8 @@ def _nmap_ident_cmd(ip, ports, s):
     host_to = int(s.get("ident_host_timeout") or 120)
     vi = str(s.get("ident_version_intensity") or "5")
     cmd = ["nmap", *(["-sS"] if os.geteuid() == 0 else []), "-sV", "--version-intensity", vi, "-Pn", "-T4", "--open",
-           "-oX", "-", "--host-timeout", f"{host_to}s", "--max-retries", "1", "-p", ",".join(str(p) for p in sorted(set(ports))),
+           "-oX", "-", "--host-timeout", f"{host_to}s", "--max-retries", "1", "--max-rate", str(ratebudget.probe_rate(s)),
+           "-p", ",".join(str(p) for p in sorted(set(ports))),
            "--script", "banner,ssl-cert,vulners", "--script-timeout", "20s",
            "--script-args", f"vulners.mincvss={float(s.get('vulners_min_cvss') or 4.0):g}", ip]
     return cmd
@@ -2134,12 +2212,11 @@ def _nmap_udp_cmd(value, s):
     plist = ",".join(str(p) for p in ports)
     # its own, shorter limit: on a filtered host every UDP port answers nothing and -sV then probes each one
     host_to = int(s.get("udp_host_timeout") or s.get("host_timeout") or 180)
-    rate = str(int(s.get("rate_limit") or 1000))
     # UDP is inherently slow (ICMP-rate-limited silence on closed ports). --max-retries 1, a floor min-rate and
     # --version-light keep it bounded; nmap sends each port's own protocol payload (DNS, SNMP, NTP, IKE, SIP OPTIONS,
     # GTP echo ...) and version-probes the handful of ports that answer, so a UDP service is named by what answered.
     cmd = ["nmap", "-sU", "-sV", "--version-light", "-Pn", "-T4", "--open", "-oX", "-",
-           "--host-timeout", f"{host_to}s", "--max-retries", "1", "--min-rate", rate, "--defeat-icmp-ratelimit",
+           "--host-timeout", f"{host_to}s", "--max-retries", "1", *_probe_rate_flags(s), "--defeat-icmp-ratelimit",
            "-p", plist] + value.split()
     return cmd, ports
 
@@ -4060,6 +4137,20 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                 if out:
                     ready.append(("silent", out))
 
+            deferred = set()   # live hosts whose all-port sweep did not fit full_sweep_max_minutes this scan
+
+            def _fit_full(hosts):
+                """The hosts that get the all-port sweep now; the rest are deferred (not stamped, noted)."""
+                keep, later = full_sweep_fit(hosts, s, swept_before=lambda ip: _host_full_swept(ip, s))
+                if later:
+                    deferred.update(later)
+                    with _apply_lock:
+                        notes.append(f"all-port sweep limited to {len(keep)} of {len(keep) + len(later)} live host(s) "
+                                     f"by full_sweep_max_minutes ({s.get('full_sweep_max_minutes')} min at "
+                                     f"{ratebudget.discovery_rate(s):,} packets/s); the other {len(later)} get theirs "
+                                     "on the next scan (their top and known ports were swept)")
+                return keep
+
             def _full_ports(scope_str, status=True):
                 """A 65,535-port sweep of these addresses. Up to 4,096 addresses are swept in groups of
                 discovery_stream_hosts (at most 64 groups), one after another at the unit's full rate, and each
@@ -4093,9 +4184,19 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     n_addr = max(n_addr, one_stage_max + 1)   # one-address seeds of a batch: judged as one range
                 elif force == "one":
                     n_addr = 1   # small seeds of a batch that each keep their one-stage rule, swept in one go
-                if s.get("full_sweep_live_only", "1") != "1" or n_addr <= one_stage_max:
+                time_ok, est = full_sweep_one_stage_ok(n_addr, s)
+                if s.get("full_sweep_live_only", "1") != "1" or (n_addr <= one_stage_max and (time_ok or force == "one")):
                     _full_ports(scope_str)
                     return
+                if n_addr <= one_stage_max:
+                    # one pass would fit the address count but not the time rule at this rate (a /26 at 1,000 pps is
+                    # ~70 min): top ports first, every port only on what answers
+                    with _apply_lock:
+                        note = (f"all-port sweep in two stages: {n_addr} address(es) x 65,535 ports at "
+                                f"{ratebudget.discovery_rate(s):,} packets/s would take ~{max(1, round(est / 60))} min "
+                                f"(full_sweep_one_stage_secs {s.get('full_sweep_one_stage_secs')})")
+                        if note not in notes:
+                            notes.append(note)
                 top_found = _fast_discover(scope_str, profile, sd, phase_fn, cancel_event=cancel, ports=top,
                                            errors=disc_errors, exclude=excl, status=STATUS)[0]
                 _merge_found(top_found)
@@ -4119,6 +4220,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                         with _apply_lock:
                             notes.append(f"{len(late)} CDN-fronted address(es) found at stage 2: top-port sweep only")
                 live = sorted(ip for ip in live if ip not in cdn_ips and tgt_of(ip) is not None and not excl.excluded(ip))
+                live = _fit_full(live)
                 _release_silent(sub, set(live))
                 with _apply_lock:
                     sweep_notes.append((len(live), _count_addrs(scope_str), len(added)))
@@ -4188,7 +4290,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                                                 errors=disc_errors, exclude=excl, status=STATUS)[0])
                 else:
                     _full_sweep(_unit_value(full_sub), full_sub)
-                full_found = set(found)   # the full sweep runs first in a unit, so everything so far is its
+                full_found = set(found) - deferred   # the full sweep runs first in a unit, so everything so far is its
             if top_sub:
                 _merge_found(_fast_discover(_unit_value(top_sub), profile, sd, phase_fn, cancel_event=cancel, ports=top,
                                             errors=disc_errors, exclude=excl, status=STATUS)[0])
@@ -4201,6 +4303,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                     late = cdn_classify(newcomers, s)
                     cdn_ips.update(late)
                     newcomers = [ip for ip in newcomers if ip not in late]
+                if newcomers:
+                    newcomers = _fit_full(newcomers)
                 # the hosts with nothing left to sweep go on to nmap now
                 _land([ip for ip in found if ip not in set(newcomers)])
                 _release_silent(top_sub, set(newcomers))
@@ -4220,7 +4324,7 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
                             if ip not in cdn_ips:
                                 conn.execute("UPDATE hosts SET full_sweep_at=? WHERE ip=?", (db.iso(), ip))
                         full_hit.update(m[0] for m in full_sub)
-                    if full_sub and stamp_target and not scoped:
+                    if full_sub and stamp_target and not scoped and not deferred:
                         # a range swept block by block is stamped on its last block, when any block reached a host
                         for tid, _t, _ips in full_sub:
                             if tid in full_hit:
@@ -5648,9 +5752,10 @@ def command_preview(pol, s=None):
     s = _policy.effective_settings(dict(s or db.get_settings()), pol)
     rng, host, url = "198.51.100.0/24", "198.51.100.10", "https://198.51.100.10:443"
     top = f"<top-{s.get('warm_top_ports') or 1000}+major+known-open-ports>"
-    rate = max(100, int(s.get("fast_rate") or 3000))
+    rate = ratebudget.discovery_rate(s)
     engines = pol.get("engines") or []
-    per = max(100, rate // max(1, len(engines)))
+    per = max(1, rate // max(1, len(engines)))
+    mwait = ratebudget.masscan_wait(s)
     out = {}
 
     def add(step, tool, cmd, note="", kind="cmd"):
@@ -5680,19 +5785,27 @@ def command_preview(pol, s=None):
         if full:
             one_max = s.get("full_sweep_one_stage_max") or "256"
             for e in engines:
-                add("ports", e, _disc_cmd(e, rng, True, None, per),
-                    f"one pass: all 65,535 ports on every address (a range of up to {one_max} addresses — this /24 is 256)")
+                add("ports", e, _disc_cmd(e, rng, True, None, per, wait=mwait),
+                    f"one pass: all 65,535 ports on every address, for a range of up to {one_max} addresses whose pass "
+                    f"fits full_sweep_one_stage_secs ({s.get('full_sweep_one_stage_secs') or 0} s; 0 = no time rule) at "
+                    f"{rate:,} packets/s — one address takes ~{round(full_sweep_secs_per_addr(s))} s")
             if s.get("full_sweep_live_only", "1") == "1":
                 add("ports", " + ".join(engines), f"a range larger than {one_max} addresses: two stages — top ports across the "
                     "range, then all 65,535 ports on the hosts that answered plus the hosts the seed already knows",
                     "larger ranges only", "http")
         else:
             for e in engines:
-                add("ports", e, _disc_cmd(e, rng, full, None if full else top, per), "all 65,535 ports" if full else "top ports")
+                add("ports", e, _disc_cmd(e, rng, full, None if full else top, per, wait=mwait),
+                    "all 65,535 ports" if full else "top ports")
             if pol["ports"] == "auto":
                 add("ports", "nmap + " + " + ".join(engines), "when this seed's full sweep is due (Settings → full sweep days): the "
                     "two-stage full sweep instead — top ports across the range, then all 65,535 ports on the hosts that answered or are already known",
                     "full sweep when due", "http")
+    if pol.get("ports") != "off" and engines:
+        add("ports", "rate", f"packet-rate ceiling {ratebudget.total(s):,} packets/s for every scanner at once "
+            f"(Settings → scan_rate_pps): discovery sweeps at {rate:,}/s, each nmap verify / UDP run at up to "
+            f"{ratebudget.probe_rate(s):,}/s; a run waits for its share when the ceiling is in use",
+            "rate", "http")
     if pol.get("verify"):
         add("verify", "nmap", _nmap_detail_cmd(host, [22, 80, 443], "standard", s),
             f"nmap mode {s.get('nmap_mode') or 'standard'}, on the ports discovery found (example: 22, 80, 443); "

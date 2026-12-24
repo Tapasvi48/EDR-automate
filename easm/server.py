@@ -646,18 +646,13 @@ def _overview_build():
         # A domain seed owns no host row when the same address was last scanned under an IP seed, so match the
         # host's target_id OR its hostname (exact / sub-domain). COUNT(DISTINCT ip) keeps a host from being
         # counted twice when both conditions are true.
-        "by_target": db.rows("""SELECT t.label, t.value,
-                                (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND (
-                                    h.target_id=t.id
-                                    OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
-                                    OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))) hosts,
-                                COALESCE((SELECT MAX(h.risk) FROM hosts h WHERE h.up=1 AND (
-                                    h.target_id=t.id OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
-                                    OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))),0) top_risk,
-                                COALESCE((SELECT SUM(h.open_ports) FROM hosts h WHERE h.up=1 AND (
-                                    h.target_id=t.id OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
-                                    OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))),0) ports
-                                FROM targets t WHERE t.enabled=1 ORDER BY hosts DESC LIMIT 8"""),
+        # ... and a subnet seed every host inside its range, whichever seed scanned it last (_SEED_MATCH)
+        "by_target": db.rows(f"""{_seed_spans_cte()}
+                                SELECT t.id, t.label, t.value,
+                                (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {_SEED_MATCH}) hosts,
+                                COALESCE((SELECT MAX(h.risk) FROM hosts h WHERE h.up=1 AND {_SEED_MATCH}),0) top_risk,
+                                COALESCE((SELECT SUM(h.open_ports) FROM hosts h WHERE h.up=1 AND {_SEED_MATCH}),0) ports
+                                FROM targets t LEFT JOIN sp ON sp.tid=t.id WHERE t.enabled=1 ORDER BY hosts DESC LIMIT 8"""),
         "by_asn": db.rows("""SELECT COALESCE(NULLIF(asn,''),'—') asn, COALESCE(NULLIF(asn_holder,''),'Unknown network') holder,
                              COUNT(*) hosts, COALESCE(MAX(risk),0) top_risk, COALESCE(SUM(open_ports),0) ports
                              FROM hosts WHERE up=1 GROUP BY asn ORDER BY hosts DESC LIMIT 10"""),
@@ -758,18 +753,41 @@ def _target_fields(data, keys):
     return out
 
 
+def _seed_spans_cte():
+    """`WITH sp(tid, lo, hi)`: every IPv4 seed's address span as integers (computed here, inlined as literals)."""
+    vals = []
+    for t in db.rows("SELECT id, value FROM targets"):
+        span = db.seed_span(t["value"])
+        if span:
+            vals.append(f"({int(t['id'])},{int(span[0])},{int(span[1])})")
+    if not vals:
+        return "WITH sp(tid, lo, hi) AS (SELECT NULL, NULL, NULL WHERE 0)"
+    return "WITH sp(tid, lo, hi) AS (VALUES " + ",".join(vals) + ")"
+
+
+# A host lives under the seed that scanned it last (target_id). A seed still owns every host inside its IP / CIDR /
+# range (one found by a batch, an overlapping seed or a larger range) and, for a domain seed, every host under its name.
+_SEED_MATCH = """(h.target_id=t.id OR (sp.lo IS NOT NULL AND h.ip_num BETWEEN sp.lo AND sp.hi)
+                OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
+                OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))"""
+
+
 @app.get("/api/easm/targets")
 def targets():
-    # A host lives under the seed that scanned it last; a domain seed and the IP seed that resolves to it must
-    # still report the same live hosts / ports. Match on target_id OR the host's hostname, exactly as /domains does.
-    match = """(h.target_id=t.id OR LOWER(COALESCE(h.hostname,''))=LOWER(t.value)
-                OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))"""
-    rows = db.rows(f"""SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
+    # A domain seed and the IP seed that resolves to it must still report the same live hosts / ports, and a subnet
+    # seed every host inside it whichever seed scanned it last.
+    match = _SEED_MATCH
+    rows = db.rows(f"""{_seed_spans_cte()}
+                      SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
+                      (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE {match}) assets,
                       (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.asn IS NOT NULL AND h.asn!='' AND {match}) asns,
                       (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {match}) open_ports,
+                      (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'
+                          AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {match}) vulns_open,
                       lr.status last_scan_status, lr.finished_at last_scan_finished,
                       COALESCE(lr.finished_at, lr.started_at) last_run_at
                       FROM targets t
+                      LEFT JOIN sp ON sp.tid=t.id
                       LEFT JOIN scans lr ON lr.id=(SELECT s.id FROM scans s
                            WHERE (s.target_id=t.id OR s.id=t.last_scan_id OR s.id=t.last_attempt_scan_id) AND {_ENDED_SCAN}
                            ORDER BY COALESCE(s.finished_at, s.started_at) DESC, s.id DESC LIMIT 1)
@@ -778,6 +796,82 @@ def targets():
         _, _, n = db.parse_scope(r["value"])
         r["scope_size"] = n
     return {"rows": rows}
+
+
+def _seed_filter(tids, alias="h"):
+    """(SQL, params): a host row belongs to one of these seeds (db.seed_match_sql); an unknown id matches by
+    target_id only, as before."""
+    tids = [int(x) for x in tids]
+    if not tids:
+        return "0", []
+    seeds = db.rows(f"SELECT id, value FROM targets WHERE id IN ({','.join('?' * len(tids))})", tids)
+    known = {r["id"] for r in seeds}
+    sql, prm = db.seed_match_sql(seeds, alias)
+    rest = [x for x in tids if x not in known]
+    if rest:
+        extra = f"{alias}.target_id IN ({','.join('?' * len(rest))})"
+        sql, prm = (f"({sql} OR {extra})", prm + rest) if seeds else (extra, rest)
+    return sql, prm
+
+
+_SEED_ASSET_SORT = {"ip": "h.ip_num, h.ip", "risk": "h.risk DESC, h.ip_num", "ports": "open_ports DESC, h.ip_num",
+                    "vulns": "vulns_open DESC, h.ip_num", "last_seen": "h.last_seen DESC, h.ip_num",
+                    "first_seen": "h.first_seen DESC, h.ip_num", "hostname": "LOWER(COALESCE(h.hostname,'')), h.ip_num"}
+
+
+@app.get("/api/easm/targets/{tid}/assets")
+def target_assets(tid: int, request: Request):
+    """Every asset of one seed, for the seed's own asset list: hosts last scanned under it, hosts whose address lies
+    inside its IP / CIDR / range (found by a batch, an overlapping seed or a larger range), and for a domain seed the
+    hosts under its name. Query: q (address / name / ASN / owner / OS), up=1 (default: live only) | all, port,
+    sort = ip | risk | ports | vulns | last_seen | first_seen | hostname, page, size. Each row says how it matched
+    (`match`: seed | range | hostname) and which seed scanned it last (`seed_id`, `seed_label`)."""
+    t = db.one("SELECT id, label, value, kind, enabled, last_scan_at, last_full_sweep_at FROM targets WHERE id=?", (tid,))
+    if not t:
+        raise HTTPException(404, "Unknown seed")
+    p = dict(request.query_params)
+    sql, prm = db.seed_match_sql([t], "h")
+    w = [sql]
+    if str(p.get("up") or "1") != "all":
+        w.append("h.up=1")
+    if p.get("q"):
+        q = f"%{str(p['q'])[:120]}%"
+        w.append("(h.ip LIKE ? OR h.hostname LIKE ? OR h.asn LIKE ? OR h.asn_holder LIKE ? OR h.org LIKE ? OR h.os_guess LIKE ?)")
+        prm += [q] * 6
+    if str(p.get("port") or "").isdigit():
+        w.append("EXISTS (SELECT 1 FROM ports pp WHERE pp.ip=h.ip AND pp.state='open' AND pp.port=?)")
+        prm.append(int(p["port"]))
+    where = " AND ".join(w)
+    order = _SEED_ASSET_SORT.get(str(p.get("sort") or "ip"), _SEED_ASSET_SORT["ip"])
+    out = _paged(f"""SELECT h.ip, h.hostname, h.up, h.risk, h.os_guess, h.asn, h.asn_holder, h.org, h.country,
+                            h.first_seen, h.last_seen, h.target_id seed_id, st.label seed_label,
+                            (SELECT COUNT(*) FROM ports pp WHERE pp.ip=h.ip AND pp.state='open') open_ports,
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open'
+                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_open,
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical'
+                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_critical,
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='high'
+                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_high
+                     FROM hosts h LEFT JOIN targets st ON st.id=h.target_id WHERE {where}""",
+                 prm, p, order, count=f"SELECT COUNT(*) FROM hosts h WHERE {where}", count_params=prm)
+    span = db.seed_span(t["value"])
+    for r in out["rows"]:
+        num = db.ip_to_num(r["ip"])
+        r["match"] = ("seed" if r["seed_id"] == t["id"] else
+                      "range" if span and num is not None and span[0] <= num <= span[1] else "hostname")
+        r["ports"] = db.rows("SELECT port, proto, service, product, version, risk FROM ports WHERE ip=? AND state='open' "
+                             "ORDER BY proto, port", (r["ip"],))
+    tot = db.one(f"""SELECT COUNT(*) assets, SUM(h.up=1) live,
+                            (SELECT COUNT(*) FROM ports pp JOIN hosts h ON h.ip=pp.ip WHERE pp.state='open' AND {sql}) open_ports,
+                            (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'
+                               AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {sql}) vulns_open
+                     FROM hosts h WHERE {sql}""", db.seed_match_sql([t], "h")[1] * 3) or {}
+    kind, _d, size = db.parse_scope(t["value"])
+    out["seed"] = {**t, "scope_kind": kind, "scope_size": size,
+                   "first": str(ipaddress.ip_address(span[0])) if span else None,
+                   "last": str(ipaddress.ip_address(span[1])) if span else None}
+    out["totals"] = {k: int(tot.get(k) or 0) for k in ("assets", "live", "open_ports", "vulns_open")}
+    return out
 
 
 def _scope_span(value):
@@ -2007,9 +2101,10 @@ def hosts(request: Request):
         vals = [x.strip() for x in p["tag"].split("|") if x.strip()]
         w.append("(" + " OR ".join("(',' || COALESCE(h.tags,'') || ',') LIKE ?" for _ in vals) + ")")
         prm += [f"%,{x},%" for x in vals]
-    if p.get("target"):  # assets discovered under one seed/scope
-        w.append("h.target_id=?")
-        prm.append(int(p["target"]))
+    if p.get("target"):  # assets of one seed: scanned under it, inside its IP / CIDR / range, or under its domain
+        sql, sp = _seed_filter([_int_param(p.get("target"), 0, 0, 10**9)])
+        w.append(sql)
+        prm += sp
     if p.get("domain"):  # assets whose hostname belongs to a domain seed
         w.append("LOWER(h.hostname) LIKE ?")
         prm.append(f"%{p['domain'].strip().lower()}")
@@ -3811,10 +3906,12 @@ def get_settings():
 # numeric settings: (min, max). A value outside the range is rejected — "abc" or "-1" used to be stored and then
 # crash every scan at int(), or (rate 10^9, workers 10^6) turn the scanner into a flood.
 _NUM_SETTINGS = {
-    "full_sweep_days": (1, 365), "warm_top_ports": (10, 65535), "full_sweep_one_stage_max": (1, 16777216), "fast_rate": (100, 100000),
+    "full_sweep_days": (1, 365), "warm_top_ports": (10, 65535), "full_sweep_one_stage_max": (1, 16777216), "fast_rate": (10, 100000),
+    "scan_rate_pps": (10, 100000), "masscan_wait": (1, 60), "full_sweep_one_stage_secs": (0, 86400),
+    "full_sweep_max_minutes": (0, 10080),
     "discovery_shard_ips": (0, 16777216), "auto_scan_minutes": (0, 1), "alert_cert_days": (0, 3650),
     "scan_target_workers": (1, 16), "passive_workers": (1, 24), "deep_workers": (1, 32), "enrich_workers": (1, 16),
-    "openvas_port": (1, 65535), "rate_limit": (10, 100000), "host_timeout": (10, 7200),
+    "openvas_port": (1, 65535), "rate_limit": (1, 100000), "host_timeout": (10, 7200),
     "nuclei_web_timeout": (30, 3600), "nuclei_net_timeout": (15, 3600), "nuclei_parallel": (1, 16),
     "testssl_timeout": (20, 1800), "katana_timeout": (15, 1800), "udp_host_timeout": (15, 3600),
     "nuclei_crawled_urls": (0, 1), "nuclei_system_resolvers": (0, 1),

@@ -46,7 +46,8 @@ TIME_LIMITS = (
     ("screenshot_timeout", "chromium", "screenshots", "Chromium per page"),
 )
 # other settings the comparison reads (port range wording, throughput)
-READ_KEYS = ("warm_top_ports", "full_sweep_days", "full_sweep_one_stage_max", "fast_rate", "rate_limit", "verify_workers",
+READ_KEYS = ("warm_top_ports", "full_sweep_days", "full_sweep_one_stage_max", "scan_rate_pps", "fast_rate", "rate_limit",
+             "masscan_wait", "full_sweep_one_stage_secs", "full_sweep_max_minutes", "verify_workers",
              "enrich_workers", "os_detect_enabled", "nmap_version_intensity", "nmap_vuln_scripts", "mirror_pages_per_host")
 
 # the stages of the comparison, in pipeline order: (key, label, step keys it covers)
