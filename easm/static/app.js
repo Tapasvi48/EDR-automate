@@ -3009,6 +3009,29 @@ const VIEWS = {
     v.innerHTML = `<div class="space-y-3"><div class="card h-12 animate-pulse bg-surface2/60"></div><div class="card h-[420px] animate-pulse bg-surface2/60"></div></div>`;
 
     const bad = (r) => r.timed_out || r.cancelled || (r.exit_code !== null && r.exit_code !== undefined && r.exit_code !== 0);
+    /* why a command failed, in plain words, with what to do about it: [reason, hint] — read from the tool's own exit
+       code and the tail of what it printed. Empty for a command that succeeded. */
+    const CURL_RC = { 6: ["the host name could not be resolved", "Check DNS on the scanner."], 7: ["the target refused the connection", "The port is closed or a firewall rejects the scanner."],
+      28: ["the target did not answer in time", "The port is filtered or very slow. If every web check times out, a proxy or firewall may be holding the connection."],
+      35: ["the TLS handshake failed", "The service may not speak TLS on this port, or an intercepting proxy broke the handshake."], 52: ["the server closed the connection without a reply", "Often a proxy or a non-HTTP service on a web port."],
+      56: ["the connection broke while reading the reply", "A reset from the target or a proxy."], 60: ["the certificate could not be verified", "A TLS-inspecting proxy (e.g. Zscaler) is in the path — add its root certificate in easm/certs."] };
+    const failWhy = (r) => {
+      if (!bad(r)) return null;
+      const t = String(r.tool || "").toLowerCase(), out = String(r.output || "").toLowerCase(), rc = r.exit_code;
+      if (r.cancelled) return ["stopped because the scan was cancelled", ""];
+      if (r.timed_out || rc === -9 || rc === 137) return ["ran past its time limit and was stopped", "What it found before the limit is kept. Raise this tool's limit under Connectors, or narrow its work in Scan Policies."];
+      if (t === "curl" && CURL_RC[rc]) return CURL_RC[rc];
+      if (/command not found|no such file or directory|executable file not found/.test(out)) return ["the tool is not installed on this scanner", "Rebuild or update the scanner image."];
+      if (/certificate verify failed|self[- ]signed certificate|unable to get local issuer|certificate_verify_failed/.test(out)) return CURL_RC[60];
+      if (/could not resolve|name or service not known|failed to resolve|nxdomain/.test(out)) return CURL_RC[6];
+      if (/connection refused|errno=111|econnrefused/.test(out)) return CURL_RC[7];
+      if (/timed out|timeout|etimedout/.test(out)) return CURL_RC[28];
+      if (/handshake failure|wrong version number|ssl routines|no peer certificate/.test(out)) return CURL_RC[35];
+      if (/permission denied|operation not permitted|requires root|you requested a scan type which requires root/.test(out)) return ["the scanner lacks a permission it needs", "Raw-socket tools (masscan, nmap -sS / -O) need root or the NET_RAW capability."];
+      if (/403|forbidden|blocked|proxy/.test(out)) return ["blocked by the network or a proxy", "The scanner's network refused this connection."];
+      if (t === "openssl" && rc === 1) return ["no TLS service answered", "Nothing on this port completed a TLS handshake."];
+      return [`exited with code ${rc}`, "Open the command to read its output."];
+    };
     const stateOf = (r) => r.cancelled ? ["cancelled", "#6b7280", "#eef0f3"] : r.timed_out ? ["timed out", "#9a6200", "#fff3dc"]
       : bad(r) ? [`exit ${r.exit_code}`, "#b3261e", "#fbe9e1"] : r.exit_code === null || r.exit_code === undefined ? ["running", "#1e50c9", "#eef3fb"] : ["ok", "#1e7f4f", "#dcefe4"];
     const pill = (r) => { const [t, c, b] = stateOf(r); return `<span class="inline-flex items-center rounded px-1.5 py-px text-[10.5px] font-medium shrink-0" style="color:${c};background:${b}">${t}</span>`; };
@@ -3042,9 +3065,10 @@ const VIEWS = {
       if (t === "nmap") return / -sn /.test(c) ? "hosts" : / -sU /.test(c) ? "udp" : "verify";
       if (t === "masscan" || t === "naabu") return "ports";
       if (t === "httpx" && / -ss /.test(c)) return "shots";
-      if (["httpx", "tlsx", "sslscan", "testssl", "testssl.sh", "nikto", "zap", "whatweb", "wafw00f", "cdncheck", "katana"].includes(t)) return "web";
+      if (["chromium", "chromium-browser", "chrome", "google-chrome", "gowitness"].includes(t)) return "shots";
+      if (["httpx", "tlsx", "sslscan", "testssl", "testssl.sh", "nikto", "zap", "whatweb", "wafw00f", "cdncheck", "katana", "curl", "openssl", "hakrawler", "gospider", "xnlinkfinder", "sslyze"].includes(t)) return "web";
       if (t === "nuclei") return "vuln";
-      if (["subfinder", "dnsx", "gau", "amass", "bbot", "recon-ng"].includes(t)) return "recon";
+      if (["subfinder", "dnsx", "gau", "amass", "bbot", "recon-ng", "dig", "assetfinder", "findomain", "puredns", "whois", "host"].includes(t)) return "recon";
       if (["nessus", "openvas", "gvm"].includes(t)) return "deep";
       return "other";
     };
@@ -3140,7 +3164,7 @@ const VIEWS = {
             return `<tr data-row="${k}" class="cursor-pointer transition-colors ${on ? "bg-[#f3f7fe]" : "hover:bg-[#f7f9fc]"}">
               <td class="pl-4 pr-2 py-2.5 w-[150px]"><span class="inline-flex items-center gap-2">${engIcon(r.tool, "15px")}<span class="text-[12.5px] font-semibold">${esc(r.tool || "tool")}</span></span></td>
               <td class="px-2 py-2.5 font-mono text-[11.5px] text-fg2 max-w-[200px] overflow-hidden"><span class="block truncate" title="${esc(targetOf(r))}">${esc(targetOf(r))}</span></td>
-              <td class="px-2 py-2.5 text-[12px] min-w-0 overflow-hidden"><span class="block truncate ${res.n ? "text-fg" : "text-muted"}" title="${esc(res.text)}">${proxied(r) ? `<span class="inline-flex items-center rounded px-1.5 py-px mr-1.5 text-[10.5px] font-medium" style="color:#9a6200;background:#fff3dc" title="The answer came from the scanner's own TLS-inspecting proxy, not from the target">proxy</span>` : ""}${esc(res.text)}</span>${fn ? `<span class="block truncate text-[11px] mt-0.5">${fn}</span>` : ""}</td>
+              <td class="px-2 py-2.5 text-[12px] min-w-0 overflow-hidden">${failWhy(r) ? `<span class="block truncate text-crit font-medium" title="${esc(failWhy(r)[1])}">${ph("warning-circle", "text-[12px] mr-1")}${esc(failWhy(r)[0])}</span>` : ""}<span class="block truncate ${failWhy(r) ? "text-[11px] text-muted" : res.n ? "text-fg" : "text-muted"}" title="${esc(res.text)}">${proxied(r) ? `<span class="inline-flex items-center rounded px-1.5 py-px mr-1.5 text-[10.5px] font-medium" style="color:#9a6200;background:#fff3dc" title="The answer came from the scanner's own TLS-inspecting proxy, not from the target">proxy</span>` : ""}${esc(res.text)}</span>${fn ? `<span class="block truncate text-[11px] mt-0.5">${fn}</span>` : ""}</td>
               <td class="px-2 py-2.5 text-[11.5px] text-muted tnum whitespace-nowrap text-right">${secs(r.duration_ms)}</td>
               <td class="pl-2 pr-4 py-2.5 text-right whitespace-nowrap">${pill(r)} ${ph("caret-right", "text-[11px] text-muted ml-1")}</td></tr>`; }).join("")}</tbody>`;
       }).join("");
@@ -3161,6 +3185,18 @@ const VIEWS = {
         + tile(nbad ? "warning-circle" : "check-circle", "Failed", fmt(nbad), nbad ? "text-crit" : "text-good", nbad ? "click to show them" : "", nbad ? `data-astatus-tile="bad" role="button" style="cursor:pointer"` : "")
         + tile("hourglass-high", "Hit their time limit", fmt(nslow), nslow ? "text-[#9a6200]" : "text-good", nslow ? "click to show them" : "kept what they found so far", nslow ? `data-astatus-tile="slow" role="button" style="cursor:pointer"` : "")
         + tile("timer", "Wall clock", sp ? secs(sp.t1 - sp.t0) : "—", "text-fg", `${secs(ms)} of tool time in parallel`);
+    };
+    /* every failure of the run grouped by its plain reason: how many, which tools, on which hosts — one click filters */
+    const failures = () => {
+      const groups = {};
+      cache.rows.forEach((r) => { const w = failWhy(r); if (!w) return; const g = groups[w[0]] = groups[w[0]] || { why: w, n: 0, tools: new Set(), hosts: new Set() }; g.n++; g.tools.add(r.tool || "?"); const h = hostOf(r); if (h) g.hosts.add(h); });
+      const list = Object.values(groups).sort((a, b) => b.n - a.n);
+      if (!list.length) return "";
+      return `<div class="px-4 py-3 border-b border-border/60 bg-[#fffafa]"><div class="text-[12px] font-semibold text-crit mb-2 flex items-center gap-1.5">${ph("warning-octagon", "text-[14px]")}What failed, and why</div>
+        <div class="space-y-1.5">${list.map((g) => `<button type="button" data-fail-why="${esc(g.why[0])}" class="w-full text-left rounded-md px-2 py-1.5 hover:bg-white border border-transparent hover:border-crit/20">
+          <div class="flex items-center gap-2 text-[12.5px]"><span class="tnum font-semibold text-crit w-8 shrink-0">${fmt(g.n)}×</span><span class="font-medium text-fg">${esc(g.why[0])}</span>
+            <span class="text-muted text-[11.5px] truncate">${esc([...g.tools].join(", "))}${g.hosts.size ? ` · ${plural(g.hosts.size, "host")}` : ""}</span></div>
+          ${g.why[1] ? `<div class="text-[11.5px] text-fg2 pl-10 mt-0.5">${esc(g.why[1])}</div>` : ""}</button>`).join("")}</div></div>`;
     };
     /* the commands that cost the run most, as a share of its wall clock */
     const slowest = () => {
@@ -3206,7 +3242,7 @@ const VIEWS = {
       const tl = $("#art-timeline", v), tw = $("#art-tablewrap", v), sl = $("#art-slow", v);
       if (tl && tw) { tl.classList.toggle("hidden", state.artView !== "timeline"); tw.classList.toggle("hidden", state.artView === "timeline"); }
       if (tl && state.artView === "timeline") tl.innerHTML = timelineHtml();
-      if (sl) sl.innerHTML = slowest();
+      if (sl) sl.innerHTML = failures() + slowest();
       const hs = $("#art-host", v); if (hs) hs.innerHTML = hostOptions();
       v.querySelectorAll("[data-aview]").forEach((x) => { const on = x.dataset.aview === state.artView; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
       const t = $("#art-table", v); if (t) t.innerHTML = `<colgroup><col style="width:170px"><col style="width:190px"><col><col style="width:80px"><col style="width:110px"></colgroup>
@@ -3235,6 +3271,7 @@ const VIEWS = {
               <button type="button" data-prev class="size-8 grid place-items-center rounded-lg hover:bg-surface2" title="Previous command">${ph("caret-up", "text-[14px]")}</button>
               <button type="button" data-next class="size-8 grid place-items-center rounded-lg hover:bg-surface2" title="Next command">${ph("caret-down", "text-[14px]")}</button>
               <button type="button" data-x class="size-8 grid place-items-center rounded-lg hover:bg-surface2" aria-label="Close">${ph("x", "text-[15px]")}</button></div>
+            ${failWhy(r) ? `<div class="px-5 py-3 border-b border-crit/20 bg-[#fdf3f1] flex items-start gap-2.5"><span class="text-crit mt-0.5">${ph("warning-octagon", "text-[16px]")}</span><div class="min-w-0"><div class="text-[13px] font-semibold text-crit">Why it failed: ${esc(failWhy(r)[0])}</div>${failWhy(r)[1] ? `<div class="text-[12px] text-fg2 mt-0.5">${esc(failWhy(r)[1])}</div>` : ""}</div></div>` : ""}
             <div class="px-5 py-2.5 border-b border-border/60 bg-[#fafbfd] text-[12.5px]"><span class="text-muted">Result</span> <b class="font-medium">${esc(res.text)}</b>${fn ? `<div class="text-[11.5px] mt-0.5">${fn}</div>` : ""}</div>
             <div class="flex-1 overflow-y-auto">${detail(r)}</div></aside>`;
         dr.querySelectorAll("[data-x]").forEach((x) => x.onclick = close);
@@ -3258,6 +3295,10 @@ const VIEWS = {
     };
     const bindRows = () => {
       v.querySelectorAll("[data-row]").forEach((b) => b.onclick = () => openDrawer(b.dataset.row));
+      v.querySelectorAll("[data-fail-why]").forEach((b) => b.onclick = () => { state.artStatus = "bad"; state.artQ = "";
+        const qi = $("#art-q", v); if (qi) qi.value = "";
+        v.querySelectorAll("[data-astatus]").forEach((x) => { const on = x.dataset.astatus === "bad"; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
+        paint(); $("#art-tablewrap", v)?.scrollIntoView({ block: "start", behavior: "smooth" }); });
       v.querySelectorAll("[data-astatus-tile]").forEach((b) => b.onclick = () => { state.artStatus = b.dataset.astatusTile;
         v.querySelectorAll("[data-astatus]").forEach((x) => { const on = x.dataset.astatus === state.artStatus; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
         paint(); });
@@ -3304,6 +3345,7 @@ const VIEWS = {
             <select id="art-host" class="h-9 rounded-lg border border-border bg-white px-2 text-[12.5px] max-w-[180px]" aria-label="Host"></select>
             <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Result">${[["", "All"], ["ok", "Succeeded"], ["bad", "Failed"], ["slow", "Timed out"]].map(([k, l]) => `<button type="button" data-astatus="${k}" class="px-3 rounded-md text-[12px] font-medium transition-colors ${state.artStatus === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
             <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="View">${[["table", "Table", "list-bullets"], ["timeline", "Timeline", "chart-bar-horizontal"]].map(([k, l, i]) => `<button type="button" data-aview="${k}" class="px-3 rounded-md text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors ${state.artView === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${ph(i, "text-[13px]")}${l}</button>`).join("")}</div>
+            ${state.artKey ? `<a href="#scan?${state.artKey.replace(":", "=")}" class="btn btn-ghost h-9 px-3 inline-flex items-center gap-1.5" title="Hosts, stages, timings and notes of this run">${ph("pulse", "text-[14px]")}Scan progress</a>` : ""}
             <button id="art-export" class="btn btn-ghost size-9 grid place-items-center" title="Download these commands (JSON)" aria-label="Download">${ph("download-simple", "text-[14px]")}</button>
             <button id="art-refresh" class="btn btn-ghost size-9 grid place-items-center" title="Refresh" aria-label="Refresh">${ph("arrows-clockwise", "text-[14px]")}</button>
             ${isAdmin && cache.sel && !cache.sel.live && cache.rows.length ? `<button id="art-del-run" class="btn btn-ghost size-9 grid place-items-center text-crit" title="Delete this run's commands" aria-label="Delete run">${ph("trash", "text-[15px]")}</button>` : ""}
