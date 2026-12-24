@@ -34,7 +34,12 @@
   const fieldOf = (ent, f) => { const e = entOf(ent); return e ? e.fields.find((x) => x.key === f) : null; };
   const opLabel = (op) => { const o = Q.schema && Q.schema.ops.find((x) => x.key === op); return o ? o.label : op; };
   const noValue = (op) => op === "not_empty" || op === "empty";
-  const blankCond = (ent) => { const e = entOf(ent); const f = e.fields[0]; return { field: f.key, op: f.ops[0], value: "" }; };
+  const FIRST_FIELD = { hosts: "risk", services: "port", certificates: "days_left", domains: "name", web: "tech", findings: "severity" };
+  const blankCond = (ent) => {
+    const e = entOf(ent); const f = e.fields.find((x) => x.key === FIRST_FIELD[ent]) || e.fields[0];
+    const op = { risk: "gte", days_left: "lte", tech: "contains", name: "contains" }[f.key] || f.ops[0];
+    return { field: f.key, op, value: f.type === "enum" && f.options ? f.options[0] : "" };
+  };
   const clone = (o) => JSON.parse(JSON.stringify(o));
 
   function sentence(ent, c) {
@@ -174,6 +179,7 @@
     const st = state.qb = state.qb || store.get(WS_KEY, null) || { query: null, name: "", savedId: null, advanced: false, text: "", cols: null, sort: null, dir: null, page: 1 };
     if (rq.saved) { try { const s = (await api("/query/saved?trends=0")).rows.find((x) => String(x.id) === String(rq.saved)); if (s && s.query) Object.assign(st, { query: s.query, name: s.name, savedId: s.id, advanced: false, cols: null, sort: null, page: 1 }); } catch (e) { /* stays */ } }
     if (rq.text) Object.assign(st, { advanced: true, text: rq.text, query: null, savedId: null, name: "" });
+    if (rq.type && entOf(rq.type)) { Object.assign(st, { query: newQuery(rq.type), name: "", savedId: null, advanced: false, cols: null, sort: null, page: 1 }); st.query.conditions.push(Object.assign(blankCond(rq.type), { _edit: 1 })); }
     if (viewStale(v)) return;
     const persist = () => store.set(WS_KEY, { query: st.query, name: st.name, savedId: st.savedId, advanced: st.advanced, text: st.text, cols: st.cols, sort: st.sort, dir: st.dir, page: 1 });
 
@@ -544,6 +550,7 @@
     $("#qb-clear", v).onclick = () => { Object.assign(st, { query: null, name: "", savedId: null, advanced: false, text: "", cols: null, sort: null, page: 1 }); persist(); draw(); };
     $("#qb-new", v).onclick = $("#qb-clear", v).onclick;
     draw();
+    if (rq.menu === "saved") openSaved();   // deep link: #workspace?menu=saved opens the Saved Queries menu
   }
   const PORT_LEVEL = ["services", "certificates", "web", "findings"];
   const EXAMPLES = [

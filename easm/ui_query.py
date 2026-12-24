@@ -408,8 +408,9 @@ def _related_sql(entity, a, r, al):
     else:                                   # a domain: each of its addresses
         frm, bip = f"{frm} CROSS JOIN json_each({b}.ips) jj", "jj.value"
     if A["port"] and B["port"]:
-        sel = f"{bip}, COALESCE({B['port'].format(a=b, h=bh)},-1)"
-        lhs = f"({A['ip'].format(a=a)}, COALESCE({A['port'].format(a=a, h=a + 'h')},-1))"
+        # one text key per (address, port): SQLite builds a single-column index over the sub-select once
+        sel = f"{bip} || '|' || COALESCE({B['port'].format(a=b, h=bh)},-1)"
+        lhs = f"({A['ip'].format(a=a)} || '|' || COALESCE({A['port'].format(a=a, h=a + 'h')},-1))"
     else:
         sel, lhs = bip, (A["ip"].format(a=a) if A["ip"] else "ja.value")
     sub = f"SELECT {sel} FROM {frm} WHERE {' AND '.join(where)}"
