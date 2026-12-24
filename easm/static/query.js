@@ -44,7 +44,8 @@
     if (f && f.type === "bool") v = (v === 1 || v === true || v === "true" || v === "1") ? "true" : "false";
     const shown = Array.isArray(v) ? v.join(", ") : String(v ?? "");
     const unit = c.op === "within_days" || c.op === "older_days" ? " days" : "";
-    return `<b class="font-medium text-fg">${esc(lab)}</b> <span class="text-muted">${esc(opLabel(c.op))}</span> <span class="font-mono text-[12.5px] text-fg">"${esc(shown)}"</span>${unit}`;
+    const q = f && (f.type === "num" || f.type === "bool" || unit) ? "" : '"';
+    return `<b class="font-medium text-fg">${esc(lab)}</b> <span class="text-muted">${esc(opLabel(c.op))}</span> <span class="font-mono text-[12.5px] text-fg">${q}${esc(shown)}${q}</span>${unit}`;
   }
   /* "type:hosts country:IN" style text, lightly highlighted */
   const hiText = (t) => esc(t || "").replace(/(^|\s)(type|has|has_no)(:)/g, '$1<span class="text-accent">$2</span>$3').replace(/\b(OR|AND)\b/g, '<span class="text-serious font-semibold">$1</span>');
@@ -141,7 +142,7 @@
       <div class="lg:col-span-4 flex flex-col min-w-0"><div class="text-[12.5px] font-medium text-fg2 mb-1">Top findings NOT compliant</div>
         ${(d.top_overdue || []).length ? `<div class="space-y-1.5 overflow-hidden">${d.top_overdue.slice(0, 7).map((t) => { const mx = d.top_overdue[0].n || 1; return `<a href="#vulns?q=${encodeURIComponent(t.vuln_id)}" class="block group"><div class="flex items-center justify-between gap-2 text-[12px]"><span class="font-mono truncate text-fg group-hover:text-accent" title="${esc(t.name)}">${esc(t.vuln_id)}</span><span class="tnum text-fg2">${fmt(t.n)}</span></div>
           <div class="h-1.5 rounded-full bg-surface2 mt-0.5"><div class="h-1.5 rounded-full bg-crit/80" style="width:${Math.max(4, Math.round(t.n / mx * 100))}%"></div></div></a>`; }).join("")}</div>` : `<div class="text-[12.5px] text-muted py-6">Every open finding is within its SLA.</div>`}</div></div>
-      <div class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-muted">${sev.map((b) => `<span><span class="capitalize">${esc(b.severity)}</span> SLA ${fmt(b.sla_days)} d · <span class="tnum">${b.compliant_pct}%</span> compliant</span>`).join("")}</div>`;
+      <div class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-muted">${sev.map((b) => `<span><span class="capitalize">${esc(b.severity)}</span> ${b.sla_days ? `SLA ${fmt(b.sla_days)} d · <span class="tnum">${b.compliant_pct}%</span> compliant` : "no SLA"}</span>`).join("")}</div>`;
   }
   function slaAfter(d, ids) {
     doughnut(ids[0], ["Within SLA", "Past due"], [d.open - d.overdue, d.overdue], ["#3fa34d", "#e05252"], { cutout: "72%", legend: false });
@@ -223,7 +224,7 @@
         <div class="px-3 sm:px-4 py-2.5 border-b border-border flex flex-wrap items-center gap-2">
           <button id="qb-back" title="Back to the type picker" class="size-8 grid place-items-center rounded-md text-muted hover:bg-surface2 hover:text-fg">${ph("arrow-left", "text-[16px]")}</button>
           <span class="size-1.5 rounded-full ${st.savedId ? "bg-good" : "bg-warn"}" title="${st.savedId ? "Saved" : "Not saved"}"></span>
-          <input id="qb-name" value="${esc(st.name || "")}" placeholder="Untitled query" class="min-w-0 w-[min(320px,46vw)] h-8 bg-transparent text-[15px] font-semibold text-fg outline-none border-b border-transparent focus:border-accent"/>
+          <input id="qb-name" value="${esc(st.name || "")}" placeholder="Untitled query" class="min-w-0 flex-1 sm:flex-none sm:w-[340px] h-8 bg-transparent text-[15px] font-semibold text-fg outline-none border-b border-transparent focus:border-accent"/>
           <button id="qb-adv" class="btn h-8 px-2.5 inline-flex items-center gap-1.5 border ${st.advanced ? "bg-fg text-surface border-fg" : "btn-ghost"}" aria-pressed="${st.advanced}">${ph("code", "text-[14px]")}Advanced query</button>
           <div class="ml-auto flex items-center gap-2">
             <span id="qb-count" class="text-[12.5px] text-muted tnum" aria-live="polite"></span>
@@ -596,20 +597,21 @@
       body.innerHTML = `<div class="card overflow-hidden"><div class="px-4 py-3 flex flex-wrap items-center gap-3 border-b border-border">
           <div class="text-[15px] font-semibold text-fg">${fmt(d.total)} saved ${d.total === 1 ? "query" : "queries"}</div>
           <label class="relative ml-auto w-full sm:w-[300px]"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[13px]")}</span><input id="sq-f" class="${inputCls} w-full pl-8" placeholder="Find query"/></label></div>
-        <div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[13px] min-w-[760px]"><thead><tr class="text-left border-b border-border text-[12px] text-fg2">
-          <th class="px-4 py-2 font-semibold">Name</th><th class="px-3 py-2 font-semibold">Type</th><th class="px-3 py-2 font-semibold text-right">Matches</th><th class="px-3 py-2 font-semibold">Trend (90 days)</th><th class="px-3 py-2 font-semibold">Created by</th><th class="px-3 py-2 font-semibold">Updated</th><th class="px-3 py-2"></th></tr></thead>
+        <div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[13px] md:min-w-[760px]"><thead><tr class="text-left border-b border-border text-[12px] text-fg2">
+          <th class="px-4 py-2 font-semibold">Name</th><th class="hidden md:table-cell px-3 py-2 font-semibold">Type</th><th class="hidden md:table-cell px-3 py-2 font-semibold text-right">Matches</th><th class="hidden md:table-cell px-3 py-2 font-semibold">Trend (90 days)</th><th class="hidden lg:table-cell px-3 py-2 font-semibold">Created by</th><th class="hidden lg:table-cell px-3 py-2 font-semibold">Updated</th><th class="px-3 py-2"></th></tr></thead>
           <tbody id="sq-rows"></tbody></table></div></div>`;
       const paint = () => {
         const f = ($("#sq-f", v).value || "").trim().toLowerCase();
         const rows = d.rows.filter((r) => !f || (r.name + " " + r.text + " " + r.description).toLowerCase().includes(f));
         $("#sq-rows", v).innerHTML = rows.length ? rows.map((r) => { const e = entOf(r.entity) || {}; return `<tr class="border-b border-border/70 hover:bg-surface2/60 align-top">
             <td class="px-4 py-2.5 max-w-[460px]"><button data-a="open" data-id="${r.id}" class="text-left font-semibold text-fg hover:text-accent">${esc(r.name)}</button>
-              ${r.description ? `<div class="text-[12px] text-muted">${esc(r.description)}</div>` : ""}<div class="text-[11.5px] text-fg2 font-mono mt-0.5 break-all">${hiText(r.text)}</div></td>
-            <td class="px-3 py-2.5 whitespace-nowrap"><span class="inline-flex items-center gap-1.5"><span class="grid place-items-center size-5 rounded-full ${ENT_TONE[r.entity] || ""}">${ph(e.icon || "circle", "text-[11px]")}</span>${esc(e.label || r.entity)}</span></td>
-            <td class="px-3 py-2.5 text-right tnum font-medium">${r.error ? `<span class="text-crit text-[12px]" title="${esc(r.error)}">error</span>` : fmt(r.count)}</td>
-            <td class="px-3 py-2.5">${r.tracked ? `<span class="inline-flex items-center gap-2">${sparkSvg(r.trend)}${trendDelta(r.trend)}</span>` : `<button data-a="track" data-id="${r.id}" class="text-[12px] text-accent hover:underline inline-flex items-center gap-1">${ph("chart-line-up", "text-[12px]")}Track</button>`}</td>
-            <td class="px-3 py-2.5 text-fg2 whitespace-nowrap">${esc(r.created_by || "—")}</td>
-            <td class="px-3 py-2.5 text-fg2 whitespace-nowrap tnum">${esc(rel(r.updated_at))}</td>
+              ${r.description ? `<div class="text-[12px] text-muted">${esc(r.description)}</div>` : ""}<div class="text-[11.5px] text-fg2 font-mono mt-0.5 break-all">${hiText(r.text)}</div>
+              <div class="md:hidden mt-1 flex items-center gap-2 text-[12px] text-fg2"><span class="font-medium text-fg tnum">${r.error ? "error" : esc(nounOf(r.entity, r.count || 0))}</span>${r.tracked ? sparkSvg(r.trend, 72, 20) + trendDelta(r.trend) : ""}</div></td>
+            <td class="hidden md:table-cell px-3 py-2.5 whitespace-nowrap"><span class="inline-flex items-center gap-1.5"><span class="grid place-items-center size-5 rounded-full ${ENT_TONE[r.entity] || ""}">${ph(e.icon || "circle", "text-[11px]")}</span>${esc(e.label || r.entity)}</span></td>
+            <td class="hidden md:table-cell px-3 py-2.5 text-right tnum font-medium">${r.error ? `<span class="text-crit text-[12px]" title="${esc(r.error)}">error</span>` : fmt(r.count)}</td>
+            <td class="hidden md:table-cell px-3 py-2.5">${r.tracked ? `<span class="inline-flex items-center gap-2">${sparkSvg(r.trend)}${trendDelta(r.trend)}</span>` : `<button data-a="track" data-id="${r.id}" class="text-[12px] text-accent hover:underline inline-flex items-center gap-1">${ph("chart-line-up", "text-[12px]")}Track</button>`}</td>
+            <td class="hidden lg:table-cell px-3 py-2.5 text-fg2 whitespace-nowrap">${esc(r.created_by || "—")}</td>
+            <td class="hidden lg:table-cell px-3 py-2.5 text-fg2 whitespace-nowrap tnum">${esc(rel(r.updated_at))}</td>
             <td class="px-3 py-2.5 text-right whitespace-nowrap"><div class="relative inline-block"><button data-menu="${r.id}" class="size-7 grid place-items-center rounded-md text-muted hover:bg-surface2" aria-label="Actions">${ph("dots-three-vertical", "text-[16px]")}</button>
               <div data-pop="${r.id}" class="hidden absolute right-0 top-8 z-30 card shadow-xl py-1 w-[190px] text-left">${[["open", "Open in builder", "play"], ["widget", "Add a widget", "squares-four"], ["track", r.tracked ? "Stop tracking" : "Track daily count", "chart-line-up"], ["rename", "Rename", "pencil-simple"], ["delete", "Delete", "trash"]].map(([a, l, i]) => `<button data-a="${a}" data-id="${r.id}" class="w-full flex items-center gap-2 px-3 py-1.5 text-[13px] hover:bg-surface2 ${a === "delete" ? "text-crit" : "text-fg"}">${ph(i, "text-[14px]")}${l}</button>`).join("")}</div></div></td></tr>`; }).join("")
           : `<tr><td colspan="7" class="px-4 py-14 text-center"><div class="text-[13.5px] text-fg2">${d.rows.length ? "No saved query matches." : "No saved queries yet."}</div><a href="#workspace" class="text-[12.5px] text-accent font-medium hover:underline">Build one in the Query Builder →</a></td></tr>`;
@@ -758,7 +760,7 @@
       const f = $("#wg-f", v).value.trim().toLowerCase(), ch = $("#wg-chart", v).value, sr = $("#wg-src", v).value;
       const list = cards.filter((c) => (!f || (c.title + " " + (c.text || "") + " " + c.tags).toLowerCase().includes(f)) && (!ch || c.chart === ch) && (!sr || c.kind === sr));
       const grid = $("#wg-grid", v);
-      grid.innerHTML = `<button id="wg-create" class="rounded-xl border-2 border-dashed border-border min-h-[260px] grid place-items-center hover:border-accent hover:bg-accent/5 transition-colors">
+      grid.innerHTML = `<button id="wg-create" class="rounded-xl border-2 border-dashed border-border min-h-[110px] md:min-h-[260px] grid place-items-center hover:border-accent hover:bg-accent/5 transition-colors">
           <span class="btn btn-accent h-10 px-4 inline-flex items-center gap-2 pointer-events-none">${ph("plus", "text-[15px]")}Create a widget</span></button>`
         + list.map((c, i) => `<section class="card p-4 flex flex-col min-w-0 ${c.wide ? "md:col-span-2 xl:col-span-3" : ""}" data-card="${i}">
           <div class="flex items-start gap-2"><div class="min-w-0 flex-1"><h3 class="text-[14px] font-semibold text-fg leading-tight">${esc(c.title)}</h3>
