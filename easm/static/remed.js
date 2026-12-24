@@ -12,7 +12,8 @@
 
   const SEVS = { critical: ["Critical", "bg-crit/12 text-crit border-crit/30"], high: ["High", "bg-serious/12 text-serious border-serious/30"],
     medium: ["Medium", "bg-warn/12 text-warn border-warn/30"], low: ["Low", "bg-info/10 text-info border-info/25"], info: ["Info", "bg-surface2 text-fg2 border-border"] };
-  const PRI = { critical: ["Critical", "bg-crit text-white"], high: ["High", "bg-serious text-white"], medium: ["Medium", "bg-warn/90 text-white"], low: ["Low", "bg-good/90 text-white"] };
+  const PRI = { critical: ["Critical", "bg-crit/15 text-crit border-crit/35"], high: ["High", "bg-serious/15 text-serious border-serious/35"], medium: ["Medium", "bg-warn/15 text-warn border-warn/35"], low: ["Low", "bg-good/12 text-good border-good/30"] };
+  const SOLID = "background: rgb(var(--c-crit-solid)); color: #fff";
   const PRI_BORDER = { critical: "border-crit/50", high: "border-serious/45", medium: "border-warn/50", low: "border-good/45" };
   const TYPE_ICON = { network: "hard-drives", web: "globe-hemisphere-west" };
   const PLAN_ST = [["open", "Open"], ["in-progress", "In progress"], ["done", "Done"]];
@@ -23,12 +24,12 @@
   const qs = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== "" && v != null && v !== false && !(Array.isArray(v) && !v.length))
     .map(([k, v]) => [k, Array.isArray(v) ? v.join("|") : v === true ? "1" : v])).toString();
   const sevPill = (s) => { const m = SEVS[s] || SEVS.info; return `<span class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11.5px] font-medium leading-none whitespace-nowrap ${m[1]}">${s === "critical" ? ph("warning", "text-[11px]") : ""}${m[0]}</span>`; };
-  const priPill = (p) => { const m = PRI[p] || PRI.low; return `<span class="inline-flex items-center rounded-md px-2 py-0.5 text-[11.5px] font-semibold leading-none ${m[1]}">${m[0]}</span>`; };
-  const kevPill = () => `<span class="inline-flex items-center gap-1 rounded-md bg-crit text-white px-1.5 py-0.5 text-[10.5px] font-semibold leading-none" title="On the CISA Known Exploited Vulnerabilities list">${ph("warning", "text-[10px]")}KEV</span>`;
+  const priPill = (p) => { const m = PRI[p] || PRI.low; return `<span class="inline-flex items-center rounded-md border px-2 py-0.5 text-[11.5px] font-semibold leading-none ${m[1]}">${m[0]}</span>`; };
+  const kevPill = () => `<span class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold leading-none" style="${SOLID}" title="On the CISA Known Exploited Vulnerabilities list">${ph("warning", "text-[10px]")}KEV</span>`;
   const cvssPill = (c) => c == null || c === "" ? `<span class="text-muted">—</span>` : `<span class="inline-flex min-w-[34px] justify-center rounded-md px-1.5 py-0.5 text-[11.5px] font-semibold tnum ${c >= 9 ? "bg-crit/12 text-crit" : c >= 7 ? "bg-serious/12 text-serious" : c >= 4 ? "bg-warn/12 text-warn" : "bg-surface2 text-fg2"}">${Number(c).toFixed(1)}</span>`;
   const epssBar = (e) => { if (e == null || e === "") return `<span class="text-muted">—</span>`; const p = Math.round(Number(e) * 100);
     return `<span class="inline-flex items-center gap-2 w-full" title="EPSS ${(Number(e) * 100).toFixed(1)}% — chance of exploitation in the next 30 days"><span class="tnum text-[12px] text-fg2 w-8 text-right">${p}%</span><span class="flex-1 h-1.5 rounded-full bg-surface2 overflow-hidden min-w-[36px]"><span class="block h-full rounded-full ${p >= 50 ? "bg-crit" : p >= 10 ? "bg-warn" : "bg-info"}" style="width:${Math.max(2, p)}%"></span></span></span>`; };
-  const scorePill = (s) => `<span class="inline-flex min-w-[30px] justify-center rounded-md px-1.5 py-0.5 text-[11.5px] font-semibold tnum ${s >= 80 ? "bg-crit text-white" : s >= 60 ? "bg-serious text-white" : s >= 40 ? "bg-warn/15 text-warn" : "bg-surface2 text-fg2"}">${(s / 10).toFixed(1)}</span>`;
+  const scorePill = (s) => `<span class="inline-flex min-w-[30px] justify-center rounded-md px-1.5 py-0.5 text-[11.5px] font-semibold tnum ${s >= 80 ? "" : s >= 60 ? "bg-serious/15 text-serious" : s >= 40 ? "bg-warn/15 text-warn" : "bg-surface2 text-fg2"}" ${s >= 80 ? `style="${SOLID}"` : ""}>${(s / 10).toFixed(1)}</span>`;
   const statusPill = (s) => { const m = { open: "bg-surface2 text-fg2", "in-progress": "bg-info/10 text-info", resolved: "bg-good/10 text-good", done: "bg-good/10 text-good", accepted: "bg-surface2 text-muted" }[s] || "bg-surface2 text-fg2";
     return `<span class="inline-flex items-center rounded-full px-2 py-0.5 text-[11.5px] font-medium ${m}">${esc((SOL_ST.concat(PLAN_ST).find((x) => x[0] === s) || [s, s])[1])}</span>`; };
   const ago = (iso) => (typeof rel === "function" ? rel(iso) : iso || "—");
@@ -201,7 +202,7 @@
     };
     const paintFilters = () => {
       const n = (F.q ? 1 : 0) + F.severity.length + F.priority.length + (F.kev ? 1 : 0) + (F.nw ? 1 : 0) + (F.status ? 1 : 0) + (F.owner ? 1 : 0);
-      $("#rh-fcount", v).innerHTML = n ? `<span class="ml-1 rounded-full bg-accent text-white px-1.5 text-[10.5px] tnum">${n}</span>` : "";
+      $("#rh-fcount", v).innerHTML = n ? `<span class="ml-1 rounded-full text-white px-1.5 text-[10.5px] tnum" style="background: rgb(var(--c-accent-solid))">${n}</span>` : "";
       $("#rh-ftog", v).setAttribute("aria-expanded", filtersOpen);
       const p = $("#rh-fpanel", v);
       p.classList.toggle("hidden", !filtersOpen);
@@ -306,7 +307,7 @@
     try { S = await api(`/remed/solutions/${encodeURIComponent(sid)}?size=25`); } catch (e) { return toast(e.message, true); }
     const admin = isAdmin();
     const dr = drawer({ icon: "wrench", eyebrow: "Remediation solution", title: S.title,
-      chips: `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-fg2">${ph(TYPE_ICON[S.type], "text-[15px]")}${S.type === "web" ? "Web" : "Network"}</span><span class="text-border">|</span>${priPill(S.priority)}${sevPill(S.severity)}${S.kev ? kevPill() : ""}${statusPill(S.status)}${S.overdue ? `<span class="rounded-full bg-crit/10 text-crit px-2 py-0.5 text-[11.5px] font-medium">Past SLA</span>` : ""}`,
+      chips: `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-fg2">${ph(TYPE_ICON[S.type], "text-[15px]")}${S.type === "web" ? "Web" : "Network"}</span><span class="h-4 w-px bg-border" aria-hidden="true"></span>${priPill(S.priority)}${sevPill(S.severity)}${S.kev ? kevPill() : ""}${statusPill(S.status)}${S.overdue ? `<span class="rounded-full bg-crit/10 text-crit px-2 py-0.5 text-[11.5px] font-medium">Past SLA</span>` : ""}`,
       actions: `<div class="relative" data-expw><button type="button" data-exp class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px]">${ph("download-simple", "text-[14px]")}Export ${ph("caret-down", "text-[12px]")}</button></div>
         ${admin ? `<button type="button" data-plan class="btn btn-accent h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px]">${ph("clipboard-text", "text-[14px]")}Add to plan</button>` : ""}` });
     const B = dr.body;
@@ -436,7 +437,7 @@
       const h = Math.max(2, s.count * k), seg = uH * (s.count / total);
       out += ribbon(bw, y, y + h, x1, uy, uy + seg, col("good", 0.22));
       out += `<rect x="0" y="${y}" width="${bw}" height="${h}" rx="2" style="fill:${col("good", 0.9)}"/>`;
-      out += label(bw + 8, y + h / 2, `${kfmt(s.count)} ${s.label}`);
+      if (!phone) out += label(bw + 8, y + h / 2, `${kfmt(s.count)} ${s.label}`);
       y += h + gap; uy += seg;
     });
     out += ribbon(x1 + bw, uY, uY + uH, x2, pY, pY + pH, col("accent", 0.18));
@@ -444,10 +445,16 @@
     out += `<rect x="${x1}" y="${uY}" width="${bw}" height="${uH}" rx="2" style="fill:${col("accent", 1)}"/>`;
     out += `<rect x="${x2}" y="${pY}" width="${bw}" height="${pH}" rx="2" style="fill:${col("crit", 0.9)}"/>`;
     out += `<rect x="${x3}" y="${lY}" width="${bw}" height="${lH}" rx="2" style="fill:${col("warn", 0.95)}"/>`;
-    out += label(x1 + bw + 8, H / 2, `${kfmt(f.unified)} Unified`, "start", true);
-    out += label(x2 + bw + 8, H / 2, `${kfmt(f.prioritized)} Prioritized`, "start", true);
-    out += label(x3 - 8, H / 2, `${kfmt(f.plans)} Remediation plan${f.plans === 1 ? "" : "s"}`, "end", true);
-    host.innerHTML = `<svg role="img" aria-label="Funnel: ${f.total} findings from ${src.length} engines, ${f.unified} unified, ${f.prioritized} prioritized, ${f.plans} remediation plans" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="block max-w-full">${out}</svg>`;
+    const plansTxt = `${kfmt(f.plans)} Remediation plan${f.plans === 1 ? "" : "s"}`;
+    if (!phone) {
+      out += label(x1 + bw + 8, H / 2, `${kfmt(f.unified)} Unified`, "start", true);
+      out += label(x2 + bw + 8, H / 2, `${kfmt(f.prioritized)} Prioritized`, "start", true);
+      out += label(x3 - 8, H / 2, plansTxt, "end", true);
+    }
+    const dot = (c) => `<span class="size-2.5 rounded-sm shrink-0" style="background:${col(c, 0.95)}"></span>`;
+    const legend = phone ? `<div class="mt-3 grid grid-cols-1 gap-1.5 text-[12.5px] text-fg2">${src.map((s) => `<div class="flex items-center gap-2">${dot("good")}<span class="tnum font-medium text-fg">${kfmt(s.count)}</span>${esc(s.label)}</div>`).join("")}
+      <div class="flex items-center gap-2">${dot("accent")}<span class="tnum font-medium text-fg">${kfmt(f.unified)}</span>Unified</div><div class="flex items-center gap-2">${dot("crit")}<span class="tnum font-medium text-fg">${kfmt(f.prioritized)}</span>Prioritized</div><div class="flex items-center gap-2">${dot("warn")}${esc(plansTxt)}</div></div>` : "";
+    host.innerHTML = `<svg role="img" aria-label="Funnel: ${f.total} findings from ${src.length} engines, ${f.unified} unified, ${f.prioritized} prioritized, ${f.plans} remediation plans" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="block max-w-full">${out}</svg>${legend}`;
   }
 
   async function vulnHeader(v) {
