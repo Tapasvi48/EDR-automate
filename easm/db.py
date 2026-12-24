@@ -222,6 +222,17 @@ CREATE TABLE IF NOT EXISTS page_shots (
   first_seen TEXT, last_seen TEXT, last_scan_id INTEGER);
 CREATE INDEX IF NOT EXISTS ix_page_shots_ip ON page_shots(ip);
 
+-- Queries area (easm/ui_query.py): saved queries (the builder's JSON), the daily count of each tracked one (recorded
+-- lazily when a page that shows it loads, at most once a day), and the widgets on the Dashboards "My dashboard" tab
+CREATE TABLE IF NOT EXISTS saved_queries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT DEFAULT '', entity TEXT, query TEXT NOT NULL,
+  tracked INTEGER DEFAULT 0, created_by TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS query_trend (
+  query_id INTEGER NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (query_id, day));
+CREATE TABLE IF NOT EXISTS dash_widgets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, chart TEXT NOT NULL, saved_id INTEGER, builtin TEXT,
+  group_by TEXT, config TEXT, width INTEGER DEFAULT 1, position INTEGER DEFAULT 0, created_at TEXT);
+
 -- remediation hub: one row per remediation action (grouped findings), with owner / SLA / status tracking
 CREATE TABLE IF NOT EXISTS remediation (
   sig TEXT PRIMARY KEY, title TEXT, severity TEXT, category TEXT, owner TEXT DEFAULT '',
