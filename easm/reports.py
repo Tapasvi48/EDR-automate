@@ -327,6 +327,8 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
     vsql = f"""SELECT v.id, v.ip, v.port, v.vuln_id, v.name, v.severity, v.cvss, v.epss, v.kev, v.source, v.status,
                       v.category, v.first_seen, h.hostname FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
                WHERE v.vuln_id NOT LIKE 'telco-exposure-%' AND v.status<>'fixed'
+                 AND NOT EXISTS (SELECT 1 FROM finding_workflow w WHERE w.vid=v.id AND v.status='accepted'
+                                 AND w.resolution='false_positive')
                  AND (v.first_seen>=? OR EXISTS (SELECT 1 FROM changes c WHERE c.ip=v.ip AND COALESCE(c.port,-1)=COALESCE(v.port,-1)
                       AND c.kind IN ('new_vuln','vuln_confirmed') AND c.at>=? AND c.detail LIKE v.vuln_id || ':%'))
                  {scoped('v.ip')}

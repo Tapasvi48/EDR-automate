@@ -395,7 +395,8 @@ class WorkflowTests(Base):
 
     def test_status_assignee_note_and_history(self):
         self.host("203.0.113.41")
-        vid = self.vuln("203.0.113.41", "CVE-2024-0003", "high")
+        vid = self.vuln("203.0.113.41", "CVE-2024-0003", "high", first=ago(hours=1))
+        self.assertEqual(reports.digest(period="daily")["summary"]["new_findings"], 1)
         r = self.ok(self.client.put(f"/api/easm/workflow/findings/{vid}",
                                     json={"status": "false positive", "assignee": "netops", "note": "WAF answers, not the app"})).json()
         self.assertEqual(r["finding"]["workflow_status"], "false_positive")
@@ -404,6 +405,10 @@ class WorkflowTests(Base):
         rows = self.ok(self.client.get("/api/easm/workflow/findings?status=false_positive&assignee=netops")).json()["rows"]
         self.assertEqual([x["id"] for x in rows], [vid])
         self.assertEqual(self.ok(self.client.get("/api/easm/workflow/findings?assignee=-")).json()["total"], 0)
+        listed = self.ok(self.client.get("/api/easm/vulns?status=all")).json()["rows"]
+        self.assertEqual([(x["workflow_status"], x["assignee"]) for x in listed if x["id"] == vid], [("false_positive", "netops")],
+                         "the Vulnerabilities list carries the workflow fields too")
+        self.assertEqual(reports.digest(period="daily")["summary"]["new_findings"], 0, "a false positive is not news")
         hist = self.ok(self.client.get(f"/api/easm/workflow/findings/{vid}/history")).json()["rows"]
         self.assertEqual({h["field"] for h in hist}, {"status", "assignee", "note"})
         self.assertTrue(hist[0]["actor"])

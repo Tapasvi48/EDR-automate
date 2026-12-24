@@ -1689,6 +1689,7 @@ def vulns(request: Request):
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
     _annotate_evidence(out["rows"])
+    _wf.decorate(out["rows"])   # workflow status (false_positive / accepted_risk ...), assignee, SLA due date
     out["evidence"] = evidence.summary(db.rows(f"SELECT v.source FROM vulns v WHERE {' AND '.join(base_where)}", base_prm))
     out["counts"] = db.one(f"""SELECT COUNT(*) total, SUM(v.severity='critical') critical, SUM(v.severity='high') high,
                               SUM(v.severity='medium') medium, SUM(v.severity='low') low,
@@ -4400,7 +4401,7 @@ def ai_query(q: str = ""):
 # ------------------------------------------------------------------ operator reports, finding workflow, bulk seeds
 # change digest, executive summary, filtered exports, certificate inventory + expiry alerts, finding SLA workflow,
 # bulk seed import and the scan budget (easm/opsapi.py over reports.py, workflow.py, seedimport.py)
-from . import opsapi, reports as _reports  # noqa: E402
+from . import opsapi, reports as _reports, workflow as _wf  # noqa: E402
 
 app.include_router(opsapi.router)
 _NUM_SETTINGS.update(opsapi.NUM_SETTINGS)
