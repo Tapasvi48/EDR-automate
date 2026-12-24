@@ -92,6 +92,10 @@ def _cacheable(result):
     transient error for the whole TTL."""
     if isinstance(result, (list, tuple)) and len(result) == 2 and result[0] is None and result[1]:
         return False
+    if isinstance(result, dict) and result.get("errors"):
+        # a profile whose lookups failed (a certificate error, a blocked host) is not pinned for the TTL: once the
+        # network or the setting is fixed, the next page load asks again
+        return False
     return result is not None
 
 

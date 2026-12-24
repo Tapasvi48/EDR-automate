@@ -2,43 +2,14 @@
 # Aether EASM — FastAPI app + the full external-scan tool chain bundled into one image.
 # Scans execute inside this container, isolated from the host (the "scan sandbox").
 
-# ---- 1. the ProjectDiscovery tool chain from the KALI apt mirror ----
-# Kali packages the ProjectDiscovery tools as prebuilt .debs and serves them from its APT mirror at several
-# MB/s — unlike GitHub's release CDN, which this network throttles to ~40 KB/s. Kali is Debian-based (glibc),
-# so the binaries run unmodified in the python:3.12-slim runtime below (verified: nuclei/subfinder/dnsx/
-# naabu/katana all exec cleanly there).
-# The stage runs on the BUILD machine's architecture and only DOWNLOADS the target architecture's .debs and unpacks
-# them (dpkg-deb -x): nothing of the target architecture executes, so an amd64 image built on an arm64 Mac (or the
-# reverse) needs no emulation here.
-FROM --platform=$BUILDPLATFORM kalilinux/kali-rolling AS tools
-ARG TARGETARCH
-RUN set -e; \
-    [ "$TARGETARCH" = "$(dpkg --print-architecture)" ] || dpkg --add-architecture "$TARGETARCH"; \
-    apt-get update; mkdir -p /debs /x /tools; cd /debs; \
-    apt-get download nuclei:$TARGETARCH subfinder:$TARGETARCH httpx-toolkit:$TARGETARCH dnsx:$TARGETARCH \
-      naabu:$TARGETARCH katana:$TARGETARCH; \
-    for f in *.deb; do dpkg-deb -x "$f" /x; done; \
-    for b in nuclei subfinder dnsx naabu katana httpx-toolkit; do \
-      p=/x/usr/bin/$b; \
-      while [ -L "$p" ]; do t=$(readlink "$p"); case "$t" in /*) p="/x$t";; *) p="$(dirname "$p")/$t";; esac; done; \
-      cp "$p" "/tools/${b%-toolkit}"; \
-    done; \
-    chmod +x /tools/*; ls -l /tools; rm -rf /var/lib/apt/lists/* /debs /x
+# No ProjectDiscovery tool, and no tool that can call an OAST / interactsh, webhook or paste service (easm/egress.py):
+#   nuclei, BBOT, amass, theHarvester, cdncheck, asnmap, mapcidr  removed
+#   naabu → masscan + nmap · httpx → curl + whatweb (+ Chromium screenshots) · tlsx → openssl + sslscan
+#   dnsx → dig · subfinder → assetfinder · katana → hakrawler · cdncheck → easm/cdnranges.py (published IP range lists)
+# Added Dec 2026, all optional (best effort): findomain (passive sub-domains), gospider (crawler), xnLinkFinder (endpoints)
+# OWASP ZAP (passive baseline only) is added with its OAST and call-home add-ons deleted.
 
-# ---- 1a. nuclei template content: architecture-independent, so fetched once, natively, and copied in ----
-FROM --platform=$BUILDPLATFORM kalilinux/kali-rolling AS templates
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nuclei ca-certificates \
-    && rm -rf /var/lib/apt/lists/*; \
-    for i in 1 2 3; do nuclei -update-templates >/dev/null 2>&1 && break || { echo "nuclei-templates retry $i"; sleep 15; }; done; \
-    mkdir -p /tpl; \
-    for d in .local/nuclei-templates nuclei-templates .config/nuclei; do \
-      [ -e "/root/$d" ] && mkdir -p "/tpl/root/$(dirname "$d")" && cp -a "/root/$d" "/tpl/root/$d"; \
-    done; \
-    ls -d /tpl/root/.local/nuclei-templates /tpl/root/nuclei-templates 2>/dev/null \
-      && echo "nuclei templates OK" || echo "WARN: nuclei templates missing — web template scans will be skipped"
-# (tlsx, asnmap, mapcidr, gau, amass are not packaged by Kali — they are compiled in the Go stage below.)
-
-# ---- 1b. Go build stage: the tools Kali does not package — asnmap, tlsx, mapcidr, gau, and OWASP amass ----
+# ---- 1. Go build stage: assetfinder (sub-domains), hakrawler + gospider (crawlers) and gau (known-URL archives) ----
 # Compiled from the Go module proxy (proxy.golang.org, a fast CDN) rather than GitHub's throttled release CDN.
 # go-installed binaries are statically linked, so they run unmodified in the slim runtime. Each install is
 # best-effort (|| true) so one tool failing to compile never fails the whole image build. -s -w drops the debug
@@ -52,14 +23,12 @@ ENV GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH
 RUN mkdir -p /gotools
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     for mod in \
-      github.com/projectdiscovery/asnmap/cmd/asnmap@v1.1.1 \
-      github.com/projectdiscovery/tlsx/cmd/tlsx@v1.4.2 \
-      github.com/projectdiscovery/mapcidr/cmd/mapcidr@v1.1.97 \
-      github.com/projectdiscovery/cdncheck/cmd/cdncheck@v1.3.2 \
-      github.com/lc/gau/v2/cmd/gau@v2.2.4 ; do \
+      github.com/tomnomnom/assetfinder@v0.1.1 \
+      github.com/hakluke/hakrawler@v0.0.0-20260805040537-52a16fe61bd1 \
+      github.com/lc/gau/v2/cmd/gau@v2.2.4 \
+      github.com/jaeles-project/gospider@v1.1.6 ; do \
       echo ">> go install $mod"; go install -ldflags="-s -w" "$mod" || echo "WARN: failed $mod"; \
     done; \
-    (echo ">> go install amass"; go install -ldflags="-s -w" github.com/owasp-amass/amass/v4/...@v4.2.0 || echo "WARN: amass failed"); \
     find "$(go env GOPATH)/bin" -type f -exec cp {} /gotools/ \; ; \
     ls -l /gotools
 
@@ -75,7 +44,9 @@ COPY easm/requirements.txt requirements.txt
 # Retry loop + long per-request timeout so a transient DNS/network blip on this link does not fail the build.
 RUN for i in 1 2 3 4 5 6; do \
       pip install --no-cache-dir --timeout 120 --retries 10 -r requirements.txt && break || { echo "pip retry $i"; sleep 15; }; \
-    done
+    done \
+ # the Python httpx library (a dependency) ships an "httpx" command; drop it so nothing named httpx is on PATH
+ && rm -f /usr/local/bin/httpx
 
 # ---- 2b. toolbase: pybase + every scan tool except Chromium ----
 FROM pybase AS toolbase
@@ -83,14 +54,22 @@ FROM pybase AS toolbase
 #   nmap + masscan (ports, OS -O; need libpcap), whatweb (web tech), testssl.sh + sslscan (TLS audit),
 #   whois + bind9-dnsutils (RDAP/whois + DNS records), openssl + ca-certificates (TLS). whatweb pulls the ruby
 #   stack — accepted here so the full pipeline (stage 7 WhatWeb, stage 9 testssl.sh) is complete. The
-#   ProjectDiscovery tools come from the Kali stage above; amass is covered by subfinder + crt.sh + OSINT.
+#   assetfinder / hakrawler / gau come from the Go stage above; curl and dig stand in for httpx and dnsx.
 # APT::Acquire::Retries + a long socket timeout: this link drops large .debs mid-transfer, and plain apt
 # treats that as fatal.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       -o APT::Acquire::Retries=10 -o Acquire::Retries-Sleep=10 -o Acquire::http::Timeout=600 \
-      nmap masscan libpcap0.8 ca-certificates git perl libxml-writer-perl libjson-perl \
-      whatweb testssl.sh sslscan whois bind9-dnsutils openssl \
+      nmap libpcap0.8 ca-certificates git perl libxml-writer-perl libjson-perl \
+      whatweb testssl.sh sslscan whois bind9-dnsutils openssl curl dnsmasq-base \
     && rm -rf /var/lib/apt/lists/*
+# masscan gets its own best-effort layer: some company proxies refuse its .deb (403), and port discovery falls back
+# to nmap alone without it (the scan says so), so a missing masscan must not fail the whole build.
+RUN apt-get update && { apt-get install -y --no-install-recommends \
+      -o APT::Acquire::Retries=3 -o Acquire::Retries-Sleep=5 -o Acquire::http::Timeout=120 \
+      masscan || true; }; \
+    command -v masscan >/dev/null 2>&1 && echo "masscan OK" \
+      || echo "WARN: masscan install failed (port discovery will use nmap alone)"; \
+    rm -rf /var/lib/apt/lists/*
 # nikto's HTTPS support: without Net::SSLeay / IO::Socket::SSL it prints "uninitialized value $LW2::_SSL_LIBRARY"
 # and silently tests no https:// site at all (measured 2026-10-28). Its own layer, so the layers above stay cached.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -102,42 +81,79 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN for i in 1 2 3 4 5 6; do \
       pip install --no-cache-dir --timeout 120 --retries 10 wafw00f && break || { echo "pip retry $i"; sleep 15; }; \
     done
-# theHarvester: pinned to tag 4.9.2 — master requires Python >=3.14, and this image runs 3.12.
-# OPT-IN (--build-arg INSTALL_THEHARVESTER=1): it drags in Playwright and ~100 MB of wheels, which on a slow link
-# stalled the build for tens of minutes. It is an optional OSINT source — subfinder, amass, crt.sh and the keyless
-# OSINT feeds already cover sub-domain discovery, and the app skips theHarvester when it is not installed.
-ARG INSTALL_THEHARVESTER=0
-RUN if [ "$INSTALL_THEHARVESTER" = "1" ]; then \
-      pip install --no-cache-dir --timeout 120 --retries 10 \
-        "git+https://github.com/laramies/theHarvester.git@4.9.2" || echo "WARN: theHarvester install failed (optional tool)"; \
-    else echo "theHarvester skipped (build with --build-arg INSTALL_THEHARVESTER=1 to include it)"; fi
+# xnLinkFinder (endpoints from crawled HTML / JS; the scanner fetches the pages, it only reads files) is a pip package.
+# Best effort: the crawl step runs without it and says so.
+RUN for i in 1 2 3; do \
+      pip install --no-cache-dir --timeout 120 --retries 5 xnLinkFinder && break || { echo "pip retry $i"; sleep 10; }; \
+    done; \
+    command -v xnLinkFinder >/dev/null 2>&1 && echo "xnLinkFinder OK" \
+      || echo "WARN: xnLinkFinder install failed (the crawl runs without it)"; \
+    rm -f /usr/local/bin/httpx
+# findomain (passive sub-domains, Rust): the release binary from GitHub. Best effort, like masscan: some networks
+# refuse GitHub's release CDN, and the OSINT step runs without it. Unzipped with Python (no unzip package needed).
+ARG TARGETARCH
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) asset=findomain-linux.zip ;; \
+      arm64) asset=findomain-aarch64.zip ;; \
+      *) asset="" ;; \
+    esac; \
+    if [ -n "$asset" ] && curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 -o /tmp/findomain.zip \
+         "https://github.com/Findomain/Findomain/releases/latest/download/$asset" \
+       && python -c "import zipfile,os; z=zipfile.ZipFile('/tmp/findomain.zip'); m=[n for n in z.namelist() if os.path.basename(n).startswith('findomain') and not n.endswith('/')][0]; open('/usr/local/bin/findomain','wb').write(z.read(m))" \
+       && chmod +x /usr/local/bin/findomain && /usr/local/bin/findomain --version; then \
+      echo "findomain OK"; \
+    else \
+      rm -f /usr/local/bin/findomain; echo "WARN: findomain install failed (OSINT sources run without it)"; \
+    fi; \
+    rm -f /tmp/findomain.zip
 # nikto: clone from GitHub (sullo/nikto) and symlink the Perl entry point so `nikto` is on PATH
 RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
     && ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
     && chmod +x /opt/nikto/program/nikto.pl \
     && echo "nikto installed" || echo "WARN: nikto install failed (optional tool)"
-# BBOT (blacklanternsecurity/bbot), pinned. Its own virtualenv so its pinned dependencies never collide with the app's
-# (FastAPI / pydantic / httpx); the `bbot` entry point is symlinked onto PATH. Optional engine: the app reports it
-# missing and skips it if this layer fails. Off by default in Settings (bbot_enabled=0), so it is also OPT-IN here
-# (--build-arg INSTALL_BBOT=1): ~220 MB that a default scan never runs.
-ARG BBOT_VERSION=3.0.2
-ARG INSTALL_BBOT=0
-RUN if [ "$INSTALL_BBOT" = "1" ]; then \
-      python -m venv /opt/bbot \
-      && /opt/bbot/bin/pip install --no-cache-dir --timeout 120 --retries 10 "bbot==${BBOT_VERSION}" \
-      && ln -sf /opt/bbot/bin/bbot /usr/local/bin/bbot \
-      && bbot --version \
-      || echo "WARN: bbot install failed (optional engine)"; \
-    else echo "bbot skipped (build with --build-arg INSTALL_BBOT=1 to include it)"; fi
-# Copy the ProjectDiscovery binaries AFTER pip so PD `httpx` wins the /usr/local/bin/httpx path over the
-# python-httpx console script that pip may install there (they share the name; the app shells out to PD httpx).
-COPY --from=tools /tools/ /usr/local/bin/
+# OWASP ZAP (the `zap` web tool, Complete profile only): passive baseline = a one-minute same-site spider + ZAP's
+# passive rules, run with -cmd -silent -autorun (easm/enrich.py zap_probe). Needs a Java 17+ runtime and ZAP's
+# cross-platform release tarball from GitHub. Best-effort: when the JRE or the download fails the build goes on and the
+# scan skips ZAP. Everything in ZAP that can call out is deleted after the install: the OAST add-on (interactsh / BOAST
+# callbacks), the call-home add-on (update checks, news, telemetry), and the active-scan rule add-ons (attack payloads;
+# the plan never runs an active scan, this makes sure). The mkdir works around the JRE's postinst on slim images.
+ARG ZAP_VERSIONS="2.16.1 2.16.0"
+RUN mkdir -p /usr/share/man/man1 \
+    && apt-get update \
+    && { apt-get install -y --no-install-recommends \
+           -o APT::Acquire::Retries=3 -o Acquire::Retries-Sleep=5 -o Acquire::http::Timeout=300 openjdk-21-jre-headless \
+         || apt-get install -y --no-install-recommends \
+           -o APT::Acquire::Retries=3 -o Acquire::Retries-Sleep=5 -o Acquire::http::Timeout=300 openjdk-17-jre-headless \
+         || echo "WARN: Java runtime install failed (ZAP disabled)"; } ; \
+    rm -rf /var/lib/apt/lists/*; \
+    if command -v java >/dev/null 2>&1; then \
+      for v in $ZAP_VERSIONS; do \
+        rm -rf /opt/zap && mkdir -p /opt/zap \
+        && curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 -o /tmp/zap.tgz \
+             "https://github.com/zaproxy/zaproxy/releases/download/v${v}/ZAP_${v}_Linux.tar.gz" \
+        && tar -xzf /tmp/zap.tgz -C /opt/zap --strip-components=1 \
+        && [ -f /opt/zap/zap.sh ] && break \
+        || echo "WARN: ZAP ${v} download or unpack failed"; \
+      done; \
+      rm -f /tmp/zap.tgz; \
+    fi; \
+    if [ -f /opt/zap/zap.sh ] && ls /opt/zap/zap-*.jar >/dev/null 2>&1; then \
+      rm -fv /opt/zap/plugin/oast-*.zap /opt/zap/plugin/callhome-*.zap \
+             /opt/zap/plugin/ascanrules-*.zap /opt/zap/plugin/ascanrulesBeta-*.zap /opt/zap/plugin/ascanrulesAlpha-*.zap; \
+      chmod +x /opt/zap/zap.sh && ln -sf /opt/zap/zap.sh /usr/local/bin/zap.sh \
+      && echo "ZAP installed: $(ls /opt/zap/zap-*.jar)"; \
+    else \
+      rm -rf /opt/zap; echo "WARN: ZAP install failed (optional tool: the zap web step is skipped)"; \
+    fi
 COPY --from=gotools /gotools/ /usr/local/bin/
-# nuclei template content (fetched natively in the `templates` stage). The nuclei binary ships without its detection
-# templates, and with none installed every web scan exits rc=1 with "no templates provided for scan" — which the
-# product would otherwise show as a host with zero vulnerabilities. Last, because it changes most often.
-COPY --from=templates /tpl/ /
-RUN mkdir -p /data
+# The container's DNS filter (extra layer, easm/egress.py): the entrypoint starts dnsmasq on 127.0.0.1, answers 0.0.0.0
+# for every webhook / OAST / paste domain and their sub-domains, and points the container's resolver at it.
+# EASM_EGRESS_FILTER=0 turns it off.
+COPY easm/egress-entrypoint.sh /usr/local/bin/easm-egress-entrypoint
+# strip Windows line endings: a CRLF checkout turns "#!/bin/sh" into "#!/bin/sh\r" and the container fails
+# with "exec ... no such file or directory"
+RUN sed -i 's/\r$//' /usr/local/bin/easm-egress-entrypoint && chmod +x /usr/local/bin/easm-egress-entrypoint && mkdir -p /data
+ENTRYPOINT ["/usr/local/bin/easm-egress-entrypoint"]
 
 # ---- 2c. toolchain: toolbase + Chromium (screenshots and the site mirror) ----
 FROM toolbase AS toolchain
@@ -159,7 +175,14 @@ RUN for i in 1 2 3 4 5 6; do \
 FROM toolbase AS scanner-lite
 COPY easm/__init__.py easm/agent.py easm/bbot_engine.py easm/cache.py easm/db.py easm/enrich.py easm/evidence.py \
      easm/intel.py easm/jobctx.py easm/notify.py easm/osint.py easm/osmap.py easm/policy.py easm/scanner.py \
-     easm/sources.py easm/takeover.py easm/
+     easm/sources.py easm/takeover.py easm/nettrust.py easm/procutil.py easm/egress.py easm/cdnranges.py \
+     easm/tlsrelax.py easm/cvematch.py easm/browsershot.py easm/
+COPY easm/ranges/ easm/ranges/
+# The CDN / cloud-edge range lists (easm/cdnranges.py): refreshed from each provider's published list now, keeping the
+# shipped seed when the build has no internet (or a re-signing proxy: certificates are checked here).
+RUN EASM_OUTSIDE_TLS_INSECURE=0 EASM_DB_PATH=/tmp/build.db timeout 180 python -m easm.cdnranges refresh \
+      --out easm/ranges/cdn_ranges.json \
+    || echo "WARN: CDN range lists not refreshed (the shipped seed is used; scanners refresh it weekly when online)"
 ENV EASM_DB_PATH=/data/agent.db
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD python -m easm.agent --health
@@ -171,7 +194,14 @@ CMD ["python", "-m", "easm.agent"]
 FROM toolchain AS scanner
 COPY easm/__init__.py easm/agent.py easm/bbot_engine.py easm/cache.py easm/db.py easm/enrich.py easm/evidence.py \
      easm/intel.py easm/jobctx.py easm/notify.py easm/osint.py easm/osmap.py easm/policy.py easm/scanner.py \
-     easm/sources.py easm/takeover.py easm/
+     easm/sources.py easm/takeover.py easm/nettrust.py easm/procutil.py easm/egress.py easm/cdnranges.py \
+     easm/tlsrelax.py easm/cvematch.py easm/browsershot.py easm/
+COPY easm/ranges/ easm/ranges/
+# The CDN / cloud-edge range lists (easm/cdnranges.py): refreshed from each provider's published list now, keeping the
+# shipped seed when the build has no internet (or a re-signing proxy: certificates are checked here).
+RUN EASM_OUTSIDE_TLS_INSECURE=0 EASM_DB_PATH=/tmp/build.db timeout 180 python -m easm.cdnranges refresh \
+      --out easm/ranges/cdn_ranges.json \
+    || echo "WARN: CDN range lists not refreshed (the shipped seed is used; scanners refresh it weekly when online)"
 ENV EASM_DB_PATH=/data/agent.db
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD python -m easm.agent --health
@@ -180,6 +210,11 @@ CMD ["python", "-m", "easm.agent"]
 # ---- 4. console (the default target): the full app ----
 FROM toolchain AS console
 COPY easm/ easm/
+# The CDN / cloud-edge range lists (easm/cdnranges.py): refreshed from each provider's published list now, keeping the
+# shipped seed when the build has no internet (or a re-signing proxy: certificates are checked here).
+RUN EASM_OUTSIDE_TLS_INSECURE=0 EASM_DB_PATH=/tmp/build.db timeout 180 python -m easm.cdnranges refresh \
+      --out easm/ranges/cdn_ranges.json \
+    || echo "WARN: CDN range lists not refreshed (the shipped seed is used; scanners refresh it weekly when online)"
 EXPOSE 8770
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
@@ -191,9 +226,8 @@ CMD ["sh", "-c", "exec uvicorn easm.server:app --host 0.0.0.0 --port ${EASM_PORT
 # Remote-only (EASM_SCAN_MODE=remote): every scan, the weekly ones included, is queued on a remote scanner
 # (aether-scanner); this container never starts nmap / nuclei / chromium itself. The experimental modules —
 # Queries & Automation and the Labs pages Vector Command and Anomaly — are turned off (EASM_EDITION=production);
-# their code stays. asnmap is kept for org-name seeds. Built and pushed with easm/scripts/push-images.sh.
+# their code stays. Built and pushed with easm/scripts/push-images.sh.
 FROM pybase AS production
-COPY --from=gotools /gotools/asnmap /usr/local/bin/asnmap
 COPY easm/ easm/
 ENV EASM_EDITION=production \
     EASM_SCAN_MODE=remote

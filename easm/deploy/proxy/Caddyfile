@@ -1,0 +1,35 @@
+# Aether ASM console behind HTTPS on 443 (and 80 -> 443), with Caddy.
+# Values come from proxy.env (see proxy.env.example):
+#   EASM_DOMAIN    the name people type, e.g. asm.example.com (or the VM's IP address)
+#   EASM_UPSTREAM  where the console listens on this VM, e.g. 127.0.0.1:8770 or 127.0.0.1:8080
+#   EASM_TLS       acme     = a free Let's Encrypt certificate (the domain must be public and ports 80+443 reachable
+#                             from the internet)
+#                  internal = a certificate from Caddy's own local CA (internal / private domains, no internet needed;
+#                             browsers warn until you trust Caddy's root, see docs/zscaler-and-https.md)
+#                  files    = your own certificate: /certs/cert.pem and /certs/key.pem (e.g. from your company CA)
+
+(tls-acme) {
+	encode zstd gzip
+}
+
+(tls-internal) {
+	encode zstd gzip
+	tls internal
+}
+
+(tls-files) {
+	encode zstd gzip
+	tls /certs/cert.pem /certs/key.pem
+}
+
+{$EASM_DOMAIN} {
+	import tls-{$EASM_TLS:acme}
+	# Caddy forwards X-Forwarded-For / -Proto / -Host; set EASM_TRUST_PROXY=1 on the console so sign-in cookies
+	# stay Secure and client IPs are logged correctly. The console uses plain HTTP polling, no websockets needed.
+	reverse_proxy {$EASM_UPSTREAM:127.0.0.1:8770} {
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+}

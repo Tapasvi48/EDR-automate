@@ -28,7 +28,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import db
+from . import db, egress
 from .cache import cached_call, peek
 
 # A deep engine that stopped because the operator cancelled its scan. The worker turns this into a ScanCancelled, so
@@ -49,6 +49,9 @@ TOOLS = [
     {"key": "testssl", "label": "testssl.sh", "bins": ["testssl.sh", "testssl"], "cat": "web", "what": "Fast TLS protocol and cipher checks", "wired": "TLS audit"},
     {"key": "sslscan", "label": "sslscan", "bins": ["sslscan"], "cat": "web", "what": "Protocol and cipher audit, Heartbleed", "wired": "TLS grade"},
     {"key": "nikto", "label": "nikto", "bins": ["nikto"], "cat": "active", "what": "Bounded web-server misconfiguration checks", "wired": "Web & TLS phase"},
+    # zap.sh starts a JVM, so its version is read from the jar beside it (zap-2.16.1.jar), never by running it
+    {"key": "zap", "label": "OWASP ZAP", "bins": ["zap.sh"], "cat": "active", "what": "Passive baseline: one-minute spider and passive rules, no active scan (Complete profile)",
+     "wired": "Web & TLS phase", "version_from": "zap_jar"},
     {"key": "tlsx", "label": "tlsx", "bins": ["tlsx"], "cat": "web", "what": "Certificate and TLS-version grabber", "wired": "TLS grade"},
     {"key": "dnsx", "label": "dnsx", "bins": ["dnsx"], "cat": "recon", "what": "Fast DNS resolution", "must_match": "current version", "wired": "Domain targets"},
     {"key": "asnmap", "label": "asnmap", "bins": ["asnmap"], "cat": "recon", "what": "Map an ASN / org to its network ranges", "wired": "Seed expansion"},
@@ -58,7 +61,22 @@ TOOLS = [
     {"key": "cdncheck", "label": "cdncheck", "bins": ["cdncheck"], "cat": "recon", "what": "CDN / WAF / cloud classification", "wired": "Web enrich (if installed)"},
     {"key": "gau", "label": "gau", "bins": ["gau"], "cat": "recon", "what": "Known-URL archive lookup (Wayback, CommonCrawl, OTX, urlscan)", "wired": "Domain targets"},
     {"key": "mapcidr", "label": "mapcidr", "bins": ["mapcidr"], "cat": "discovery", "what": "Slice a large CIDR/range into shards so discovery parallelises", "wired": "Fast phase (large ranges)"},
+    # the established tools that replaced the ProjectDiscovery ones (egress.py): none of them can call back
+    {"key": "curl", "label": "curl", "bins": ["curl"], "cat": "web", "what": "Web probe: status, title, server and response headers (replaced httpx)", "wired": "Web apps"},
+    {"key": "openssl", "label": "OpenSSL", "bins": ["openssl"], "cat": "web", "what": "Certificate, TLS version and cipher of each TLS port (replaced tlsx)", "wired": "TLS grade"},
+    {"key": "dig", "label": "dig", "bins": ["dig"], "cat": "recon", "what": "DNS records of each name, system resolver (replaced dnsx)", "wired": "Domain targets"},
+    {"key": "assetfinder", "label": "assetfinder", "bins": ["assetfinder"], "cat": "recon", "what": "Passive sub-domain discovery (replaced subfinder)", "wired": "Domain targets"},
+    {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (replaced katana)", "wired": "Crawl phase"},
+    # added Dec 2026: established tools with no callback code, each switchable and time-limited (Connectors page)
+    {"key": "findomain", "label": "Findomain", "bins": ["findomain"], "cat": "recon", "what": "Passive sub-domain finder: certificate-transparency logs and passive DNS APIs (no monitoring webhooks)", "wired": "Domain targets (OSINT sources)"},
+    {"key": "gospider", "label": "gospider", "bins": ["gospider"], "cat": "web", "what": "Web spider: links, forms, JS files and robots.txt, same site only (no archive sources)", "wired": "Crawl phase (gospider_enabled)"},
+    {"key": "xnlinkfinder", "label": "xnLinkFinder", "bins": ["xnLinkFinder", "xnlinkfinder"], "cat": "web", "what": "Endpoints and parameters from the crawled HTML / JavaScript (pages fetched by the scanner, same host only)", "wired": "Crawl phase (xnlinkfinder_enabled)"},
+    {"key": "chromium", "label": "Chromium", "bins": ["chromium", "chromium-browser", "google-chrome"], "cat": "web", "what": "Headless screenshots with background services off (replaced httpx -ss)", "wired": "Screenshots"},
 ]
+
+from . import tlsrelax as _tlsrelax
+_tlsrelax.install()   # outside lookups through a re-signing proxy (setting outside_tls_insecure)
+
 _TOOL_CACHE = {"at": 0, "data": None}
 _TOOL_LOCK = threading.Lock()
 
@@ -97,6 +115,16 @@ def _version_banner(path):
     return token
 
 
+def _zap_jar_version(path):
+    """ZAP's version from the zap-<version>.jar next to the real zap.sh ("" when there is none): running zap.sh to ask
+    would start a whole JVM, and an unknown flag starts ZAP itself."""
+    import glob
+    home = os.path.dirname(os.path.realpath(path))
+    vers = [re.sub(r"^zap-|\.jar$", "", os.path.basename(j)) for j in glob.glob(os.path.join(home, "zap-*.jar"))]
+    vers = [v for v in vers if re.fullmatch(r"\d+(\.\d+)+", v)]
+    return f"ZAP {sorted(vers, key=lambda v: [int(x) for x in v.split('.')])[-1]}" if vers else ""
+
+
 def _candidates(bins):
     seen, out = set(), []
     for b in bins:
@@ -113,9 +141,13 @@ def _candidates(bins):
 
 
 def _resolve(t):
-    """(path, version) of the first candidate that really is this tool, else ('', '')."""
+    """(path, version) of the first candidate that really is this tool, else ('', ''). A tool that can call OAST /
+    webhook / paste services (egress.BANNED_TOOLS: nuclei, BBOT, amass ...) is never resolved, even when installed."""
+    from . import egress
+    if egress.banned(t["key"]) or any(egress.banned(b) for b in t["bins"]):
+        return "", ""
     for path in _candidates(t["bins"]):
-        ver = _version_banner(path)
+        ver = _zap_jar_version(path) if t.get("version_from") == "zap_jar" else _version_banner(path)
         if t.get("must_match") and t["must_match"] not in ver.lower():
             continue  # e.g. the Python httpx CLI, not ProjectDiscovery's
         return path, ver
@@ -136,6 +168,8 @@ def tool_status(force=False):
         for t, (path, ver) in zip(TOOLS, resolved):
             out[t["key"]] = {"label": t["label"], "cat": t["cat"], "what": t["what"], "wired": t.get("wired", ""),
                              "found": bool(path), "path": path, "version": ver}
+            if egress.banned(t["key"]):
+                out[t["key"]].update(removed=True, wired=egress.BANNED_REASON)
         _TOOL_CACHE.update(at=time.time(), data=out)
         return out
 
@@ -147,7 +181,7 @@ def tool_exe(key):
 
 
 def have(tool):
-    return shutil.which(tool) is not None
+    return not egress.banned(tool) and shutil.which(tool) is not None
 
 
 def nuclei_templates():
@@ -200,6 +234,36 @@ def _session():
     return _tls.s
 
 
+_NET_REASONS = ("certificate not trusted", "the network proxy refused", "TLS connection broken", "blocked by the network",
+                "timed out", "could not resolve", "connection refused")
+
+
+def net_reason(err):
+    """Plain words for why an HTTPS call to an outside service failed. A certificate error almost always means a
+    TLS-inspecting proxy (Zscaler and the like) re-signed the connection with a root CA this container does not trust."""
+    e = str(err or "")
+    if e.startswith(_NET_REASONS):
+        return e   # already plain words
+    low = e.lower()
+    if "certificate verify failed" in low or "sslcertverification" in low or "self-signed certificate" in low \
+            or "unable to get local issuer" in low:
+        return ("certificate not trusted: a proxy such as Zscaler re-signs HTTPS on this network. Switch on 'Allow "
+                "untrusted certificates for outside lookups' (Connectors page), or put its root CA in easm/certs")
+    if "proxyerror" in low or "407" in low:
+        return "the network proxy refused the connection"
+    if "ssl" in low and ("eof" in low or "handshake" in low or "wrong version" in low):
+        return "TLS connection broken by the network (a proxy or firewall closed it)"
+    if "403" in low or "forbidden" in low:
+        return "blocked by the network (HTTP 403)"
+    if "timed out" in low or "timeout" in low:
+        return "timed out (the network may block it)"
+    if "name or service" in low or "nodename" in low or "getaddrinfo" in low or "failed to resolve" in low:
+        return "could not resolve the name (no DNS for outside names)"
+    if "refused" in low:
+        return "connection refused"
+    return e[:160]
+
+
 def _get(url, timeout=12, headers=None, auth=None, retries=3):
     """GET JSON with small retries. Returns (data, error)."""
     last = ""
@@ -207,8 +271,12 @@ def _get(url, timeout=12, headers=None, auth=None, retries=3):
         try:
             r = _session().get(url, timeout=timeout, headers=headers or {}, auth=auth)
         except Exception as e:  # noqa: BLE001
-            last = str(e)[:200]
-            time.sleep(0.8 * (attempt + 1))
+            last = net_reason(e)
+            # a connection that timed out or that a proxy refused does the same again: one retry, not three full
+            # timeouts per source per address
+            if attempt >= 1:
+                break
+            time.sleep(0.8)
             continue
         if r.status_code == 404:
             return {}, None
@@ -268,7 +336,7 @@ def internetdb(ip):
     try:
         r = _session().get(f"https://internetdb.shodan.io/{ip}", timeout=10)
     except Exception as e:  # noqa: BLE001
-        return None, str(e)[:200]
+        return None, net_reason(e)
     if r.status_code in (403, 429):
         _IDB_COOLDOWN["until"] = time.time() + 6 * 3600
         return None, f"InternetDB HTTP {r.status_code} — rate-limited, backing off 6 h"

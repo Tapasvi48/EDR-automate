@@ -1,0 +1,52 @@
+# Aether EASM from the prebuilt image on Docker Hub (<user>/aether-scan, built by .github/workflows/aether-scan-image.yml):
+# the same single container as docker-compose.yml (web console + every scan tool), but pulled, never built here.
+#   DOCKERHUB_USER=<your Docker Hub user> docker compose -f easm/docker-compose.hub.yml pull
+#   DOCKERHUB_USER=<your Docker Hub user> docker compose -f easm/docker-compose.hub.yml up -d
+#   (or put DOCKERHUB_USER=... in easm/.env; easm/scripts/laptop.sh / vm.sh take --hub <user>, laptop.ps1 -Hub <user>)
+# Sending the laptop's scans to the central console (the VM): open http://127.0.0.1:8770 → Administration →
+# Central console sync. See easm/docs/laptop-scanner.md
+services:
+  aether-easm:
+    image: ${DOCKERHUB_USER:?set DOCKERHUB_USER to your Docker Hub user name}/aether-scan:${EASM_TAG:-latest}
+    pull_policy: missing
+    container_name: aether-easm
+    restart: unless-stopped
+    # headless Chrome (page screenshots) crashes with Docker's default 64 MB /dev/shm — give it room
+    shm_size: "1gb"
+    ports:
+      # localhost by default. On the VM easm/scripts/vm.sh keeps it on localhost behind the HTTPS proxy (port 443), or
+      # with --http sets EASM_BIND=0.0.0.0 in easm/.env so the laptop reaches http://<vm>:8770 directly.
+      - "${EASM_BIND:-127.0.0.1}:8770:8770"
+    volumes:
+      - easm-data:/data           # SQLite DB + captured screenshots live here
+      # Every .crt / .cer / .pem put in easm/certs is trusted by the console and all its scan tools: the Zscaler root CA
+      # on a corporate laptop, the CA of the central console's certificate. Empty folder = nothing changes.
+      - ./certs:/certs:ro
+    # raw-socket capabilities so nmap SYN scans and masscan work inside the sandbox
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      EASM_PORT: "8770"
+      TZ: ${TZ:-UTC}
+      # first-run admin: without EASM_ADMIN_PASSWORD a one-time password is printed to `docker logs aether-easm`
+      EASM_ADMIN_USER: ${EASM_ADMIN_USER:-admin}
+      EASM_ADMIN_PASSWORD: ${EASM_ADMIN_PASSWORD:-}
+      EASM_API_TOKEN: ${EASM_API_TOKEN:-}          # optional bearer token for automation (acts as admin)
+      EASM_COOKIE_SECURE: ${EASM_COOKIE_SECURE:-auto}   # set 1 behind an HTTPS reverse proxy
+      # the address users open; it fixes the redirect URI a single sign-on provider must accept (easm/docs/sso-entra.md)
+      EASM_PUBLIC_URL: ${EASM_PUBLIC_URL:-}
+      EASM_TRUST_PROXY: ${EASM_TRUST_PROXY:-0}     # 1 behind the HTTPS proxy (easm/deploy/proxy), set by easm/scripts/vm.sh
+      EASM_OFFLINE: ${EASM_OFFLINE:-0}             # 1 on a VM with no internet (vm.sh --offline): no template refresh or CVE look-ups
+      # Running this console on a laptop and pushing each finished scan to the central console on the VM (over the
+      # VPN): make a scanner for this laptop on the VM (Scanners → Add scanner) and set these three. Empty = no sync.
+      # See easm/docs/laptop-scanner.md
+      EASM_SYNC_URL: ${EASM_SYNC_URL:-}
+      EASM_SYNC_NODE_ID: ${EASM_SYNC_NODE_ID:-}
+      EASM_SYNC_TOKEN: ${EASM_SYNC_TOKEN:-}
+      EASM_CENTRAL_CA: ${EASM_CENTRAL_CA:-}          # CA of the VM console's certificate, e.g. /certs/vm-ca.crt
+      EASM_EXTRA_CA_FILE: ${EASM_EXTRA_CA_FILE:-}    # Zscaler root CA on a corporate laptop, e.g. /certs/zscaler-root.crt
+
+volumes:
+  easm-data:
+    name: easm-data   # keep the existing data volume name regardless of project directory

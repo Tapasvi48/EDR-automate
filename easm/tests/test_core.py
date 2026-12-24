@@ -89,7 +89,7 @@ class EngineFailureAccountingTests(unittest.TestCase):
     def test_a_timeout_names_the_engine_that_died(self):
         sink = set()
         enrich._engine_sink.set(sink)
-        with mock.patch.object(enrich.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
+        with mock.patch.object(enrich.procutil, "run_bounded", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
             self.assertEqual(enrich._run(["/opt/sslscan/sslscan", "--xml=-", f"{self.IP}:443"]), "")
         enrich._engine_sink.set(None)
         self.assertEqual(sink, {"sslscan"})
@@ -97,15 +97,15 @@ class EngineFailureAccountingTests(unittest.TestCase):
     def test_an_unparsable_binary_names_no_engine(self):
         sink = set()
         enrich._engine_sink.set(sink)
-        with mock.patch.object(enrich.subprocess, "run", side_effect=OSError("no such file")):
-            self.assertEqual(enrich._run(["/usr/bin/curl", "http://x"]), "")
+        with mock.patch.object(enrich.procutil, "run_bounded", side_effect=OSError("no such file")):
+            self.assertEqual(enrich._run(["/usr/bin/some-helper", "http://x"]), "")
         enrich._engine_sink.set(None)
         self.assertEqual(sink, set())
 
     def test_an_installed_binary_maps_to_its_engine_token(self):
         self.assertEqual(enrich._engine_token("/usr/local/bin/testssl.sh"), "testssl")
         self.assertEqual(enrich._engine_token("/opt/nikto/program/nikto.pl"), "nikto")
-        self.assertIsNone(enrich._engine_token("/usr/bin/curl"))
+        self.assertIsNone(enrich._engine_token("/usr/bin/some-helper"))
 
     def test_a_pooled_probe_that_times_out_is_recorded_for_its_host(self):
         def timeout_nikto(ip, port, scheme):
@@ -114,7 +114,7 @@ class EngineFailureAccountingTests(unittest.TestCase):
         with mock.patch.object(enrich, "httpx_probe", return_value=([{"port": 80, "scheme": "http", "status": 200}], [])), \
              mock.patch.object(enrich, "nikto_probe", side_effect=timeout_nikto), \
              mock.patch.object(enrich.sources, "tool_exe", return_value=None), \
-             mock.patch.object(enrich.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
+             mock.patch.object(enrich.procutil, "run_bounded", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
             out = enrich.enrich_host(self.IP, self._rec(), {"nikto_enabled": "1"}, "", allow_shot=False)
         self.assertEqual(out["failed"], {"nikto"})
 
@@ -126,8 +126,8 @@ class EngineFailureAccountingTests(unittest.TestCase):
         self.assertEqual(out["failed"], {"nikto"})
         with mock.patch.object(enrich, "tls_probe", side_effect=RuntimeError("boom")):
             rec = {"ports": [{"port": 443, "proto": "tcp", "service": "https", "product": "", "version": ""}]}
-            out = enrich.enrich_host(self.IP, rec, {"tlsx_enabled": "1"}, "", allow_shot=False)
-        self.assertEqual(out["failed"], {"tlsx", "sslscan", "testssl"})
+            out = enrich.enrich_host(self.IP, rec, {"tlsx_enabled": "1", "nikto_enabled": "0", "httpx_enabled": "0"}, "", allow_shot=False)
+        self.assertEqual(out["failed"], {"openssl", "tlsx", "sslscan", "testssl"})
 
     def test_a_host_with_answering_engines_reports_no_failure(self):
         with mock.patch.object(enrich, "httpx_probe", return_value=([{"port": 80, "scheme": "http", "status": 200}], [])), \
@@ -159,7 +159,7 @@ class TestsslParsingTests(unittest.TestCase):
         sink = set()
         enrich._engine_sink.set(sink)
         with mock.patch.object(enrich.sources, "tool_exe", return_value="/opt/testssl/testssl.sh"), \
-             mock.patch.object(enrich.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
+             mock.patch.object(enrich.procutil, "run_bounded", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1)):
             self.assertEqual(enrich.testssl_probe("45.33.32.156", 443), [])
         enrich._engine_sink.set(None)
         self.assertEqual(sink, {"testssl"})

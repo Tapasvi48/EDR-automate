@@ -1,4 +1,4 @@
-"""Free passive OSINT sources for sub-domain / asset discovery, plus theHarvester and gau runners.
+"""Free passive OSINT sources for sub-domain / asset discovery, plus the gau and findomain runners (and theHarvester).
 
 Everything here is passive (public APIs or CT logs) and used only to widen discovery breadth beyond
 subfinder + amass + crt.sh. Keyless sources run by default; a few accept a genuinely-free API key for
@@ -169,6 +169,9 @@ def gather_subdomains(domain, s, phase=lambda m: None):
     # gau is a separate switch because one call walks the URL archives (bounded at 60 s below)
     if s.get("gau_enabled", "1") == "1" and sources.tool_exe("gau"):
         jobs.append(("gau", lambda: gau(domain)))
+    # findomain: certificate-transparency logs and the other passive APIs it ships with (bounded by findomain_timeout)
+    if s.get("findomain_enabled", "1") == "1" and sources.tool_exe("findomain"):
+        jobs.append(("findomain", lambda: findomain(domain)))
     if not jobs:
         return {}
     phase("passive OSINT · " + " + ".join(n for n, _ in jobs))
@@ -190,7 +193,7 @@ def gather_subdomains(domain, s, phase=lambda m: None):
 
 
 # ------------------------------------------------------------------ CLI OSINT tools
-def gau(domain, timeout=60):
+def gau(domain, timeout=None):
     """gau (lc/gau) pulls the URLs threat-intel archives remember for a domain; the hostnames inside them are names
     no certificate log published — private admin apps, staging boxes, CDN edges. Returns set(hosts).
 
@@ -200,6 +203,8 @@ def gau(domain, timeout=60):
     exe = sources.tool_exe("gau")
     if not exe:
         return set()
+    from .enrich import _tset
+    timeout = timeout or _tset("gau_timeout", 60)
     import subprocess
     try:
         p = subprocess.run([exe, "--subs", "--threads", "4", "--timeout", "10",
@@ -210,6 +215,37 @@ def gau(domain, timeout=60):
         return set()
     hosts = re.findall(r"https?://([^/:]+)", out)
     return _names_from(hosts, domain)
+
+
+def _findomain_env(home):
+    """The environment findomain runs with: no findomain_* variables (its API tokens, and the Discord / Slack /
+    Telegram webhooks its monitoring mode posts to, are all read from such variables), HOME and the working directory
+    an empty folder (it also reads a findomain.* config file there), and only the variables a binary needs."""
+    import os
+    keep = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+            "https_proxy", "http_proxy", "no_proxy")
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    env["HOME"] = home
+    return env
+
+
+def findomain(domain, timeout=None):
+    """findomain (Findomain/Findomain) passive sub-domain search: certificate-transparency logs (crt.sh, Cert
+    Spotter) and the keyless passive databases it ships with. Returns set(hosts).
+
+    Run as `findomain -t <domain> -q` only: no monitoring mode (-m, the one that posts to Discord / Slack / Telegram
+    webhooks), no --external-subdomains (which would start amass / subfinder), no resolving or port scan. It runs in
+    an empty folder with a scrubbed environment (`_findomain_env`), so no token, webhook or config file reaches it."""
+    exe = sources.tool_exe("findomain")
+    if not exe or not _DOM_RE.match(str(domain or "").lower()):
+        return set()
+    from .enrich import _run, _tset
+    import tempfile
+    timeout = timeout or _tset("findomain_timeout", 60)
+    with tempfile.TemporaryDirectory(prefix="findomain-") as home:
+        out = _run([exe, "-t", domain, "-q"], timeout=timeout, engine="findomain", partial=True,
+                   env=_findomain_env(home), cwd=home)
+    return _names_from(out.splitlines(), domain)
 
 
 def theharvester(domain, timeout=180):

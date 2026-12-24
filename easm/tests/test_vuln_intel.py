@@ -68,7 +68,7 @@ class NseParsing(unittest.TestCase):
         cmd = scanner._nmap_detail_cmd("198.51.100.7", [443], "standard", s)
         self.assertEqual(cmd.count("--script"), 1)   # one list: the command shows every script
         scripts = cmd[cmd.index("--script") + 1].split(",")
-        self.assertEqual(scripts[0], "default")
+        self.assertEqual(scripts[0], "(default and not external)")   # no script that makes the target fetch an outside site
         self.assertTrue({"vulners", "ssl-heartbleed", "smb-protocols"} <= set(scripts))
         self.assertEqual(cmd[cmd.index("--script-args") + 1], "vulners.mincvss=5")
         self.assertNotIn("-sC", cmd)

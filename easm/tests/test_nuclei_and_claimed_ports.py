@@ -74,7 +74,17 @@ class NucleiRunTests(unittest.TestCase):
         seen = {}
         with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(seen=seen)):
             scanner._run_nuclei(IP, [{"port": 80, "service": "http", "proto": "tcp"}], lambda m: None,
+                                extra_urls=crawled, status={}, s={"nuclei_crawled_urls": "1"})
+        self.assertEqual(seen["targets"], [f"http://{IP}:80", f"http://{IP}:80/login.php?a=1"])
+        seen.clear()
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(seen=seen)):
+            scanner._run_nuclei(IP, [{"port": 80, "service": "http", "proto": "tcp"}], lambda m: None,
                                 extra_urls=crawled, status={})
+        self.assertEqual(seen["targets"], [f"http://{IP}:80"])   # off by default: the base URL only
+        seen.clear()
+        with mock.patch.object(scanner, "_run_cancellable", side_effect=_fake_nuclei(seen=seen)):
+            scanner._run_nuclei(IP, [{"port": 80, "service": "http", "proto": "tcp"}], lambda m: None,
+                                extra_urls=crawled, status={}, s={"nuclei_crawled_urls": "1"})
         self.assertEqual(seen["targets"], [f"http://{IP}:80", f"http://{IP}:80/login.php?a=1"])
         self.assertEqual(len(scanner.nuclei_crawl_targets([f"http://{IP}/p{i}" for i in range(99)])), scanner.NUCLEI_CRAWL_CAP)
 

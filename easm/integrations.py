@@ -696,7 +696,8 @@ def self_test(name, s=None):
         else:
             return {"ok": False, "detail": f"Unknown connector: {name}", "proves": "unconfigured", "quota": None}
     except Exception as e:  # noqa: BLE001
-        ok, detail = False, f"Test failed: {str(e)[:300]}"
+        from . import sources as _src
+        ok, detail = False, f"Test failed: {_src.net_reason(e)}"[:400]
     unconfigured = not ok and re.search(r"required|not configured|No delivery channel", detail or "")
     return {"ok": ok, "detail": detail, "quota": None,
             "proves": CONNECTORS[name] if ok else ("unconfigured" if unconfigured else "unreachable")}

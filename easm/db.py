@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS scan_artifacts (
 CREATE INDEX IF NOT EXISTS ix_artifacts_scan ON scan_artifacts(scan_id, id);
 CREATE INDEX IF NOT EXISTS ix_artifacts_job ON scan_artifacts(job_id, id);
 CREATE INDEX IF NOT EXISTS ix_artifacts_tool ON scan_artifacts(tool, created_at);
+CREATE INDEX IF NOT EXISTS ix_artifacts_ip ON scan_artifacts(ip, id);
 
 CREATE TABLE IF NOT EXISTS hosts (
   ip TEXT PRIMARY KEY, ip_num INTEGER, target_id INTEGER, hostname TEXT, os_guess TEXT, up INTEGER DEFAULT 1,
@@ -243,6 +244,11 @@ CREATE TABLE IF NOT EXISTS remote_jobs (
   message TEXT, progress TEXT, cancel_requested INTEGER DEFAULT 0, result TEXT,
   FOREIGN KEY(node_id) REFERENCES scanner_nodes(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS ix_remote_jobs_node ON remote_jobs(node_id, status, id);
+-- scans a laptop console pushed here (easm/sync.py): one row per (scanner, laptop scan id), so a retried push is
+-- ingested once and an older scan can never be applied over a newer one of the same seed
+CREATE TABLE IF NOT EXISTS sync_pushes (
+  node_id INTEGER NOT NULL, source_scan_id INTEGER NOT NULL, target_value TEXT, source_started_at TEXT,
+  scan_id INTEGER, remote_job_id INTEGER, created_at TEXT, PRIMARY KEY (node_id, source_scan_id));
 CREATE INDEX IF NOT EXISTS ix_remote_jobs_status ON remote_jobs(status, id);
 CREATE INDEX IF NOT EXISTS ix_remote_jobs_target ON remote_jobs(target_id, status);
 """
@@ -323,6 +329,8 @@ DEFAULT_SETTINGS = {
     "sslscan_enabled": "1",                # protocol / cipher audit, Heartbleed
     "testssl_enabled": "1",                # fast protocol and cipher checks on the first TLS port per host
     "nikto_enabled": "1",                  # bounded safe web checks on up to two web ports per discovered host (installed in image)
+    "zap_enabled": "0",                    # OWASP ZAP passive baseline (spider + passive rules, no active scan); set by the
+                                           # scan policy: on in the Complete profile only
     "screenshot_enabled": "1",             # capture a page screenshot of each web service (httpx + local Chrome)
     "subfinder_enabled": "1",              # passive sub-domain discovery for domain targets
     "amass_enabled": "0",                  # OWASP Amass passive sub-domain enumeration for domain targets
@@ -343,7 +351,7 @@ DEFAULT_SETTINGS = {
     "theharvester_enabled": "0",           # theHarvester OSINT (sub-domains + emails) for domain targets (installed from GitHub)
     "wafw00f_enabled": "1",                # WAF fingerprint on web hosts (use if installed)
     "whatweb_enabled": "1",                # WhatWeb technology fingerprint on web hosts (use if installed)
-    "cdncheck_enabled": "1",               # cdncheck CDN/WAF classification (use if installed)
+    "cdncheck_enabled": "1",               # CDN / cloud-edge check from the providers' published IP ranges (easm/cdnranges.py; cdncheck removed)
     "mapcidr_enabled": "1",                # slice large CIDR/range seeds into shards so discovery runs in parallel
     # ---- concurrency (the effective deep-scan model) ----
     "scan_target_workers": "2",            # how many seed targets to scan in parallel (multi-seed speed)
@@ -383,6 +391,55 @@ DEFAULT_SETTINGS = {
     "os_detect_enabled": "1",              # nmap -O OS / device fingerprint on the live-host set (needs raw sockets)
     "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
+    "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
+    "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 20, standard 30, thorough 60)
+    "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
+    "outside_tls_insecure": "1",           # 1 = outside lookups (RDAP, RIPEstat, InternetDB, crt.sh, feeds) skip certificate checks, for a network that re-signs HTTPS (Zscaler); 0 = verify (put the proxy root CA in easm/certs)
+    "cve_match_enabled": "1",              # match every open port's version to CVEs (vulners, then NVD), beside nmap's vulners script
+    "cve_match_budget": "120",             # seconds of CVE lookups per host at most
+    "cve_match_max_per_port": "25",        # CVE findings kept per port (highest CVSS first)
+    "verify_workers": "16",                # nmap verification runs at once (one per live host)
+    "identity_workers": "8",               # RDAP / whois owner lookups at once at the end of a scan
+    "curl_timeout": "8",                   # curl web probe per URL (s)
+    "whatweb_timeout": "40",               # whatweb run (s), plus 10 s per URL
+    "openssl_timeout": "15",               # openssl s_client certificate read per port (s)
+    "sslscan_timeout": "90",               # sslscan per TLS port (s)
+    "nikto_timeout": "40",                 # nikto -maxtime per web port (s)
+    "zap_timeout": "180",                  # one ZAP passive baseline run per web port, JVM start to report (s)
+    "zap_include_info": "0",               # 1 = keep ZAP's informational alerts as findings too
+    "zap_parallel": "2",                   # ZAP runs (one JVM, -Xmx512m, each) at once in this scanner
+    "wafw00f_timeout": "40",               # wafw00f per URL (s)
+    "assetfinder_timeout": "120",          # assetfinder per domain (s)
+    "gau_timeout": "60",                   # gau per domain (s)
+    "dig_timeout": "60",                   # dig batch (s), plus 1 s per 4 names
+    "screenshot_timeout": "25",            # Chromium per page (s)
+    # ---- tools added Dec 2026 (each switchable, each with its own time limit; Connectors page) ----
+    "findomain_enabled": "1",              # findomain passive sub-domains (CT logs, passive APIs) beside gau, in OSINT sources
+    "findomain_timeout": "60",             # findomain per domain (s); what it printed before the limit is kept
+    "gospider_enabled": "0",               # gospider crawl beside hakrawler (same site only, no archive sources); 0 keeps Standard fast
+    "gospider_timeout": "60",              # gospider per host (s); what it printed before the limit is kept
+    "xnlinkfinder_enabled": "0",           # xnLinkFinder endpoints from the crawled HTML / JS (pages fetched by the scanner, same host)
+    "xnlinkfinder_timeout": "60",          # xnLinkFinder per host (s), page fetches included
+    "xnlinkfinder_pages": "30",            # most crawled pages per host handed to xnLinkFinder
+    "cdn_ranges_refresh_days": "7",        # refresh the CDN / cloud-edge range lists (easm/cdnranges.py) this often; 0 = never
+    "cdn_ranges_timeout": "20",            # each provider's range-list download (s)
+    # ---- per-step time limits: a step that runs out keeps what it found, is marked "no answer" (so it closes
+    #      nothing) and the scan goes on. Each limit ends the tool's whole process group, helpers included. ----
+    "nuclei_web_timeout": "300",           # one host's nuclei web pass (s)
+    "nuclei_net_timeout": "120",           # one host's nuclei network pass (SSH, FTP, SMTP, TLS ... services) (s)
+    "nuclei_parallel": "4",                # nuclei runs at once in this scanner (each already sends -rate-limit requests/s)
+    # ---- sync to a central console (a console on a laptop that sends its finished scans to the VM, easm/sync.py) ----
+    "sync_enabled": "0",                   # 1 = send each finished scan to the central console below
+    "sync_url": "",                        # the central console, e.g. https://10.20.30.40 (over the VPN)
+    "sync_node_id": "",                    # the scanner entry made for this laptop on the central console
+    "sync_token": "",                      # that scanner's token (sealed at rest, never returned by the API)
+    "sync_ca_pem": "",                     # CA certificate(s) of the central console's HTTPS certificate (PEM)
+    "sync_insecure": "0",                  # 1 = do not verify the central console's certificate (testing only)
+    "nuclei_crawled_urls": "0",            # 1 = also give nuclei up to 25 crawled pages per host (each runs every template again)
+    "nuclei_system_resolvers": "1",        # nuclei resolves names with this machine's own DNS servers, not public ones
+    "testssl_timeout": "90",               # one testssl.sh run (s); each connect / openssl call also has its own 5 s limit
+    "katana_timeout": "90",                # one host's katana crawl (s)
+    "udp_host_timeout": "180",             # nmap --host-timeout for the UDP pass (s); UDP on a filtered host is the slowest probe
     "port_close_misses": "2",              # consecutive authoritative scans a port/finding must be missing before it is closed/fixed
     "default_scanner_id": "",              # remote-only console (EASM_SCAN_MODE=remote): the scanner that gets every scan; empty = least busy online one
     "artifacts_enabled": "1",              # record every command a scan runs (Scan Artifacts); 0 records nothing, live or stored
@@ -392,7 +449,7 @@ DEFAULT_SETTINGS = {
     "artifact_retention_days": "30",       # prune stored command artifacts older than this; live scan view is unaffected
     "max_tool_procs": "12",                # process-wide cap on concurrent heavy scan tools (nmap/masscan/naabu/nuclei) across all scans
     "scan_exclusions": "",                 # never send packets here: comma/space list of IPs, CIDRs or a-b ranges (overrides any seed)
-    "cdn_skip_full_sweep": "1",            # cdncheck IPs before the sweep; CDN / shared-edge IPs get the top-port sweep only
+    "cdn_skip_full_sweep": "1",            # CDN-check IPs before the sweep; CDN / shared-edge IPs get the top-port sweep only
     # ---- scale (large ranges) ----
     "passive_max_ips": "8192",             # above this scope size the passive per-IP phase is skipped (it cannot do lakhs)
     "max_scope": "16777216",               # largest scope (addresses) a single target may hold (default /8 = 16.7M)
@@ -451,6 +508,8 @@ SECRET_SETTINGS = frozenset({
     "jira_token", "servicenow_pass", "siem_webhook_url", "siem_webhook_secret",
     # single sign-on (easm/sso.py)
     "sso_client_secret",
+    # the central console's scanner token used by the sync (easm/sync.py)
+    "sync_token",
 })
 SECRET_MASK = "********"
 

@@ -13,13 +13,13 @@
 
   /* dform is a top-level helper in app.js — use it when present, otherwise a local equivalent. */
   const r7date = (s) => (typeof dform === "function" ? dform(s)
-    : (!s ? "—" : (isNaN(new Date(s)) ? "—" : new Date(s).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))));
-  const r7dates = (s) => (!s ? "—" : (isNaN(new Date(s)) ? "—" : new Date(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
+    : (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))));
+  const r7dates = (s) => (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
   /* "Started 19 May 2025, 8:38" — the Import Feeds sub-line shape (spec §5). */
-  const r7stamp = (s) => { const d = new Date(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
+  const r7stamp = (s) => { const d = tsDate(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
   /* /overview.last_scan is a scan RECORD object, not a timestamp — normalise to a valid ISO string.
      null when no scan has completed, so callers show a dash instead of presenting "today" as a scan date. */
-  const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? new Date(s) : null; return d && !isNaN(d.getTime()) ? d.toISOString() : null; };
+  const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? tsDate(s) : null; return d && !isNaN(d.getTime()) ? d.toISOString() : null; };
 
   const r7link = (txt, attrs) => `<a href="#" ${attrs || ""} class="r7link hover:underline block max-w-[340px] truncate" title="${esc(txt)}">${esc(txt)}</a>`;
   const r7unspec = `<span class="inline-flex items-center gap-1.5 text-[#3c4048]">${ph("prohibit", "text-[13px] text-muted")}Unspecified</span>`;
@@ -262,6 +262,7 @@
       paint();
       return;
     }
+    if (typeof window.exAssets === "function") return window.exAssets(v);   // explorer.js: server-side search, facets and paging
     const COLS = 15;
     st.selected = st.selected || [];
     st.colFilters = st.colFilters || {};
@@ -511,8 +512,10 @@
     const subj = String(t.subject || "");
     const cn = subj.includes("=") ? subj.split("=").slice(1).join("=") : subj;
     const exp = t.expires || (t.not_valid_after || null);
-    const dl = t.days_left != null ? t.days_left
-      : (exp ? Math.round((new Date(exp).getTime() - Date.now()) / 864e5) : null);
+    // days left from the expiry date against today (floor, like the Certificates page); the scan-time days_left only
+    // when no date is stored — reading it first froze the countdown at the day of the scan
+    const expMs = exp ? tsDate(exp).getTime() : NaN;
+    const dl = !isNaN(expMs) ? Math.floor((expMs - Date.now()) / 864e5) : (t.days_left != null ? t.days_left : null);
     const key = ip + ":" + port;
     return {
       key, ip, port,
@@ -573,11 +576,14 @@
   }
 
   async function r7domains(v) {
-    const [dm, sd, hs] = await Promise.all([
+    const [dm, sd, hs, nm] = await Promise.all([
       api("/domains").catch(() => ({ rows: [], total: 0 })),
       api("/subdomains").catch(() => ({ rows: [] })),
       api("/hosts?size=500").catch(() => ({ rows: [] })),
+      // every named live host — /hosts above is a 500-row sample, which listed a third of the names the tiles count
+      api("/domains/names").catch(() => null),
     ]);
+    if (nm && nm.rows) { const have = new Set((hs.rows || []).map((x) => x.ip)); hs.rows = [...(hs.rows || []), ...nm.rows.filter((h) => !have.has(h.ip))]; }
     const ipsByTarget = {}, asnByIp = {};
     (hs.rows || []).forEach((h) => { const k = h.target_id; (ipsByTarget[k] = ipsByTarget[k] || []).push(h.ip); asnByIp[h.ip] = h.asn || ""; });
     const asnsFor = (ips) => [...new Set((ips || []).map((ip) => asnByIp[ip]).filter(Boolean))].join(", ") || "—";
@@ -715,7 +721,7 @@
     const findings = camps.reduce((a, c) => a + (c.findings || 0), 0);
     const crit = (ov.vulns && ov.vulns.critical) || 0;
     const dayAgo = Date.now() - 864e5;
-    const sameDay = camps.filter((c) => c.last_run_at && new Date(c.last_run_at).getTime() >= dayAgo).length;
+    const sameDay = camps.filter((c) => c.last_run_at && tsDate(c.last_run_at).getTime() >= dayAgo).length;
     const coverage = assets ? Math.max(6, Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100))) : 0;
     const stat = (n, l, go) => `<button ${go ? `data-vgo="${go}"` : "disabled"} class="text-left ${go ? "group cursor-pointer" : "cursor-default"}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 inline-flex items-center gap-1 ${go ? "group-hover:text-accent" : ""} transition-colors">${l}${go ? ph("caret-right", "text-[11px]") : ""}</div></button>`;
     const kpis = `<div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5 gap-x-4">
@@ -831,7 +837,7 @@
     (d.rows || []).forEach((v) => { if (!v.ip) return; add(byIp, v.ip, v); if (v.port != null) add(bySvc, v.ip + ":" + v.port, v); });
     return { byIp, bySvc };
   }
-  const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 864e5)));
+  const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - tsDate(iso).getTime()) / 864e5)));
 
   async function r7wsRows(key) {
     if (key === "identity") {
@@ -1413,18 +1419,34 @@
 
   // local engines: settings switch + icon + connector category. label/what/version come from /integrations tools.
   const R7_ENGINE = {
-    nmap: { sw: "nmap_enabled", i: "target", cat: "Port & Service Discovery", fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)")] },
+    nmap: { sw: "nmap_enabled", i: "target", cat: "Port & Service Discovery", note: "Without masscan it also finds the open ports (top 1,000 + major ports; the full 65,535 sweep needs masscan unless switched on below).",
+      fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)"), r7f("udp_host_timeout", "UDP per-host timeout (seconds)"),
+               r7f("nmap_version_intensity", "Version probes: light / full / 0-9 (empty = light, full on Complete)"), r7f("nmap_script_timeout", "Time limit per NSE script (seconds)"),
+               r7f("nmap_vuln_scripts", "Vulnerability scripts: vulners, ssl-heartbleed, smb-protocols (0 / 1)"),
+               r7f("nmap_full_sweep_without_masscan", "Full 65,535-port nmap sweep when masscan is missing (0 / 1, slow)"),
+               r7f("verify_workers", "Hosts verified at once (one nmap each)"), r7f("identity_workers", "RDAP / whois lookups at once")] },
     naabu: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Runs in the fast discovery phase — switch it with “Fast port discovery” in Settings → Scan pipeline." },
     masscan: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Chosen automatically for large ranges in the fast discovery phase (needs root)." },
-    nuclei: { sw: "nuclei_enabled", i: "bug", cat: "Vulnerability Scanning" },
-    nikto: { sw: "nikto_enabled", i: "shield-warning", cat: "Vulnerability Scanning", note: "Bounded, safe web-server checks on up to two web ports per host." },
+    nuclei: { sw: "nuclei_enabled", i: "bug", cat: "Vulnerability Scanning", note: "Never calls an out-of-band service (interact.sh / OAST): -ni, and templates tagged oast or interactsh are not loaded.",
+      fields: [r7f("nuclei_web_timeout", "Web pass limit per host (seconds)"), r7f("nuclei_net_timeout", "Network pass limit per host (seconds)"),
+               r7f("nuclei_parallel", "nuclei runs at once"), r7f("nuclei_crawled_urls", "Also test crawled pages (0 / 1, slow)")] },
+    nikto: { sw: "nikto_enabled", i: "shield-warning", cat: "Vulnerability Scanning", note: "Bounded, safe web-server checks on up to two web ports per host.", fields: [r7f("nikto_timeout", "Time limit per web port (seconds)")] },
+    zap: { sw: "zap_enabled", i: "bug", cat: "Vulnerability Scanning", note: "OWASP ZAP passive baseline on up to two web ports per host (Complete profile): a one-minute same-site spider, no forms posted, then ZAP's passive rules. No active scan; the OAST and call-home add-ons are removed and ZAP runs with -silent.",
+      fields: [r7f("zap_timeout", "Time limit per web port (seconds, JVM start to report)"), r7f("zap_include_info", "Keep informational alerts (0 / 1)"), r7f("zap_parallel", "ZAP runs at once (512 MB each)")] },
     httpx: { sw: "httpx_enabled", i: "globe-hemisphere-west", cat: "Web & TLS Fingerprinting" },
     tlsx: { sw: "tlsx_enabled", i: "certificate", cat: "Web & TLS Fingerprinting" },
-    sslscan: { sw: "sslscan_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting" },
-    testssl: { sw: "testssl_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting" },
-    katana: { sw: "katana_enabled", i: "path", cat: "Web & TLS Fingerprinting", note: "Crawls live web services for endpoints and feeds them to nuclei." },
-    whatweb: { sw: "whatweb_enabled", i: "tag", cat: "Web & TLS Fingerprinting" },
-    wafw00f: { sw: "wafw00f_enabled", i: "shield-check", cat: "Web & TLS Fingerprinting" },
+    sslscan: { sw: "sslscan_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting", fields: [r7f("sslscan_timeout", "Time limit per TLS port (seconds)")] },
+    testssl: { sw: "testssl_enabled", i: "lock-key", cat: "Web & TLS Fingerprinting", fields: [r7f("testssl_timeout", "Time limit per run (seconds)")] },
+    katana: { sw: "katana_enabled", i: "path", cat: "Web & TLS Fingerprinting", note: "Crawls live web services for endpoints (the site mirror and, when switched on, nuclei use them).",
+      fields: [r7f("katana_timeout", "Crawl time per host (seconds)")] },
+    whatweb: { sw: "whatweb_enabled", i: "tag", cat: "Web & TLS Fingerprinting", fields: [r7f("whatweb_timeout", "Time limit per run (seconds, +10 per URL)")] },
+    curl: { sw: "httpx_enabled", i: "globe-hemisphere-west", cat: "Web & TLS Fingerprinting", note: "Probes each web port (status, title, headers); replaced httpx.", fields: [r7f("curl_timeout", "Time limit per URL (seconds)")] },
+    openssl: { sw: "tlsx_enabled", i: "certificate", cat: "Web & TLS Fingerprinting", note: "Reads each TLS certificate; replaced tlsx.", fields: [r7f("openssl_timeout", "Time limit per port (seconds)")] },
+    hakrawler: { sw: "katana_enabled", i: "path", cat: "Web & TLS Fingerprinting", note: "Crawls live web services for same-site pages; replaced katana.", fields: [r7f("katana_timeout", "Crawl time per host (seconds)")] },
+    assetfinder: { sw: "subfinder_enabled", i: "binoculars", cat: "Domain Reconnaissance", note: "Passive sub-domains; replaced subfinder.", fields: [r7f("assetfinder_timeout", "Time limit per domain (seconds)")] },
+    dig: { sw: "dnsx_enabled", i: "globe", cat: "Domain Reconnaissance", note: "DNS records; replaced dnsx.", fields: [r7f("dig_timeout", "Time limit per batch (seconds)")] },
+    chromium: { sw: "screenshot_enabled", i: "camera", cat: "Web & TLS Fingerprinting", note: "Landing-page screenshots, with outside requests blocked.", fields: [r7f("screenshot_timeout", "Time limit per page (seconds)")] },
+    wafw00f: { sw: "wafw00f_enabled", i: "shield-check", cat: "Web & TLS Fingerprinting", fields: [r7f("wafw00f_timeout", "Time limit per URL (seconds)")] },
     cdncheck: { sw: "cdncheck_enabled", i: "cloud", cat: "Web & TLS Fingerprinting" },
     subfinder: { sw: "subfinder_enabled", i: "binoculars", cat: "Domain Reconnaissance" },
     amass: { sw: "amass_enabled", i: "binoculars", cat: "Domain Reconnaissance" },
@@ -1432,10 +1454,13 @@
     dnsx: { sw: "dnsx_enabled", i: "globe", cat: "Domain Reconnaissance" },
     theharvester: { sw: "theharvester_enabled", i: "magnifying-glass", cat: "Domain Reconnaissance" },
     asnmap: { sw: "asnmap_enabled", i: "map-trifold", cat: "Domain Reconnaissance", fields: [r7f("pdcp_key", "ProjectDiscovery Cloud key (org lookups)", "password")] },
-    gau: { sw: "gau_enabled", i: "link", cat: "Domain Reconnaissance", note: "Harvests archived URLs from Wayback, CommonCrawl, OTX and urlscan, then keeps the hostnames inside them. Slow (~100 s per domain) but finds names no certificate log published." },
+    findomain: { sw: "findomain_enabled", i: "binoculars", cat: "Domain Reconnaissance", note: "Passive sub-domains from certificate-transparency logs and passive DNS APIs, beside gau in OSINT sources. Runs with no tokens, webhooks or config file (its monitoring mode is never used).", fields: [r7f("findomain_timeout", "Time limit per domain (seconds)")] },
+    gospider: { sw: "gospider_enabled", i: "tree-structure", cat: "Web & TLS Fingerprinting", note: "Second crawler beside hakrawler (off on Standard to keep it fast): links, forms, JS files and robots.txt of the same site only — no archive sources, no sub-domains, no redirects followed.", fields: [r7f("gospider_timeout", "Crawl time per host (seconds)")] },
+    xnlinkfinder: { sw: "xnlinkfinder_enabled", i: "link", cat: "Web & TLS Fingerprinting", note: "Pulls endpoints out of the crawled HTML and JavaScript. The scanner fetches the pages (same host only) and xnLinkFinder reads them from disk, so it requests nothing itself.", fields: [r7f("xnlinkfinder_timeout", "Time limit per host (seconds)"), r7f("xnlinkfinder_pages", "Most pages per host")] },
+    gau: { sw: "gau_enabled", i: "link", cat: "Domain Reconnaissance", note: "Harvests archived URLs from OTX and urlscan, then keeps the hostnames inside them.", fields: [r7f("gau_timeout", "Time limit per domain (seconds)")] },
     mapcidr: { sw: "mapcidr_enabled", i: "map", cat: "Port & Service Discovery", note: "Slices a large range seed into shards so masscan/naabu sweep them in parallel. Used only for range seeds bigger than the discovery_shard_ips setting." },
   };
-  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "tlsx", "sslscan", "testssl", "katana", "whatweb", "wafw00f", "cdncheck", "subfinder", "amass", "bbot", "dnsx", "gau", "theharvester", "asnmap"];
+  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "zap", "httpx", "curl", "tlsx", "openssl", "sslscan", "testssl", "katana", "hakrawler", "gospider", "xnlinkfinder", "whatweb", "wafw00f", "chromium", "cdncheck", "subfinder", "assetfinder", "amass", "bbot", "dnsx", "dig", "gau", "findomain", "theharvester", "asnmap"];
 
   // passive internet databases — switched by membership of the passive_sources list, never by packets to the target
   const R7_PSRC = [
@@ -1467,10 +1492,12 @@
   /* who builds each engine — shown under the name instead of a generic "Open-source engine" */
   const R7_VENDOR = { nmap: "Nmap Project", naabu: "ProjectDiscovery", nuclei: "ProjectDiscovery", httpx: "ProjectDiscovery",
     tlsx: "ProjectDiscovery", katana: "ProjectDiscovery", cdncheck: "ProjectDiscovery", subfinder: "ProjectDiscovery",
-    dnsx: "ProjectDiscovery", asnmap: "ProjectDiscovery", masscan: "Robert Graham · open source", nikto: "CIRT.net",
+    dnsx: "ProjectDiscovery", asnmap: "ProjectDiscovery", masscan: "Robert Graham · open source", nikto: "CIRT.net", zap: "ZAP project · open source",
     sslscan: "rbsec · open source", testssl: "testssl.sh project", whatweb: "MorningStar Security", wafw00f: "EnableSecurity",
     amass: "OWASP", theharvester: "Christian Martorella · open source",
-    gau: "Luca Carettoni · open source", mapcidr: "ProjectDiscovery" };
+    gau: "Luca Carettoni · open source", mapcidr: "ProjectDiscovery", findomain: "Findomain · open source",
+    gospider: "jaeles-project · open source", xnlinkfinder: "xnl-h4ck3r · open source", hakrawler: "hakluke · open source",
+    assetfinder: "tomnomnom · open source", curl: "curl project", openssl: "OpenSSL Project", dig: "ISC BIND", chromium: "Chromium project" };
   /* vendor logos, stored in /static/logos so they load offline inside the sandbox (no third-party fetch at runtime) */
   const R7_LOGO = {
     "engine:nmap": "nmap.png", "engine:naabu": "projectdiscovery.png", "engine:nuclei": "projectdiscovery.png", "engine:httpx": "projectdiscovery.png",
@@ -1527,8 +1554,15 @@
         desc: c.desc, detected: true, on: c.sw ? s[c.sw] === "1" : hasKey, needsKey: !c.sw && !hasKey, sw: c.sw, fields: c.fields || [], note: c.note || "",
         test: c.fields && c.fields.length ? c.fields[0].k : (c.sw || c.tok), paid: c.paid || false });
     });
+    out.push({ id: "cdnranges", n: "CDN / cloud-edge ranges", p: "Aether", i: "cloud", cat: "Port & Service Discovery", ver: "local lists",
+      desc: "Recognises CDN and shared-edge addresses (Cloudflare, Fastly, CloudFront, Google, Akamai) from each provider's published IP range list, so they get the top-port sweep only. Replaced cdncheck; no packet goes to the address.",
+      detected: true, on: s.cdncheck_enabled === "1", sw: "cdncheck_enabled",
+      fields: [r7f("cdn_ranges_refresh_days", "Refresh the range lists every N days (0 = never)"), r7f("cdn_ranges_timeout", "Time limit per list download (seconds)")],
+      note: "The lists ship with the scanner and the image build refreshes them; a scanner with internet refreshes its copy in the background at most once per period. Nothing is downloaded when EASM_OFFLINE=1." });
     out.push({ id: "rdap", n: "RDAP whois + RIPEstat", p: "RIRs", i: "identification-card", cat: "Passive Data Sources", ver: "keyless",
-      desc: "Owner, net range, abuse contact, announced prefix and origin AS for every discovered address. Always on.", detected: true, on: true, sw: null, fields: [], locked: true, note: "Core attribution data — always queried, cannot be turned off." });
+      desc: "Owner, net range, abuse contact, announced prefix and origin AS for every discovered address. Always on.", detected: true, on: true, sw: null, locked: true,
+      fields: [r7f("outside_tls_insecure", "Allow untrusted certificates for outside lookups (1 = on, 0 = off)")],
+      note: "Core attribution data — always queried, cannot be turned off. With “Allow untrusted certificates” on (the default), RDAP, RIPEstat, InternetDB, crt.sh and the reputation / OSINT lookups work through a network that re-signs HTTPS (Zscaler) with no CA file; set 0 to check certificates (then put the proxy's root CA in easm/certs)." });
     out.push({ id: "nessus", n: "Nessus", p: "Tenable", i: "bug", cat: "Vulnerabilities", ver: r7ver(n.version) || "",
       desc: "Authenticated deep vulnerability scanning. On Manager / Tenable.io / Tenable.sc, EASM launches scans over the API. On Nessus Essentials / Professional (where Tenable blocks the scan API), run the scan in the Nessus UI and use “Import results now” to pull the findings in.", detected: true,
       on: s.nessus_enabled === "1", sw: "nessus_enabled", test: "nessus", importAction: "/nessus/import-results", paid: true, status: n.ok ? `connected · ${esc(n.licence || "ok")} ${esc(n.version || "")}` : (n.enabled ? esc(n.error || "unreachable") : "not configured"),
@@ -1737,7 +1771,7 @@
             <span class="text-[12.5px] ${c.on ? "text-[#1e7f4f]" : "text-[#6b7280]"}">${c.on ? "Turned on" : "Turned off"}</span></div></div>`;
         b.innerHTML = `<div class="text-[14px] font-semibold text-[#17181c] mb-1">Connector settings</div>
           <div class="text-[13px] text-[#6b7280] mb-4 leading-relaxed">${esc(c.note || "Saved to the Aether settings store — the next scan picks it up.")}</div>
-          ${c.locked ? `<div class="r7card p-4 text-[13px] text-[#6b7280] leading-relaxed">Always on, no credentials and nothing to tune: this is core platform data that every scan uses.</div>` : `
+          ${c.locked && !(c.fields || []).length ? `<div class="r7card p-4 text-[13px] text-[#6b7280] leading-relaxed">Always on, no credentials and nothing to tune: this is core platform data that every scan uses.</div>` : `
             ${swRow}${rows || `<div class="py-3 text-[13px] text-[#6b7280]">No settings for this connector — use the switch above.</div>`}
             <div class="flex items-center gap-2 mt-5 flex-wrap">
               <button data-cn-save class="h-9 px-4 rounded-md text-[14px] font-medium text-white" style="background:#2b4bf2">Save configuration</button>

@@ -33,7 +33,8 @@ def _get(url, timeout=20, params=None, retries=2):
         try:
             r = _session().get(url, timeout=timeout, params=params, allow_redirects=True)
         except Exception as e:  # noqa: BLE001
-            last = str(e)[:160]
+            from . import sources as _src
+            last = _src.net_reason(e)
             time.sleep(0.6 * (attempt + 1))
             continue
         if r.status_code == 404:
@@ -202,8 +203,11 @@ def host_identity(ip):
     with _IDENT_LOCK:
         if key in _IDENT_CACHE:
             return _IDENT_CACHE[key]
-    route, _ = routing(ip)
-    whois, _ = rdap_ip(ip)
+    route, rerr = routing(ip)
+    whois, werr = rdap_ip(ip)
+    if not route and not whois:
+        # both lookups failed (a certificate error, a blocked network): nothing to cache, ask again next time
+        return {"errors": {"routing": rerr or "no answer", "whois": werr or "no answer"}}
     route = route or {}
     whois = whois or {}
     ident = {"asn": route.get("origin", ""), "asn_holder": route.get("holder", ""),

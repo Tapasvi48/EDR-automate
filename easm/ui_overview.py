@@ -1,0 +1,220 @@
+"""Overview (landing page) insights API: everything the Overview adds on top of /api/easm/overview, in one call.
+
+GET /api/easm/overview/insights — read-only, aggregated in SQL (plus one pass over the certificates, shared with the
+Certificates page so both count the same rows). It answers in a few tens of milliseconds on thousands of hosts.
+
+  insights   top observations on the surface, grouped by severity, each with the rows it covers, the distinct hosts
+             it touches and the deep link (#route?filter) of the list page that shows exactly those rows:
+             known-exploited CVEs, critical findings, expired / expiring / self-signed certificates, deprecated TLS,
+             risky exposed services (remote desktop, Telnet, databases, in-memory stores, file sharing, SNMP),
+             login / admin panels, cleartext HTTP, and services no engine is recorded for.
+  trend      the surface as it stood when each of the last scans ended: live hosts, open ports, open findings.
+             Rebuilt from first_seen / last_seen, so a port that is closed now still counts at the scans that saw it
+             open; the last point equals today's totals. Each point also carries what that scan itself recorded.
+  since      changes written by each seed's latest ended scan, grouped (new hosts, new / closed ports, new / fixed
+             findings, certificate changes), with the scan ids so the Changes page can show exactly those rows.
+  inventory  asset counts by type (IP addresses, services, web apps, certificates, domains, sub-domains, identities)
+             and the on-premises / cloud split over every live host.
+  seeds      per seed: live hosts, open services, open findings (critical, high, KEV), last scan.
+"""
+from fastapi import APIRouter
+
+from . import db, ui_certweb, ui_exposure
+
+router = APIRouter()
+
+_NOT_TELCO = "vuln_id NOT LIKE 'telco-exposure-%'"
+_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+# exposed services that should rarely face the internet: (key, severity, title, detail, ports)
+RISKY_SERVICES = [
+    ("svc-remote", "high", "Remote desktop exposed", "RDP or VNC reachable from the internet", (3389, 5900, 5901)),
+    ("svc-telnet", "high", "Telnet exposed", "Cleartext remote login on port 23", (23, 2323)),
+    ("svc-db", "high", "Databases exposed", "MySQL, PostgreSQL, MSSQL, Oracle, MongoDB, Elasticsearch, CouchDB",
+     (3306, 5432, 1433, 1521, 27017, 27018, 9200, 9300, 5984, 9042)),
+    ("svc-cache", "high", "In-memory stores exposed", "Redis or Memcached reachable from the internet", (6379, 11211)),
+    ("svc-files", "medium", "File sharing exposed", "SMB, NetBIOS, FTP or NFS", (445, 139, 21, 2049)),
+    ("svc-mgmt", "medium", "Legacy management protocols", "SNMP or PPTP reachable from the internet", (161, 1723)),
+]
+
+# hosting providers whose address space counts as cloud in the on-premises / cloud split (org or ASN holder)
+_CLOUD_WORDS = ("amazon", "aws", "google", "azure", "microsoft", "cloudflare", "oracle", "alibaba", "digitalocean",
+                "hetzner", "ibm", "akamai", "fastly", "linode", "ovh", "vultr", "tencent")
+_PRIV_LOCAL = {"root", "admin", "administrator", "postmaster", "webmaster", "hostmaster", "abuse", "sysadmin", "devops",
+               "security"}
+
+
+def _int(v):
+    return int(v or 0)
+
+
+def _q(route, **kw):
+    """#route?k=v deep link; values with | are kept as-is (the list pages split them)."""
+    qs = "&".join(f"{k}={v}" for k, v in kw.items() if v not in (None, ""))
+    return f"#{route}" + (f"?{qs}" if qs else "")
+
+
+def _insights(c):
+    out = []
+
+    def add(key, sev, title, detail, count, assets, href, noun):
+        if count:
+            out.append({"key": key, "severity": sev, "title": title, "detail": detail, "count": _int(count),
+                        "assets": _int(assets), "noun": noun, "href": href})
+
+    # findings: every open one (the Vulnerabilities page with evidence=all counts the same rows)
+    k = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip), COUNT(DISTINCT vuln_id) FROM vulns
+                      WHERE status='open' AND kev=1 AND {_NOT_TELCO}""").fetchone()
+    add("kev", "critical", "Known-exploited vulnerabilities",
+        f"{_int(k[2])} CVE{'s' if _int(k[2]) != 1 else ''} on the CISA KEV list — remediate first", k[0], k[1],
+        _q("vulns", kev=1, evidence="all"), "finding")
+    cr = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip) FROM vulns
+                       WHERE status='open' AND severity='critical' AND {_NOT_TELCO}""").fetchone()
+    add("critical", "critical", "Critical findings", "Open findings rated critical", cr[0], cr[1],
+        _q("vulns", severity="critical", evidence="all"), "finding")
+
+    # certificates: the Certificates page's own loader, so the counts match its tiles and filters
+    certs, _groups, _icpt = ui_certweb._load_certs()
+    exp = [x for x in certs if x["bucket"] == "expired"]
+    soon = [x for x in certs if x["bucket"] in ("d7", "d30")]
+    weak = [x for x in certs if x["weak"]]
+    selfs = [x for x in certs if x["self_signed"]]
+    hosts = lambda xs: len({x["ip"] for x in xs})   # noqa: E731
+    add("cert-expired", "high", "Expired certificates", "Browsers and clients reject these endpoints", len(exp), hosts(exp),
+        _q("certificates", bucket="expired"), "certificate")
+
+    # risky services: one grouped pass over the open ports of every listed port number
+    allports = sorted({p for *_x, ports in RISKY_SERVICES for p in ports})
+    per = {r[0]: (r[1], r[2]) for r in c.execute(
+        f"""SELECT port, COUNT(*), COUNT(DISTINCT ip) FROM ports WHERE state='open' AND port IN ({','.join('?' * len(allports))})
+            GROUP BY port""", allports)}
+    ip_rows = {}
+    if per:
+        for ip, port in c.execute(f"SELECT ip, port FROM ports WHERE state='open' AND port IN ({','.join('?' * len(allports))})",
+                                  allports):
+            ip_rows.setdefault(port, set()).add(ip)
+    for key, sev, title, detail, ports in RISKY_SERVICES:
+        n = sum(per.get(p, (0, 0))[0] for p in ports)
+        h = len(set().union(*[ip_rows.get(p, set()) for p in ports])) if n else 0
+        present = [p for p in ports if per.get(p)]
+        add(key, sev, title, detail, n, h, _q("qservices", port="|".join(str(p) for p in present)), "service")
+
+    add("cert-weak", "medium", "Deprecated TLS protocols", "TLS 1.0 / 1.1 or SSL still offered", len(weak), hosts(weak),
+        _q("certificates", weak=1), "certificate")
+    add("cert-soon", "medium", "Certificates expiring within 30 days", "Renew before they lapse", len(soon), hosts(soon),
+        _q("certificates", bucket="soon"), "certificate")
+
+    # web: login / admin panels (same title pattern as Web exposure) and cleartext HTTP answering 2xx
+    pn, ph_ = 0, set()
+    for title, n, ips in c.execute("""SELECT TRIM(title), COUNT(*), GROUP_CONCAT(DISTINCT ip) FROM web
+                                      WHERE COALESCE(TRIM(title),'')<>'' GROUP BY TRIM(title)"""):
+        if ui_certweb.PANEL_RE.search(title):
+            pn += n
+            ph_.update(str(ips or "").split(","))
+    add("web-panels", "medium", "Login and admin panels", "Sign-in or administration pages reachable from the internet",
+        pn, len(ph_ - {""}), _q("webexposure", panel=1), "web app")
+    ct = c.execute("SELECT COUNT(*), COUNT(DISTINCT ip) FROM web WHERE scheme='http' AND status BETWEEN 200 AND 299").fetchone()
+    add("web-cleartext", "low", "Cleartext HTTP", "Pages served over http:// without a redirect to HTTPS", ct[0], ct[1],
+        _q("webexposure", cleartext=1), "web app")
+    add("cert-self", "low", "Self-signed certificates", "Not issued by a public certificate authority", len(selfs), hosts(selfs),
+        _q("certificates", self_signed=1), "certificate")
+    # most severe first; known-exploited always leads, then the observations that touch the most hosts
+    out.sort(key=lambda r: (_SEV_ORDER.get(r["severity"], 9), r["key"] != "kev", -r["assets"], -r["count"]))
+    return out, {"total": len(certs), "expired": len(exp), "soon": len(soon)}
+
+
+def _trend(c, limit=12):
+    pts = [dict(r) for r in c.execute(
+        f"""SELECT s.id, s.finished_at, s.started_at, s.status, s.scope, s.ips_up, s.ports_found, s.vulns_found, s.changes,
+                   t.label target_label FROM scans s LEFT JOIN targets t ON t.id=s.target_id
+            WHERE {ui_exposure._ended('s.')} ORDER BY s.finished_at DESC, s.id DESC LIMIT ?""", (limit,))]
+    pts.reverse()
+    for p in pts:
+        t = p["finished_at"]
+        p["hosts"] = c.execute("SELECT COUNT(*) FROM hosts WHERE first_seen<=? AND (up=1 OR last_seen>=?)", (t, t)).fetchone()[0]
+        p["ports"] = c.execute("""SELECT COUNT(*) FROM ports WHERE first_seen<=? AND
+                                  (state='open' OR (state NOT IN ('claimed','unverified') AND last_seen>=?))""", (t, t)).fetchone()[0]
+        p["findings"] = c.execute(f"""SELECT COUNT(*) FROM vulns WHERE {_NOT_TELCO} AND first_seen<=? AND
+                                     (status='open' OR last_seen>=?)""", (t, t)).fetchone()[0]
+    now = {"hosts": c.execute("SELECT COUNT(*) FROM hosts WHERE up=1").fetchone()[0],
+           "ports": c.execute("SELECT COUNT(*) FROM ports WHERE state='open'").fetchone()[0],
+           "findings": c.execute(f"SELECT COUNT(*) FROM vulns WHERE status='open' AND {_NOT_TELCO}").fetchone()[0]}
+    return {"points": pts, "now": now}
+
+
+def _since(c):
+    ids = ui_exposure._latest_scans(c, None)
+    groups = {k: {"n": 0, "kinds": list(v)} for k, v in ui_exposure._CHANGE_GROUPS.items()}
+    out = {"scan_ids": ids, "total": 0, "groups": groups, "last_scan": None, "previous_finished_at": None}
+    if not ids:
+        return out
+    qm = ",".join("?" * len(ids))
+    known = {k: g for g, ks in ui_exposure._CHANGE_GROUPS.items() for k in ks}
+    for kind, n in c.execute(f"SELECT kind, COUNT(*) FROM changes WHERE scan_id IN ({qm}) GROUP BY kind", ids):
+        g = known.get(kind)
+        if g:
+            groups[g]["n"] += n
+        out["total"] += n
+    r = c.execute(f"""SELECT s.id, s.status, s.started_at, s.finished_at, s.scope, t.label target_label FROM scans s
+                      LEFT JOIN targets t ON t.id=s.target_id WHERE s.id IN ({qm})
+                      ORDER BY s.finished_at DESC, s.id DESC LIMIT 1""", ids).fetchone()
+    out["last_scan"] = dict(r) if r else None
+    out["previous_finished_at"] = c.execute(
+        f"SELECT MAX(finished_at) FROM scans WHERE {ui_exposure._ENDED} AND id NOT IN ({qm})", ids).fetchone()[0]
+    return out
+
+
+def _inventory(c, certs_total):
+    cloud_sql = " OR ".join(["LOWER(COALESCE(org,'') || ' ' || COALESCE(asn_holder,'')) LIKE ?"] * len(_CLOUD_WORDS))
+    h = c.execute(f"SELECT COUNT(*), SUM(CASE WHEN {cloud_sql} THEN 1 ELSE 0 END) FROM hosts WHERE up=1",
+                  [f"%{w}%" for w in _CLOUD_WORDS]).fetchone()
+    names = {str(r[0]).lower() for r in c.execute(
+        "SELECT value FROM identities UNION SELECT account FROM leaked_creds") if r[0]}
+    priv = sum(1 for n in names if n.split("@")[0] in _PRIV_LOCAL)
+    one = lambda sql: _int(c.execute(sql).fetchone()[0])   # noqa: E731
+    return {
+        "hosts": _int(h[0]), "cloud": _int(h[1]), "on_prem": _int(h[0]) - _int(h[1]),
+        "services": one("SELECT COUNT(*) FROM ports WHERE state='open'"),
+        "web": one("SELECT COUNT(*) FROM web"),
+        "certificates": certs_total,
+        "domains": one("SELECT COUNT(DISTINCT value) FROM targets WHERE kind IN ('domain','host')"),
+        "subdomains": one("SELECT COUNT(*) FROM subdomains"),
+        "identities": len(names), "privileged_identities": priv,
+        "seeds": one("SELECT COUNT(*) FROM targets WHERE enabled=1"),
+    }
+
+
+def _seeds(c):
+    seeds = [dict(r) for r in c.execute("""SELECT id, label, kind, value, enabled, last_scan_at, COALESCE(NULLIF(surface,''),'external') surface
+                                           FROM targets ORDER BY id""")]
+    hc = dict(c.execute("SELECT target_id, COUNT(*) FROM hosts WHERE up=1 GROUP BY target_id").fetchall())
+    pc = dict(c.execute("SELECT h.target_id, COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' GROUP BY h.target_id").fetchall())
+    vc = {r[0]: r[1:] for r in c.execute(f"""SELECT h.target_id, COUNT(*), SUM(v.severity='critical'), SUM(v.severity='high'), SUM(v.kev=1)
+                                             FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open' AND v.{_NOT_TELCO}
+                                             GROUP BY h.target_id""")}
+    for s in seeds:
+        tot, crit, high, kev = vc.get(s["id"], (0, 0, 0, 0))
+        s.update(hosts=_int(hc.get(s["id"])), services=_int(pc.get(s["id"])), findings=_int(tot), critical=_int(crit),
+                 high=_int(high), kev=_int(kev))
+    seeds.sort(key=lambda s: (-s["critical"], -s["findings"], -s["hosts"], s["id"]))
+    return seeds
+
+
+def build():
+    c = db.get_conn()
+    insights, certs = _insights(c)
+    return {
+        "generated_at": db.iso(),
+        "insights": insights,
+        "certs": certs,
+        "trend": _trend(c),
+        "since": _since(c),
+        "inventory": _inventory(c, certs["total"]),
+        "seeds": _seeds(c),
+    }
+
+
+@router.get("/api/easm/overview/insights")
+def overview_insights():
+    return build()
+

@@ -1,0 +1,7 @@
+# Shell scripts run inside Linux containers and on Linux hosts: keep them LF even on a Windows checkout,
+# or the "#!/bin/sh" line ends in a carriage return and the container fails with "no such file or directory".
+*.sh text eol=lf
+Caddyfile text eol=lf
+*.conf text eol=lf
+Dockerfile text eol=lf
+*.ps1 text eol=crlf

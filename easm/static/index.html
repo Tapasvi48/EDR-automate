@@ -12,20 +12,26 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <script>
+    /* theme before first paint: saved choice (aether.theme = dark|light) or the OS setting; theme.js adds the toggle */
+    (function () { try { var t = localStorage.getItem("aether.theme"), d = t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+      var r = document.documentElement; r.classList.toggle("dark", d); r.style.colorScheme = d ? "dark" : "light"; } catch (e) {} })();
+  </script>
+  <link rel="stylesheet" href="/static/theme-colors.css">
   <script src="https://unpkg.com/@phosphor-icons/web@2.1.1"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <script>
-    tailwind.config = { theme: { extend: {
+    tailwind.config = { darkMode: "class", theme: { extend: {
       fontFamily: { sans: ["Inter", "ui-sans-serif", "system-ui", "sans-serif"], display: ["Inter", "ui-sans-serif", "sans-serif"], mono: ["JetBrains Mono", "ui-monospace", "monospace"] },
+      /* every token reads a CSS variable (RGB triplet) so html.dark switches the whole console; see :root / html.dark below */
       colors: {
-        /* light console palette — legacy token names kept so every view stays wired */
-        bg: "#f4f6fa", surface: "#ffffff", surface2: "#f1f4f9", elevated: "#e6ecf5",
-        border: "#e2e7ef", borderStrong: "#c4cddb",
-        fg: "#16202c", fg2: "#3f4b5a", muted: "#77828f",
-        accent: "#2f6bed", accent2: "#1e50c9",
-        good: "#0f9d63", warn: "#c77700", crit: "#dc2626", serious: "#ea580c", info: "#2563eb",
-        brand: "#2f6bed",
+        bg: "rgb(var(--c-bg) / <alpha-value>)", surface: "rgb(var(--c-surface) / <alpha-value>)", surface2: "rgb(var(--c-surface2) / <alpha-value>)", elevated: "rgb(var(--c-elevated) / <alpha-value>)",
+        border: "rgb(var(--c-border) / <alpha-value>)", borderStrong: "rgb(var(--c-borderStrong) / <alpha-value>)",
+        fg: "rgb(var(--c-fg) / <alpha-value>)", fg2: "rgb(var(--c-fg2) / <alpha-value>)", muted: "rgb(var(--c-muted) / <alpha-value>)",
+        accent: "rgb(var(--c-accent) / <alpha-value>)", accent2: "rgb(var(--c-accent2) / <alpha-value>)",
+        good: "rgb(var(--c-good) / <alpha-value>)", warn: "rgb(var(--c-warn) / <alpha-value>)", crit: "rgb(var(--c-crit) / <alpha-value>)", serious: "rgb(var(--c-serious) / <alpha-value>)", info: "rgb(var(--c-info) / <alpha-value>)",
+        brand: "rgb(var(--c-brand) / <alpha-value>)",
       },
       borderRadius: { xl: "12px", "2xl": "14px", "3xl": "18px" },
     } } };
@@ -67,6 +73,8 @@
     html { scroll-behavior: smooth; }
     /* no single orphaned word on the last line of descriptions; headings stay balanced */
     p, .text-muted, [data-desc] { text-wrap: pretty; }
+    /* a utility asking for one line wins over the pretty-wrap rule above (it otherwise broke nowrap labels) */
+    .whitespace-nowrap, .truncate { text-wrap: nowrap; }
     h1, h2, h3, #page-title { text-wrap: balance; }
     *:focus-visible { outline: 2px solid #2f6bed; outline-offset: 2px; border-radius: 8px; }
     /* utility `outline-none` must not hide the keyboard ring on buttons, links, menu items and form controls */
@@ -205,6 +213,160 @@
     .fc-tab.active .fc-tabn { background: #fbe3dd; color: #b3261e; }
     @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
   </style>
+  <style id="theme-vars">
+    /* ---- theme tokens: RGB triplets so Tailwind can add alpha (bg-crit/12). Light = default, html.dark = dark.
+       Light values are tuned to WCAG AA (4.5:1) for text on white and on the page background. */
+    :root {
+      --c-bg: 244 246 250; --c-surface: 255 255 255; --c-surface2: 241 244 249; --c-elevated: 230 236 245;
+      --c-border: 226 231 239; --c-borderStrong: 196 205 219;
+      --c-fg: 22 32 44; --c-fg2: 63 75 90; --c-muted: 100 111 125;
+      --c-accent: 42 99 224; --c-accent2: 30 80 201; --c-accent-solid: 47 107 237; --c-crit-solid: 220 38 38;
+      --c-good: 10 125 80; --c-warn: 150 88 0; --c-crit: 200 30 30; --c-serious: 180 60 10; --c-info: 31 91 216; --c-brand: 47 107 237;
+      --c-row-hover: 247 249 252; --c-thead: 247 249 252; --shadow-card: 0 1px 2px rgba(16,24,40,.05);
+    }
+    html.dark {
+      color-scheme: dark;
+      --c-bg: 14 19 26; --c-surface: 21 27 36; --c-surface2: 27 35 48; --c-elevated: 35 45 59;
+      --c-border: 42 52 65; --c-borderStrong: 58 70 86;
+      --c-fg: 230 235 241; --c-fg2: 185 195 207; --c-muted: 143 154 168;
+      --c-accent: 91 147 255; --c-accent2: 138 178 255; --c-accent-solid: 47 107 237; --c-crit-solid: 200 46 46;
+      --c-good: 52 195 137; --c-warn: 229 164 59; --c-crit: 242 102 95; --c-serious: 245 136 62; --c-info: 100 160 255; --c-brand: 91 147 255;
+      --c-row-hover: 27 35 48; --c-thead: 27 35 48; --shadow-card: 0 1px 2px rgba(0,0,0,.35);
+    }
+    /* both themes: secondary text reads at AA contrast (was #77828f / #8b95a3, 3.0-3.9:1) */
+    .lbl, .eyebrow, th, .kbd, .nav-sec, .nav-band, .nav-group, .r7tab { color: rgb(var(--c-muted)); }
+    .nav-sec:hover, .nav-band:hover, .r7tab:hover, .r7tab.on { color: rgb(var(--c-fg)); }
+    .nav-sec.on { color: rgb(var(--c-accent)); }
+    .tile-r7blue2 { background: #3570b8; }   /* white label on #3d7cc4 was 4.3:1 */
+    .text-muted\/70 { color: rgb(var(--c-muted)); } .text-accent\/70 { color: rgb(var(--c-accent)); }
+    body { background: rgb(var(--c-bg)); color: rgb(var(--c-fg)); }
+    html.dark body { transition: background-color .2s var(--ease), color .2s var(--ease); }
+
+    /* ---- dark theme: the hand-written component classes above */
+    html.dark ::-webkit-scrollbar-thumb { background: #3a4656; border-color: rgb(var(--c-bg)); }
+    html.dark ::-webkit-scrollbar-thumb:hover { background: #4a5668; }
+    html.dark .card, html.dark .r7card { background: rgb(var(--c-surface)); border-color: rgb(var(--c-border)); box-shadow: var(--shadow-card); }
+    html.dark .card-hover:hover { border-color: rgb(var(--c-borderStrong)); box-shadow: 0 6px 16px -10px rgba(0,0,0,.7); }
+    html.dark .fc-topbar, html.dark .fc-header { background: rgb(var(--c-surface)); border-color: rgb(var(--c-border)); }
+    html.dark .fc-word, html.dark #page-title, html.dark .brandword, html.dark ::selection { color: rgb(var(--c-fg)); }
+    html.dark ::selection { background: rgb(var(--c-accent) / .35); }
+    html.dark .nav-item, html.dark .nav-item.r7 { color: rgb(var(--c-fg2)); }
+    html.dark .nav-item:hover, html.dark .nav-item.r7:hover { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); }
+    html.dark .nav-item.active, html.dark .nav-item.r7.r7active { background: rgb(var(--c-accent) / .14); color: rgb(var(--c-accent)); }
+    html.dark .nav-item.active .ph, html.dark .nav-item.r7.r7active .nav-ico { color: rgb(var(--c-accent)); }
+    html.dark .nav-item.r7.r7active::before { background: rgb(var(--c-accent)); }
+    html.dark .nav-item.r7 .nav-ico { color: rgb(var(--c-muted)); }
+    html.dark .nav-item.r7:hover .nav-ico { color: rgb(var(--c-fg2)); }
+    html.dark .nav-group, html.dark .nav-sec, html.dark .nav-band { color: rgb(var(--c-muted)); }
+    html.dark .nav-sec:hover, html.dark .nav-band:hover { color: rgb(var(--c-fg)); }
+    html.dark .nav-sec.on { color: rgb(var(--c-accent)); }
+    html.dark .nav-band, html.dark .nav-head { border-color: rgb(var(--c-border)); }
+    html.dark .nt-ic { color: #5d6878; }
+    html.dark .btn-ghost, html.dark .r7btn { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg2)); border-color: rgb(var(--c-border)); }
+    html.dark .btn-ghost:hover, html.dark .r7btn:hover { background: rgb(var(--c-elevated)); border-color: rgb(var(--c-borderStrong)); color: rgb(var(--c-fg)); }
+    html.dark .btn-accent, html.dark .bg-accent { background-color: rgb(var(--c-accent-solid) / var(--tw-bg-opacity, 1)); box-shadow: none; }
+    html.dark .btn-accent:hover { background: #3b78f2; }
+    html.dark .\!bg-accent { background-color: rgb(var(--c-accent-solid)) !important; }
+    html.dark .\!border-accent { border-color: rgb(var(--c-accent-solid)) !important; }
+    html.dark .bg-crit { background-color: rgb(var(--c-crit-solid) / var(--tw-bg-opacity, 1)); }
+    html.dark th { background: rgb(var(--c-thead)); }
+    html.dark tbody tr:hover, html.dark .asset-row:hover { background: rgb(var(--c-row-hover)); }
+    html.dark .skel { background: rgb(var(--c-surface2)); }
+    html.dark .skel::after { background: linear-gradient(90deg, transparent, rgba(255,255,255,.06), transparent); }
+    html.dark input[type=range] { background: rgb(var(--c-elevated)); }
+    html.dark .kbd { background: rgb(var(--c-surface2)); border-color: rgb(var(--c-border)); color: rgb(var(--c-muted)); }
+    html.dark .assetpage { background: rgb(var(--c-bg)); box-shadow: 0 -20px 60px -20px rgba(0,0,0,.8); }
+    html.dark .asset-hero { background: linear-gradient(180deg, rgb(var(--c-surface)) 0%, rgb(var(--c-surface2)) 100%); border-color: rgb(var(--c-border)); }
+    html.dark .asset-tab, html.dark .asset-tab .n, html.dark .r7tab, html.dark .fc-tab { color: rgb(var(--c-muted)); }
+    html.dark .asset-tab:hover, html.dark .r7tab:hover, html.dark .fc-tab:hover, html.dark .r7tab.on, html.dark .fc-tab.active { color: rgb(var(--c-fg)); }
+    html.dark .asset-tab.active, html.dark .asset-tab.active .n { color: rgb(var(--c-accent)); border-color: rgb(var(--c-accent)); }
+    html.dark .r7tab.on, html.dark .fc-tab.active { border-color: rgb(var(--c-accent)); }
+    html.dark .fc-tabn, html.dark .pill-grey, html.dark .r7chip { background: rgb(var(--c-elevated)); color: rgb(var(--c-fg2)); }
+    html.dark .fc-tab.active .fc-tabn { background: rgb(var(--c-crit) / .18); color: #f6a19c; }
+    html.dark .r7chip.clear, html.dark .r7pill-nr { background: #263042; color: #c9d6f2; }
+    html.dark .tile-grey, html.dark .tile-slate { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); border: 1px solid rgb(var(--c-border)); }
+    html.dark .tile-slate .t-num { color: rgb(var(--c-fg)); }
+    html.dark .tile-slate .t-lbl { color: rgb(var(--c-fg2)); }
+    html.dark .tile-dark, html.dark .tile-r7dark { background: #0a0e13; border: 1px solid rgb(var(--c-border)); }
+    html.dark .pill-amber { background: rgb(var(--c-warn) / .16); color: #f2c66d; }
+    html.dark .r7link { color: #9aa8ff; }
+    html.dark .stat-indigo { color: #9aa8ff; }
+    html.dark .card [data-dtool]:hover { color: rgb(var(--c-fg)); }
+    html.dark .ai-badge, html.dark .fchip, html.dark .flow-pill { border-color: rgb(var(--c-border)); background: rgb(var(--c-surface2)); color: rgb(var(--c-fg2)); }
+    html.dark .fchip { color: rgb(var(--c-fg)); }
+    html.dark .fchip x { color: rgb(var(--c-muted)); }
+    html.dark .state-pill { background: rgb(var(--c-accent) / .14); color: rgb(var(--c-accent)); border-color: rgb(var(--c-accent) / .35); }
+    html.dark .dag-node { fill: rgb(var(--c-surface2)); stroke: rgb(var(--c-borderStrong)); }
+    html.dark .dag-term { fill: rgb(var(--c-elevated)); stroke: rgb(var(--c-borderStrong)); }
+    html.dark .dag-done { fill: #13291e; stroke: rgb(var(--c-good)); }
+    html.dark .dag-cur { fill: #1d2738; stroke: rgb(var(--c-accent)); }
+    /* hard-coded light gradients and fills that the generated file cannot express */
+    html.dark [style*="linear-gradient(105deg,#ffffff"] { background: linear-gradient(105deg, rgb(var(--c-surface)) 0%, #2a1d17 60%, rgba(240,78,35,.16) 100%) !important; }
+    html.dark [style*="#e4ecfb 0%"] { background: radial-gradient(1200px 520px at 50% -10%, #1a2840 0%, rgba(14,19,26,0) 70%), rgb(var(--c-bg)) !important; }
+    html.dark [style*="background:rgba(255,255,255,.9"] { background: rgb(var(--c-surface) / .92) !important; }
+    html.dark [style*="background:#ece7e1"] { background: #3a302a !important; }
+    html.dark [style*="background:#eef1f5"] { background: rgb(var(--c-surface)) !important; border-color: rgb(var(--c-border)) !important; }
+    html.dark [style*="background:#3d4451"] { background: rgb(var(--c-elevated)) !important; border: 1px solid rgb(var(--c-borderStrong)); }
+    html.dark img[src$=".svg"][data-invert-dark] { filter: invert(1) hue-rotate(180deg); }
+    html.dark select option { background: rgb(var(--c-surface)); color: rgb(var(--c-fg)); }
+    html.dark input::placeholder, html.dark textarea::placeholder { color: rgb(var(--c-muted)); }
+
+    /* shared dropdown (ui-select.js injects light colours) */
+    html.dark .ui-sel-pop { background: rgb(var(--c-surface)); border-color: rgb(var(--c-border)); color: rgb(var(--c-fg)); box-shadow: 0 12px 32px -8px rgba(0,0,0,.7); }
+    html.dark .ui-sel-search { border-bottom-color: rgb(var(--c-border)); color: rgb(var(--c-fg)); }
+    html.dark .ui-sel-opt[data-active="1"] { background: rgb(var(--c-surface2)); }
+    html.dark .ui-sel-opt .ui-sel-check { color: rgb(var(--c-accent)); }
+    html.dark .ui-sel-group, html.dark .ui-sel-empty { color: rgb(var(--c-muted)); }
+
+    /* ---- theme toggle icon swaps without a layout shift */
+    [data-theme-toggle] .ph { font-size: 16px; }
+
+    /* ---- accessibility: one visible focus ring in both themes; reduced motion also stops smooth scrolling */
+    html.dark *:focus-visible, html.dark button:focus-visible, html.dark a:focus-visible, html.dark select:focus-visible,
+    html.dark input:focus-visible, html.dark textarea:focus-visible { outline-color: #7aa7ff !important; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto !important; }
+      .rise > * { opacity: 1 !important; transform: none !important; }
+      .spin, .pulse-dot, .skel::after { animation: none !important; }
+    }
+
+    /* ---- phones (390 px): top bar fits, page headers stack, wide tables scroll inside their card */
+    @media (max-width: 640px) {
+      #topbar { gap: 8px; padding-left: 12px; padding-right: 12px; }
+      #topbar .brandword { display: none; }
+      #topbar > .flex.items-center.shrink-0 { gap: 6px; }
+      #user-menu { padding-left: 8px; margin-left: 0; }
+      #main > div { padding-left: 14px; padding-right: 14px; padding-top: 18px; }
+      #main > div > .flex.items-end.justify-between:first-child { flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 16px; }
+      #page-meta { text-align: left; }
+      #page-title { font-size: 20px; }
+      /* Overview hero: title row, then the two actions side by side; stats as an even three-column row */
+      #ov-info, #ov-query { white-space: nowrap; }
+      div:has(> #ov-query) { width: 100%; flex-wrap: wrap; gap: 10px; }
+      #ov-query { flex: 1 1 100%; height: 36px; font-size: 13px; }
+      #view button[data-ev] { display: block; text-align: left; }
+      #view button[data-ev] > .ph { margin-right: 4px; }
+      div:has(> button[data-ovgo="identities"]) { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px !important; width: 100%; }
+      div:has(> button[data-ovgo="identities"]) > button { text-align: center; min-width: 0; }
+      div:has(> button[data-ovgo="identities"]) > button > div:first-child { font-size: 22px; }
+      div:has(> button[data-ovgo="identities"]) > button > div:nth-child(2) { font-size: 12.5px; display: block; text-align: center; line-height: 1.3; }
+      div:has(> button[data-ovgo="identities"]) > button > div:nth-child(3) { font-size: 10.5px; }
+      .min-w-\[300px\] { min-width: 0 !important; }
+      .r7card.p-6, .card.p-6 { padding: 16px; }
+      .r7card .p-6 { padding: 16px; }
+      /* tables never push the page sideways: the card scrolls instead */
+      #view table.table-fixed { min-width: 880px; }   /* fixed-layout tables would squeeze to 360 px; the card scrolls instead */
+      #view .card:has(> table), #view .r7card:has(> table), #view .card > .overflow-x-auto, #view .r7card > .overflow-x-auto { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      #view .card:has(> table), #view .r7card:has(> table) { max-width: 100%; }
+      /* drawers and dialogs fill the phone instead of overflowing it */
+      .easm-drawer.fixed { max-width: 100vw; }
+      [role="dialog"].fixed:not(.inset-0) { max-width: calc(100vw - 16px); }
+      .r7tab { margin-right: 22px; font-size: 14.5px; }
+      /* the fixed copyright bar costs 40 px of a phone screen */
+      body > #app > footer.fixed { display: none; }
+    }
+    @media (max-width: 767px) { #collapse { display: none; } }
+  </style>
 </head>
 <body>
   <a href="#view" class="skip-link">Skip to content</a>
@@ -218,5 +380,16 @@
   <script src="/static/recon.js"></script>
   <script src="/static/tools.js"></script>
   <script src="/static/policy.js"></script>
+  <script src="/static/sync.js"></script>
+  <script src="/static/exposure.js"></script>
+  <script src="/static/certweb.js"></script>
+  <script src="/static/policies.js"></script>
+  <script src="/static/scanlive.js"></script>
+  <script src="/static/explorer.js"></script>
+  <script src="/static/overview.js"></script>
+  <script src="/static/theme.js"></script>
+  <script src="/static/dashboards.js"></script>
+  <script src="/static/assetpage.js"></script>
+  <script src="/static/risks.js"></script>
 </body>
 </html>
