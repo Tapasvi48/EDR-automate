@@ -413,6 +413,14 @@ def seed_ops_extras(c, rnd, now, s2, sid=2):
                            ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
             c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)",
                       (aid, ch, st, dt, iso(at + timedelta(seconds=2))))
+    # the alerts the latest scan itself raised, tied to the change rows they came from
+    for cid, at, ip, port, kind, sev in c.execute("""SELECT id, at, ip, port, kind, severity FROM changes WHERE scan_id=? AND kind IN ('new_port','new_vuln')
+                                                    ORDER BY id LIMIT 12""", (sid,)).fetchall():
+        title = f"Port {port} opened on {ip}" if kind == "new_port" else f"New vulnerability found on {ip}"
+        aid = c.execute("INSERT INTO alerts(at,kind,severity,ip,port,title,detail,status,change_id) VALUES(?,?,?,?,?,?,?,'open',?)",
+                        (at, kind, sev, ip, port, title, f"{kind.replace('_', ' ')} on {ip}:{port}", cid)).lastrowid
+        for ch, st, dt in (("webhook", "sent", "HTTP 200"), ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
+            c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)", (aid, ch, st, dt, at))
     # landing-page screenshots of the latest scan (PNG files beside the database, like the real screenshot step)
     shots = os.path.join(os.path.dirname(db.DB_PATH), "screenshots")
     os.makedirs(shots, exist_ok=True)

@@ -569,6 +569,186 @@
 
   VIEWS.logbook = logbookView;
 
+
+  // ================================================================== Rules & alerts
+  const EVAL = { done: ["Done", "text-good", "check-circle"], alerting: ["Alerting", "text-crit", "bell-ringing"], off: ["Off", "text-muted", "minus-circle"],
+    not_configured: ["Not configured", "text-warn", "plug"], failed: ["Failed", "text-crit", "x-circle"], never: ["Not run yet", "text-muted", "clock"] };
+  const evalPill = (k) => { const m = EVAL[k] || EVAL.never; return `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2 py-0.5 text-[11.5px] font-medium ${m[1]}">${ph(m[2], "text-[12px]")}${m[0]}</span>`; };
+  const RULE_ICON = { "Deviation alert": "bell-ringing", "Deviation event": "bell-simple", "Threshold alert": "hourglass-medium", Notification: "paper-plane-tilt" };
+  const sw = (on, attrs, dis) => `<button type="button" role="switch" aria-checked="${on}" ${attrs} ${dis ? "disabled" : ""} class="relative inline-flex h-[22px] w-[40px] shrink-0 items-center rounded-full transition-colors ${on ? "bg-accent" : "bg-borderStrong/60"} ${dis ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}"><span class="inline-block size-[16px] rounded-full bg-white shadow transition-transform ${on ? "translate-x-[21px]" : "translate-x-[3px]"}"></span></button>`;
+  const thShort = (t) => t.choices ? `${t.value} and above` : /_days$/.test(t.key) ? `${t.value} days` : /_hours$/.test(t.key) ? `every ${t.value} h` : /_minutes$/.test(t.key) ? `every ${t.value} min` : String(t.value);
+  const putSetting = async (key, value) => api("/settings", { method: "PUT", body: { [key]: value } });
+  const cssRgb = (name, a = 1) => { const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim(); return v ? `rgb(${v.split(/\s+/).join(",")}${a < 1 ? "," + a : ""})`.replace("rgb(", a < 1 ? "rgba(" : "rgb(") : "#2f6bed"; };
+
+  async function rulesView(v) {
+    const q = Q();
+    if (q.rule) return ruleDetail(v, q.rule);
+    const f = { tab: q.tab || "all", q: q.q || "", severity: q.severity || "", evaluation: q.evaluation || "", tag: q.tag || "" };
+    v.innerHTML = loading();
+    let d, ch;
+    try { [d, ch] = await Promise.all([api("/ops/rules"), api("/ops/channels")]); }
+    catch (e) { v.innerHTML = viewError(e); return; }
+    if (viewStale(v)) return;
+    const admin = isAdmin();
+    const filt = () => d.rows.filter((r) => (f.tab !== "alerting" || r.evaluation === "alerting") && (!f.severity || r.severity === f.severity)
+      && (!f.evaluation || r.evaluation === f.evaluation) && (!f.tag || r.tags.includes(f.tag))
+      && (!f.q || (r.name + " " + r.description + " " + r.tags.join(" ")).toLowerCase().includes(f.q.toLowerCase())));
+    v.innerHTML = `<div class="space-y-5 anim">
+      <div class="card overflow-hidden">
+        <div class="px-4 pt-4 pb-3 flex flex-wrap items-center gap-2">
+          <div class="inline-flex rounded-lg bg-surface2 p-0.5" id="ru-tabs"></div>
+          <span class="ml-auto text-[12px] text-muted">${admin ? "Switches save straight to Settings." : "Read-only: an admin can switch rules on and off."}</span></div>
+        <div class="px-4 pb-3 flex flex-wrap items-center gap-2">
+          <label class="relative"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span><input id="ru-q" value="${esc(f.q)}" placeholder="Search rules" class="${inp} pl-8 w-[220px]"/></label>
+          ${sel("ru-sev", [["", "All severities"], ["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["info", "Info"]], f.severity)}
+          ${sel("ru-ev", [["", "All evaluations"], ...Object.entries(EVAL).map(([k, m]) => [k, m[0]])], f.evaluation)}
+          ${sel("ru-tag", [["", "All tags"], ...d.tags.map((t) => [t, t])], f.tag)}
+          <button id="ru-clear" class="text-[12.5px] text-fg2 hover:text-accent inline-flex items-center gap-1 px-2">${ph("x", "text-[12px]")}Clear filters</button></div>
+        <div class="overflow-x-auto border-t border-border"><table class="w-full min-w-[1000px] text-[12.5px]"><thead><tr class="text-left text-muted border-b border-border bg-surface2/40">
+          <th class="pl-5 pr-2 py-2.5 font-medium">Name</th><th class="px-2 py-2.5 font-medium">Severity</th><th class="px-2 py-2.5 font-medium text-right">Findings</th><th class="px-3 py-2.5 font-medium">Enabled</th>
+          <th class="px-2 py-2.5 font-medium">Evaluation</th><th class="px-2 py-2.5 font-medium">Last evaluated</th><th class="px-2 py-2.5 font-medium">Condition</th><th class="pl-2 pr-5 py-2.5 font-medium">Tags</th></tr></thead><tbody id="ru-rows"></tbody></table></div>
+        <div id="ru-foot" class="px-5 py-2.5 border-t border-border text-[12px] text-muted"></div></div>
+      <div id="ru-chan"></div></div>`;
+    const paint = () => {
+      const rows = filt();
+      $("#ru-tabs", v).innerHTML = [["all", "All rules", d.total], ["alerting", "Alerting", d.alerting]].map(([k, l, n]) => `<button data-rut="${k}" class="h-8 px-3 rounded-md text-[12.5px] font-medium ${f.tab === k ? "bg-surface shadow-sm text-fg" : "text-fg2 hover:text-fg"}">${l} <span class="text-muted tnum ml-1">${n}</span></button>`).join("");
+      $("#ru-rows", v).innerHTML = rows.length ? rows.map((r) => `<tr data-ru-open="${r.key}" class="border-b border-border/60 last:border-0 hover:bg-surface2/40 cursor-pointer">
+          <td class="pl-5 pr-2 py-2.5"><div class="flex items-center gap-2.5"><span class="size-7 rounded-md grid place-items-center ${r.raises_alerts ? "bg-crit/10 text-crit" : "bg-accent/10 text-accent"}">${ph(RULE_ICON[r.category] || "bell", "text-[14px]")}</span>
+            <span class="min-w-0"><span class="block text-[13px] font-medium text-fg truncate max-w-[270px]">${esc(r.name)}</span><span class="block text-[11.5px] text-muted">${esc(r.category)}</span></span></div></td>
+          <td class="px-2 py-2.5">${sevPill(r.severity)}</td>
+          <td class="px-2 py-2.5 text-right tnum ${r.findings ? "text-fg" : "text-muted"}">${fmt(r.findings)}</td>
+          <td class="px-3 py-2.5">${sw(r.enabled, `data-ru-sw="${r.switch}" data-on="${r.enabled ? 1 : 0}" aria-label="${esc(r.name)}"`, !admin)}</td>
+          <td class="px-2 py-2.5">${evalPill(r.evaluation)}</td>
+          <td class="px-2 py-2.5 text-fg2 whitespace-nowrap" title="${esc(dfull(r.last_evaluated))}">${r.last_evaluated ? esc(rel(r.last_evaluated)) : "—"}</td>
+          <td class="px-2 py-2.5 text-fg2 whitespace-nowrap" title="${r.threshold ? esc(r.threshold.label + ": " + r.threshold.value) : "Any match"}">${r.threshold ? `<b class="text-fg font-medium">${esc(thShort(r.threshold))}</b>` : `<span class="text-muted">Any match</span>`}</td>
+          <td class="pl-2 pr-5 py-2.5"><span class="flex gap-1">${r.tags.map((t) => `<span class="inline-flex rounded-md border border-border bg-surface2 px-1.5 py-0.5 text-[11px] font-medium text-fg2">${esc(t)}</span>`).join("")}</span></td></tr>`).join("")
+        : `<tr><td colspan="8">${empty("No rules match these filters.", "bell-slash")}</td></tr>`;
+      $("#ru-foot", v).textContent = `${rows.length} of ${d.total} rules · findings count alerts or events of the last 30 days`;
+      v.querySelectorAll("[data-rut]").forEach((b) => b.onclick = () => { f.tab = b.dataset.rut; paint(); });
+      v.querySelectorAll("[data-ru-open]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("[data-ru-sw]")) return; go("rules", { rule: tr.dataset.ruOpen }); });
+      v.querySelectorAll("[data-ru-sw]").forEach((b) => b.onclick = async (e) => {
+        e.stopPropagation(); if (b.disabled) return;
+        const on = b.dataset.on !== "1";
+        try { await putSetting(b.dataset.ruSw, on ? "1" : "0"); toast(`${on ? "Switched on" : "Switched off"}`); d = await api("/ops/rules"); paint(); paintChannels(); }
+        catch (err) { toast(err.message, true); } });
+    };
+    const paintChannels = async () => { try { ch = await api("/ops/channels"); } catch { /* keep the last answer */ } channelsCard($("#ru-chan", v), ch, admin, async () => { d = await api("/ops/rules"); paint(); paintChannels(); }); };
+    const qi = $("#ru-q", v); qi.oninput = debounce(() => { f.q = qi.value.trim(); paint(); }, 200);
+    $("#ru-sev", v).onchange = (e) => { f.severity = e.target.value; paint(); };
+    $("#ru-ev", v).onchange = (e) => { f.evaluation = e.target.value; paint(); };
+    $("#ru-tag", v).onchange = (e) => { f.tag = e.target.value; paint(); };
+    $("#ru-clear", v).onclick = () => { f.q = f.severity = f.evaluation = f.tag = ""; qi.value = ""; ["ru-sev", "ru-ev", "ru-tag"].forEach((id) => { $("#" + id, v).value = ""; }); paint(); };
+    paint();
+    channelsCard($("#ru-chan", v), ch, admin, async () => { d = await api("/ops/rules"); paint(); paintChannels(); });
+  }
+
+  /* notification channel settings (p-056): channel cards with switch + test, then the routing matrix */
+  function channelsCard(box, ch, admin, refresh) {
+    if (!box || !ch) return;
+    const ST = { ready: ["Ready", "bg-good/10 text-good", "check-circle"], off: ["Switched off", "bg-surface2 text-muted", "minus-circle"], not_configured: ["Not configured", "bg-warn/10 text-warn", "plug"] };
+    const cell = (c) => c === "on" ? `<span class="inline-grid place-items-center size-[18px] rounded bg-accent text-white" title="Sent">${ph("check", "text-[12px]")}</span>`
+      : c === "none" ? `<span class="text-muted/60 text-[11px]">n/a</span>`
+      : `<span class="inline-block size-[18px] rounded border border-border bg-surface" title="${c === "rule_off" ? "The rule is off" : c === "off" ? "The channel is switched off" : "The channel is not configured"}"></span>`;
+    box.innerHTML = `<div class="card overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center gap-2"><span class="text-[14px] font-semibold text-fg">Notification channels</span>
+        <span class="text-[12px] text-muted">Every alert goes to every ready channel. Addresses and tokens are set on the Connectors page.</span>
+        <a href="#connectors" class="ml-auto btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5">${ph("plug", "text-[13px]")}Connectors</a></div>
+      <div class="grid md:grid-cols-3 gap-3 p-4">${ch.channels.map((c) => { const m = ST[c.state] || ST.not_configured; return `<div class="rounded-xl border border-border p-3.5">
+          <div class="flex items-center gap-2"><span class="text-[13px] font-semibold text-fg">${esc(c.name)}</span>
+            ${c.switch ? `<span class="ml-auto">${sw(!!c.switch_on, `data-ch-sw="${c.switch}" data-on="${c.switch_on ? 1 : 0}" aria-label="${esc(c.name)}"`, !admin)}</span>` : ""}</div>
+          <div class="mt-2">${pill(m[0], m[1], m[2])}</div>
+          <div class="mt-2.5 text-[12px] text-fg2"><span class="tnum">${fmt(c.sent)}</span> sent · <span class="tnum ${c.failed ? "text-crit" : ""}">${fmt(c.failed)}</span> failed <span class="text-muted">(30 days)</span></div>
+          <div class="mt-1 text-[11.5px] text-muted truncate" title="${esc((c.last && c.last.detail) || "")}">${c.last && c.last.status !== "not_configured" && c.last.status !== "off" ? `Last delivery: ${esc(c.last.status)} · ${esc(rel(c.last.updated_at))}` : "No delivery yet"}</div>
+          ${admin && c.state === "ready" ? `<button data-ch-test="${c.key}" class="mt-2.5 btn btn-ghost h-8 px-3 text-[12px]">Send test alert</button>` : ""}</div>`; }).join("")}</div>
+      <div class="px-4 pb-4"><div class="rounded-xl border border-border overflow-x-auto"><table class="w-full min-w-[640px] text-[12.5px]">
+        <thead><tr class="text-left text-fg border-b border-border"><th class="px-4 py-2.5 font-semibold">Notification</th>${ch.columns.map((c) => `<th class="px-3 py-2.5 font-semibold text-center w-[110px]">${esc(c.name)}</th>`).join("")}</tr></thead>
+        <tbody>${ch.matrix.map((g) => `<tr class="bg-surface2/60 border-b border-border"><td colspan="${ch.columns.length + 1}" class="px-4 py-2 font-semibold text-fg">${esc(g.group)}</td></tr>
+          ${g.rows.map((r) => `<tr class="border-b border-border/60 last:border-0"><td class="px-4 py-2.5"><a href="#rules?rule=${r.key}" class="text-fg2 hover:text-accent">${esc(r.name)}</a></td>${ch.columns.map((c) => `<td class="px-3 py-2.5 text-center">${cell(r.cells[c.key])}</td>`).join("")}</tr>`).join("")}`).join("")}</tbody></table></div>
+        <div class="mt-3 flex flex-wrap gap-2">${ch.destinations.map((x) => { const m = ST[x.state] || ST.not_configured; return `<span class="inline-flex items-center gap-2 rounded-lg border border-border px-2.5 py-1.5 text-[12px]"><span class="text-muted">${esc(x.kind)}</span><span class="font-medium text-fg">${esc(x.name)}</span>${pill(m[0], m[1])}</span>`; }).join("")}</div></div></div>`;
+    box.querySelectorAll("[data-ch-sw]").forEach((b) => b.onclick = async () => { if (b.disabled) return; try { await putSetting(b.dataset.chSw, b.dataset.on === "1" ? "0" : "1"); toast("Saved"); refresh(); } catch (e) { toast(e.message, true); } });
+    box.querySelectorAll("[data-ch-test]").forEach((b) => b.onclick = async () => { b.disabled = true; try { const r = await api("/notify/test", { method: "POST", body: { channel: b.dataset.chTest } }); toast(r.ok ? "Test alert sent" : (r.detail || "The test failed"), !r.ok); } catch (e) { toast(e.message, true); } b.disabled = false; });
+  }
+
+  async function ruleDetail(v, key) {
+    v.innerHTML = loading();
+    let r;
+    try { r = await api(`/ops/rules/${encodeURIComponent(key)}?days=14`); }
+    catch (e) { v.innerHTML = `<div class="card p-8 text-center"><div class="text-[15px] font-semibold">Rule not found</div><a href="#rules" class="btn btn-ghost inline-flex h-9 px-3 items-center mt-4">Back to rules</a></div>`; return; }
+    if (viewStale(v)) return;
+    const admin = isAdmin();
+    let tab = Q().tab === "alerts" ? "alerts" : "history";
+    const prop = (k, val) => `<div><div class="text-[11.5px] text-muted">${k}</div><div class="text-[13px] text-fg mt-0.5">${val}</div></div>`;
+    const th = r.threshold;
+    const thInput = !th ? "" : th.choices ? `<select id="rd-th" ${admin ? "" : "disabled"} class="${inp} h-8">${th.choices.map((c) => `<option ${c === th.value ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>`
+      : `<input id="rd-th" type="number" min="0" value="${esc(th.value)}" ${admin ? "" : "disabled"} class="${inp} h-8 w-[100px]"/>`;
+    const okN = r.evaluations.filter((x) => x.ok).length;
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex flex-wrap items-center gap-2 text-[12.5px]"><a href="#rules" class="inline-flex items-center gap-1.5 rounded-md bg-surface2 px-2.5 py-1 text-fg2 hover:text-accent">${ph("arrow-left", "text-[12px]")}Back to rules</a>
+        <span class="text-muted">Rules</span>${ph("caret-right", "text-[11px] text-muted")}<span class="font-medium text-fg">${esc(r.name)}</span></div>
+      <div class="card p-5">
+        <div class="flex flex-wrap items-center gap-2"><h1 class="text-[17px] font-semibold text-fg">${esc(r.name)}</h1>
+          <span class="ml-auto flex flex-wrap items-center gap-2">${sevPill(r.severity)}${evalPill(r.evaluation)}
+            ${sw(r.enabled, `id="rd-sw" data-on="${r.enabled ? 1 : 0}" aria-label="Enabled"`, !admin)}</span></div>
+        <p class="text-[13px] text-fg2 mt-2 max-w-[110ch]">${esc(r.description)}</p>
+        <div class="mt-4 rounded-xl border border-border p-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          ${prop("Last evaluated", r.last_evaluated ? esc(dfull(r.last_evaluated)) : "Not yet")}
+          ${prop("Evaluation frequency", esc(r.frequency))}
+          ${prop("Alert first triggered", r.first_triggered ? esc(dfull(r.first_triggered)) : "—")}
+          ${prop("Category", esc(r.category))}
+          ${prop("Condition", th ? `<span class="inline-flex items-center gap-2">${esc(th.label)} ${thInput}${admin ? `<button id="rd-th-save" class="btn btn-ghost h-8 px-2.5 text-[12px]">Save</button>` : ""}</span>` : "Any match")}
+          ${prop("Alert last triggered", r.last_triggered ? esc(dfull(r.last_triggered)) : "—")}
+          ${prop("Actions", `<span class="flex flex-wrap gap-1.5">${r.actions.map((a) => `<span class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[12px]">${ph("bell", "text-[12px] text-crit")}${esc(a)}</span>`).join("") || "None"}</span>`)}
+          ${prop("Tags", `<span class="flex flex-wrap gap-1.5">${r.tags.map((t) => `<span class="inline-flex rounded-md bg-surface2 border border-border px-1.5 py-0.5 text-[11.5px] font-medium text-fg2">${esc(t)}</span>`).join("")}</span>`)}
+          ${prop("Findings (30 days)", `<b class="tnum">${fmt(r.findings)}</b>${r.open ? ` · <span class="text-crit">${fmt(r.open)} open</span> · <a href="#alerts" class="text-accent hover:underline">Open alerts</a>` : ""}`)}</div></div>
+      <div class="card p-5">
+        <div class="inline-flex rounded-lg bg-surface2 p-0.5">${[["history", "Evaluation history"], ["alerts", "Recent alerts"]].map(([k, l]) => `<button data-rdt="${k}" class="h-8 px-3 rounded-md text-[12.5px] font-medium ${tab === k ? "bg-surface shadow-sm text-fg" : "text-fg2 hover:text-fg"}">${l}</button>`).join("")}</div>
+        <div id="rd-body" class="mt-4"></div></div></div>`;
+    let chart = null;
+    const body = $("#rd-body", v);
+    const paintBody = () => {
+      v.querySelectorAll("[data-rdt]").forEach((b) => { const on = b.dataset.rdt === tab; b.className = `h-8 px-3 rounded-md text-[12.5px] font-medium ${on ? "bg-surface shadow-sm text-fg" : "text-fg2 hover:text-fg"}`; });
+      if (chart) { chart.destroy(); chart = null; }
+      if (tab === "alerts") {
+        body.innerHTML = r.recent.length ? `<div class="rounded-xl border border-border divide-y divide-border/70">${r.recent.map((a) => `<div class="flex flex-wrap items-center gap-3 px-4 py-2.5">
+            ${sevPill(String(a.severity || "info").toLowerCase())}<span class="flex-1 min-w-[200px] text-[13px] text-fg">${esc(a.title)}</span>
+            ${(a.delivery || []).filter((x) => x.status !== "not_configured").map((x) => pill(`${x.channel}: ${x.status}`, x.status === "sent" ? "bg-good/10 text-good" : x.status === "failed" ? "bg-crit/10 text-crit" : "bg-surface2 text-muted")).join("")}
+            ${pill(a.status, a.status === "open" ? "bg-crit/10 text-crit" : "bg-surface2 text-fg2")}<span class="text-[12px] text-muted whitespace-nowrap">${esc(dfull(a.at))}</span></div>`).join("")}</div>`
+          : empty(r.raises_alerts ? "No alerts raised by this rule yet." : "This rule sends notifications or tickets; it raises no alerts of its own.", "bell-slash");
+        return;
+      }
+      body.innerHTML = `<div class="flex flex-wrap items-center gap-2">
+          <span class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[12px] font-medium text-fg2">${ph("calendar-dots", "text-[12px]")}Scheduled</span>
+          <span class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[12px] font-medium text-good">${ph("check-circle", "text-[12px]")}Succeeded ${fmt(okN)}</span>
+          <span class="text-[12.5px] text-muted">${fmt(r.evaluations.length)} total results · ${r.raises_alerts ? "alerts" : "matches"} per day, last ${r.daily.length} days</span></div>
+        <div class="relative h-[220px] mt-3"><canvas id="rd-chart"></canvas></div>
+        <div class="mt-5 text-[13.5px] font-semibold text-fg">Evaluation breakdown</div>
+        <div class="mt-3 space-y-2">${r.steps.map((s2, i) => `<div class="flex items-start gap-3"><span class="size-6 rounded-full bg-good text-white grid place-items-center text-[11.5px] font-semibold shrink-0">${i + 1}</span><div><div class="text-[13px] font-medium text-fg">${esc(s2.title)}</div><div class="text-[12.5px] text-fg2">${esc(s2.detail)}</div></div></div>`).join("")}</div>
+        <div class="mt-5 rounded-xl border border-border divide-y divide-border/70">${r.evaluations.length ? r.evaluations.map((e) => `<div class="flex flex-wrap items-center gap-3 px-4 py-2.5 text-[12.5px]">
+            <span class="font-medium text-fg">${e.scan_id ? `<a href="#scans?id=${e.scan_id}" class="hover:text-accent">Scan #${e.scan_id}</a>` : "Run"}</span>${e.scope ? `<span class="text-muted truncate max-w-[220px]">${esc(e.scope)}</span>` : ""}
+            <span class="text-fg2 flex-1 min-w-[160px] truncate" title="${esc(e.detail)}">${e.scan_id ? `${fmt(e.matched)} matching change${e.matched === 1 ? "" : "s"} · ${fmt(e.alerted)} alert${e.alerted === 1 ? "" : "s"} raised` : esc(e.detail)}</span>
+            ${e.duration_s != null ? `<span class="text-muted tnum">${fmtDur(e.duration_s)}</span>` : ""}
+            ${e.ok ? `<span class="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11.5px] text-good">${ph("check-circle", "text-[12px]")}Succeeded</span>` : `<span class="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11.5px] text-crit">${ph("x-circle", "text-[12px]")}Not evaluated</span>`}
+            <span class="text-muted whitespace-nowrap">${esc(dfull(e.at))}</span></div>`).join("") : empty("No evaluation recorded yet.", "clock")}</div>`;
+      if (typeof Chart !== "undefined") {
+        const last = r.daily.length - 1;
+        chart = new Chart($("#rd-chart", body), { type: "bar",
+          data: { labels: r.daily.map((x) => new Date(x.day + "T00:00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" })),
+            datasets: [{ data: r.daily.map((x) => x.n), backgroundColor: r.daily.map((_, i) => i === last ? cssRgb("--c-accent") : cssRgb("--c-accent", 0.35)), borderRadius: 3, maxBarThickness: 64 }] },
+          options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } },
+            scales: { x: { grid: { display: false }, ticks: { color: cssRgb("--c-muted"), font: { size: 11 } } },
+              y: { beginAtZero: true, ticks: { precision: 0, color: cssRgb("--c-muted"), font: { size: 11 } }, grid: { color: cssRgb("--c-border", 0.7) } } } } });
+      }
+    };
+    v.querySelectorAll("[data-rdt]").forEach((b) => b.onclick = () => { tab = b.dataset.rdt; paintBody(); });
+    paintBody();
+    const swb = $("#rd-sw", v);
+    swb.onclick = async () => { if (swb.disabled) return; try { await putSetting(r.switch, swb.dataset.on === "1" ? "0" : "1"); toast("Saved"); ruleDetail(v, key); } catch (e) { toast(e.message, true); } };
+    const save = $("#rd-th-save", v);
+    if (save) save.onclick = async () => { try { await putSetting(th.key, $("#rd-th", v).value); toast("Saved"); ruleDetail(v, key); } catch (e) { toast(e.message, true); } };
+  }
+
+  VIEWS.rules = rulesView;
+
   VIEWS.scans = scansView;
   window.OPS = { openShots };
 })();
