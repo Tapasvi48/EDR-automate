@@ -590,3 +590,19 @@ class DeleteSeedOfBatchTests(Base):
         self.assertEqual([t["id"] for t in scanner.due_targets()], [])
         later = db.now() + timedelta(minutes=16)
         self.assertEqual([t["id"] for t in scanner.due_targets(later)], [a, b])
+
+
+class SyncCliTests(Base):
+    def test_sync_cli_leaves_the_consoles_running_scans_alone(self):
+        """`docker exec aether-easm python -m easm.sync --status` runs beside the live console on its database: it
+        must not mark the console's running scan as interrupted (that made the seed due again 15 minutes later)."""
+        from easm import sync
+        tid = self.add("203.0.113.9")
+        sid = self.c.execute("INSERT INTO scans(target_id, status, started_at) VALUES (?, 'running', ?)",
+                             (tid, db.iso())).lastrowid
+        with mock.patch.object(sync, "status", return_value={}), mock.patch("builtins.print"):
+            self.assertEqual(sync.main(["--status"]), 0)
+        row = db.one("SELECT status, interrupted_at FROM scans WHERE id=?", (sid,))
+        self.assertEqual((row["status"], row["interrupted_at"]), ("running", None))
+        db.init_db()   # the console's own start-up still recovers it
+        self.assertEqual(db.one("SELECT status FROM scans WHERE id=?", (sid,))["status"], "error")

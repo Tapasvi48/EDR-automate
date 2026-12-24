@@ -352,7 +352,7 @@ def check():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    db.init_db()
+    db.init_db(recover=False)   # run beside the live console (docker exec ... easm.sync): its running scans are not ours
     if "--check" in argv:
         return check()
     if "--status" in argv:

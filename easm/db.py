@@ -549,7 +549,11 @@ SECRET_SETTINGS = frozenset({
 SECRET_MASK = "********"
 
 
-def init_db():
+def init_db(recover=True):
+    """Create / migrate the schema. `recover` marks scans left 'running' as interrupted (recover_interrupted): right
+    for the process that runs the scans, at its start. A CLI run next to a live console on the same database
+    (python -m easm.sync --check inside the console container) passes False, or it would mark the console's scans
+    in progress as interrupted errors."""
     c = get_conn()
     c.executescript(SCHEMA)
     # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
@@ -690,7 +694,8 @@ def init_db():
         c.execute("DELETE FROM subdomains WHERE host=?", (h,))
     for k, v in DEFAULT_SETTINGS.items():
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?,?)", (k, v))
-    recover_interrupted(c)
+    if recover:
+        recover_interrupted(c)
     # Older builds appended the engine to a row's `source` on every scan without de-duplicating, so a port can read
     # "internetdb+internetdb+masscan+naabu+internetdb+masscan+naabu+nessus". The token list is a set, so rewrite any
     # stored string that still repeats (or malforms) a token — the writers are fixed, the rows are not.
