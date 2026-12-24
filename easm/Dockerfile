@@ -5,9 +5,10 @@
 # No ProjectDiscovery tool, and no tool that can call an OAST / interactsh, webhook or paste service (easm/egress.py):
 #   nuclei, BBOT, amass, theHarvester, cdncheck, asnmap, mapcidr  removed
 #   naabu → masscan + nmap · httpx → curl + whatweb (+ Chromium screenshots) · tlsx → openssl + sslscan
-#   dnsx → dig · subfinder → assetfinder · katana → hakrawler
+#   dnsx → dig · subfinder → assetfinder · katana → hakrawler · cdncheck → easm/cdnranges.py (published IP range lists)
+# Added Dec 2026, all optional (best effort): findomain (passive sub-domains), gospider (crawler), xnLinkFinder (endpoints)
 
-# ---- 1. Go build stage: assetfinder (sub-domains), hakrawler (crawler) and gau (known-URL archives) ----
+# ---- 1. Go build stage: assetfinder (sub-domains), hakrawler + gospider (crawlers) and gau (known-URL archives) ----
 # Compiled from the Go module proxy (proxy.golang.org, a fast CDN) rather than GitHub's throttled release CDN.
 # go-installed binaries are statically linked, so they run unmodified in the slim runtime. Each install is
 # best-effort (|| true) so one tool failing to compile never fails the whole image build. -s -w drops the debug
@@ -23,7 +24,8 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     for mod in \
       github.com/tomnomnom/assetfinder@v0.1.1 \
       github.com/hakluke/hakrawler@v0.0.0-20260805040537-52a16fe61bd1 \
-      github.com/lc/gau/v2/cmd/gau@v2.2.4 ; do \
+      github.com/lc/gau/v2/cmd/gau@v2.2.4 \
+      github.com/jaeles-project/gospider@v1.1.6 ; do \
       echo ">> go install $mod"; go install -ldflags="-s -w" "$mod" || echo "WARN: failed $mod"; \
     done; \
     find "$(go env GOPATH)/bin" -type f -exec cp {} /gotools/ \; ; \
@@ -78,6 +80,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN for i in 1 2 3 4 5 6; do \
       pip install --no-cache-dir --timeout 120 --retries 10 wafw00f && break || { echo "pip retry $i"; sleep 15; }; \
     done
+# xnLinkFinder (endpoints from crawled HTML / JS; the scanner fetches the pages, it only reads files) is a pip package.
+# Best effort: the crawl step runs without it and says so.
+RUN for i in 1 2 3; do \
+      pip install --no-cache-dir --timeout 120 --retries 5 xnLinkFinder && break || { echo "pip retry $i"; sleep 10; }; \
+    done; \
+    command -v xnLinkFinder >/dev/null 2>&1 && echo "xnLinkFinder OK" \
+      || echo "WARN: xnLinkFinder install failed (the crawl runs without it)"; \
+    rm -f /usr/local/bin/httpx
+# findomain (passive sub-domains, Rust): the release binary from GitHub. Best effort, like masscan: some networks
+# refuse GitHub's release CDN, and the OSINT step runs without it. Unzipped with Python (no unzip package needed).
+ARG TARGETARCH
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) asset=findomain-linux.zip ;; \
+      arm64) asset=findomain-aarch64.zip ;; \
+      *) asset="" ;; \
+    esac; \
+    if [ -n "$asset" ] && curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 -o /tmp/findomain.zip \
+         "https://github.com/Findomain/Findomain/releases/latest/download/$asset" \
+       && python -c "import zipfile,os; z=zipfile.ZipFile('/tmp/findomain.zip'); m=[n for n in z.namelist() if os.path.basename(n).startswith('findomain') and not n.endswith('/')][0]; open('/usr/local/bin/findomain','wb').write(z.read(m))" \
+       && chmod +x /usr/local/bin/findomain && /usr/local/bin/findomain --version; then \
+      echo "findomain OK"; \
+    else \
+      rm -f /usr/local/bin/findomain; echo "WARN: findomain install failed (OSINT sources run without it)"; \
+    fi; \
+    rm -f /tmp/findomain.zip
 # nikto: clone from GitHub (sullo/nikto) and symlink the Perl entry point so `nikto` is on PATH
 RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
     && ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
@@ -113,7 +140,14 @@ RUN for i in 1 2 3 4 5 6; do \
 FROM toolbase AS scanner-lite
 COPY easm/__init__.py easm/agent.py easm/bbot_engine.py easm/cache.py easm/db.py easm/enrich.py easm/evidence.py \
      easm/intel.py easm/jobctx.py easm/notify.py easm/osint.py easm/osmap.py easm/policy.py easm/scanner.py \
-     easm/sources.py easm/takeover.py easm/nettrust.py easm/procutil.py easm/egress.py easm/
+     easm/sources.py easm/takeover.py easm/nettrust.py easm/procutil.py easm/egress.py easm/cdnranges.py \
+     easm/tlsrelax.py easm/cvematch.py easm/browsershot.py easm/
+COPY easm/ranges/ easm/ranges/
+# The CDN / cloud-edge range lists (easm/cdnranges.py): refreshed from each provider's published list now, keeping the
+# shipped seed when the build has no internet (or a re-signing proxy: certificates are checked here).
+RUN EASM_OUTSIDE_TLS_INSECURE=0 EASM_DB_PATH=/tmp/build.db timeout 180 python -m easm.cdnranges refresh \
+      --out easm/ranges/cdn_ranges.json \
+    || echo "WARN: CDN range lists not refreshed (the shipped seed is used; scanners refresh it weekly when online)"
 ENV EASM_DB_PATH=/data/agent.db
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD python -m easm.agent --health
@@ -125,7 +159,14 @@ CMD ["python", "-m", "easm.agent"]
 FROM toolchain AS scanner
 COPY easm/__init__.py easm/agent.py easm/bbot_engine.py easm/cache.py easm/db.py easm/enrich.py easm/evidence.py \
      easm/intel.py easm/jobctx.py easm/notify.py easm/osint.py easm/osmap.py easm/policy.py easm/scanner.py \
-     easm/sources.py easm/takeover.py easm/nettrust.py easm/procutil.py easm/egress.py easm/
+     easm/sources.py easm/takeover.py easm/nettrust.py easm/procutil.py easm/egress.py easm/cdnranges.py \
+     easm/tlsrelax.py easm/cvematch.py easm/browsershot.py easm/
+COPY easm/ranges/ easm/ranges/
+# The CDN / cloud-edge range lists (easm/cdnranges.py): refreshed from each provider's published list now, keeping the
+# shipped seed when the build has no internet (or a re-signing proxy: certificates are checked here).
+RUN EASM_OUTSIDE_TLS_INSECURE=0 EASM_DB_PATH=/tmp/build.db timeout 180 python -m easm.cdnranges refresh \
+      --out easm/ranges/cdn_ranges.json \
+    || echo "WARN: CDN range lists not refreshed (the shipped seed is used; scanners refresh it weekly when online)"
 ENV EASM_DB_PATH=/data/agent.db
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD python -m easm.agent --health
@@ -134,6 +175,11 @@ CMD ["python", "-m", "easm.agent"]
 # ---- 4. console (the default target): the full app ----
 FROM toolchain AS console
 COPY easm/ easm/
+# The CDN / cloud-edge range lists (easm/cdnranges.py): refreshed from each provider's published list now, keeping the
+# shipped seed when the build has no internet (or a re-signing proxy: certificates are checked here).
+RUN EASM_OUTSIDE_TLS_INSECURE=0 EASM_DB_PATH=/tmp/build.db timeout 180 python -m easm.cdnranges refresh \
+      --out easm/ranges/cdn_ranges.json \
+    || echo "WARN: CDN range lists not refreshed (the shipped seed is used; scanners refresh it weekly when online)"
 EXPOSE 8770
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \

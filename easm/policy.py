@@ -32,13 +32,18 @@ REPUTATION_TOKENS = ("alienvault", "virustotal", "abuseipdb", "leakix", "urlhaus
 REPUTATION_LABEL = {"virustotal": "VirusTotal", "alienvault": "AlienVault OTX", "abuseipdb": "AbuseIPDB", "leakix": "LeakIX",
                     "urlhaus": "URLhaus"}
 # which keyless / keyed sub-domain sources "OSINT sources" runs, and the setting (switch or API key) each one reads
-OSINT_SOURCES = ("hackertarget", "wayback", "certspotter", "anubis", "rapiddns", "alienvault", "gau", "urlscan",
+OSINT_SOURCES = ("hackertarget", "wayback", "certspotter", "anubis", "rapiddns", "alienvault", "gau", "findomain", "urlscan",
                  "securitytrails", "chaos")
+# sources added after policies were first stored: a stored list that is exactly one of the lists a profile shipped
+# before (never edited) gains them, so a saved Standard / Complete policy still reads as that profile
+NEW_OSINT_SOURCES = ("findomain",)
 OSINT_LABEL = {"hackertarget": "HackerTarget", "wayback": "Wayback Machine", "certspotter": "Cert Spotter", "anubis": "Anubis",
-               "rapiddns": "RapidDNS", "alienvault": "OTX passive DNS", "gau": "gau URL archives", "urlscan": "urlscan.io",
+               "rapiddns": "RapidDNS", "alienvault": "OTX passive DNS", "gau": "gau URL archives", "findomain": "findomain",
+               "urlscan": "urlscan.io",
                "securitytrails": "SecurityTrails", "chaos": "Chaos"}
 OSINT_SWITCH = {"hackertarget": "osint_hackertarget", "wayback": "osint_wayback", "certspotter": "osint_certspotter",
-                "anubis": "osint_anubis", "rapiddns": "osint_rapiddns", "alienvault": "osint_alienvault", "gau": "gau_enabled"}
+                "anubis": "osint_anubis", "rapiddns": "osint_rapiddns", "alienvault": "osint_alienvault", "gau": "gau_enabled",
+                "findomain": "findomain_enabled"}
 OSINT_KEYED = {"urlscan": "urlscan_key", "securitytrails": "securitytrails_key", "chaos": "chaos_key"}
 # naabu (ProjectDiscovery) was swapped for the standard tools: masscan sweeps, nmap verifies (and sweeps when masscan
 # is missing). A stored or posted policy that still names naabu has it dropped quietly.
@@ -133,7 +138,8 @@ PROFILES = {
 }
 # The policies this version used to ship as the default for both cadences (now the Complete profile). A stored policy
 # that is still exactly this was never customised: it moves to Standard once (see `get_all`).
-_OLD_DEFAULT = {**{k: v for k, v in PROFILES["complete"].items() if k not in ("screenshots", "nmap_mode")}, "nuclei": True}   # as shipped then
+_OLD_DEFAULT = {**{k: v for k, v in PROFILES["complete"].items() if k not in ("screenshots", "nmap_mode")}, "nuclei": True,
+                "osint_sources": [t for t in OSINT_SOURCES if t not in NEW_OSINT_SOURCES]}   # as shipped then
 
 DEFAULTS = {"ondemand": json.loads(json.dumps(PROFILES["standard"])), "weekly": json.loads(json.dumps(PROFILES["standard"]))}
 DEFAULT_NOTES = {
@@ -228,6 +234,12 @@ def _migrate(stored):
     st = {k: v for k, v in stored.items() if k in STEP_KEYS}
     for k in ("reputation_feeds", "osint_sources"):   # added later: a policy saved before them runs every source
         st.setdefault(k, list(TOOL_STEPS[k]))
+    osl = st.get("osint_sources")
+    if isinstance(osl, list):
+        old_full = [t for t in OSINT_SOURCES if t not in NEW_OSINT_SOURCES]
+        old_fast = [t for t in FAST_OSINT if t not in NEW_OSINT_SOURCES]
+        if [t for t in OSINT_SOURCES if t in osl] in (old_full, old_fast) and not set(NEW_OSINT_SOURCES) & set(osl):
+            st["osint_sources"] = [t for t in OSINT_SOURCES if t in osl or t in NEW_OSINT_SOURCES]
     if isinstance(st.get("passive"), bool):
         st["passive"] = list(PASSIVE_TOOLS) if st["passive"] else []
     if "screenshots" not in st and "mirror" in st:
@@ -321,7 +333,7 @@ def effective_settings(s, pol):
     gate("dnsx" in passive, "dnsx_enabled")
     gate("takeover" in passive, "takeover_enabled")
     chosen = set(pol.get("osint_sources", list(OSINT_SOURCES))) if "osint" in passive else set()
-    for k in [k for k in s if k.startswith("osint_")] + ["gau_enabled"]:
+    for k in [k for k in s if k.startswith("osint_")] + ["gau_enabled", "findomain_enabled"]:
         gate("osint" in passive, k)
     for src, key in OSINT_SWITCH.items():
         gate(src in chosen, key)

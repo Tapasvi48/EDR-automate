@@ -1446,10 +1446,13 @@
     dnsx: { sw: "dnsx_enabled", i: "globe", cat: "Domain Reconnaissance" },
     theharvester: { sw: "theharvester_enabled", i: "magnifying-glass", cat: "Domain Reconnaissance" },
     asnmap: { sw: "asnmap_enabled", i: "map-trifold", cat: "Domain Reconnaissance", fields: [r7f("pdcp_key", "ProjectDiscovery Cloud key (org lookups)", "password")] },
+    findomain: { sw: "findomain_enabled", i: "binoculars", cat: "Domain Reconnaissance", note: "Passive sub-domains from certificate-transparency logs and passive DNS APIs, beside gau in OSINT sources. Runs with no tokens, webhooks or config file (its monitoring mode is never used).", fields: [r7f("findomain_timeout", "Time limit per domain (seconds)")] },
+    gospider: { sw: "gospider_enabled", i: "tree-structure", cat: "Web & TLS Fingerprinting", note: "Second crawler beside hakrawler (off on Standard to keep it fast): links, forms, JS files and robots.txt of the same site only — no archive sources, no sub-domains, no redirects followed.", fields: [r7f("gospider_timeout", "Crawl time per host (seconds)")] },
+    xnlinkfinder: { sw: "xnlinkfinder_enabled", i: "link", cat: "Web & TLS Fingerprinting", note: "Pulls endpoints out of the crawled HTML and JavaScript. The scanner fetches the pages (same host only) and xnLinkFinder reads them from disk, so it requests nothing itself.", fields: [r7f("xnlinkfinder_timeout", "Time limit per host (seconds)"), r7f("xnlinkfinder_pages", "Most pages per host")] },
     gau: { sw: "gau_enabled", i: "link", cat: "Domain Reconnaissance", note: "Harvests archived URLs from OTX and urlscan, then keeps the hostnames inside them.", fields: [r7f("gau_timeout", "Time limit per domain (seconds)")] },
     mapcidr: { sw: "mapcidr_enabled", i: "map", cat: "Port & Service Discovery", note: "Slices a large range seed into shards so masscan/naabu sweep them in parallel. Used only for range seeds bigger than the discovery_shard_ips setting." },
   };
-  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "tlsx", "sslscan", "testssl", "katana", "whatweb", "wafw00f", "cdncheck", "subfinder", "amass", "bbot", "dnsx", "gau", "theharvester", "asnmap"];
+  const R7_ENGINE_ORDER = ["nmap", "naabu", "masscan", "mapcidr", "nuclei", "nikto", "httpx", "curl", "tlsx", "openssl", "sslscan", "testssl", "katana", "hakrawler", "gospider", "xnlinkfinder", "whatweb", "wafw00f", "chromium", "cdncheck", "subfinder", "assetfinder", "amass", "bbot", "dnsx", "dig", "gau", "findomain", "theharvester", "asnmap"];
 
   // passive internet databases — switched by membership of the passive_sources list, never by packets to the target
   const R7_PSRC = [
@@ -1484,7 +1487,9 @@
     dnsx: "ProjectDiscovery", asnmap: "ProjectDiscovery", masscan: "Robert Graham · open source", nikto: "CIRT.net",
     sslscan: "rbsec · open source", testssl: "testssl.sh project", whatweb: "MorningStar Security", wafw00f: "EnableSecurity",
     amass: "OWASP", theharvester: "Christian Martorella · open source",
-    gau: "Luca Carettoni · open source", mapcidr: "ProjectDiscovery" };
+    gau: "Luca Carettoni · open source", mapcidr: "ProjectDiscovery", findomain: "Findomain · open source",
+    gospider: "jaeles-project · open source", xnlinkfinder: "xnl-h4ck3r · open source", hakrawler: "hakluke · open source",
+    assetfinder: "tomnomnom · open source", curl: "curl project", openssl: "OpenSSL Project", dig: "ISC BIND", chromium: "Chromium project" };
   /* vendor logos, stored in /static/logos so they load offline inside the sandbox (no third-party fetch at runtime) */
   const R7_LOGO = {
     "engine:nmap": "nmap.png", "engine:naabu": "projectdiscovery.png", "engine:nuclei": "projectdiscovery.png", "engine:httpx": "projectdiscovery.png",
@@ -1541,6 +1546,11 @@
         desc: c.desc, detected: true, on: c.sw ? s[c.sw] === "1" : hasKey, needsKey: !c.sw && !hasKey, sw: c.sw, fields: c.fields || [], note: c.note || "",
         test: c.fields && c.fields.length ? c.fields[0].k : (c.sw || c.tok), paid: c.paid || false });
     });
+    out.push({ id: "cdnranges", n: "CDN / cloud-edge ranges", p: "Aether", i: "cloud", cat: "Port & Service Discovery", ver: "local lists",
+      desc: "Recognises CDN and shared-edge addresses (Cloudflare, Fastly, CloudFront, Google, Akamai) from each provider's published IP range list, so they get the top-port sweep only. Replaced cdncheck; no packet goes to the address.",
+      detected: true, on: s.cdncheck_enabled === "1", sw: "cdncheck_enabled",
+      fields: [r7f("cdn_ranges_refresh_days", "Refresh the range lists every N days (0 = never)"), r7f("cdn_ranges_timeout", "Time limit per list download (seconds)")],
+      note: "The lists ship with the scanner and the image build refreshes them; a scanner with internet refreshes its copy in the background at most once per period. Nothing is downloaded when EASM_OFFLINE=1." });
     out.push({ id: "rdap", n: "RDAP whois + RIPEstat", p: "RIRs", i: "identification-card", cat: "Passive Data Sources", ver: "keyless",
       desc: "Owner, net range, abuse contact, announced prefix and origin AS for every discovered address. Always on.", detected: true, on: true, sw: null, locked: true,
       fields: [r7f("outside_tls_insecure", "Allow untrusted certificates for outside lookups (1 = on, 0 = off)")],

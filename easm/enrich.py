@@ -97,7 +97,8 @@ def tls_ports(ports, web):
 # The engine tokens the scanner tracks per host (evidence's ran/failed sets). An installed binary is named after its
 # token — `testssl.sh`, `nikto.pl` — so matching on the prefix maps the file back to the engine it stands for.
 # Anything else (a curl fallback, a helper script) is not an engine and is not recorded.
-_ENGINE_TOKENS = ("curl", "openssl", "sslscan", "testssl", "nikto", "wafw00f", "whatweb", "hakrawler", "assetfinder", "dig")
+_ENGINE_TOKENS = ("curl", "openssl", "sslscan", "testssl", "nikto", "wafw00f", "whatweb", "hakrawler", "assetfinder", "dig",
+                  "findomain", "gospider", "xnlinkfinder")
 
 
 def _engine_token(binary):
@@ -139,8 +140,11 @@ def _tset(key, default):
         return default
 
 
-def _run(cmd, stdin=None, timeout=120, engine=None):
+def _run(cmd, stdin=None, timeout=120, engine=None, partial=False, **popen_kw):
     """stdout of an engine, or "" when it answered with nothing.
+
+    `partial=True` returns what the tool printed before its time limit ended it (a crawler or a passive finder that
+    streams its results), still recorded as "no answer" for closing findings. `popen_kw` (env, cwd) go to the tool.
 
     An empty string means two different things — "looked and found nothing" and "never got an answer" — and the
     scanner closes a previous finding only on the first of those. A timeout or an OS-level failure is therefore
@@ -150,7 +154,7 @@ def _run(cmd, stdin=None, timeout=120, engine=None):
     try:
         # its own process group, ended whole on timeout or cancel: testssl.sh's openssl children and httpx -ss's
         # Chromium used to outlive the time limit as orphans, pile up over a scan and slow every later step
-        p = procutil.run_bounded(cmd, timeout, input=stdin, cancel_event=jobctx.current_cancel())
+        p = procutil.run_bounded(cmd, timeout, input=stdin, cancel_event=jobctx.current_cancel(), **popen_kw)
         _artifact(cmd, started, p.returncode, p.stdout, p.stderr, stdin=stdin)
         if p.returncode not in (0, None) and not (p.stdout or "").strip():
             # A tool that exits non-zero and printed nothing did not answer: its silence must not prove a finding
@@ -173,6 +177,9 @@ def _run(cmd, stdin=None, timeout=120, engine=None):
             token = engine or _engine_token(cmd[0] if cmd else "")
             if token:
                 sink.add(token)
+        if partial and isinstance(e, subprocess.TimeoutExpired):
+            out = e.output or ""
+            return out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else out
         return ""
 
 
@@ -1041,21 +1048,191 @@ def _int(value, default):
         return default
 
 
-def katana_crawl(base_urls, s, timeout=None, cap=1000):
-    """Crawl live web services for extra same-site pages with hakrawler (replaced ProjectDiscovery katana; the name is
-    kept for its callers). Returns a de-duped list of discovered URLs."""
-    exe = sources.tool_exe("hakrawler")
-    if not exe or s.get("katana_enabled", "1") != "1" or not base_urls:
-        return []
-    if timeout is None:
-        timeout = _int(s.get("katana_timeout"), 90)
+def _on(s, key, default="0"):
+    return str((s or {}).get(key, default)) == "1"
+
+
+def crawl_ready(s):
+    """True when the crawl step has something to run: the step is on and hakrawler, or a switched-on gospider /
+    xnLinkFinder, is installed."""
+    if not _on(s, "katana_enabled", "1"):
+        return False
+    return bool(sources.tool_exe("hakrawler")
+                or (_on(s, "gospider_enabled") and sources.tool_exe("gospider"))
+                or (_on(s, "xnlinkfinder_enabled") and sources.tool_exe("xnlinkfinder")))
+
+
+def _url_host(u):
+    from urllib.parse import urlparse
+    try:
+        return (urlparse(u).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _http_urls(text):
+    """Every http(s) URL in a tool's output, one per line at most (the last one: gospider without -q prefixes its
+    lines with "[source] - [code-200] - ")."""
+    out = []
+    for line in (text or "").splitlines():
+        hits = re.findall(r"https?://[^\s\"'<>]+", line)
+        if hits:
+            out.append(hits[-1].rstrip(".,;)]"))
+    return out
+
+
+def _hakrawler(exe, base_urls, timeout):
     # -timeout is per start URL, so hakrawler stops each crawl by itself and prints what it found; the outer limit is
     # only the backstop. -d 2 like katana, -u unique URLs, same host only (no -subs).
     per_url = max(10, int(timeout) // max(1, len(base_urls)) - 5)
     out = _run([exe, "-d", "2", "-t", "8", "-insecure", "-u", "-timeout", str(per_url)], stdin="\n".join(base_urls),
                timeout=timeout, engine="hakrawler")
-    urls = [l.strip() for l in out.splitlines() if l.strip().lower().startswith("http")]
-    return list(dict.fromkeys(urls))[:cap]
+    return [l.strip() for l in out.splitlines() if l.strip().lower().startswith("http")]
+
+
+def gospider_crawl(base_urls, timeout=None):
+    """gospider (jaeles-project/gospider) over the start URLs: links, forms, JS files and the URLs inside them,
+    robots.txt. Stays on each start URL's own site: no -a / --other-source (Wayback, CommonCrawl, VirusTotal, OTX),
+    no --include-subs / --subs, no redirects followed (--no-redirect), and --whitelist-domain when every start URL is
+    on the same host. What it printed before its time limit is kept."""
+    exe = sources.tool_exe("gospider")
+    if not exe or not base_urls:
+        return []
+    timeout = timeout or _tset("gospider_timeout", 60)
+    hosts = {_url_host(u) for u in base_urls}
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", prefix="gospider-", delete=False) as tf:
+        tf.write("\n".join(base_urls) + "\n")
+    try:
+        cmd = [exe, "-S", tf.name, "-d", "2", "-c", "5", "-t", str(min(8, max(1, len(base_urls)))),
+               "-m", "10", "-q", "--no-redirect"]
+        if len(hosts) == 1 and next(iter(hosts)):
+            cmd += ["--whitelist-domain", next(iter(hosts))]
+        out = _run(cmd, timeout=timeout, engine="gospider", partial=True)
+    finally:
+        try:
+            os.remove(tf.name)
+        except OSError:
+            pass
+    return [u for u in _http_urls(out) if _url_host(u) in hosts]
+
+
+_LINKFIND_SKIP = re.compile(r"\.(?:png|jpe?g|gif|svg|ico|webp|bmp|css|woff2?|ttf|eot|otf|mp4|mp3|webm|pdf|zip|gz|"
+                            r"tar|rar|7z|exe|dmg|iso)(?:[?#]|$)", re.I)
+
+
+def _page_ext(url, ctype):
+    from urllib.parse import urlparse
+    path = urlparse(url).path.lower()
+    if "javascript" in ctype or path.endswith((".js", ".mjs")):
+        return ".js"
+    if path.endswith(".json") or "json" in ctype:
+        return ".json"
+    return ".html"
+
+
+def xnlinkfinder_links(page_urls, timeout=None, max_pages=None):
+    """Endpoints that xnLinkFinder finds in the HTML / JavaScript of the given pages. The pages are fetched here with
+    `_get_same_host` (a redirect off the host ends the fetch) and handed to xnLinkFinder as a folder of files, so
+    xnLinkFinder itself requests nothing; its output is scoped to the page's own host (-sp / -sf) and anything off
+    that host is dropped. Returns absolute same-host URLs."""
+    from urllib.parse import urljoin, urlparse
+    exe = sources.tool_exe("xnlinkfinder")
+    page_urls = [u for u in dict.fromkeys(page_urls or []) if u.lower().startswith("http") and not _LINKFIND_SKIP.search(u)]
+    if not exe or not page_urls:
+        return []
+    budget = timeout or _tset("xnlinkfinder_timeout", 60)
+    deadline = time.monotonic() + budget
+    page_urls = page_urls[:max_pages or _tset("xnlinkfinder_pages", 30)]
+    by_origin = {}
+    for u in page_urls:
+        p = urlparse(u)
+        by_origin.setdefault(f"{p.scheme}://{p.netloc}", []).append(u)
+    found = []
+    with tempfile.TemporaryDirectory(prefix="xnlf-") as root:
+        def fetch(arg):
+            i, url, folder = arg
+            if time.monotonic() > deadline:
+                return
+            try:
+                r = _get_same_host(url, timeout=min(8, max(2, int(deadline - time.monotonic()))))
+                if r is None or r.status_code >= 400:
+                    return
+                body = r.raw.read(_SNAP_BYTES, decode_content=True) or b""
+                ext = _page_ext(url, (r.headers.get("content-type") or "").lower())
+                r.close()
+            except Exception:  # noqa: BLE001 - one page failing never stops the others
+                return
+            if body:
+                with open(os.path.join(folder, f"p{i:04d}{ext}"), "wb") as fh:
+                    fh.write(body)
+        jobs = []
+        for n, (origin, urls) in enumerate(by_origin.items()):
+            folder = os.path.join(root, f"o{n}")
+            os.makedirs(folder)
+            jobs += [(i, u, folder) for i, u in enumerate(urls)]
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(fetch, jobs))
+        env = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "TZ", "PYTHONPATH")}
+        env["HOME"] = root
+        for n, origin in enumerate(by_origin):
+            folder = os.path.join(root, f"o{n}")
+            left = int(deadline - time.monotonic())
+            if left < 3 or not os.listdir(folder):
+                continue
+            host = urlparse(origin).hostname or ""
+            out = _run([exe, "-i", folder, "-sp", origin, "-sf", host, "-d", "1", "-o", "cli",
+                        "-op", os.path.join(root, f"params{n}.txt"), "-nb"],
+                       timeout=left, engine="xnlinkfinder", partial=True, env=env, cwd=root)
+            for line in out.splitlines():
+                link = line.strip()
+                if not link or " " in link:
+                    continue
+                if link.startswith("//"):
+                    link = urlparse(origin).scheme + ":" + link
+                elif link.startswith("/"):
+                    link = urljoin(origin + "/", link)
+                elif not link.lower().startswith(("http://", "https://")):
+                    continue
+                if _url_host(link) == host.lower() and not _LINKFIND_SKIP.search(link):
+                    found.append(link)
+    return list(dict.fromkeys(found))
+
+
+def katana_crawl(base_urls, s, timeout=None, cap=1000):
+    """Crawl live web services for extra same-site pages (replaced ProjectDiscovery katana; the name is kept for its
+    callers). hakrawler always (when installed); gospider beside it when `gospider_enabled` is 1, both at once; then,
+    when `xnlinkfinder_enabled` is 1, xnLinkFinder pulls the endpoints out of the start pages and the crawled HTML /
+    JavaScript. Returns a de-duped list of discovered URLs on the start URLs' own hosts."""
+    if not base_urls or not _on(s, "katana_enabled", "1"):
+        return []
+    if timeout is None:
+        timeout = _int(s.get("katana_timeout"), 90)
+    hak = sources.tool_exe("hakrawler")
+    gos = _on(s, "gospider_enabled") and sources.tool_exe("gospider")
+    xnl = _on(s, "xnlinkfinder_enabled") and sources.tool_exe("xnlinkfinder")
+    if not (hak or gos or xnl):
+        return []
+    hosts = {_url_host(u) for u in base_urls}
+    urls = []
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = []
+        if hak:
+            futs.append(ex.submit(_hakrawler, hak, base_urls, timeout))
+        if gos:
+            futs.append(ex.submit(gospider_crawl, base_urls, _int(s.get("gospider_timeout"), 0) or None))
+        for f in futs:
+            try:
+                urls += f.result()
+            except Exception:  # noqa: BLE001 - one crawler failing keeps the other's pages
+                pass
+    urls = [u for u in dict.fromkeys(urls) if _url_host(u) in hosts]
+    if xnl:
+        try:
+            urls += xnlinkfinder_links(list(base_urls) + urls, _int(s.get("xnlinkfinder_timeout"), 0) or None,
+                                       _int(s.get("xnlinkfinder_pages"), 0) or None)
+        except Exception:  # noqa: BLE001
+            pass
+    return [u for u in dict.fromkeys(urls) if _url_host(u) in hosts][:cap]
 
 
 # ------------------------------------------------------------------ page snapshots (HTML, favicon, login form, e-mails)

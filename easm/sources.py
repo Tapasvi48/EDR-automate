@@ -64,6 +64,10 @@ TOOLS = [
     {"key": "dig", "label": "dig", "bins": ["dig"], "cat": "recon", "what": "DNS records of each name, system resolver (replaced dnsx)", "wired": "Domain targets"},
     {"key": "assetfinder", "label": "assetfinder", "bins": ["assetfinder"], "cat": "recon", "what": "Passive sub-domain discovery (replaced subfinder)", "wired": "Domain targets"},
     {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (replaced katana)", "wired": "Crawl phase"},
+    # added Dec 2026: established tools with no callback code, each switchable and time-limited (Connectors page)
+    {"key": "findomain", "label": "Findomain", "bins": ["findomain"], "cat": "recon", "what": "Passive sub-domain finder: certificate-transparency logs and passive DNS APIs (no monitoring webhooks)", "wired": "Domain targets (OSINT sources)"},
+    {"key": "gospider", "label": "gospider", "bins": ["gospider"], "cat": "web", "what": "Web spider: links, forms, JS files and robots.txt, same site only (no archive sources)", "wired": "Crawl phase (gospider_enabled)"},
+    {"key": "xnlinkfinder", "label": "xnLinkFinder", "bins": ["xnLinkFinder", "xnlinkfinder"], "cat": "web", "what": "Endpoints and parameters from the crawled HTML / JavaScript (pages fetched by the scanner, same host only)", "wired": "Crawl phase (xnlinkfinder_enabled)"},
     {"key": "chromium", "label": "Chromium", "bins": ["chromium", "chromium-browser", "google-chrome"], "cat": "web", "what": "Headless screenshots with background services off (replaced httpx -ss)", "wired": "Screenshots"},
 ]
 
