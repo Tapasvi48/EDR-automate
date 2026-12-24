@@ -172,6 +172,13 @@ class WebFindingTests(unittest.TestCase):
         self.assertEqual(v["http-admin-interface"]["severity"], "medium")
         self.assertIn("Jenkins", v["http-admin-interface"]["name"])
         self.assertIn("http-cleartext-password", v)
+        self.assertEqual(enrich.web_findings(443, "https", 200, {}, b"<title>Huawei - Building a Fully Connected World</title>",
+                                             "Huawei - Building a Fully Connected World", "https://x/"), [])
+        v = _ids(enrich.web_findings(443, "https", 200, {}, b"<form><input type=password></form>", "Huawei", "https://x/"))
+        self.assertEqual(v["http-admin-interface"]["severity"], "medium")
+        self.assertEqual(enrich.web_findings(443, "https", 200, {}, b"<input type=password>", "GlobalProtect Portal", "https://x/"), [])
+        v = _ids(enrich.web_findings(443, "https", 200, {}, b"<input type=password>", "Router Login", "https://x/"))
+        self.assertEqual(v["http-admin-interface"]["severity"], "medium")
         v = _ids(enrich.web_findings(443, "https", 200, {}, b'<input type=password>', "Admin Login", "https://x/"))
         self.assertEqual(v["http-admin-interface"]["severity"], "low")
         self.assertNotIn("http-cleartext-password", v)

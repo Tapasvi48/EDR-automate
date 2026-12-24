@@ -361,16 +361,19 @@ _DEFAULT_PAGES = (
     (r"Welcome to CentOS|Fedora Test Page|Red Hat Enterprise Linux Test Page", "Linux distribution test page"),
     (r"Welcome to Caddy|Caddy works!", "Caddy"), (r"lighttpd :: Default|Placeholder page", "lighttpd"),
 )
-# management products by page title: an exposed console is a takeover target even when it asks for a log-in
+# management products by page title: an exposed console is a takeover target even when it asks for a log-in.
+# VPN / remote-access portals (GlobalProtect, Pulse, Citrix Gateway, Horizon) are meant to face users and are left out.
 _ADMIN_TITLES = re.compile(
     r"phpMyAdmin|pgAdmin|Adminer|Jenkins|Grafana|Kibana|RabbitMQ Management|Tomcat Web Application Manager|Webmin|"
-    r"cPanel|WHM|Plesk|Portainer|Jupyter|SonarQube|Prometheus Time Series|Alertmanager|Consul by HashiCorp|Vault|"
-    r"Nomad|Traefik|Argo CD|Rancher|Kubernetes Dashboard|Hadoop|Apache Solr|Apache Airflow|Zabbix|Nagios|Cacti|"
-    r"pfSense|OPNsense|FortiGate|FortiWeb|SonicWall|Sophos|WatchGuard|MikroTik|RouterOS|Ubiquiti|UniFi|"
-    r"iDRAC|Integrated Dell Remote Access|iLO|Integrated Lights-Out|Supermicro|IPMI|"
-    r"VMware ESXi|vSphere|VMware Horizon|Citrix Gateway|NetScaler|Pulse Secure|GlobalProtect|"
-    r"Synology|DiskStation|QNAP|TrueNAS|FreeNAS|Proxmox|Webmin|Cockpit|ISPConfig|DirectAdmin|"
-    r"Cisco|Huawei|ZTE|Juniper|Palo Alto|Check Point|F5 BIG-IP|Configuration Utility", re.I)
+    r"cPanel|WHM Login|Plesk|Portainer|Jupyter|SonarQube|Prometheus Time Series|Alertmanager|Consul by HashiCorp|"
+    r"Traefik|Argo CD|Rancher|Kubernetes Dashboard|Solr Admin|Airflow|Zabbix|Nagios|Cacti|pfSense|OPNsense|"
+    r"FortiGate|SonicWall|MikroTik|RouterOS|UniFi|iDRAC|Integrated Dell Remote Access|Integrated Lights-Out|\biLO \d|"
+    r"VMware ESXi|vSphere Client|Proxmox|Cockpit|ISPConfig|DirectAdmin|DiskStation|QNAP|TrueNAS|FreeNAS|"
+    r"BIG-IP.*Configuration Utility|Hadoop|Elasticsearch Head", re.I)
+# vendor names that are also company / product sites: a console only when the page asks for a password or a log-in
+_ADMIN_VENDOR = re.compile(r"Cisco|Huawei|ZTE|Juniper|Palo Alto|Check Point|Sophos|WatchGuard|Ubiquiti|Supermicro|IPMI|"
+                           r"HashiCorp Vault|Nomad|\bRouter\b|\bSwitch\b|\bFirewall\b|\bNAS\b", re.I)
+_LOGIN_HINT = re.compile(r"log ?in|sign ?in|password|authenticat", re.I)
 _ADMIN_GENERIC = re.compile(r"\b(admin(istrat(ion|or))?|control panel|management (console|interface)|dashboard login)\b", re.I)
 _SESSION_COOKIE = re.compile(r"sess|sid$|^sid|auth|token|jwt|login|remember|phpsessid|jsessionid|asp\.net", re.I)
 
@@ -406,15 +409,17 @@ def web_findings(port, scheme, status, headers, body, title, final_url=""):
         if re.search(rx, text, re.I):
             out.append(_rec("http-default-page", port, "curl", name=f"{prod} default page", info={"url": url, "product": prod}))
             break
-    if title and _ADMIN_TITLES.search(title):
-        m = _ADMIN_TITLES.search(title)
+    pw_form = bool(re.search(r"<input[^>]+type\s*=\s*[\"']?password", text, re.I))
+    m = _ADMIN_TITLES.search(title or "") or (
+        (_ADMIN_VENDOR.search(title or "") if (pw_form or _LOGIN_HINT.search(title or "")) else None))
+    if m:
         out.append(_rec("http-admin-interface", port, "curl", name=f"Administrative interface exposed: {m.group(0)}",
                         info={"url": url, "title": title[:120]}))
     elif title and _ADMIN_GENERIC.search(title):
         out.append(_rec("http-admin-interface", port, "curl", severity="low", name=f"Admin page exposed: {title[:80]}",
                         info={"url": url, "title": title[:120]}))
     final_scheme = (final_url.split(":", 1)[0] if "://" in final_url else scheme).lower()
-    if final_scheme == "http" and re.search(r"<input[^>]+type\s*=\s*[\"']?password", text, re.I):
+    if final_scheme == "http" and pw_form:
         out.append(_rec("http-cleartext-password", port, "curl", info={"url": url}))
     bad = _cookie_problems(h.get("set-cookie"), final_scheme == "https")
     if bad:
