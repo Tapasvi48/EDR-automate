@@ -17,6 +17,7 @@
     ["apps", "Applications", "browsers"],
     ["certs", "Certificates & domains", "certificate"],
     ["changes", "Changes", "git-diff"],
+    ["mine", "My dashboard", "user-square"],   // widgets from the Queries area (static/query.js)
   ];
   const SEVS = ["critical", "high", "medium", "low", "info"];
   const SEVL = { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Info" };
@@ -432,6 +433,7 @@
       <div class="mt-3 border-b border-border overflow-x-auto"><nav class="flex min-w-max" role="tablist" aria-label="Dashboard tabs">${TABS.map(([k, l, ic]) => `<a role="tab" aria-selected="${k === tab}" href="${hashFor(k, SCOPE)}" class="r7tab ${k === tab ? "on" : ""} inline-flex items-center gap-1.5 !text-[14px] !mr-7">${ph(ic, "text-[15px]")}${l}</a>`).join("")}</nav></div>
       <div id="dw-scope" class="mt-3 min-h-[32px]"></div>
       <div id="dw-body" class="mt-3">${skeletonGrid()}</div></div>`;
+    if (tab === "mine") { $("#dw-scope", v).remove(); if (window.aetherMyDashboard) window.aetherMyDashboard($("#dw-body", v)); return; }
     let d;
     try { d = await api(`/dashboards/tabs/${tab}?${qs(SCOPE)}`); }
     catch (e) { if (!viewStale(v)) $("#dw-body", v).innerHTML = `<div class="card p-8 text-center text-[13px] text-crit">${esc(e.message || "The dashboard could not load.")}</div>`; return; }

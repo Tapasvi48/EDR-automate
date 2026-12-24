@@ -303,6 +303,51 @@ def seed_risk_extras(c, rnd, now, s2):
                                                      conf, state, ev, iso(first), iso(s2)))
 
 
+DEMO_QUERIES = [
+    ("RDP open on high-risk hosts", "type:hosts risk>=80 has:services(port:3389)", 1),
+    ("Critical findings known to be exploited", "type:findings severity:critical kev:true status:open", 1),
+    ("Certificates expiring within 30 days", "type:certificates days_left<=30 days_left>=0", 1),
+    ("Web entities running PHP with a high finding", "type:web tech~php has:findings(severity:[critical,high] status:open)", 0),
+    ("Telnet or FTP exposed", "type:services (port:23 OR port:21)", 1),
+    ("Hosts with no open finding", "type:hosts has_no:findings(status:open)", 0),
+]
+DEMO_WIDGETS = [  # title, chart, saved query index or None, text, group, width
+    ("Open findings by severity", "donut", None, "type:findings status:open", "severity", 1),
+    ("Critical findings, known exploited", "number", 1, None, None, 1),
+    ("Hosts by country", "bar", None, "type:hosts", "country", 1),
+    ("Exposed services by port", "hbar", None, "type:services", "port", 1),
+    ("RDP on high-risk hosts — daily count", "trend", 0, None, None, 2),
+    ("SLA compliance", "table", "sla", None, None, 3),
+    ("Data hygiene summary", "table", "hygiene", None, None, 3),
+]
+
+
+def seed_queries(c, rnd, now):
+    """Saved queries (some tracked, with 60 days of daily counts ending at today's real count) and a "My dashboard"
+    for the Queries area. Own RNG, so every other demo row stays as it was."""
+    from easm import ui_query
+    if c.execute("SELECT COUNT(*) FROM saved_queries").fetchone()[0]:
+        return
+    ids = []
+    for i, (name, text, tracked) in enumerate(DEMO_QUERIES):
+        q = ui_query.parse_text(text)
+        cur = c.execute("INSERT INTO saved_queries(name, description, entity, query, tracked, created_by, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (name, "", q["entity"], json.dumps(q), tracked, "secops", iso(now - timedelta(days=61)), iso(now - timedelta(days=rnd.randint(0, 20)))))
+        ids.append(cur.lastrowid)
+        if tracked:
+            n = ui_query.count(q)
+            for d in range(0, 61):     # today first, walking back in time
+                c.execute("INSERT OR IGNORE INTO query_trend(query_id, day, count) VALUES(?,?,?)",
+                          (cur.lastrowid, (now - timedelta(days=d)).strftime("%Y-%m-%d"), max(0, n)))
+                n = max(0, n + rnd.choice([0, 0, 0, 1, -1, 2, -2, 3]) * (1 if rnd.random() < .5 else -1))
+    for pos, (title, chart, src, text, group, width) in enumerate(DEMO_WIDGETS, 1):
+        builtin = src if isinstance(src, str) else None
+        saved = ids[src] if isinstance(src, int) else None
+        cfg = json.dumps({"query": ui_query.parse_text(text)}) if text else "{}"
+        c.execute("INSERT INTO dash_widgets(title, chart, saved_id, builtin, group_by, config, width, position, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                  (title, chart, saved, builtin, group, cfg, width, pos, iso(now)))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--hosts", type=int, default=1500)
@@ -396,6 +441,7 @@ def main(argv=None):
                   (iso(now - timedelta(days=2)), iso(now - timedelta(days=2) + timedelta(minutes=26)), len(infra), len(infra) * 2))
         seed_artifacts(c, random.Random(a.seed + 3), 4, s3, infra, "198.18.12.0/22", until=now)
     seed_risk_extras(c, random.Random(a.seed + 4), now, s2)
+    seed_queries(c, random.Random(a.seed + 5), now)
     c.commit()
     print(f"demo data: {a.hosts} hosts, {nports} open ports, {nvulns} findings in {db.DB_PATH}")
 

@@ -673,8 +673,6 @@ def parse_text(text):
             continue
         main.append(rest[i])
         i += 1
-    while main and main[-1].upper() in ("AND", "OR"):
-        main.pop()
     items, joins, _ = _parse_group(entity, main, 0, False)
     g = _materialize(entity, _mk_group(items, joins))
     if len(g["conditions"]) == 1 and "conditions" in g["conditions"][0]:
@@ -893,8 +891,7 @@ async def saved_update(qid: int, request: Request):
         db.get_conn().execute(f"UPDATE saved_queries SET {', '.join(k + '=?' for k in v)} WHERE id=?", list(v.values()) + [qid])
     if "query" in v:   # yesterday's counts measured another query
         db.get_conn().execute("DELETE FROM query_trend WHERE query_id=?", (qid,))
-    if v.get("tracked"):
-        record_trends([qid])
+    record_trends([qid])     # no-op unless tracked and today's count is missing (e.g. the query just changed)
     out = _saved_row(db.one("SELECT * FROM saved_queries WHERE id=?", (qid,)))
     out["trend"] = _trend(qid) if out["tracked"] else []
     return out
@@ -937,8 +934,13 @@ def _grouped(q, field, limit=GROUP_MAX):
         rows = db.rows(f"SELECT substr({x},1,7) AS k, COUNT(*) n FROM {frm} WHERE {where} GROUP BY 1 ORDER BY k", prm)
     else:
         rows = db.rows(f"SELECT {x} AS k, COUNT(*) n FROM {frm} WHERE {where} GROUP BY 1 ORDER BY n DESC", prm)
-    items = [{"label": ("(none)" if r["k"] in (None, "") else ("Yes" if r["k"] == 1 else "No") if typ == "bool" else str(r["k"])), "n": r["n"],
-              "value": r["k"]} for r in rows]
+    def lab(k):
+        if typ == "bool":
+            return "Yes" if k == 1 else "No"
+        if k in (None, ""):
+            return "(none)"
+        return str(k).capitalize() if typ == "enum" else str(k)
+    items = [{"label": lab(r["k"]), "n": r["n"], "value": r["k"]} for r in rows]
     if typ == "enum" and e["fields"][field][3]:
         order = {o: i for i, o in enumerate(e["fields"][field][3])}
         items.sort(key=lambda it: order.get(str(it["value"]).lower(), 99))
