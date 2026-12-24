@@ -1421,6 +1421,27 @@ def _artifact_failure(a):
     return f"exited with code {code}"
 
 
+# fragments that continue the note before them (the scan message joins notes with " · ", and a few notes carry one too)
+_NOTE_CONT = ("slow engines skipped", "findings on those ports stay open", "command artifacts capped")
+
+
+def _scan_notes(message):
+    """A scan's message as a list of {text, level}: level is result (the first part: changes / baseline / cancelled),
+    degraded (an engine failed, so the run is not a complete measurement) or note. Notes that themselves contain the
+    " · " separator are joined back together."""
+    parts = [x.strip() for x in str(message or "").split(" · ") if x.strip()]
+    out = []
+    for i, part in enumerate(parts):
+        if out and (part.startswith(_NOTE_CONT) or out[-1]["text"] in ("web/TLS",)):
+            out[-1]["text"] += " · " + part
+            continue
+        if part.startswith("DEGRADED:"):
+            out += [{"text": x.strip(), "level": "degraded"} for x in part[len("DEGRADED:"):].split("; ") if x.strip()]
+            continue
+        out.append({"text": part, "level": "result" if i == 0 else "note"})
+    return out
+
+
 @app.get("/api/easm/scan/progress")
 def scan_progress(job_id: int = None, scan_id: int = None, host_limit: int = 500):
     """Everything the Scan progress page shows for one run, in one read: the job's live state (phase, counts, elapsed,
@@ -1440,28 +1461,26 @@ def scan_progress(job_id: int = None, scan_id: int = None, host_limit: int = 500
             job_id = job.get("job_id")
     run = db.one("SELECT * FROM scans WHERE id=?", (int(scan_id),)) if scan_id else None
     if job is None and run is None:
-        if job_id:
-            # a job id that was never a scan here, or a finished one whose scan row was removed: say so plainly
-            arts = db.one("SELECT MAX(scan_id) sid FROM scan_artifacts WHERE job_id=?", (int(job_id),))
-            if arts and arts.get("sid"):
-                return scan_progress(scan_id=int(arts["sid"]), host_limit=host_limit)
-        raise HTTPException(404, "No such scan — it may have finished and been cleared from the live list")
+        # job ids restart with the server, so an old live link is not guessed onto another run
+        raise HTTPException(404, "This scan is no longer in the live list (the server restarted or it finished long ago)"
+                                 " — open it from Recent runs in Scan Console")
     if job is not None:
         job = dict(job)
         job.pop("artifacts", None)
         if not job.get("running"):
             job.pop("live", None)
     # commands: the durable rows, plus the live list for a job whose scan row does not exist yet
-    where, args = [], []
+    # job ids restart with the process, so a job id alone can match an older run's rows: the scan id decides once
+    # there is one; before that, only rows not yet tied to any scan
     if scan_id:
-        where.append("scan_id=?")
-        args.append(int(scan_id))
-    if job_id and int(job_id) > 0:
-        where.append("job_id=?")
-        args.append(int(job_id))
+        where, args = "scan_id=?", (int(scan_id),)
+    elif job_id and int(job_id) > 0:
+        where, args = "job_id=? AND scan_id IS NULL", (int(job_id),)
+    else:
+        where, args = "", ()
     arts = db.rows(f"""SELECT id, ip, phase, tool, exit_code, duration_ms, timed_out, cancelled, created_at,
                               substr(output, -600) output
-                       FROM scan_artifacts WHERE {' OR '.join(where)} ORDER BY id""", tuple(args)) if where else []
+                       FROM scan_artifacts WHERE {where} ORDER BY id""", args) if where else []
     if job_id and int(job_id) > 0 and not arts:
         live = next((j for j in scanner.jobs_snapshot() if j.get("job_id") == int(job_id)), None)
         arts = [dict(a, output=str(a.get("output") or "")[-600:]) for a in ((live or {}).get("artifacts") or [])]
@@ -1470,7 +1489,10 @@ def scan_progress(job_id: int = None, scan_id: int = None, host_limit: int = 500
         stage = _artifact_stage(a.get("tool"), a.get("phase"))
         why = _artifact_failure(a)
         t = tools.setdefault(a.get("tool") or "?", {"tool": a.get("tool") or "?", "stage": stage, "runs": 0, "failed": 0,
-                                                    "timed_out": 0, "total_ms": 0, "max_ms": 0, "hosts": set()})
+                                                    "timed_out": 0, "total_ms": 0, "max_ms": 0, "hosts": set(),
+                                                    "stages": []})
+        if stage not in t["stages"]:
+            t["stages"].append(stage)
         ms = int(a.get("duration_ms") or 0)
         t["runs"] += 1
         t["total_ms"] += ms
@@ -1527,7 +1549,7 @@ def scan_progress(job_id: int = None, scan_id: int = None, host_limit: int = 500
     failures = db.rows("""SELECT ip, engine, error, status, attempts, updated_at FROM scan_engine_failures
                           WHERE scan_id=? ORDER BY updated_at DESC LIMIT 100""", (int(scan_id),)) if scan_id else []
     message = (run or {}).get("message") or (job or {}).get("message") or ""
-    notes = [n.strip() for n in str(message).split(" · ") if n.strip()]
+    notes = _scan_notes(message)
     lim = max(1, min(int(host_limit or 500), 5000))
     return {"job": job, "scan": run, "running": bool((job or {}).get("running")), "notes": notes,
             "hosts": host_rows[:lim], "hosts_total": len(host_rows), "by_stage": by_stage,
@@ -4705,7 +4727,11 @@ def index():
 @app.exception_handler(404)
 def spa_fallback(request: Request, exc):
     if request.url.path.startswith("/api/"):
-        return JSONResponse({"detail": "Not found"}, status_code=404)
+        # keep an endpoint's own plain reason ("Unknown host", "No such scan …"); only an unknown path says Not found
+        detail = getattr(exc, "detail", None)
+        if not isinstance(detail, str) or not detail.strip() or detail.strip().lower() == "not found":
+            detail = "Not found"
+        return JSONResponse({"detail": detail}, status_code=404)
     return FileResponse(os.path.join(STATIC, "index.html"))
 
 

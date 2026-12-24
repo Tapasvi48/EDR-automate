@@ -16,6 +16,26 @@ const rel = (iso) => { if (!iso) return "—"; const s = (Date.now() - new Date(
 const dshort = (iso) => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? "—" : d.toLocaleDateString(undefined, { day: "numeric", month: "short" }); };
 const dform = (iso) => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? "—" : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); };
 const jparse = (s, d) => { try { return JSON.parse(s); } catch { return d; } };
+/* A raw library error (requests / urllib3 / curl / openssl) said plainly, for notes, intel panels and toasts.
+   The raw text stays available in a title attribute where it is shown. */
+function plainError(msg) {
+  const m = String(msg || "").trim();
+  if (!m) return "failed";
+  const host = (m.match(/host='([^']+)'/) || m.match(/https?:\/\/([^/:\s]+)/) || [])[1];
+  const at = host ? ` (${host})` : "";
+  if (/CERTIFICATE_VERIFY_FAILED|SSLCertVerificationError|self[- ]signed certificate|unable to get local issuer/i.test(m))
+    return `certificate not trusted${at} — a TLS-inspecting proxy (e.g. Zscaler) is in the path; put its root certificate in easm/certs and restart`;
+  if (/SSLError|SSL routines|handshake/i.test(m)) return `TLS handshake failed${at}`;
+  if (/\b403\b|Forbidden|ProxyError|Tunnel connection failed|connect_rejected/i.test(m)) return `blocked by the network or proxy${at}`;
+  if (/\b429\b|rate.?limit|Too Many Requests/i.test(m)) return `rate limited by the service${at} — try again later`;
+  if (/timed? ?out|ReadTimeout|ConnectTimeout|Operation timed out|\(28\)/i.test(m)) return `no answer in time${at}`;
+  if (/Name or service not known|getaddrinfo|NameResolutionError|Could not resolve|\(6\)/i.test(m)) return `name could not be resolved${at} — check DNS on the scanner`;
+  if (/Connection refused|\(7\)/i.test(m)) return `connection refused${at}`;
+  if (/Network is unreachable|No route to host/i.test(m)) return `no network route${at} — the scanner may be offline`;
+  if (/Max retries exceeded/i.test(m)) return `could not connect${at}`;
+  if (/not found|No such file/i.test(m) && /command|executable|No such file/i.test(m)) return "tool not installed on this scanner";
+  return m.length > 140 ? m.slice(0, 139) + "…" : m;
+}
 const store = { get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
 
 /* Phosphor icon font (one icon family, one weight) */
@@ -530,7 +550,10 @@ function shell() {
   $("#scan-ind").onclick = (e) => {
     if (e.target.closest("#scan-ind-hide")) return;   // the hide button has its own handler
     e.preventDefault();
-    if (location.hash !== "#dashboard") location.hash = "#dashboard";
+    // one scan running: straight to its live progress page; several: the console that lists them
+    const live = ((state.scan && state.scan.jobs) || []).filter((j) => j.running);
+    const dest = live.length === 1 ? `#scan?job=${live[0].job_id}` : "#dashboard";
+    if (location.hash !== dest) location.hash = dest;
     else { parseHash(); render(); }
   };
   document.addEventListener("click", (e) => {
@@ -621,7 +644,7 @@ function renderProgress(s) {
       $("#scan-ind-txt").textContent = jobs.length === 1 ? `${jobs[0].target || "Scan"} · ${pct}%` : `${plural(jobs.length, "scan")} · ${pct}%`;
       $("#scan-ind-bar").style.width = pct + "%";
       ind.title = (jobs.length === 1 ? `${jobs[0].phase || "scanning"} · ${jobs[0].target || ""}` : `${plural(jobs.length, "scan")} running`)
-        + (eta ? ` · ~${fmtDur(eta)} left` : "") + " — click to open the scan console";
+        + (eta ? ` · ~${fmtDur(eta)} left` : "") + (jobs.length === 1 ? " — click for the live progress" : " — click to open the scan console");
     }
   }
   if (!jobs.length && state._wasRunning && Date.now() - (state._navAt || 0) > 2000 && VIEWS[state.route]) render();
@@ -663,6 +686,7 @@ function jobShell(job) {
       <div class="ml-auto flex items-center gap-4 text-[12px]">
         <span class="text-fg2">Elapsed <b data-f="elapsed" class="tnum text-fg"></b></span>
         <span class="text-fg2">Est. remaining <b data-f="eta" class="tnum text-accent"></b></span>
+        <a href="#scan?job=${job.job_id}" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("pulse", "text-[14px]")}Live view</a>
         <button data-cancel-job="${job.job_id}" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">${ph("x-circle", "text-[14px]")}Cancel</button></div></div>
     <div class="flex items-center gap-3 mb-2"><div class="flex-1 h-2 rounded-full bg-surface2 overflow-hidden"><div data-f="bar" class="h-full bg-accent rounded-full transition-[width] duration-700" style="width:3%"></div></div><span data-f="pct" class="text-[12px] tnum text-fg2 w-16 text-right"></span></div>
     <div data-f="steps" class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-4"></div>
@@ -780,7 +804,7 @@ function intelHtml(d) {
         ${(p.hostnames || []).length ? row("Hostnames", p.hostnames.map((x) => `<span class="font-mono text-[11.5px]">${esc(x)}</span>`).join(", ")) : ""}
         ${(p.tags || []).length ? `<div class="mt-1">${p.tags.map((x) => chip(x, "text-info")).join("")}</div>` : ""}
         ${!(p.ports || []).length && !(p.vulns || []).length && !(p.hostnames || []).length ? `<div class="text-muted text-[11.5px]">Nothing recorded — this address is not in Shodan's passive index.</div>` : ""}</div></div>
-    ${errs.length ? `<div class="md:col-span-2 text-[11.5px] text-muted">${errs.map(([k, msg]) => `${esc(k)}: ${esc(String(msg))}`).join(" · ")}</div>` : ""}
+    ${errs.length ? `<div class="md:col-span-2 rounded-lg border border-warn/25 bg-warn/[.05] px-3 py-2 text-[11.5px] text-fg2"><div class="flex items-center gap-1.5 font-medium text-warn mb-0.5">${ph("warning", "text-[13px]")}Some look-ups did not answer</div>${errs.map(([k, msg]) => `<div title="${esc(String(msg))}"><span class="text-muted">${esc(k)}:</span> ${esc(plainError(msg))}</div>`).join("")}</div>` : ""}
     <div class="md:col-span-2 text-[11px] text-muted">Passive only — no packets were sent to ${esc(d.ip || d.query || "the target")}. Sources: RDAP (RIR), RIPEstat, Shodan InternetDB.</div></div>`;
 }
 /* ---------- VirusTotal: the reputation verdict of an address (stored by every passive lookup) ---------- */
@@ -2816,6 +2840,7 @@ const VIEWS = {
           ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="ml-1.5 inline-flex items-center h-8 px-2.5 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">Cancel</button>` : ""}
           <a href="#assets?target=${r.id}" class="inline-flex items-center h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5">Assets</a>
           ${isAdmin_ ? `<button data-sc-del="${r.id}" class="ml-1.5 inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-muted hover:text-crit hover:border-crit/40 transition-colors" title="Delete this seed and its scan configuration">${ph("trash", "text-[14px]")}</button>` : ""}
+          ${r.job ? `<a href="#scan?job=${r.job.job_id}" class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-accent/30 text-[12px] text-accent hover:bg-accent/10 transition-colors ml-1.5" title="Live progress of this scan">${ph("pulse", "text-[12px]")}Progress</a>` : ""}
           ${r.job ? `<a href="#artifacts?job=${r.job.job_id}" class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5" title="Commands this scan ran">${ph("scroll", "text-[12px]")}Artifacts</a>` : ""}</td></tr>`;
     };
     const remoteOnly_ = (typeof AUTH !== "undefined") && AUTH.user && AUTH.user.scan_mode === "remote";
@@ -2866,7 +2891,7 @@ const VIEWS = {
       $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
         const dur = r.started_at ? fmtDur(Math.round(((r.finished_at ? new Date(r.finished_at) : new Date()) - new Date(r.started_at)) / 1000)) : "—";
         const st = (r.status || "").toLowerCase();
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
+        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#scan?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("pulse", "text-[11px]")}Details</a><a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
       }).join("") : emptyRow(7, "No scans have run yet.");
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
       v.querySelectorAll("[data-sc-tab]").forEach((b) => b.onclick = () => { state.scTab = b.dataset.scTab; paint(); });
@@ -3489,6 +3514,8 @@ const VIEWS = {
     if (_rqv.category) { F.category = list_(_rqv.category); F.page = 1; }
     if (_rqv.cve) { F.cve = _rqv.cve; F.page = 1; }
     if (_rqv.cve_id) { F.cveid = String(_rqv.cve_id).toUpperCase(); F.page = 1; }
+    if (_rqv.asset) { F.asset = String(_rqv.asset); F.page = 1; }
+    if (_rqv.port) { F.port = String(_rqv.port); F.page = 1; }
     const SEVS = [["critical", "Critical", "text-crit"], ["high", "High", "text-serious"], ["medium", "Medium", "text-warn"], ["low", "Low", "text-info"], ["info", "Info", "text-fg2"]];
     const STATUSES = [["open", "Open"], ["in-progress", "In progress"], ["fixed", "Fixed"]];
     const EXPLOIT = [["kev", "Known exploited (KEV)"], ["likely", "Likely (EPSS ≥ 50%)"], ["no", "No"]];

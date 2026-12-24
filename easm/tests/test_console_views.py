@@ -50,10 +50,15 @@ class ConsoleViewApiTests(DBTestCase):
     # -------------------------------------------------------------- scan progress
     def test_progress_needs_an_id_and_404s_an_unknown_scan(self):
         self.assertEqual(self.client.get("/api/easm/scan/progress").status_code, 400)
-        self.assertEqual(self.client.get("/api/easm/scan/progress", params={"scan_id": 99999}).status_code, 404)
+        r = self.client.get("/api/easm/scan/progress", params={"scan_id": 99999})
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("Recent runs", r.json()["detail"], "an API 404 keeps the endpoint's own plain reason")
+        self.assertEqual(self.client.get("/api/easm/no-such-endpoint").json()["detail"], "Not found")
 
     def test_progress_of_a_finished_scan_has_stages_tools_failures_and_notes(self):
-        sid = self.scan(message="2 change(s) · masscan is not installed: port discovery used nmap alone · 3 port(s) held by a proxy")
+        sid = self.scan(message="2 change(s) · DEGRADED: discovery failed (x); udp scan incomplete on 1 host(s) · "
+                              "masscan is not installed: port discovery used nmap alone · 4 host(s) unchanged since the "
+                              "last deep pass · slow engines skipped")
         self.art(sid, "10.0.0.0/24", "masscan", phase="fast port discovery", ms=4000)
         self.art(sid, "10.0.0.5", "nmap", ms=9000)
         self.art(sid, "10.0.0.5", "testssl.sh", ms=30000, timed_out=1, code=-9)
@@ -67,7 +72,12 @@ class ConsoleViewApiTests(DBTestCase):
         d = r.json()
         self.assertFalse(d["running"])
         self.assertEqual(d["commands"], 5)
-        self.assertIn("masscan is not installed: port discovery used nmap alone", d["notes"])
+        self.assertEqual(d["notes"], [
+            {"text": "2 change(s)", "level": "result"},
+            {"text": "discovery failed (x)", "level": "degraded"},
+            {"text": "udp scan incomplete on 1 host(s)", "level": "degraded"},
+            {"text": "masscan is not installed: port discovery used nmap alone", "level": "note"},
+            {"text": "4 host(s) unchanged since the last deep pass · slow engines skipped", "level": "note"}])
         hosts = {h["ip"]: h for h in d["hosts"]}
         self.assertNotIn("10.0.0.0/24", hosts, "a range is not a host")
         self.assertEqual(hosts["10.0.0.5"]["stage"], "done")
@@ -77,6 +87,7 @@ class ConsoleViewApiTests(DBTestCase):
         tools = {t["tool"]: t for t in d["tools"]}
         self.assertEqual(tools["masscan"]["stage"], "discovery")
         self.assertEqual(tools["nmap"]["runs"], 2)
+        self.assertEqual(tools["nmap"]["stages"], ["nmap"])
         self.assertEqual(tools["nmap"]["total_ms"], 16000)
         self.assertEqual(d["tools"][0]["tool"], "testssl.sh", "slowest tool first")
         reasons = {f["tool"]: f["reason"] for f in d["failed_commands"]}
