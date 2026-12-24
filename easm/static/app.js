@@ -3636,7 +3636,7 @@ const VIEWS = {
     // the URL is the source of truth (explorer.js writes every filter back to #vulns?…), so a shared link, a reload or
     // the back button lands on exactly the same slice
     const VFACETS = ["port", "service", "asn", "country", "target", "web", "cert"];
-    const F = state.f_vulns = Object.assign({}, DEF, { ex: {}, sort: "", dir: "" });
+    const F = state.f_vulns = Object.assign({}, DEF, { ex: {}, cf: {}, sort: "", dir: "" });
     // honour deep-link filters, e.g. #vulns?kev=1 or #vulns?severity=critical|high, so redirects land pre-filtered
     const _rqv = state.routeQuery || {};
     if (_rqv.q) F.q = _rqv.q;
@@ -3648,6 +3648,7 @@ const VIEWS = {
     if (+_rqv.page > 1) F.page = +_rqv.page;
     if (_rqv.sort) { F.sort = _rqv.sort; F.dir = _rqv.dir === "asc" ? "asc" : "desc"; }
     VFACETS.forEach((k) => { if (_rqv[k]) F.ex[k] = EX.list(_rqv[k]); });
+    Object.keys(_rqv).forEach((k) => { if (/^c[fq]_[a-z_]+$/.test(k) && _rqv[k]) F.cf[k] = _rqv[k]; });   // column funnels (ui_filters)
     const list_ = (x) => String(x).split("|").filter(Boolean);
     if (_rqv.kev != null) { F.exploit = (_rqv.kev === "1" || _rqv.kev === "true") ? ["kev"] : []; F.page = 1; }
     if (_rqv.severity) { F.severity = list_(_rqv.severity); F.page = 1; }
@@ -3695,6 +3696,7 @@ const VIEWS = {
         category: F.category, exploit: F.exploit, evidence: F.evidence === "active" ? "" : (F.evidence || "all"), cve: F.cve, cvss_min: F.cvss, cve_id: F.cveid,
         asset: F.asset, first_days: F.first, last_days: F.last, sort: F.sort, dir: F.sort ? F.dir : "" };
       VFACETS.forEach((k) => { o[k] = F.ex[k] || []; });
+      Object.entries(F.cf || {}).forEach(([k, x]) => { o[k] = x; });
       return o;
     };
     const vApi = (o) => { const a = { ...o, status: o.status || "open", evidence: o.evidence || "active" }; if (a.severity && a.severity.length) a.severity = a.severity.map((x) => (x === "info" ? "info|unknown" : x)); return a; };
@@ -3702,7 +3704,8 @@ const VIEWS = {
       total: d.total, totalAll: d.total_all, noun: `${F.status.length === 1 ? (F.status[0] === "open" ? "open " : F.status[0] === "fixed" ? "fixed " : "") : ""}findings`, took: d.took_ms,
       clearAll: () => { F.ex = {}; F.page = 1; refresh(); } });
     $("#v-csv").onclick = () => EX.download(`/explore/findings?${EX.qs({ ...vApi(vParams()), format: "csv" })}`, `${fmt((vLast && vLast.total) || 0)} findings`);
-    const isOn = (key) => ({ severity: F.severity.length, cve: F.cve || F.cvss || F.cveid, finding: false, asset: F.asset, exploit: F.exploit.length, category: F.category.length,
+    const cfOn = (col) => !!(F.cf["cf_" + col] || F.cf["cq_" + col]);
+    const isOn = (key) => ({ severity: F.severity.length, cve: F.cve || F.cvss || F.cveid || cfOn("cve"), finding: cfOn("name"), asset: F.asset || cfOn("asset"), exploit: F.exploit.length, category: F.category.length,
       first: F.first, last: F.last, source: F.engines.length, status: !(F.status.length === 1 && F.status[0] === "open") })[key];
     const paintHeads = () => v.querySelectorAll("[data-vfh]").forEach((sp) => { sp.innerHTML = fbtn(sp.dataset.vfh, !!isOn(sp.dataset.vfh)); });
     let vSeq = 0;
@@ -3719,6 +3722,21 @@ const VIEWS = {
     };
     /* a column's filter: a small popover with that column's own values (checkboxes, one choice, or text) */
     const openFilter = (anchor, key) => {
+      /* Finding, Asset and CVE: every value of the column from the server (all findings in the current filters), with
+         counts, a search, Only / several, and "contains" (ui_filters: cf_<col> / cq_<col>) */
+      const VCOL = { finding: ["name", "Finding"], asset: ["asset", "Asset"], cve: ["cve", "CVE"] }[key];
+      if (VCOL && window.AQ && AQ.valuePop) {
+        const [col, title] = VCOL;
+        const setCf = (p, x) => { if (x) F.cf[p] = x; else delete F.cf[p]; F.page = 1; refresh(); };
+        const radio = (name, items, cur) => items.map(([k, l]) => `<label class="row"><input type="radio" name="vt-${name}" data-vt="${name}" value="${esc(k)}" ${String(cur) === String(k) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/><span class="text-[12.5px]">${esc(l)}</span></label>`).join("");
+        AQ.valuePop(anchor, { title, load: (s) => EX.colValues("/explore/findings", col, vApi(vParams()), s), mono: col === "cve",
+          selected: String(F.cf["cf_" + col] || "").split("|").filter(Boolean), contains: F.cf["cq_" + col] || "",
+          top: key === "cve" ? `<div class="grid grid-cols-2 gap-x-1"><div>${radio("cve", [["", "Any identifier"], ["only", "Has a CVE"], ["none", "No CVE"]], F.cve)}</div><div>${radio("cvss", [["", "Any CVSS"], ["9", "CVSS ≥ 9.0"], ["7", "CVSS ≥ 7.0"], ["4", "CVSS ≥ 4.0"]], F.cvss)}</div></div>` : "",
+          wireTop: (pop, close) => pop.querySelectorAll("[data-vt]").forEach((x) => x.onchange = () => { F[x.dataset.vt] = x.value; F.page = 1; close(); refresh(); }),
+          onContains: (t) => setCf("cq_" + col, t), onApply: (vals) => setCf("cf_" + col, vals.join("|")),
+          onReset: () => { delete F.cf["cf_" + col]; delete F.cf["cq_" + col]; if (key === "cve") Object.assign(F, { cve: "", cvss: "", cveid: "" }); if (key === "asset") F.asset = ""; F.page = 1; refresh(); } });
+        return;
+      }
       const checks = (name, items, sel) => `<div class="px-1 pb-1 max-h-60 overflow-y-auto">${items.length ? items.map(([k, l]) => `<label class="flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-surface2 cursor-pointer"><input type="checkbox" data-c="${name}" value="${esc(k)}" ${sel.includes(k) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/><span class="truncate">${esc(l)}</span></label>`).join("") : `<div class="px-2 py-2 text-[12px] text-muted">No values yet.</div>`}</div>`;
       const radios = (name, items, cur) => `<div class="px-1 pb-1">${items.map(([k, l]) => `<label class="flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-surface2 cursor-pointer"><input type="radio" name="vf-${name}" data-r="${name}" value="${esc(k)}" ${String(cur) === String(k) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/><span>${esc(l)}</span></label>`).join("")}</div>`;
       const sub = (t) => `<div class="px-3 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">${t}</div>`;
@@ -3782,11 +3800,13 @@ const VIEWS = {
         ...(F.asset ? [chipB(`Asset: ${F.asset}`, () => { F.asset = ""; })] : []),
         ...(F.first ? [chipB(`First seen: ${DAYL[F.first]}`, () => { F.first = ""; })] : []),
         ...(F.last ? [chipB(`Last seen: ${DAYL[F.last]}`, () => { F.last = ""; })] : []),
+        ...Object.entries(F.cf || {}).filter(([, x]) => x).map(([p, x]) => { const c = p.slice(3), nm = { name: "Finding", asset: "Asset", cve: "CVE" }[c] || c, vs = String(x).split("|").map((y) => (y === "__empty__" ? "(blank)" : y));
+          return chipB(p.startsWith("cq_") ? `${nm} contains “${x}”` : `${nm}: ${vs.slice(0, 2).join(", ")}${vs.length > 2 ? ` +${vs.length - 2}` : ""}`, () => { delete F.cf[p]; }); }),
       ];
       $("#v-chips").innerHTML = chips.length ? chips.map((ch, i) => `<button data-chip="${i}" class="inline-flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-full border border-accent/30 bg-accent/[.07] text-[12px] text-accent hover:bg-accent/15 transition-colors">${esc(ch.label)}${ph("x", "text-[11px]")}</button>`).join("")
         + `<button id="v-clear" class="h-7 px-2 text-[12px] text-muted hover:text-fg">Clear all</button>` : "";
       $("#v-chips").querySelectorAll("[data-chip]").forEach((b) => b.onclick = () => { chips[+b.dataset.chip].clear(); F.page = 1; refresh(); });
-      const clr = $("#v-clear"); if (clr) clr.onclick = () => { Object.assign(F, { ...DEF, evidence: F.evidence, status: ["open"], severity: [], engines: [], category: [], exploit: [], ex: {} }); $("#v-q").value = ""; refresh(); };
+      const clr = $("#v-clear"); if (clr) clr.onclick = () => { Object.assign(F, { ...DEF, evidence: F.evidence, status: ["open"], severity: [], engines: [], category: [], exploit: [], ex: {}, cf: {} }); $("#v-q").value = ""; refresh(); };
       const any = chips.length || F.q || F.evidence;
       const rowTr = (r) => {
         const cve = /^CVE-/i.test(r.vuln_id);

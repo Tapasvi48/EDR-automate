@@ -150,6 +150,7 @@
         <button type="button" data-px class="aq-ico" style="width:26px;height:26px" aria-label="Close">${ph("x", "text-[14px]")}</button></div>
       <div class="px-3 pb-2"><div class="relative">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input data-pq placeholder="${canContains ? "Search values or type text to match" : "Search values"}" class="aq-search" style="width:100%" autocomplete="off" value="${esc(o.contains || "")}"/></div></div>
       ${o.gap ? `<div data-gn class="px-3 pb-1.5 text-[12px] text-fg2">${not ? "Show assets <b>NOT</b> covered by the selected sources." : "Show assets seen by any of the selected sources."}</div>` : ""}
+      ${o.top ? `<div data-ptop class="px-1.5 pb-1 border-b border-border mb-1">${o.top}</div>` : ""}
       ${canContains ? `<div data-pcon class="px-1.5"></div>` : ""}
       <div data-pl class="max-h-[300px] overflow-y-auto px-1.5 pb-1"></div>
       <div data-pnote class="px-3 pb-1.5 text-[11.5px] text-muted empty:hidden"></div>
@@ -209,6 +210,7 @@
     list.addEventListener("click", (e) => { const b = e.target.closest("[data-only]"); if (!b) return; e.preventDefault(); e.stopPropagation(); close(); o.onApply([b.dataset.only], not); });
     pop.querySelectorAll("[data-gm]").forEach((b) => b.onclick = () => { not = b.dataset.gm === "not"; pop.querySelectorAll("[data-gm]").forEach((x) => x.classList.toggle("on", x === b));
       pop.querySelector("[data-gt]").textContent = not ? "Coverage gap by source" : o.title; pop.querySelector("[data-gn]").innerHTML = not ? "Show assets <b>NOT</b> covered by the selected sources." : "Show assets seen by any of the selected sources."; paint(); });
+    if (o.wireTop) o.wireTop(pop, close);
     pop.querySelector("[data-px]").onclick = close;
     pop.querySelector("[data-pr]").onclick = () => { close(); o.onReset ? o.onReset() : o.onApply([], false); };
     pop.querySelector("[data-pa]").onclick = () => { close(); o.onApply([...sel], not); };
