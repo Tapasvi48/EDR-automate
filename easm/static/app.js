@@ -836,7 +836,8 @@ async function startScan(targetId) {
     const node = state.scanNode ? +state.scanNode : null;
     if (node && !targetId) { toast("Choose a seed to scan on a chosen scanner — an all-seed scan goes to the default scanner", true); return; }
     const body = { mode: "full", deep: !!state.deepScan };
-    if (state.scanProfile) body.profile = state.scanProfile;   // this run only; empty = the On-demand policy
+    if (state.scanProfile) body.profile = state.scanProfile;   // this run only; empty = the seed's own profile, else the On-demand policy
+    else if (targetId) { try { const own = ((await api("/profiles/seeds")).seeds || {})[String(targetId)]; if (own) body.profile = own; } catch (_e) { /* the policy */ } }
     if (targetId) body.target_id = targetId;
     if (node) body.node_id = node;
     const r = await api("/scan", { method: "POST", body });

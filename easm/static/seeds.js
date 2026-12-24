@@ -28,6 +28,23 @@
     return `<span class="inline-flex items-center gap-1.5 whitespace-nowrap">${ph(m[0], `${m[1]} text-[12px]`)}<span class="text-fg">${m[2]}</span></span>`;
   };
   const reviewPill = (s) => s === "accepted" ? pill("Accepted", "good") : s === "rejected" ? pill("Rejected", "bad") : pill("Not Reviewed", "info");
+  /* the scan profile each seed runs (GET /profiles/seeds; "" = its policy's profile). Changed with PUT /targets/{id}/profile */
+  const profOf = (t) => ((state.sdProf || {}).seeds || {})[String(t.id)] || "";
+  const profName = (k, short) => { const P = state.sdProf || {}; if (!k) return short ? "Policy" : `Policy default (${(P.default || {}).weekly_label || "Weekly"})`;
+    return ((P.options || []).find((o) => o.key === k) || {}).label || k; };
+  const profSelect = (t, cls = "w-[104px]", short = true) => `<select data-sdprof="${t.id}" aria-label="Scan profile for ${esc(t.value)}" title="${esc(`The scan profile this seed runs. Policy = the Weekly scan's profile (${((state.sdProf || {}).default || {}).weekly_label || "Weekly"})`)}" class="h-7 rounded-md border ${profOf(t) ? "border-accent/40 text-accent font-medium" : "border-border text-fg2"} bg-surface px-1.5 text-[12px] outline-none ${cls}">
+      <option value="" ${profOf(t) ? "" : "selected"}>${esc(profName("", short))}</option>${((state.sdProf || {}).options || []).map((o) => `<option value="${esc(o.key)}" ${o.key === profOf(t) ? "selected" : ""}>${esc(o.label)}${o.builtin ? "" : " (saved)"}</option>`).join("")}</select>`;
+  const profCell = (t) => isAdmin() ? profSelect(t) : `<span class="block truncate max-w-[104px] ${profOf(t) ? "text-accent font-medium" : "text-fg2"}" title="${esc(profName(profOf(t)))}">${esc(profName(profOf(t), true))}</span>`;
+  async function setSeedProfile(t, key, sel) {
+    const prev = profOf(t);
+    try { await api(`/targets/${t.id}/profile`, { method: "PUT", body: { profile: key } }); state.sdProf.seeds[String(t.id)] = key;
+      toast(key ? `${t.value} runs the ${profName(key)} profile` : `${t.value} follows the policy again`); return true; }
+    catch (e) { toast(e.message, true); if (sel) sel.value = prev; return false; }
+  }
+  const bindProf = (root, list) => root.querySelectorAll("[data-sdprof]").forEach((x) => x.onchange = async () => {
+    const t = list.find((s) => s.id === +x.dataset.sdprof); if (!t) return;
+    if (await setSeedProfile(t, x.value, x)) { x.classList.toggle("text-accent", !!x.value); x.classList.toggle("font-medium", !!x.value); x.classList.toggle("border-accent/40", !!x.value); }
+  });
 
   /* ------------------------------------------------------------------ page shell */
   async function seedsView(v) {
@@ -65,12 +82,13 @@
           <div class="relative ml-auto w-full sm:w-[260px]">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="sd-q" type="search" value="${esc(S.q)}" placeholder="Search seeds" class="h-8 w-full rounded-lg border border-border bg-surface pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></div></div>
         <div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[13px] min-w-[1040px]"><thead><tr class="border-y border-border text-left">
           <th class="pl-4 pr-2 py-2.5">Seed</th><th class="px-2 py-2.5">Type</th><th class="px-2 py-2.5">Seed Source</th><th class="px-2 py-2.5">Description</th>
-          <th class="px-2 py-2.5 text-right">Assets</th><th class="px-2 py-2.5">Last discovery</th><th class="px-2 py-2.5">Tags</th><th class="px-2 py-2.5">Status</th><th class="pl-2 pr-4 py-2.5 w-10 text-right">${ph("columns", "text-[15px]")}</th></tr></thead>
+          <th class="px-2 py-2.5 text-right">Assets</th><th class="px-2 py-2.5">Last discovery</th><th class="px-2 py-2.5">Tags</th><th class="px-2 py-2.5" title="The scan profile this seed runs">Scan profile</th><th class="px-2 py-2.5">Status</th><th class="pl-2 pr-4 py-2.5 w-10 text-right">${ph("columns", "text-[15px]")}</th></tr></thead>
           <tbody id="sd-rows"></tbody></table></div>
         <div id="sd-foot" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-border text-[12.5px] text-fg2"></div></div>`;
     let data;
-    try { data = await api("/discovery/seeds"); }
-    catch (e) { if (!viewStale(b)) $("#sd-rows", b).innerHTML = `<tr><td colspan="9" class="px-4 py-10 text-center text-crit">${esc(e.message)}</td></tr>`; return; }
+    const profP = api("/profiles/seeds").catch(() => null);
+    try { data = await api("/discovery/seeds"); state.sdProf = (await profP) || state.sdProf || { seeds: {}, options: [] }; }
+    catch (e) { if (!viewStale(b)) $("#sd-rows", b).innerHTML = `<tr><td colspan="10" class="px-4 py-10 text-center text-crit">${esc(e.message)}</td></tr>`; return; }
     if (viewStale(b)) return;
     state.sdSeeds = data.rows || [];
     paintSummary($("#sd-summary", b), data.summary || {});
@@ -97,7 +115,7 @@
       $("#sd-viewname", b).textContent = (VIEWS_.find(([k]) => k === S.view) || VIEWS_[0])[1];
       $("#sd-chips", b).innerHTML = S.filters.map((f, i) => `<span class="inline-flex items-center gap-1 h-7 pl-2.5 pr-1 rounded-md bg-accent/10 text-accent text-[12px]">${esc((FILTER_KEYS.find(([k]) => k === f.key) || [0, f.key])[1])}: <b class="font-semibold">${esc(f.value)}</b><button data-chipx="${i}" class="size-5 grid place-items-center rounded hover:bg-accent/15" aria-label="Remove filter">${ph("x", "text-[11px]")}</button></span>`).join("");
       $("#sd-chips", b).querySelectorAll("[data-chipx]").forEach((x) => x.onclick = () => { S.filters.splice(+x.dataset.chipx, 1); S.seedPage = 1; draw(); });
-      $("#sd-rows", b).innerHTML = page.length ? page.map(seedRow).join("") : `<tr><td colspan="9" class="px-4 py-12 text-center text-[13px] text-muted">${all.length ? "No seeds match this view." : `No seeds yet.${isAdmin() ? ` <button data-addfirst class="text-accent font-medium hover:underline">Add your first seeds</button>` : ""}`}</td></tr>`;
+      $("#sd-rows", b).innerHTML = page.length ? page.map(seedRow).join("") : `<tr><td colspan="10" class="px-4 py-12 text-center text-[13px] text-muted">${all.length ? "No seeds match this view." : `No seeds yet.${isAdmin() ? ` <button data-addfirst class="text-accent font-medium hover:underline">Add your first seeds</button>` : ""}`}</td></tr>`;
       const af = $("[data-addfirst]", b); if (af) af.onclick = () => $("#sd-add").click();
       $("#sd-foot", b).innerHTML = `<span class="tnum">${total ? `${fmt(from + 1)} – ${fmt(from + page.length)} of ${fmt(total)}` : "0 of 0"}</span>
         <div class="flex items-center gap-2"><label class="inline-flex items-center gap-1.5">Rows<select id="sd-size" class="h-8 rounded-md border border-border bg-surface px-1.5 text-[12px]">${[25, 50, 100].map((n) => `<option ${n === S.seedSize ? "selected" : ""}>${n}</option>`).join("")}</select></label>
@@ -108,6 +126,7 @@
       $("#sd-pageno", b).onchange = (e) => { const n = parseInt(e.target.value, 10); if (n >= 1 && n <= pages) { S.seedPage = n; draw(); } else e.target.value = S.seedPage; };
       $("#sd-rows", b).querySelectorAll("[data-sdassets]").forEach((x) => x.onclick = (e) => { e.preventDefault(); const t = all.find((s) => s.id === +x.dataset.sdassets); if (t) openSeedAssets(t); });
       $("#sd-rows", b).querySelectorAll("[data-sdmenu]").forEach((x) => x.onclick = (e) => { e.stopPropagation(); const t = all.find((s) => s.id === +x.dataset.sdmenu); if (t) rowMenu(x, t); });
+      bindProf($("#sd-rows", b), all);
       state.sdVisible = rows;
     };
     $("#sd-viewmenu", b).onclick = (e) => {
@@ -124,8 +143,8 @@
     $("#sd-refresh", b).onclick = () => render();
     $("#sd-openassets", b).onclick = () => { location.hash = "#assets"; };
     $("#sd-full", b).onclick = () => { const main = b.closest("main") || document.body; main.classList.toggle("sd-wide"); document.querySelectorAll("#view").forEach((x) => { x.style.maxWidth = x.style.maxWidth ? "" : "none"; }); };
-    $("#sd-csv", b).onclick = () => saveCsv("discovery-seeds.csv", ["Seed", "Label", "Type", "Seed source", "Description", "Assets", "Open ports", "Last discovery", "Tags", "Status"],
-      (state.sdVisible || []).map((t) => [t.value, t.label, t.type, (t.source || {}).label, t.note, t.assets, t.ports, t.last_discovery || "", t.tags, t.status]));
+    $("#sd-csv", b).onclick = () => saveCsv("discovery-seeds.csv", ["Seed", "Label", "Type", "Seed source", "Description", "Assets", "Open ports", "Last discovery", "Tags", "Scan profile", "Status"],
+      (state.sdVisible || []).map((t) => [t.value, t.label, t.type, (t.source || {}).label, t.note, t.assets, t.ports, t.last_discovery || "", t.tags, profName(profOf(t)), t.status]));
     draw();
   }
 
@@ -141,6 +160,7 @@
       <td class="px-2 py-2.5 text-right"><button data-sdassets="${t.id}" class="tnum font-semibold ${t.assets ? "text-accent hover:underline" : "text-muted"}" title="Show the ${fmt(t.assets)} live assets in this seed">${fmt(t.assets)}</button><div class="text-[11px] text-muted tnum">${plural(t.ports || 0, "port")}</div></td>
       <td class="px-2 py-2.5 text-fg2 whitespace-nowrap">${t.running ? `<span class="inline-flex items-center gap-1 text-accent">${ph("circle-notch", "spin text-[13px]")}Running</span>` : t.last_discovery ? `<span title="${esc(new Date(t.last_discovery).toLocaleString())}">${dform(t.last_discovery)}</span><div class="text-[11px] text-muted">${rel(t.last_discovery)}</div>` : '<span class="text-muted">Never</span>'}</td>
       <td class="px-2 py-2.5">${tags || '<span class="text-muted">—</span>'}</td>
+      <td class="px-2 py-2">${profCell(t)}</td>
       <td class="px-2 py-2.5">${t.status === "allowed" ? pill("Allowed", "good") : pill("Blocked", "bad")}</td>
       <td class="pl-2 pr-4 py-2.5 text-right"><button data-sdmenu="${t.id}" class="size-8 inline-grid place-items-center rounded-md text-fg2 hover:bg-surface2" aria-label="Actions for ${esc(t.value)}">${ph("dots-three-vertical", "text-[18px]")}</button></td></tr>`;
   }
@@ -175,9 +195,9 @@
     const profiles = typeof loadScanProfiles === "function" ? await loadScanProfiles() : [];
     const pol = state.ondemandProfile && state.ondemandProfile !== "custom" && typeof profileLabel === "function" ? ` (${profileLabel(state.ondemandProfile)})` : "";
     const d = dialogShell({ title: `Run discovery on ${t.value}`, verb: "Start scan", icon: "play",
-      body: `<p class="text-[12.5px] text-fg2 leading-relaxed">A full scan of this seed: passive discovery, port discovery, service identification and safe checks. Pick the profile for this run only.</p>
+      body: `<p class="text-[12.5px] text-fg2 leading-relaxed">A full scan of this seed: passive discovery, port discovery, service identification and safe checks. Pick the profile for this run only${profOf(t) ? ` — this seed runs ${esc(profName(profOf(t)))}` : ""}.</p>
         <label class="block"><span class="text-[12px] text-fg2">Scan profile</span><select data-prof class="mt-1.5 h-10 w-full rounded-xl border border-border bg-surface px-3 text-[13px] outline-none cursor-pointer">
-          <option value="">On-demand policy${esc(pol)}</option>${(profiles || []).map((p) => `<option value="${esc(p.key)}" title="${esc(p.note || "")}" ${p.key === state.scanProfile ? "selected" : ""}>${esc(p.label)} profile</option>`).join("")}</select></label>
+          <option value="">On-demand policy${esc(pol)}</option>${(profiles || []).map((p) => `<option value="${esc(p.key)}" title="${esc(p.note || "")}" ${p.key === (profOf(t) || state.scanProfile) ? "selected" : ""}>${esc(p.label)} profile${p.key === profOf(t) ? " (this seed's)" : ""}</option>`).join("")}</select></label>
         <div class="text-[11.5px] text-muted">${plural(t.scope_size || 0, "address", "addresses")} in scope${t.scanner_name ? ` · runs on ${esc(t.scanner_name)}` : ""}.</div>` });
     d.form.onsubmit = async (e) => {
       e.preventDefault();
@@ -197,11 +217,13 @@
         <label class="block"><span class="text-[12px] text-fg2">Tags</span><input data-k="tags" value="${esc(t.tags || "")}" placeholder="comma separated" class="${inp}"/></label>
         <div class="grid grid-cols-2 gap-3"><label class="block"><span class="text-[12px] text-fg2">Owner</span><input data-k="owner" value="${esc(t.owner || "")}" class="${inp}"/></label>
           <label class="block"><span class="text-[12px] text-fg2">Max addresses scanned</span><input data-k="max_ips" type="number" min="1" max="1048576" value="${esc(t.max_ips || 1024)}" class="${inp} tnum"/></label></div>
-        <label class="block"><span class="text-[12px] text-fg2">Repeat discovery</span><select data-k="schedule_minutes" class="${inp} cursor-pointer">${sched.map(([m, l]) => `<option value="${m}" ${+t.schedule_minutes === m ? "selected" : ""}>${l}</option>`).join("")}${sched.some(([m]) => m === +t.schedule_minutes) ? "" : `<option value="${esc(t.schedule_minutes)}" selected>Every ${esc(t.schedule_minutes)} minutes</option>`}</select></label>` });
+        <label class="block"><span class="text-[12px] text-fg2">Repeat discovery</span><select data-k="schedule_minutes" class="${inp} cursor-pointer">${sched.map(([m, l]) => `<option value="${m}" ${+t.schedule_minutes === m ? "selected" : ""}>${l}</option>`).join("")}${sched.some(([m]) => m === +t.schedule_minutes) ? "" : `<option value="${esc(t.schedule_minutes)}" selected>Every ${esc(t.schedule_minutes)} minutes</option>`}</select></label>
+        <label class="block"><span class="text-[12px] text-fg2">Scan profile</span><select data-editprof class="${inp} cursor-pointer"><option value="">${esc(profName(""))}</option>${((state.sdProf || {}).options || []).map((o) => `<option value="${esc(o.key)}" ${o.key === profOf(t) ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></label>` });
     d.form.onsubmit = async (e) => {
       e.preventDefault();
       const body = {}; d.form.querySelectorAll("[data-k]").forEach((x) => { body[x.dataset.k] = x.type === "number" || x.dataset.k === "schedule_minutes" ? +x.value : x.value; });
-      try { await api(`/targets/${t.id}`, { method: "PUT", body }); d.close(); toast("Seed saved"); if (body.tags && typeof regTags === "function") regTags(body.tags); render(); }
+      const prof = d.form.querySelector("[data-editprof]").value;
+      try { await api(`/targets/${t.id}`, { method: "PUT", body }); if (prof !== profOf(t)) await api(`/targets/${t.id}/profile`, { method: "PUT", body: { profile: prof } }); d.close(); toast("Seed saved"); if (body.tags && typeof regTags === "function") regTags(body.tags); render(); }
       catch (err) { const p = d.form.querySelector("[data-err]"); p.textContent = err.message; p.classList.remove("hidden"); }
     };
   }
@@ -243,6 +265,9 @@
     const tile = (label, val, sub) => `<div class="rounded-xl border border-border px-3.5 py-2.5 min-w-0"><div class="text-[11.5px] text-muted">${label}</div><div class="text-[18px] font-semibold tnum text-fg truncate">${val}</div>${sub ? `<div class="text-[11px] text-muted truncate">${sub}</div>` : ""}</div>`;
     p.body.innerHTML = `<div class="px-5 py-4 space-y-4">
       <div id="sa-tiles" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">${tile("Live assets", "…")}${tile("Open ports", "…")}${tile("Addresses in scope", fmt(t.scope_size || 0))}${tile("Last discovery", t.last_discovery ? rel(t.last_discovery) : "Never")}</div>
+      <div class="flex flex-wrap items-center gap-2 rounded-xl border border-border px-3.5 py-2">${ph("sliders-horizontal", "text-[15px] text-accent")}<span class="text-[12.5px] text-fg2">Scan profile</span>
+        ${isAdmin() ? profSelect(t, "h-8 max-w-[260px]", false) : `<span class="text-[12.5px] font-medium text-fg">${esc(profName(profOf(t)))}</span>`}
+        <a href="#policies" class="ml-auto text-[12px] text-accent hover:underline">Edit profiles</a></div>
       <div class="flex flex-wrap items-center gap-2">
         ${isAdmin() && t.enabled ? `<button data-sa="scan" class="btn btn-accent h-9 px-3.5 inline-flex items-center gap-1.5">${ph("play", "text-[13px]")}Run discovery now</button>` : ""}
         <a id="sa-open" href="#assets" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5">${ph("arrow-square-out", "text-[14px]")}Open in Assets</a>
@@ -255,6 +280,7 @@
         <div id="sa-foot" class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-t border-border text-[12px] text-fg2"></div></div>
       <div id="sa-subs"></div></div>`;
     const B = p.panel;
+    bindProf(B, [t]);
     let seq = 0, last = null;
     const portChip = (x) => `<span class="inline-flex items-center gap-1 rounded-md border ${(x.risk || 0) >= 70 ? "border-crit/40 text-crit bg-crit/5" : "border-border text-fg2"} px-1.5 py-px text-[11.5px] font-mono whitespace-nowrap" title="${esc((x.service || "unknown service") + " · " + (x.proto || "tcp"))}">${x.port}<span class="text-muted">/${esc(x.proto || "tcp")}</span>${x.service ? `<span class="font-sans text-[11px] text-muted">${esc(x.service)}</span>` : ""}</span>`;
     const load = async () => {
