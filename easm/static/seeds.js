@@ -36,7 +36,7 @@
     v.innerHTML = `<div class="anim space-y-4">
       <div class="flex items-end justify-between gap-3 border-b border-border">
         <div class="flex overflow-x-auto" role="tablist">${TABS.map(([k, l]) => `<button role="tab" aria-selected="${k === tab}" data-sdtab="${k}" class="r7tab ${k === tab ? "on" : ""} shrink-0 !text-[14.5px] !mr-7">${l}</button>`).join("")}</div>
-        ${isAdmin() ? `<button id="sd-add" class="mb-2 shrink-0 inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-fg text-surface text-[13px] font-semibold hover:opacity-90 transition-opacity">${ph("plus", "text-[14px]")}Seeds</button>` : ""}</div>
+        ${isAdmin() ? `<button id="sd-add" aria-label="Add seeds" class="mb-2 shrink-0 inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-fg text-surface text-[13px] font-semibold hover:opacity-90 transition-opacity">${ph("plus", "text-[14px]")}<span class="hidden sm:inline">Seeds</span></button>` : ""}</div>
       <div id="sd-body"></div></div>`;
     v.querySelectorAll("[data-sdtab]").forEach((b) => b.onclick = () => { location.hash = b.dataset.sdtab === "seeds" ? "#seeds" : `#seeds?tab=${b.dataset.sdtab}`; });
     const add = $("#sd-add", v); if (add) add.onclick = () => openAddPanel(() => { if (state.route === "seeds") render(); });
@@ -251,8 +251,8 @@
         <button data-sa="csv" class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5">${ph("download-simple", "text-[14px]")}Export CSV</button></div>
       <div class="flex flex-wrap items-center gap-2"><div class="relative flex-1 min-w-[200px]">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="sa-q" type="search" placeholder="Filter by IP, host name, port or service" class="h-9 w-full rounded-lg border border-border bg-surface pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></div>
         <select id="sa-sort" class="h-9 rounded-lg border border-border bg-surface px-2 text-[12.5px]"><option value="risk">Riskiest first</option><option value="ports">Most ports</option><option value="ip">IP address</option><option value="last_seen">Last seen</option></select></div>
-      <div class="rounded-xl border border-border overflow-hidden"><table data-native-filters="1" class="w-full text-[12.5px]"><thead><tr class="text-left border-b border-border"><th class="pl-3.5 pr-2 py-2">Asset</th><th class="px-2 py-2">Open ports</th><th class="px-2 py-2 text-right">Findings</th><th class="pl-2 pr-3.5 py-2">Last seen</th></tr></thead>
-        <tbody id="sa-rows"><tr><td colspan="4" class="px-3.5 py-8 text-center text-muted">${ph("circle-notch", "spin text-accent mr-1.5")}Loading assets…</td></tr></tbody></table>
+      <div class="rounded-xl border border-border overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[12.5px] min-w-[560px]"><thead><tr class="text-left border-b border-border"><th class="pl-3.5 pr-2 py-2">Asset</th><th class="px-2 py-2">Open ports</th><th class="px-2 py-2 text-right">Findings</th><th class="pl-2 pr-3.5 py-2">Last seen</th></tr></thead>
+        <tbody id="sa-rows"><tr><td colspan="4" class="px-3.5 py-8 text-center text-muted">${ph("circle-notch", "spin text-accent mr-1.5")}Loading assets…</td></tr></tbody></table></div>
         <div id="sa-foot" class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-t border-border text-[12px] text-fg2"></div></div>
       <div id="sa-subs"></div></div>`;
     const B = p.panel;
@@ -318,13 +318,13 @@
     const entries = () => [...new Set(($("#ad-txt", B).value || "").split(/[\n,;\s]+/).map((s) => s.trim()).filter(Boolean))];
     const drawCheck = () => {
       const rows = (res && res.rows) || [];
-      $("#ad-check", B).innerHTML = rows.length ? `<div class="rounded-xl border border-border overflow-hidden"><table data-native-filters="1" class="w-full text-[12.5px]"><thead><tr class="text-left border-b border-border"><th class="pl-3 pr-2 py-2 w-6"></th><th class="px-2 py-2">Entry</th><th class="px-2 py-2">Type</th><th class="pl-2 pr-3 py-2">Check</th></tr></thead><tbody>
+      $("#ad-check", B).innerHTML = rows.length ? `<div class="rounded-xl border border-border divide-y divide-border/70">
         ${rows.map((r, i) => { const [ic, tone] = levelIcon[r.level] || levelIcon.ok; const fixed = fixes[r.input];
-          return `<tr class="border-b border-border/60 last:border-0 align-top"><td class="pl-3 pr-2 py-2">${ph(ic, `${tone} text-[15px]`)}</td>
-            <td class="px-2 py-2"><span class="font-mono text-[12px] text-fg break-all">${esc(fixed || r.input)}</span>${fixed ? `<div class="text-[11px] text-good">using ${esc(fixed)}</div>` : ""}${r.addresses > 1 ? `<div class="text-[11px] text-muted tnum">${plural(r.addresses, "address", "addresses")}</div>` : ""}</td>
-            <td class="px-2 py-2 text-fg2 whitespace-nowrap">${esc(r.type)}</td>
-            <td class="pl-2 pr-3 py-2 whitespace-normal">${r.issues.length ? r.issues.map((x) => `<div class="text-[12px] ${x.level === "error" ? "text-crit" : x.level === "warn" ? "text-warn" : "text-fg2"}">${esc(x.text)}</div>`).join("") : '<span class="text-[12px] text-good">Ready to add</span>'}
-              ${r.suggested && !fixed ? `<button data-fix="${i}" class="mt-1 inline-flex items-center gap-1 h-6 px-2 rounded-md border border-border text-[11.5px] text-accent hover:border-accent">${ph("magic-wand", "text-[12px]")}Replace with ${esc(r.suggested)}</button>` : ""}</td></tr>`; }).join("")}</tbody></table></div>` : "";
+          return `<div class="flex items-start gap-2.5 px-3 py-2">${ph(ic, `${tone} text-[16px] mt-0.5 shrink-0`)}
+            <div class="min-w-0 flex-1"><div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5"><span class="font-mono text-[12.5px] text-fg break-all">${esc(fixed || r.input)}</span>
+              <span class="inline-flex rounded-md bg-surface2 px-1.5 py-px text-[11px] text-fg2">${esc(r.type)}</span>${r.addresses > 1 ? `<span class="text-[11px] text-muted tnum">${plural(r.addresses, "address", "addresses")}</span>` : ""}</div>
+              ${r.issues.length ? r.issues.map((x) => `<div class="text-[12px] mt-0.5 ${x.level === "error" ? "text-crit" : x.level === "warn" ? "text-warn" : "text-fg2"}">${esc(x.text)}</div>`).join("") : '<div class="text-[12px] text-good mt-0.5">Ready to add</div>'}
+              ${r.suggested && !fixed ? `<button data-fix="${i}" class="mt-1 inline-flex items-center gap-1 h-6 px-2 rounded-md border border-border text-[11.5px] text-accent hover:border-accent">${ph("magic-wand", "text-[12px]")}Replace with ${esc(r.suggested)}</button>` : ""}</div></div>`; }).join("")}</div>` : "";
       $("#ad-check", B).querySelectorAll("[data-fix]").forEach((x) => x.onclick = () => { const r = rows[+x.dataset.fix]; fixes[r.input] = r.suggested;
         const ta = $("#ad-txt", B); ta.value = ta.value.split(/\n/).map((ln) => ln.split(/([,;\s]+)/).map((tok) => tok.trim() === r.input ? r.suggested : tok).join("")).join("\n"); drawCheck(); });
       const ok = rows.filter((r) => r.level !== "error"), c = (res && res.counts) || {};
@@ -459,8 +459,8 @@
     const range = (id, label) => `<div class="min-w-0"><span class="block text-[12.5px] text-fg mb-1">${label}</span><button id="${id}" type="button" data-range="${id}" class="h-9 w-full rounded-lg border border-border bg-surface px-2.5 text-[12.5px] text-left flex items-center gap-2 outline-none focus:border-borderStrong hover:border-borderStrong">
       <span class="flex-1 truncate ${rangeLabel(id) ? "text-fg" : "text-muted"}">${esc(rangeLabel(id) || "Select Range")}</span>${ph("calendar-blank", "text-[15px] text-muted")}</button></div>`;
     b.innerHTML = `<div class="space-y-4">
-      <div id="dd-kpis" class="card grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 divide-border"><div class="skel h-[84px] col-span-full m-3"></div></div>
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto] gap-3 items-end">
+      <div id="dd-kpis" class="card grid grid-cols-3 xl:grid-cols-6"><div class="skel h-[84px] col-span-full m-3"></div></div>
+      <div class="grid grid-cols-2 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto] gap-3 items-end">
         ${sel("dd-type", "Type", [["ip", "IP Address"], ["domain", "Domain"]])}
         ${sel("dd-sev", "Severity", [["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["unspecified", "Unspecified"]])}
         ${sel("dd-status", "Status", [["not_reviewed", "Not Reviewed"], ["accepted", "Accepted"], ["rejected", "Rejected"]])}
@@ -489,7 +489,7 @@
       q: S.dQ, sort: S.dSort, dir: S.dDir });
     const qs = (o) => new URLSearchParams(Object.fromEntries(Object.entries(o).filter(([, val]) => val !== "" && val != null))).toString();
     const kpis = (k) => {
-      const tile = (key, n, label, on, apply) => `<button data-kpi="${key}" class="text-center px-3 py-4 hover:bg-surface2/60 transition-colors ${on ? "bg-accent/5" : ""}" title="Filter: ${esc(label)}" data-apply='${esc(JSON.stringify(apply))}'><div class="text-[28px] leading-none font-light tnum text-accent">${fmt(n)}</div><div class="text-[13px] text-fg mt-2">${label}</div></button>`;
+      const tile = (key, n, label, on, apply) => `<button data-kpi="${key}" class="text-center px-2 sm:px-3 py-3 sm:py-4 hover:bg-surface2/60 transition-colors ${on ? "bg-accent/5" : ""}" title="Filter: ${esc(label)}" data-apply='${esc(JSON.stringify(apply))}'><div class="text-[22px] sm:text-[28px] leading-none font-light tnum text-accent">${fmt(n)}</div><div class="text-[11.5px] sm:text-[13px] text-fg mt-1.5 sm:mt-2 leading-tight">${label}</div></button>`;
       $("#dd-kpis", b).innerHTML = tile("nr", k.not_reviewed, "Not Reviewed", F["dd-status"] === "not_reviewed", { "dd-status": "not_reviewed" }) + tile("crit", k.critical, "Critical Severity", F["dd-sev"] === "critical", { "dd-sev": "critical" })
         + tile("high", k.high, "High Severity", F["dd-sev"] === "high", { "dd-sev": "high" }) + tile("dom", k.domains, "Domains", F["dd-type"] === "domain", { "dd-type": "domain" })
         + tile("ip", k.ips, "IP Addresses", F["dd-type"] === "ip", { "dd-type": "ip" }) + tile("rec", k.recent, "Discovered within 30 days", !!F.recent, { recent: true });
