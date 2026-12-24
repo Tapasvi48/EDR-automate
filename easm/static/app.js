@@ -996,7 +996,8 @@ async function openHost(ip) {
             </div></div>`; })() : ""}
             ${identityCard}
             <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-semibold">Open ports & services</span><button data-goto="ports" class="text-accent text-[12px] font-medium">View all ${openPorts.length}</button></div>
-              <div class="divide-y divide-border/50">${openPorts.slice(0, 8).map((p) => `<div class="px-5 py-3 flex items-center gap-3 text-[12.5px]"><span class="font-mono font-semibold text-accent w-24 shrink-0">${p.port}/${esc(p.proto || "tcp")}</span><span class="min-w-0 flex-1 truncate">${esc(p.service || SVCNAME[p.port] || "Unknown service")}${p.product || p.version ? ` · ${esc([p.product,p.version].filter(Boolean).join(" "))}` : ""}</span>${riskPill(p.risk || 0)}<span class="shrink-0">${srcCell(p, "max-w-[170px]")}</span></div>`).join("") || `<div class="px-5 py-5 text-[12.5px] text-muted">No open ports recorded.</div>`}
+              <div class="divide-y divide-border/50">${openPorts.slice(0, 8).map((p) => { const nv = h.vulns.filter((v) => +v.port === +p.port && v.status !== "fixed").length;
+                return `<div data-goto="ports" data-goto-port="${p.port}/${esc(p.proto || "tcp")}" role="button" tabindex="0" title="Open this port's findings, certificate and web page" class="px-5 py-3 flex items-center gap-3 text-[12.5px] cursor-pointer asset-row"><span class="font-mono font-semibold text-accent w-24 shrink-0">${p.port}/${esc(p.proto || "tcp")}</span><span class="min-w-0 flex-1 truncate">${esc(p.service || SVCNAME[p.port] || "Unknown service")}${p.product || p.version ? ` · ${esc([p.product,p.version].filter(Boolean).join(" "))}` : ""}</span>${nv ? `<span class="shrink-0 text-[11.5px] text-warn tnum">${plural(nv, "finding")}</span>` : ""}${riskPill(p.risk || 0)}<span class="shrink-0">${srcCell(p, "max-w-[170px]")}</span></div>`; }).join("") || `<div class="px-5 py-5 text-[12.5px] text-muted">No open ports recorded.</div>`}
               ${h.ports.filter((p) => p.state === "claimed").slice(0, 8).map((p) => `<div class="px-5 py-3 flex items-center gap-3 text-[12.5px] opacity-75"><span class="font-mono font-semibold text-muted w-24 shrink-0">${p.port}/${esc(p.proto || "tcp")}</span><span class="min-w-0 flex-1 truncate text-muted">${esc(p.service || SVCNAME[p.port] || "Unknown service")}</span>${portStatePill("claimed")}</div>`).join("")}</div></div>
             
             <div class="card p-5"><div class="flex items-center gap-2 text-[13.5px] font-semibold mb-3">${ph("lightbulb", "text-[16px] text-accent")}Intelligence <span class="text-muted font-normal">· passive, no packets sent</span></div><div id="host-intel"></div></div>
@@ -1024,29 +1025,76 @@ async function openHost(ip) {
         const wireVt = () => { const b = $("[data-vt-refresh]", body); if (b) b.onclick = () => vtRefresh(b, (vt) => { h.intel = { ...(h.intel || {}), virustotal: vt }; if (!body.isConnected) return; $("#vt-slot", body).innerHTML = vtCard(ip, vt); wireVt(); }); };
         wireVt();
       } else if (t === "ports") {
-        const COLS = `<th class="pl-5 pr-2 py-3">State</th><th class="px-2 py-3">Port</th><th class="px-2 py-3">Service</th><th class="px-2 py-3">Product / version</th><th class="px-2 py-3">TLS</th><th class="px-2 py-3">Risk</th><th class="px-2 py-3">Observed by</th><th class="px-2 py-3">Seen</th>`;
-        const prows = (list) => list.map((p) => `<tr class="border-b border-border/50 last:border-0 asset-row ${p.state === "open" ? "" : "opacity-60"}">
-              <td class="pl-5 pr-2 py-3">${portStatePill(p.state || "closed")}</td>
+        /* every port with its service, version and CPE, and — one click away — what was found on it: CVE matches,
+           nmap scripts, TLS and web checks, the certificate and the web page it serves */
+        const VK = (v) => { const src = String(v.source || "").toLowerCase(), cat = String(v.category || "").toLowerCase();
+          if (isVersionMatch(v) || cat.includes("version match")) return "cve";
+          if (/sslscan|testssl|openssl|tlsx/.test(src) || /tls|ssl|cert|cipher/.test(cat + " " + String(v.vuln_id || "").toLowerCase())) return "tls";
+          if (/whatweb|curl|nuclei|zap|nikto|hakrawler|katana|httpx|wafw00f/.test(src)) return "web";
+          if (/nmap/.test(src)) return "nse";
+          return "other"; };
+        const VKL = { cve: ["CVE matches", "bug"], nse: ["nmap scripts", "terminal-window"], tls: ["TLS", "lock-key"], web: ["Web", "globe-hemisphere-west"], other: ["Other", "dots-three"] };
+        const portVulns = (p) => h.vulns.filter((v) => +v.port === +p.port && v.status !== "fixed");
+        const cpesOf = (p, vl) => { const out = new Set();
+          (Array.isArray(p.cpe) ? p.cpe : String(p.cpe || "").split(/[\s,]+/)).filter(Boolean).forEach((c) => out.add(c));
+          vl.forEach((v) => { const i = jparse(v.info, null); const c = i && (i.cpe || i.cpe23); (Array.isArray(c) ? c : c ? [c] : []).forEach((x) => out.add(String(x))); });
+          return [...out]; };
+        const webOf = (p) => h.web.find((w) => +w.port === +p.port);
+        const COLS = `<th class="pl-5 pr-2 py-3 w-8"></th><th class="px-2 py-3">State</th><th class="px-2 py-3">Port</th><th class="px-2 py-3">Service</th><th class="px-2 py-3">Product / version</th><th class="px-2 py-3">Findings</th><th class="px-2 py-3">TLS</th><th class="px-2 py-3">Risk</th><th class="px-2 py-3">Observed by</th><th class="pl-2 pr-5 py-3">Last seen</th>`;
+        const detail = (p) => {
+          const vl = portVulns(p), w = webOf(p), cpes = cpesOf(p, vl), tls = jparse(p.tls, null) || (w && jparse(w.tls, null));
+          const groups = {}; vl.forEach((v) => (groups[VK(v)] = groups[VK(v)] || []).push(v));
+          const vrow = (v) => `<button data-vuln-open="${v.id}" class="w-full text-left flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-white min-w-0">${badge(v.severity)}${v.kev ? kev() : ""}
+              <span class="font-mono text-[11.5px] shrink-0">${esc(/^CVE-/i.test(v.vuln_id || "") ? v.vuln_id.toUpperCase() : v.vuln_id || "")}</span><span class="truncate text-[12px] text-fg2" title="${esc(v.name)}">${esc(v.name || "")}</span>
+              <span class="ml-auto shrink-0 text-[11px] text-muted tnum">${v.cvss ? "CVSS " + v.cvss : ""}${v.epss ? ` · EPSS ${Math.round(v.epss * 100)}%` : ""}</span></button>`;
+          const tech = w ? (jparse(w.tech, []) || []) : [], mh = w ? (jparse(w.missing_headers, []) || []) : [];
+          return `<div class="grid lg:grid-cols-2 gap-4 px-5 py-4 bg-surface2/40 border-t border-border/60">
+            <div class="space-y-3 min-w-0">
+              <div class="rounded-xl border border-border bg-white p-3.5 text-[12px]"><div class="flex items-center gap-2 text-[12.5px] font-semibold mb-2">${ph("plugs-connected", "text-[15px] text-accent")}Service</div>
+                <div class="grid grid-cols-[96px_1fr] gap-y-1"><span class="text-muted">Service</span><span>${esc(p.service || "—")}</span>
+                <span class="text-muted">Product</span><span>${esc(p.product || "—")}</span><span class="text-muted">Version</span><span class="font-mono text-[11.5px]">${esc(p.version || "—")}</span>
+                ${p.extrainfo ? `<span class="text-muted">Detail</span><span>${esc(p.extrainfo)}</span>` : ""}
+                <span class="text-muted">CPE</span><span class="min-w-0">${cpes.length ? cpes.map((c) => `<span class="block font-mono text-[11px] break-all">${esc(c)}</span>`).join("") : `<span class="text-muted">${p.version ? "not recorded for this port" : "no version, so no CPE"}</span>`}</span></div></div>
+              ${tls ? certHtml(tls) : ""}
+              ${w ? `<div class="rounded-xl border border-border bg-white p-3.5 text-[12px]"><div class="flex items-center gap-2 text-[12.5px] font-semibold mb-2">${ph("globe-hemisphere-west", "text-[15px] text-accent")}Web</div>
+                <div class="flex gap-3">${w.screenshot ? shotThumb(ip, w) : ""}<div class="min-w-0"><div class="truncate"><span class="${w.status < 400 ? "text-good" : "text-warn"} tnum">${w.status || ""}</span> <span class="font-medium">${esc(w.title || "(no title)")}</span></div>
+                  ${w.server ? `<div class="text-muted mt-1">${esc(w.server)}</div>` : ""}<div class="mt-1.5">${tech.slice(0, 10).map((x) => chip(typeof x === "string" ? x : (x.name || JSON.stringify(x)))).join("")}</div>
+                  ${mh.length ? `<div class="text-warn mt-1">Missing headers: ${esc(mh.join(", "))}</div>` : ""}</div></div></div>` : ""}</div>
+            <div class="rounded-xl border border-border bg-white p-3.5 min-w-0"><div class="flex items-center gap-2 text-[12.5px] font-semibold mb-1">${ph("warning", "text-[15px] text-accent")}Findings on this port <span class="text-muted font-normal tnum">${vl.length}</span></div>
+              ${vl.length ? Object.keys(VKL).filter((k) => groups[k]).map((k) => `<div class="mt-2"><div class="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold mb-0.5">${ph(VKL[k][1], "text-[12px]")}${VKL[k][0]} · ${groups[k].length}</div>${groups[k].sort(sevSort).map(vrow).join("")}</div>`).join("")
+                : `<div class="text-[12px] text-muted mt-2">${p.state === "open" ? "Nothing found on this port in the latest scans." : "Not open now, so not checked."}</div>`}</div></div>`;
+        };
+        const prows = (list) => list.map((p) => { const vl = portVulns(p), worst = vl.slice().sort(sevSort)[0], key = `${p.port}/${p.proto}`;
+          return `<tr data-port-row="${esc(key)}" class="border-b border-border/50 last:border-0 asset-row cursor-pointer ${p.state === "open" ? "" : "opacity-60"}">
+              <td class="pl-5 pr-2 py-3 text-muted">${ph("caret-right", "text-[13px] transition-transform")}</td>
+              <td class="px-2 py-3">${portStatePill(p.state || "closed")}</td>
               <td class="px-2 py-3 font-semibold font-mono">${p.port}/${esc(p.proto)} ${p.baselined ? "" : '<span class="text-[10px] text-warn ml-1">NEW</span>'}</td>
               <td class="px-2 py-3 text-fg2">${esc(p.service || "—")}</td>
-              <td class="px-2 py-3 text-fg2">${esc([p.product, p.version].filter(Boolean).join(" ") || "—")}</td>
+              <td class="px-2 py-3 text-fg2 max-w-[260px] truncate" title="${esc([p.product, p.version, p.extrainfo].filter(Boolean).join(" "))}">${esc([p.product, p.version].filter(Boolean).join(" ") || "—")}</td>
+              <td class="px-2 py-3">${vl.length ? `<span class="inline-flex items-center gap-1.5">${badge(worst.severity)}<span class="tnum text-fg2">${vl.length}</span></span>` : '<span class="text-muted">—</span>'}</td>
               <td class="px-2 py-3">${p.tls ? gradePill(jparse(p.tls, {}).grade) : '<span class="text-muted">—</span>'}</td>
               <td class="px-2 py-3">${riskPill(p.risk)}</td>
               <td class="px-2 py-3">${srcCell(p, "max-w-[180px]")}</td>
-              <td class="px-2 py-3 text-muted whitespace-nowrap">${rel(p.last_seen)}</td></tr>`).join("");
+              <td class="pl-2 pr-5 py-3 text-muted whitespace-nowrap">${rel(p.last_seen)}</td></tr>
+            <tr data-port-detail="${esc(key)}" class="hidden"><td colspan="10" class="p-0">${detail(p)}</td></tr>`; }).join("");
         const shell = (title, note, list, tone) => `<div class="card overflow-hidden">
           <div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center gap-x-3 gap-y-1">
             <span class="text-[13.5px] font-medium">${title} <span class="text-muted font-normal">· ${list.length}</span></span>
-            <span class="text-[11.5px] ${tone}">${note}</span></div>
+            <span class="text-[11.5px] ${tone}">${note}</span>${list.length ? `<button data-port-all class="ml-auto text-[12px] text-accent font-medium hover:underline">Expand all</button>` : ""}</div>
           <div class="overflow-x-auto"><table class="text-[12.5px]"><thead><tr class="border-b border-border">${COLS}</tr></thead>
-            <tbody>${prows(list) || `<tr><td colspan="8" class="px-5 py-8 text-center text-muted">None recorded.</td></tr>`}</tbody></table></div></div>`;
+            <tbody>${prows(list) || `<tr><td colspan="10" class="px-5 py-8 text-center text-muted">None recorded.</td></tr>`}</tbody></table></div></div>`;
         // active engines measured this host; a passive database only claims it — shown apart, never blended in
         const confirmed = h.ports.filter((p) => (p.evidence || engClass(p.source)) === "active");
         const claimed = h.ports.filter((p) => (p.evidence || engClass(p.source)) === "passive");
         const rest = h.ports.filter((p) => (p.evidence || engClass(p.source)) === "unverified");
-        body.innerHTML = `<div class="space-y-4 anim">${shell("Confirmed by our own scan", "an active engine reached this port", confirmed, "text-good")}
+        body.innerHTML = `<div class="space-y-4 anim">${shell("Confirmed by our own scan", "an active engine reached this port · click a port for its findings, certificate and web page", confirmed, "text-good")}
           ${claimed.length ? shell("Passive intelligence · not confirmed by us", "reported by a third-party database — no packet we sent proved it", claimed, "text-info") : ""}
           ${rest.length ? shell("Unattributed", "recorded without an engine — re-run the scan to attribute it", rest, "text-muted") : ""}</div>`;
+        const toggle = (tr, open) => { const d_ = tr.nextElementSibling; if (!d_) return; const on = open ?? d_.classList.contains("hidden"); d_.classList.toggle("hidden", !on); const c = tr.querySelector(".ph-caret-right, .ph"); if (c) c.style.transform = on ? "rotate(90deg)" : ""; };
+        body.querySelectorAll("[data-port-row]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("a,button")) return; toggle(tr); });
+        body.querySelectorAll("[data-port-all]").forEach((b) => b.onclick = () => { const rows = b.closest(".card").querySelectorAll("[data-port-row]"); const open = b.textContent === "Expand all"; rows.forEach((tr) => toggle(tr, open)); b.textContent = open ? "Collapse all" : "Expand all"; });
+        // a port named in the reader's last click (e.g. from the overview list) opens already expanded
+        if (state.assetPort) { const tr = body.querySelector(`[data-port-row="${CSS.escape(state.assetPort)}"]`); if (tr) { toggle(tr, true); tr.scrollIntoView({ block: "center" }); } state.assetPort = ""; }
       } else if (t === "web") {
         body.innerHTML = h.web.length ? `<div class="space-y-4 anim">${h.web.map((w) => { const tls = jparse(w.tls, null), mh = jparse(w.missing_headers, []) || []; return `<div class="card p-5"><div class="flex gap-4">
             ${w.screenshot ? shotThumb(ip, w) : `<div class="w-40 h-28 shrink-0 rounded-xl border border-border bg-surface2 grid place-items-center text-muted">${ph("image", "text-[22px]")}</div>`}
@@ -1137,14 +1185,22 @@ async function openHost(ip) {
           body.querySelectorAll("[data-ev-open]").forEach((b) => b.onclick = () => openEvent(b.dataset.evOpen));
         } catch (e) { if (box.isConnected) box.outerHTML = `<div class="card p-6 text-crit">${esc(e.message)}</div>`; }
       } else {
-        body.innerHTML = `<div class="card overflow-hidden anim"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Changes <span class="text-muted font-normal">· since the baseline</span></span><span class="text-[12px] text-muted tnum">${h.changes.length}</span></div>
+        body.innerHTML = `<div class="space-y-4 anim"><div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Changes <span class="text-muted font-normal">· since the baseline</span></span><span class="text-[12px] text-muted tnum">${h.changes.length}</span></div>
           <div class="divide-y divide-border/60">${h.changes.map((c) => { const m = devStyle(c.kind); return `<div class="px-5 py-3.5 flex items-start gap-3 asset-row">
             <span class="shrink-0 mt-0.5"><span class="inline-block rounded-md px-1.5 py-1 text-[11px] font-medium leading-none ${m.cls}">${m.tag}</span></span>
             <span class="min-w-0 flex-1"><span class="text-[13px] font-medium text-fg">${esc(eventTitle(c))}</span> <span class="text-[12.5px] text-fg2">${esc(eventLine(c))}</span><span class="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted mt-0.5">${eventCve(c) ? `<span class="font-mono">${esc(eventCve(c))}</span>` : ""}${rel(c.at)}${c.port ? " · port " + c.port : ""} · ${c.acknowledged ? "closed" : "open"}${evPill(c)}<button type="button" data-open-event="C${esc(c.id)}" class="text-accent font-medium hover:underline">See more</button></span>${c.remark ? `<span class="block text-[11.5px] text-muted italic mt-1">“${esc(c.remark)}”</span>` : ""}</span>
-            <span class="shrink-0">${c.severity ? badge(c.severity) : ""}</span></div>`; }).join("") || `<div class="px-5 py-12 text-center text-[13.5px] text-muted">Nothing has changed since the baseline.</div>`}</div></div>`;
+            <span class="shrink-0">${c.severity ? badge(c.severity) : ""}</span></div>`; }).join("") || `<div class="px-5 py-12 text-center text-[13.5px] text-muted">Nothing has changed since the baseline.</div>`}</div></div>
+          <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Scan history <span class="text-muted font-normal">· runs that covered this asset</span></span><span class="text-[12px] text-muted tnum">${(h.scan_history || []).length}</span></div>
+            <div class="divide-y divide-border/60">${(h.scan_history || []).map((r) => { const st = String(r.status || "").toLowerCase();
+              return `<a href="#scan?scan=${+r.id}" class="px-5 py-3 flex items-center gap-3 asset-row text-[12.5px]">
+                <span class="w-20 shrink-0 font-medium ${st === "ok" ? "text-good" : st === "error" ? "text-crit" : "text-fg2"}">${esc(st === "ok" ? "Completed" : st === "error" ? "Failed" : st || "—")}</span>
+                <span class="w-28 shrink-0 text-fg2">${r.started_at ? dshort(r.started_at) + " · " + rel(r.started_at) : "—"}</span>
+                <span class="w-16 shrink-0 text-muted capitalize">${esc(r.kind || "full")}</span>
+                <span class="min-w-0 flex-1 truncate text-muted" title="${esc(r.message || "")}">${esc(r.message || "")}</span>${ph("caret-right", "text-[13px] text-muted shrink-0")}</a>`; }).join("")
+              || `<div class="px-5 py-10 text-center text-[13px] text-muted">No scan run is recorded for this asset yet.</div>`}</div></div></div>`;
       }
       body.querySelectorAll("[data-vuln-open]").forEach((b) => b.onclick = () => { const v = h.vulns.find((x) => String(x.id) === b.dataset.vulnOpen); if (v) openVuln(v); });
-      body.querySelectorAll("[data-goto]").forEach((b) => b.onclick = () => { state.assetTab = b.dataset.goto; draw(); });
+      body.querySelectorAll("[data-goto]").forEach((b) => b.onclick = () => { state.assetTab = b.dataset.goto; state.assetPort = b.dataset.gotoPort || ""; draw(); });
     };
     $("#asset-tabs", page).querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { state.assetTab = b.dataset.tab; draw(); });
     draw();
