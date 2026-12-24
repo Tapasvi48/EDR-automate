@@ -383,7 +383,6 @@ def seed_ops_extras(c, rnd, now, s2, sid=2):
         c.execute("INSERT OR IGNORE INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,attempts,created_at,updated_at) "
                   "VALUES(?,?,?,?,?,'failed',2,?,?)", (sid, tid, ip, eng, err, iso(s2 + timedelta(minutes=12)), iso(s2 + timedelta(minutes=20))))
     # alerts over the last two weeks, each with what every channel did with it
-    c.execute("UPDATE settings SET value='https://hooks.demo.invalid/aether-alerts' WHERE key='webhook_url'")
     ports = c.execute("SELECT ip, port FROM ports WHERE state='open' ORDER BY ip, port").fetchall()
     cves = ["CVE-2024-6387", "CVE-2023-44487", "CVE-2021-41773", "CVE-2023-20198", "CVE-2022-0778"]
     for i in range(46):
@@ -408,9 +407,9 @@ def seed_ops_extras(c, rnd, now, s2, sid=2):
         aid = c.execute("INSERT INTO alerts(at,kind,severity,ip,port,title,detail,status,acked_at,remark) VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (iso(at), kind, sev, ip, port, title, detail, status, iso(at + timedelta(hours=2)) if status != "open" else None,
                          "Expected change: new load balancer" if status == "closed" else None)).lastrowid
-        ok = rnd.random() < .9
-        for ch, st, dt in (("webhook", "sent" if ok else "failed", "HTTP 200" if ok else "HTTP 503 from webhook"),
-                           ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
+        # no channel is configured in the demo (a demo console must never post anywhere), so nothing was delivered
+        for ch, st, dt in (("webhook", "not_configured", "Not configured"), ("teams", "not_configured", "Not configured"),
+                           ("splunk", "not_configured", "Not configured")):
             c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)",
                       (aid, ch, st, dt, iso(at + timedelta(seconds=2))))
     # the alerts the latest scan itself raised, tied to the change rows they came from
@@ -419,7 +418,7 @@ def seed_ops_extras(c, rnd, now, s2, sid=2):
         title = f"Port {port} opened on {ip}" if kind == "new_port" else f"New vulnerability found on {ip}"
         aid = c.execute("INSERT INTO alerts(at,kind,severity,ip,port,title,detail,status,change_id) VALUES(?,?,?,?,?,?,?,'open',?)",
                         (at, kind, sev, ip, port, title, f"{kind.replace('_', ' ')} on {ip}:{port}", cid)).lastrowid
-        for ch, st, dt in (("webhook", "sent", "HTTP 200"), ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
+        for ch, st, dt in (("webhook", "not_configured", "Not configured"), ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
             c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)", (aid, ch, st, dt, at))
     c.execute("UPDATE scans SET changes=(SELECT COUNT(*) FROM changes WHERE scan_id=?) WHERE id=?", (sid, sid))   # the run's own total
     # landing-page screenshots of the latest scan (PNG files beside the database, like the real screenshot step)
