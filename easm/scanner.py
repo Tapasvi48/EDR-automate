@@ -185,16 +185,41 @@ def any_running():
     return any(j.get("running") for j in jobs_snapshot())
 
 
-def _conflict(running, target_id):
-    """Why a new scan of `target_id` (None = every enabled seed) may not start next to the `running` jobs, or None.
-    A seed is never scanned by two jobs at once — that includes an all-seeds job, which covers every seed: two
-    overlapping sweeps double the packet rate on the target and race each other's closure diff."""
+def _job_scope(j):
+    """The seeds a registered job covers: a set of target ids, or None for an all-seeds job."""
+    ids = j.get("scope_target_ids")
+    if ids:
+        return set(ids)
+    jt = j.get("scope_target_id")
+    return None if jt is None else {jt}
+
+
+def _conflict(running, target_id, target_ids=None):
+    """Why a new scan of `target_id` (None = every enabled seed) — or of the batch `target_ids` — may not start next
+    to the `running` jobs, or None. A seed is never scanned by two jobs at once — that includes an all-seeds job,
+    which covers every seed: two overlapping sweeps double the packet rate on the target and race each other's
+    closure diff. A batch conflicts with any job that covers one of its seeds."""
+    want = set(target_ids) if target_ids else (None if target_id is None else {target_id})
     for j in running:
         # scope_target_id is fixed at registration; target_id is overwritten by the worker with the seed it is on
-        jt = j.get("scope_target_id")
-        if target_id is None or jt is None or jt == target_id:
+        have_ = _job_scope(j)
+        if want is None or have_ is None or want & have_:
             return "This target is already being scanned."
     return None
+
+
+def busy_target_ids():
+    """(seed ids some running job covers, True when an all-seeds job runs)."""
+    out, everything = set(), False
+    for j in jobs_snapshot():
+        if not j.get("running"):
+            continue
+        sc = _job_scope(j)
+        if sc is None:
+            everything = True
+        else:
+            out |= sc
+    return out, everything
 
 
 def remote_only():
@@ -2654,14 +2679,24 @@ def parse_cdncheck(text):
     return out
 
 
-def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False, policy=None):
+def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False, policy=None,
+             target_ids=None):
     """Start a scan in its own background thread. Several scans can run at once (up to `max_concurrent_scans`).
     mode: full (passive → fast ports → active), fast (passive → fast ports), passive (internet databases only).
     `policy` (an easm/policy.py name: "ondemand" for a scan started by hand or a new seed, "weekly" for the
     recurring one) narrows a full scan to that policy's steps; None leaves every step Settings switches on.
     Returns the job_id, or None when the concurrency cap is reached (the caller shows 'queue is full').
-    On a remote-only console the scan is queued on a scanner instead and the negative remote job id is returned."""
-    if trigger != "remote":
+    On a remote-only console the scan is queued on a scanner instead and the negative remote job id is returned.
+    `target_ids` (with target_id None) is a batch: one scan of exactly these seeds — the scheduler packs small due
+    seeds this way, so 2,000 one-address seeds are a handful of scans, not 2,000."""
+    target_ids = sorted({int(x) for x in (target_ids or [])}) if not target_id else []
+    if len(target_ids) == 1:
+        target_id, target_ids = target_ids[0], []
+    if target_ids and trigger != "remote" and (remote_only() or any(_bound_node(t) for t in target_ids)):
+        # a batch is a local optimisation; a remote-only console (or a pinned seed) scans seed by seed remotely
+        started = [run_scan(t, profile, trigger, mode, None, deep, policy) for t in target_ids]
+        return next((j for j in started if j is not None), None)
+    if trigger != "remote" and not target_ids:
         tid_ = int(target_id) if target_id else None
         if remote_only() or (tid_ and _bound_node(tid_)):
             return _run_remote(tid_, trigger, mode, asset_ips, deep, policy)
@@ -2678,9 +2713,13 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
     # checks and launch the same seed twice or exceed max_concurrent_scans.
     with _JOBS_LOCK:
         running = [j for j in JOBS.values() if j.get("running")]
-        if len(running) >= cap or _conflict(running, target_id):
+        if len(running) >= cap or _conflict(running, target_id, target_ids):
             return None
-        job = _new_job((scope or {}).get("label") if scope else "all enabled seeds", mode, target_id)
+        label = (scope or {}).get("label") if scope else (f"batch of {len(target_ids)} seeds" if target_ids
+                                                          else "all enabled seeds")
+        job = _new_job(label, mode, target_id)
+        if target_ids:
+            job["scope_target_ids"] = list(target_ids)
         job["asset_ips"] = list(asset_ips or [])
         job["policy"] = policy if (policy and mode == "full") else None
     th = threading.Thread(target=_worker_guarded, args=(job, target_id, profile, trigger, mode, list(asset_ips or []), bool(deep), job["policy"]), daemon=True, name=f"easm-scan-{job['job_id']}")
@@ -4614,24 +4653,86 @@ def due_targets(now=None):
 
     Keyed on the latest scans.started_at as well as targets.last_scan_at: a scan that errors before any phase stamps
     last_scan_at used to make the seed "due" again on the very next 60 s tick — a failing seed was relaunched every
-    minute, forever."""
+    minute, forever. targets.last_attempt_at counts a batch scan's start too (its scan row has no target_id).
+
+    A seed whose latest attempt was INTERRUPTED (the service restarted under it) is due again resume_interrupted_minutes
+    after the restart instead of a whole interval later; the run that picks it up skips the slow engines on the hosts
+    the interrupted one had finished (resume_window_hours)."""
     now = now or db.now()
-    weekly = db.get_settings().get("weekly_scan_enabled") == "1"
+    s = db.get_settings()
+    weekly = s.get("weekly_scan_enabled") == "1"
+    try:
+        resume_min = max(0, int(s.get("resume_interrupted_minutes") or 0))
+    except (TypeError, ValueError):
+        resume_min = 0
     out = []
-    for t in db.rows("""SELECT t.*, (SELECT MAX(s.started_at) FROM scans s WHERE s.target_id=t.id) last_attempt
-                        FROM targets t WHERE t.enabled=1 AND (t.schedule_minutes>0 OR ?) ORDER BY t.id""", (1 if weekly else 0,)):
+    for t in db.rows("""SELECT t.*, (SELECT MAX(s.started_at) FROM scans s WHERE s.target_id=t.id) last_attempt,
+                               la.interrupted_at last_interrupted_at
+                        FROM targets t LEFT JOIN scans la ON la.id=t.last_attempt_scan_id
+                        WHERE t.enabled=1 AND (t.schedule_minutes>0 OR ?) ORDER BY t.id""", (1 if weekly else 0,)):
         # a seed's own repeat interval wins; with the weekly schedule on, every other seed repeats every 7 days
         minutes = int(t["schedule_minutes"] or 0) or 7 * 1440
-        last = max([x for x in (t.get("last_scan_at"), t.get("last_attempt")) if x] or [""])
+        last = max([x for x in (t.get("last_scan_at"), t.get("last_attempt"), t.get("last_attempt_at")) if x] or [""])
         if not last or last < db.iso(now - timedelta(minutes=minutes)):
+            out.append(t)
+        elif resume_min and t.get("last_interrupted_at") and t["last_interrupted_at"] <= db.iso(now - timedelta(minutes=resume_min)):
             out.append(t)
     return out
 
 
+def _seed_size(t):
+    try:
+        return max(1, int(db.parse_scope(t["value"])[2] or 1))
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def plan_batches(due, s):
+    """The scheduler's work list for these due seeds, in due order: [[seed row, ...], ...]. Seeds of up to
+    scan_batch_ips addresses are packed together (at most scan_batch_ips addresses and scan_batch_seeds seeds per
+    batch); a bigger seed, a seed pinned to a remote scanner, or every seed when batching is off (0) or the console
+    is remote-only, is a list of its own."""
+    try:
+        cap_ips = max(0, int(s.get("scan_batch_ips") or 0))
+        cap_seeds = max(1, int(s.get("scan_batch_seeds") or 256))
+    except (TypeError, ValueError):
+        cap_ips, cap_seeds = 0, 256
+    if cap_ips <= 0 or remote_only():
+        return [[t] for t in due]
+    items, cur, n = [], None, 0
+    for t in due:
+        size = _seed_size(t)
+        if t.get("scanner_id") or size > cap_ips:
+            items.append([t])
+            continue
+        if cur is None or n + size > cap_ips or len(cur) >= cap_seeds:
+            cur, n = [], 0
+            items.append(cur)
+        cur.append(t)
+        n += size
+    return items
+
+
+def _spread_quota(due_addrs, s, now):
+    """daily_spread: how many addresses this tick may start, so the seeds due today are spread over the minutes left
+    in the day (at least one item always starts when a slot is free). None = no limit."""
+    if s.get("daily_spread", "0") != "1":
+        return None
+    local = now.astimezone() if now.tzinfo else now
+    midnight = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    ticks_left = max(1, int((midnight - local).total_seconds() // 60))
+    return max(1, -(-due_addrs // ticks_left))
+
+
 def scheduler_tick(now=None):
-    """One scheduler pass. Returns the job ids started. A seed that is already being scanned (by itself or by an
-    all-seeds job) is skipped — it no longer stops the pass, which used to starve every seed after it — and the
-    pass stops only when the concurrency cap is reached."""
+    """One scheduler pass. Returns the job ids started. A seed that is already being scanned (by itself, a batch or
+    an all-seeds job) is skipped — it no longer stops the pass, which used to starve every seed after it — and the
+    pass stops only when the concurrency cap is reached.
+
+    Small due seeds are packed into batch scans (plan_batches): one masscan, one nmap / deep pool and one diff for up
+    to scan_batch_ips addresses instead of a whole scan each. 2,000 due one-address seeds were 2,000 scans, three at
+    a time, each paying masscan's start-up and 10 s wait, an nmap -sU and a job's fixed costs (bench_scale.py: ~32 h
+    of tool time); as batches they are four scans."""
     s = db.get_settings()
     try:
         on = int(s.get("auto_scan_minutes") or 0) > 0 or s.get("weekly_scan_enabled") == "1"
@@ -4639,14 +4740,29 @@ def scheduler_tick(now=None):
         on = s.get("weekly_scan_enabled") == "1"
     if not on:
         return []
+    now = now or db.now()
     cap = int(s.get("max_concurrent_scans") or 3)
     started = []
     from . import policy   # lazy: policy imports scanner for the full-sweep freshness rule
-    for t in due_targets(now):
+    busy, everything = busy_target_ids()
+    if everything:
+        return []   # an all-seeds job covers every seed
+    due = [t for t in due_targets(now) if t["id"] not in busy]
+    items = plan_batches(due, s)
+    quota = _spread_quota(sum(_seed_size(t) for t in due), s, now)
+    sent = 0
+    for item in items:
+        if quota is not None and sent >= quota:
+            break
         # every recurring run gets the weekly policy
-        jid = run_scan(t["id"], trigger="scheduled", policy=policy.cadence_for(t, s, now))
+        pol = policy.cadence_for(item[0], s, now)
+        if len(item) == 1:
+            jid = run_scan(item[0]["id"], trigger="scheduled", policy=pol)
+        else:
+            jid = run_scan(None, trigger="scheduled", policy=pol, target_ids=[t["id"] for t in item])
         if jid is not None:
             started.append(jid)
+            sent += sum(_seed_size(t) for t in item)
             continue
         if sum(1 for j in jobs_snapshot() if j.get("running")) >= cap:
             break   # queue full — the rest stay due and go on a later tick

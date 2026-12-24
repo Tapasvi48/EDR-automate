@@ -584,6 +584,7 @@ class SchedulerTests(DBTestCase):
         self.assertEqual(scanner.due_targets(), [])
 
     def test_busy_target_does_not_stop_the_pass(self):
+        db.set_settings({"scan_batch_ips": "0"})   # one scan per seed (batching has its own tests: test_scale.py)
         a = self.add_target("45.33.32.1")
         b = self.add_target("45.33.32.2")
         calls = []

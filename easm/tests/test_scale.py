@@ -212,6 +212,100 @@ class DBTests(Base):
         self.assertEqual(scanner._known_tcp_many(rows, excl, skip={"45.33.32.2"})[a], {})
 
 
+class SchedulerTests(Base):
+    def test_spread_quota(self):
+        s = {"daily_spread": "1"}
+        now = db.now().astimezone().replace(hour=23, minute=0, second=0, microsecond=0)
+        self.assertEqual(scanner._spread_quota(600, s, now), 10)    # 60 ticks left: a tenth of 600 each
+        self.assertIsNone(scanner._spread_quota(600, {"daily_spread": "0"}, now))
+        self.assertEqual(scanner._spread_quota(1, s, now), 1)
+
+    def test_plan_batches_packs_small_seeds(self):
+        db.set_settings({"scan_batch_ips": "4", "scan_batch_seeds": "3"})
+        for i in range(1, 8):
+            self.add(f"45.33.32.{i}", schedule=60)
+        self.add("45.33.40.0/29", schedule=60)                       # 8 addresses: over the cap, alone
+        self.add("45.33.32.99", schedule=60, scanner_id=1)            # pinned to a remote scanner, alone
+        items = scanner.plan_batches(scanner.due_targets(), db.get_settings())
+        self.assertEqual([len(i) for i in items], [3, 3, 1, 1, 1])
+        self.assertEqual(items[3][0]["value"], "45.33.40.0/29")
+        db.set_settings({"scan_batch_ips": "0"})
+        self.assertTrue(all(len(i) == 1 for i in scanner.plan_batches(scanner.due_targets(), db.get_settings())))
+
+    def test_tick_starts_one_batch_scan_and_skips_busy_seeds(self):
+        ids = [self.add(f"45.33.32.{i}", schedule=60) for i in range(1, 6)]
+        calls = []
+
+        def fake_run(tid=None, *a, **kw):
+            calls.append((tid, sorted(kw.get("target_ids") or [])))
+            return 7
+        busy = [{"running": True, "scope_target_id": ids[0]}]
+        with mock.patch.object(scanner, "run_scan", side_effect=fake_run), \
+             mock.patch.object(scanner, "jobs_snapshot", return_value=busy):
+            started = scanner.scheduler_tick()
+        self.assertEqual(started, [7])
+        self.assertEqual(calls, [(None, ids[1:])])   # one batch, without the seed a running job covers
+
+    def test_all_seeds_job_blocks_the_tick(self):
+        self.add("45.33.32.1", schedule=60)
+        with mock.patch.object(scanner, "run_scan") as run, \
+             mock.patch.object(scanner, "jobs_snapshot", return_value=[{"running": True, "scope_target_id": None}]):
+            self.assertEqual(scanner.scheduler_tick(), [])
+        run.assert_not_called()
+
+    def test_daily_spread_limits_a_tick(self):
+        db.set_settings({"daily_spread": "1", "scan_batch_ips": "0"})
+        for i in range(1, 6):
+            self.add(f"45.33.32.{i}", schedule=60)
+        calls = []
+        with mock.patch.object(scanner, "run_scan", side_effect=lambda tid=None, **kw: calls.append(tid) or 1), \
+             mock.patch.object(scanner, "jobs_snapshot", return_value=[]):
+            scanner.scheduler_tick(db.now().astimezone().replace(hour=12, minute=0))
+        self.assertEqual(len(calls), 1)   # 5 addresses over 720 ticks: one item this tick
+
+    def test_interrupted_seed_is_due_again_soon(self):
+        db.set_settings({"resume_interrupted_minutes": "15"})
+        tid = self.add("45.33.32.1", schedule=1440)
+        t0 = db.now() - timedelta(minutes=30)
+        sid = self.c.execute("INSERT INTO scans(target_id, status, started_at, interrupted_at) VALUES (?, 'error', ?, ?)",
+                             (tid, db.iso(t0), db.iso(db.now() - timedelta(minutes=20)))).lastrowid
+        self.c.execute("UPDATE targets SET last_scan_at=?, last_attempt_at=?, last_attempt_scan_id=? WHERE id=?",
+                       (db.iso(t0), db.iso(t0), sid, tid))
+        self.c.commit()
+        self.assertEqual([t["id"] for t in scanner.due_targets()], [tid])
+        db.set_settings({"resume_interrupted_minutes": "60"})
+        self.assertEqual(scanner.due_targets(), [])   # restart 20 min ago: not yet
+        db.set_settings({"resume_interrupted_minutes": "0"})
+        self.assertEqual(scanner.due_targets(), [])   # off: waits its whole interval
+
+    def test_batch_attempt_counts_for_back_off(self):
+        tid = self.add("45.33.32.1", schedule=60)
+        self.c.execute("UPDATE targets SET last_attempt_at=? WHERE id=?", (db.iso(db.now() - timedelta(minutes=5)), tid))
+        self.c.commit()
+        self.assertEqual(scanner.due_targets(), [])
+
+
+class ConflictTests(Base):
+    def test_batch_conflicts_with_its_seeds_and_all_seeds(self):
+        running = [{"running": True, "scope_target_id": None, "scope_target_ids": [1, 2, 3]}]
+        self.assertTrue(scanner._conflict(running, 2))
+        self.assertTrue(scanner._conflict(running, None, [3, 4]))
+        self.assertIsNone(scanner._conflict(running, 5))
+        self.assertIsNone(scanner._conflict(running, None, [4, 5]))
+        self.assertTrue(scanner._conflict([{"running": True, "scope_target_id": None}], None, [9]))
+
+    def test_run_scan_registers_a_batch_and_refuses_its_seeds(self):
+        ids = [self.add(f"45.33.32.{i}") for i in range(1, 4)]
+        gate = threading.Event()
+        with mock.patch.object(scanner, "_worker_guarded", side_effect=lambda job, *a: gate.wait(5)):
+            jid = scanner.run_scan(None, target_ids=ids, trigger="scheduled")
+            try:
+                self.assertIsNotNone(jid)
+                self.assertEqual(sorted(scanner.JOBS[jid]["scope_target_ids"]), ids)
+                self.assertIsNone(scanner.run_scan(ids[1]))
+            finally:
+                gate.set()
+                scanner.JOBS[jid]["running"] = False
 
 
 class BatchScanTests(Base):
@@ -410,3 +504,29 @@ class PostStepTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SyncBatchTests(Base):
+    def test_batch_scan_goes_up_as_one_push_per_seed(self):
+        from easm import sync
+        a, b = self.add("203.0.113.1"), self.add("203.0.113.2")
+        c = self.c
+        sync.ensure()
+        sid = c.execute("""INSERT INTO scans(target_id, scope, kind, status, started_at, finished_at, trigger, target_ids)
+                           VALUES (NULL, 'batch', 'full', 'ok', ?, ?, 'scheduled', ?)""",
+                        (db.iso(), db.iso(), f"[{b}, {a}]")).lastrowid
+        for ip, tid, port in (("203.0.113.1", a, 443), ("203.0.113.2", b, 22)):
+            c.execute("INSERT INTO hosts(ip, target_id, up, last_scan_id) VALUES (?,?,1,?)", (ip, tid, sid))
+            c.execute("INSERT INTO ports(ip, port, proto, state, source, last_scan_id) VALUES (?,?, 'tcp', 'open', 'nmap', ?)",
+                      (ip, port, sid))
+        c.commit()
+        rows = sync.pending(include_old=True)
+        self.assertEqual([(r["local_scan_id"], r["target_id"]) for r in rows], [(sid, a), (sid, b)])
+        self.assertEqual([r["id"] for r in rows], [sync.batch_push_id(sid, 0), sync.batch_push_id(sid, 1)])
+        body = sync.build(rows[1])
+        self.assertEqual(body["source_scan_id"], sync.batch_push_id(sid, 1))
+        self.assertEqual(body["target"]["value"], "203.0.113.2")
+        self.assertEqual([(h["ip"]) for h in body["payload"]["hosts"]], ["203.0.113.2"])
+        self.assertEqual({p["port"] for p in body["payload"]["ports"]}, {22})
+        sync._mark(rows[0]["id"], "pushed")
+        self.assertEqual([r["target_id"] for r in sync.pending(include_old=True)], [b])

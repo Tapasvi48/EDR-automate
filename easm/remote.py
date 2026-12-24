@@ -152,7 +152,7 @@ def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="o
     if db.one("SELECT 1 FROM remote_jobs WHERE target_id=? AND status IN ('queued','running','ingesting')", (tid,)):
         raise ValueError("That seed is already queued or running on a remote scanner")
     for j in scanner.jobs_snapshot():
-        if j.get("running") and j.get("scope_target_id") in (None, tid):
+        if j.get("running") and (scanner._job_scope(j) is None or tid in scanner._job_scope(j)):
             raise ValueError("That seed is already being scanned on this server")
     asset_ips = sorted({str(x).strip() for x in (asset_ips or []) if str(x).strip()})
     label = target.get("label") or target.get("value") or f"target {tid}"

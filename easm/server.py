@@ -419,6 +419,10 @@ def _edr_summary(cap=500):
 def _scan_queue():
     # Per-target scan posture so the console can show who is running / pending / never scanned.
     running = {j.get("target_id"): j for j in scanner.jobs_snapshot() if j.get("running") and j.get("target_id")}
+    for j in scanner.jobs_snapshot():   # a batch scan runs all of its seeds
+        if j.get("running"):
+            for tid_ in j.get("scope_target_ids") or ():
+                running.setdefault(tid_, j)
     for r in db.rows("SELECT target_id, status, progress FROM remote_jobs WHERE status IN ('queued','running') AND target_id IS NOT NULL"):
         try:
             phase = (json.loads(r.get("progress") or "{}").get("phase") or ("remote scan" if r["status"] == "running" else "waiting for scanner"))
@@ -865,7 +869,9 @@ def del_target(tid: int):
 def _stop_seed_scans(tid, wait_seconds=20):
     """A seed being deleted must not keep scanning: cancel its local scan (and wait for it to reach a checkpoint, so
     it cannot write rows back after the delete) and its queued / running remote jobs. Returns how many were stopped."""
-    jids = [j["job_id"] for j in scanner.jobs_snapshot() if j.get("running") and j.get("scope_target_id") == tid]
+    # a batch scan that covers this seed is stopped too (its other seeds are scanned again on a later run)
+    jids = [j["job_id"] for j in scanner.jobs_snapshot()
+            if j.get("running") and (j.get("scope_target_id") == tid or tid in (j.get("scope_target_ids") or ()))]
     for jid in jids:
         scanner.cancel_scan(jid)
     rjobs = db.rows("SELECT id FROM remote_jobs WHERE target_id=? AND status IN ('queued','running')", (tid,))
