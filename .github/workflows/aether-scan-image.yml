@@ -22,7 +22,7 @@ on:
   push:
     branches:
       - easm-laptop-scanner-fast
-      - easm-overhaul          # published as :overhaul and :overhaul-<version>, never :latest
+      - easm-overhaul          # published as :overhaul-<version>, then promoted to :latest once the smoke test passes
       - main
     tags:
       - "aether-scan-*"
@@ -63,6 +63,7 @@ jobs:
           if [ "$GITHUB_REF_NAME" = "easm-overhaul" ]; then
             echo "tags=$U/aether-scan:overhaul,$U/aether-scan:overhaul-$ref" >> "$GITHUB_OUTPUT"
             echo "smoke=$U/aether-scan:overhaul" >> "$GITHUB_OUTPUT"
+            echo "promote=$U/aether-scan:overhaul-$ref" >> "$GITHUB_OUTPUT"
           else
             echo "tags=$U/aether-scan:latest,$U/aether-scan:$ref" >> "$GITHUB_OUTPUT"
             echo "smoke=$U/aether-scan:latest" >> "$GITHUB_OUTPUT"
@@ -130,3 +131,11 @@ jobs:
             else
               echo "WARN ZAP not installed (best-effort, ZAP step skipped)"
             fi'
+
+      - name: Promote the tested overhaul image to latest
+        if: steps.meta.outputs.promote != ''
+        env:
+          U: ${{ env.HUB_USER }}
+        run: |
+          docker buildx imagetools create -t "$U/aether-scan:latest" "${{ steps.meta.outputs.promote }}"
+          echo "latest -> ${{ steps.meta.outputs.promote }}"
