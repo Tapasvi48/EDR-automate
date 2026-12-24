@@ -303,6 +303,30 @@ def seed_risk_extras(c, rnd, now, s2):
                                                      conf, state, ev, iso(first), iso(s2)))
 
 
+def seed_asset_extras(c, rnd, now):
+    """What the asset side panel shows per source (own RNG, every other demo row stays as it was): registry (RDAP)
+    and BGP records in hosts.whois and VirusTotal verdicts for a share of the hosts."""
+    rows = c.execute("SELECT ip, asn, asn_holder, netname, country, org FROM hosts ORDER BY ip_num").fetchall()
+    for ip, asn, holder, netname, country, org in rows:
+        if rnd.random() < .7:
+            net = ipaddress.ip_network(f"{ip}/22", strict=False)
+            whois = {"rdap": {"handle": f"NET-{str(net.network_address).replace('.', '-')}-1", "name": (netname or "demo-net").upper(),
+                              "org": org or "", "description": [f"{org or 'Demo'} customer and infrastructure block"],
+                              "range": f"{net.network_address} – {net.broadcast_address}", "cidr": str(net), "country": country or "",
+                              "type": "ASSIGNED PA", "registry": "APNIC", "abuse": "IRT-DEMO", "abuse_email": "abuse@demo.example",
+                              "registered": "2014-03-11", "last_changed": "2025-08-02"},
+                     "routing": {"prefix": str(ipaddress.ip_network(f"{ip}/20", strict=False)), "announced": True,
+                                 "asns": [{"asn": asn, "holder": holder}], "origin": asn, "holder": holder, "rir_block": "APNIC"}}
+            c.execute("UPDATE hosts SET whois=?, identity_at=? WHERE ip=?", (json.dumps(whois), iso(now - timedelta(hours=rnd.randint(4, 60))), ip))
+        if rnd.random() < .35:
+            mal = rnd.choice([0, 0, 0, 0, 1, 2, 5])
+            data = {"malicious": mal, "suspicious": rnd.choice([0, 0, 1]), "harmless": rnd.randint(55, 70), "undetected": rnd.randint(20, 30),
+                    "reputation": -mal * 3, "as_owner": holder or "", "country": country or "", "network": str(ipaddress.ip_network(f"{ip}/20", strict=False))}
+            c.execute("INSERT OR REPLACE INTO threat_intel(ip, source, malicious, suspicious, harmless, undetected, reputation, data, fetched_at) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)", (ip, "virustotal", mal, data["suspicious"], data["harmless"], data["undetected"], data["reputation"],
+                                                    json.dumps(data), iso(now - timedelta(hours=rnd.randint(1, 72)))))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--hosts", type=int, default=1500)
@@ -396,6 +420,7 @@ def main(argv=None):
                   (iso(now - timedelta(days=2)), iso(now - timedelta(days=2) + timedelta(minutes=26)), len(infra), len(infra) * 2))
         seed_artifacts(c, random.Random(a.seed + 3), 4, s3, infra, "198.18.12.0/22", until=now)
     seed_risk_extras(c, random.Random(a.seed + 4), now, s2)
+    seed_asset_extras(c, random.Random(a.seed + 5), now)
     c.commit()
     print(f"demo data: {a.hosts} hosts, {nports} open ports, {nvulns} findings in {db.DB_PATH}")
 
