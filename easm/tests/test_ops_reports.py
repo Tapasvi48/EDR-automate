@@ -626,7 +626,9 @@ class BudgetTests(Base):
         self.assertEqual(b["unscheduled"], {"seeds": 1, "addresses": 1})
         self.assertEqual(b["seeds_total"], 4)
         self.assertEqual(b["seeds"][0]["value"], "203.0.113.0/24", "most overdue first")
-        self.assertEqual(sum(d["seeds"] for d in b["per_day"]), 7 + 7 + 1 + 7, "daily seeds run 7 times in 7 days, the weekly one once")
+        # daily seeds run 7 times in 7 days, the weekly one once; a seed due later today can land its 7th run just past
+        # the last day bucket, depending on the time of day the test runs
+        self.assertIn(sum(d["seeds"] for d in b["per_day"]), (7 + 7 + 1 + 7 - 1, 7 + 7 + 1 + 7))
         self.assertAlmostEqual(b["seconds_per_address"], 26 * 60 / 256, places=1)
         self.assertIsNotNone(b["estimated_hours"])
         self.assertTrue(b["fits_in_window"])
