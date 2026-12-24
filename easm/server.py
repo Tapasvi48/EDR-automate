@@ -87,6 +87,7 @@ from . import ui_logic as _ui_logic; app.include_router(_ui_logic.router)   # co
 from . import ui_overview as _ui_overview; app.include_router(_ui_overview.router)   # Overview insights, trend, since last scan
 from . import ui_dashboards as _ui_dashboards; app.include_router(_ui_dashboards.router)   # Dashboards page tabs (read-only aggregates)
 from . import ui_assetpage as _ui_assetpage; app.include_router(_ui_assetpage.router)   # asset page: certs, related hosts, logbook, commands per IP
+from . import ui_risks as _ui_risks; app.include_router(_ui_risks.router)   # Risks: findings and exposures grouped by risk type (read-only)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
