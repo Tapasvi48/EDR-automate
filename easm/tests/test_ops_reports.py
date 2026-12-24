@@ -206,6 +206,16 @@ class DigestTests(Base):
         self.assertEqual(rows[self.tb]["last_scan_status"], "ok")
         self.assertEqual(rows[self.tb]["last_scan_finished"][:13], ago(hours=3)[:13])
 
+    def test_a_passive_claim_confirmed_in_the_window_is_new(self):
+        """An InternetDB CVE first seen weeks ago that an active engine reproduced today: the vuln_confirmed change
+        ('<id> confirmed by nmap ...', no colon after the id) puts it in the digest."""
+        self.host("203.0.113.30")
+        self.vuln("203.0.113.30", "CVE-2022-0001", "high", first=ago(days=30), source="internetdb+nmap-vulners")
+        self.change("203.0.113.30", "vuln_confirmed", 443,
+                    detail="CVE-2022-0001 confirmed by nmap-vulners (was a passive claim): x (high)")
+        d = reports.digest(period="daily")
+        self.assertEqual([f["vuln_id"] for f in d["new_findings"]], ["CVE-2022-0001"])
+
     def test_csv_and_html_formats(self):
         self.surface()
         r = self.ok(self.client.get("/api/easm/reports/digest?period=daily&format=csv"))

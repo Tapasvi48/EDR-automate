@@ -334,7 +334,8 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
                  AND NOT EXISTS (SELECT 1 FROM finding_workflow w WHERE w.vid=v.id AND v.status='accepted'
                                  AND w.resolution='false_positive')
                  AND (v.first_seen>=? OR EXISTS (SELECT 1 FROM changes c WHERE c.ip=v.ip AND COALESCE(c.port,-1)=COALESCE(v.port,-1)
-                      AND c.kind IN ('new_vuln','vuln_confirmed') AND c.at>=? AND c.detail LIKE v.vuln_id || ':%'))
+                      AND c.kind IN ('new_vuln','vuln_confirmed') AND c.at>=?
+                      AND (c.detail LIKE v.vuln_id || ':%' OR c.detail LIKE v.vuln_id || ' confirmed by %')))
                  {scoped('v.ip')}
                ORDER BY CASE lower(v.severity) WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC,
                         v.kev DESC, COALESCE(v.cvss,0) DESC"""
