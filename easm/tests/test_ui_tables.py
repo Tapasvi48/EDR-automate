@@ -83,6 +83,7 @@ class InventoryTests(unittest.TestCase):
         names = {r["host"].strip().lower() for r in db.rows("SELECT host FROM subdomains WHERE COALESCE(host,'')<>''")}
         names |= {r["hostname"].strip().lower() for r in db.rows("SELECT hostname FROM hosts WHERE up=1 AND COALESCE(hostname,'')<>''")
                   if any(ch.isalpha() for ch in r["hostname"]) and "." in r["hostname"]}
+        names |= {r["value"].strip().lower() for r in db.rows("SELECT value FROM targets WHERE kind IN ('domain','host') AND COALESCE(value,'')<>''")}
         self.assertEqual(t["domain"], len(names))
         for k in ("host", "web", "domain", "cert"):
             dd = self.get(type=k, size=5)
