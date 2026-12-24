@@ -1123,6 +1123,25 @@ VULN_ALIASES = {
     "ssh-cbc-mode-ciphers": "CVE-2008-5161",        # SSH Server CBC Mode Ciphers Enabled (Nessus 70658 reports the CVE)
     "nessus-85582": "http-clickjacking",            # Web Application Potentially Vulnerable to Clickjacking
     "nessus-10114": "CVE-1999-0524",                # ICMP Timestamp Request Remote Date Disclosure
+    # testssl.sh check ids (enrich.testssl_items: "testssl-" + its id) -> the sslscan / openssl / nmap finding of the same
+    # weakness, so a TLS port that three engines audit shows each weakness once
+    "testssl-sslv2": "ssl-proto-ssl", "testssl-sslv3": "ssl-proto-ssl",
+    "testssl-tls1": "ssl-proto-tls10", "testssl-tls1-1": "ssl-proto-tls10",
+    "testssl-rc4": "ssl-weak-cipher", "testssl-cipherlist-null": "ssl-weak-cipher", "testssl-cipherlist-anull": "ssl-weak-cipher",
+    "testssl-cipherlist-export": "ssl-weak-cipher", "testssl-cipherlist-low": "ssl-weak-cipher",
+    "testssl-cipherlist-3des-idea": "ssl-weak-cipher",
+    "testssl-cert-signaturealgorithm": "tls-weak-signature", "testssl-cert-keysize": "tls-weak-key",
+    "testssl-fs": "tls-no-forward-secrecy", "testssl-hsts": "http-missing-hsts",
+    "testssl-heartbleed": "CVE-2014-0160", "testssl-ccs": "CVE-2014-0224", "testssl-ticketbleed": "CVE-2016-9244",
+    "testssl-poodle-ssl": "CVE-2014-3566", "testssl-sweet32": "CVE-2016-2183", "testssl-logjam": "CVE-2015-4000",
+    "testssl-drown": "CVE-2016-0800", "testssl-freak": "CVE-2015-0204", "testssl-beast": "CVE-2011-3389",
+    "testssl-lucky13": "CVE-2013-0169", "testssl-crime-tls": "CVE-2012-4929", "testssl-breach": "CVE-2013-3587",
+    # OWASP ZAP passive plugins that the curl web probe also reports (enrich.web_findings)
+    "zap-10010": "http-cookie-flags", "zap-10011": "http-cookie-flags",     # cookie without HttpOnly / Secure
+    "zap-10036": "http-server-version", "zap-10037": "http-server-version",  # Server / X-Powered-By version leak
+    "zap-10098": "http-cors-misconfig",                                     # cross-domain misconfiguration
+    "zap-10033": "http-directory-listing",                                  # directory browsing
+    "zap-10035": "http-missing-hsts", "zap-10038": "http-missing-csp", "zap-10020": "http-clickjacking",
 }
 
 
@@ -1768,6 +1787,8 @@ def _merge_rec(dst, rec):
     for v in rec.get("vulns") or []:
         if not v.get("vuln_id"):
             continue
+        # one id per weakness before matching: testssl / ZAP / nuclei names of a check another engine reports too
+        v["vuln_id"] = _norm_vuln_id(v["vuln_id"])
         key = (v["vuln_id"], v.get("port") or 0)
         cur = by_vuln.get(key)
         if cur is None and key[1]:  # a passive CVE recorded without a port: confirm it on this port instead of duplicating it

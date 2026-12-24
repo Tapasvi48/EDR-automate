@@ -408,5 +408,45 @@ class KevEpssTests(unittest.TestCase):
             sources._KEV_CACHE.update(at=saved["at"], data=saved["data"])
 
 
+class DedupTests(unittest.TestCase):
+    def test_same_weakness_from_three_tls_engines_is_one_finding(self):
+        dst = {"ports": [], "vulns": [], "web": []}
+        scanner._merge_rec(dst, {"ports": [], "vulns": [
+            {"port": 443, "vuln_id": "ssl-proto-tls10", "severity": "medium", "cvss": 5.0, "source": "sslscan"},
+            {"port": 443, "vuln_id": "testssl-tls1", "severity": "low", "cvss": 0, "source": "testssl"},
+            {"port": 443, "vuln_id": "testssl-tls1-1", "severity": "low", "cvss": 0, "source": "testssl"},
+            {"port": 443, "vuln_id": "testssl-poodle-ssl", "severity": "high", "cvss": 0, "source": "testssl"},
+            {"port": 443, "vuln_id": "CVE-2014-3566", "severity": "medium", "cvss": 4.3, "source": "nmap-nse"}]})
+        got = {v["vuln_id"]: v for v in dst["vulns"]}
+        self.assertEqual(set(got), {"ssl-proto-tls10", "CVE-2014-3566"})
+        self.assertEqual(got["ssl-proto-tls10"]["severity"], "medium")          # the worse grade is kept
+        self.assertEqual(set(got["ssl-proto-tls10"]["source"].split("+")), {"sslscan", "testssl"})
+        self.assertEqual(got["CVE-2014-3566"]["severity"], "high")
+        self.assertEqual(got["CVE-2014-3566"]["cvss"], 4.3)
+
+    def test_web_header_findings_from_curl_nmap_and_zap(self):
+        dst = {"ports": [], "vulns": [], "web": []}
+        for rec in ({"vulns": [{"port": 80, "vuln_id": "http-cookie-flags", "severity": "low", "source": "curl"},
+                               {"port": 80, "vuln_id": "http-server-version", "severity": "low", "source": "curl"}]},
+                    {"vulns": [{"port": 80, "vuln_id": "http-cookie-flags", "severity": "low", "source": "nmap-nse"}]},
+                    {"vulns": [{"port": 80, "vuln_id": "zap-10010", "severity": "low", "source": "zap"},
+                               {"port": 80, "vuln_id": "zap-10036", "severity": "low", "source": "zap"},
+                               {"port": 80, "vuln_id": "zap-90022", "severity": "medium", "source": "zap"}]}):
+            scanner._merge_rec(dst, {"ports": [], **rec})
+        ids = sorted(v["vuln_id"] for v in dst["vulns"])
+        self.assertEqual(ids, ["http-cookie-flags", "http-server-version", "zap-90022"])
+        cookie = next(v for v in dst["vulns"] if v["vuln_id"] == "http-cookie-flags")
+        self.assertEqual(set(cookie["source"].split("+")), {"curl", "nmap-nse", "zap"})
+
+    def test_vulners_and_cve_match_same_cve_on_same_port(self):
+        dst = {"ports": [], "vulns": [], "web": []}
+        scanner._merge_rec(dst, {"ports": [], "vulns": [
+            {"port": 22, "vuln_id": "CVE-2023-38408", "severity": "critical", "cvss": 9.8, "source": "nmap-vulners", "kev": 0},
+            {"port": 22, "vuln_id": "cve-2023-38408", "severity": "critical", "cvss": 9.8, "source": "cve-match", "kev": 0,
+             "epss": 0.4}]})
+        self.assertEqual(len(dst["vulns"]), 1)
+        self.assertEqual(dst["vulns"][0]["epss"], 0.4)
+
+
 if __name__ == "__main__":
     unittest.main()

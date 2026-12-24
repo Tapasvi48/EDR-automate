@@ -186,7 +186,8 @@ class FindingsDB(unittest.TestCase):
         self.vuln("CVE-2099-0001", "internetdb", "unknown", port=0)
         fake = {"CVE-2021-41773": {"kev": 1, "epss": 0.97, "cvss": 7.5, "severity": "high", "description": "Path traversal", "remediation": "Upgrade"},
                 "CVE-2099-0001": {"kev": 0, "epss": 0, "cvss": None, "severity": None, "description": None}}
-        with mock.patch.object(sources, "_kev_epss_nvd", return_value=fake):
+        with mock.patch.object(sources, "_kev_epss_nvd", return_value=fake), \
+             mock.patch.object(sources, "kev_epss", return_value={}):   # no KEV / EPSS download
             self.assertEqual(sources.backfill_cves({}), 1)
         r = db.one("SELECT cvss, severity, kev, epss, name, remediation FROM vulns WHERE vuln_id='CVE-2021-41773'")
         self.assertEqual((r["cvss"], r["severity"], r["kev"], r["name"], r["remediation"]), (7.5, "high", 1, "Path traversal", "Upgrade"))
