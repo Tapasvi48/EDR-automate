@@ -2867,9 +2867,10 @@ const VIEWS = {
       $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
         const dur = r.started_at ? fmtDur(Math.round(((r.finished_at ? new Date(r.finished_at) : new Date()) - new Date(r.started_at)) / 1000)) : "—";
         const st = (r.status || "").toLowerCase();
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
+        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" ? LST.error : st === "cancelled" ? LST.cancelled : ["Running", "#2f6bed", "#e7ecfe"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#scanrun?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline" title="Where this run spent its time: per stage, tool and host">${ph("chart-bar-horizontal", "text-[11px]")}Timing</a><a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
       }).join("") : emptyRow(7, "No scans have run yet.");
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
+      if (typeof window.scanliveDash === "function") window.scanliveDash(v, s);   // live stage timing (scanlive.js)
       v.querySelectorAll("[data-sc-tab]").forEach((b) => b.onclick = () => { state.scTab = b.dataset.scTab; paint(); });
       v.querySelectorAll("[data-sc-run]").forEach((b) => b.onclick = () => startScan(+b.dataset.scRun));
       v.querySelectorAll("[data-sc-cancel]").forEach((b) => b.onclick = async () => { b.disabled = true; try { const r = await api(`/scan/${b.dataset.scCancel}/cancel`, { method: "POST" }); toast(r.message || "Cancellation requested"); load(); } catch (e) { toast(e.message, true); b.disabled = false; } });
@@ -2920,10 +2921,14 @@ const VIEWS = {
     state.artKey = routeKey || state.artKey || "";
     state.artQ = state.artQ || ""; state.artStage = state.artStage || ""; state.artStatus = state.artStatus || "";
     state.artView = state.artView || "table"; state.artHost = state.artHost || "";
+    // links from Run details carry the host / tool to show (#artifacts?scan=2&host=…&tool=…)
+    if (routeKey) { state.artHost = state.routeQuery.host || ""; state.artTool = state.routeQuery.tool || ""; }
+    state.artTool = state.artTool || ""; state.artGroup = state.artGroup || "stage";
     const isAdmin = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
     const DOC = (window.TOOLDOC || { tools: {}, parse: () => ({ exe: "", what: "", items: [] }) });
     let timer = null;
-    const cache = { rows: [], runs: [], sel: null, open: new Set(), liveJob: false, tab: {} };
+    const cache = { rows: [], runs: [], sel: null, open: new Set(), more: new Set(), liveJob: false, tab: {} };
+    const GROUP_CAP = 40;   // a group shows its first commands; the rest one click away (a big run is thousands of rows)
     v.innerHTML = `<div class="space-y-3"><div class="card h-12 animate-pulse bg-surface2/60"></div><div class="card h-[420px] animate-pulse bg-surface2/60"></div></div>`;
 
     const bad = (r) => r.timed_out || r.cancelled || (r.exit_code !== null && r.exit_code !== undefined && r.exit_code !== 0);
@@ -2951,19 +2956,23 @@ const VIEWS = {
 
     /* the pipeline stage of a command, from the tool and its flags */
     const STAGES = [
-      ["recon", "Passive & recon", "binoculars"], ["hosts", "Host discovery", "broadcast"], ["ports", "Port discovery", "radar"],
-      ["verify", "Service verification", "crosshair"], ["udp", "UDP services", "wave-sine"], ["web", "Web & TLS", "globe"],
-      ["vuln", "Vulnerability templates", "bug-beetle"], ["shots", "Screenshots", "camera"], ["deep", "Deep scan", "shield-check"], ["other", "Other", "terminal-window"],
+      ["recon", "Passive & recon", "binoculars"], ["hosts", "Host discovery", "broadcast"], ["ports", "Port discovery", "plugs-connected"],
+      ["verify", "Service scan", "crosshair"], ["udp", "UDP services", "wave-sine"], ["web", "Web & TLS", "globe"], ["crawl", "Crawl", "tree-structure"],
+      ["vuln", "Vulnerability checks", "bug-beetle"], ["shots", "Screenshots", "camera"], ["deep", "Deep scan", "shield-check"],
+      ["identity", "Identity (ASN / whois)", "identification-card"], ["other", "Other", "terminal-window"],
     ];
     const stageOf = (r) => {
       const t = String(r.tool || "").toLowerCase(), c = " " + String(r.command || "") + " ";
       if (t === "nmap") return / -sn /.test(c) ? "hosts" : / -sU /.test(c) ? "udp" : "verify";
       if (t === "masscan" || t === "naabu") return "ports";
-      if (t === "httpx" && / -ss /.test(c)) return "shots";
-      if (["httpx", "tlsx", "sslscan", "testssl", "testssl.sh", "nikto", "zap", "whatweb", "wafw00f", "cdncheck", "katana"].includes(t)) return "web";
-      if (t === "nuclei") return "vuln";
-      if (["subfinder", "dnsx", "gau", "amass", "bbot", "recon-ng"].includes(t)) return "recon";
+      // the same classification as the Run details timeline (easm/ui_scanlive.py STAGE_SQL)
+      if ((t === "httpx" && / -ss /.test(c)) || ["chromium", "chromium-browser", "chrome", "google-chrome", "headless-shell", "gowitness"].includes(t)) return "shots";
+      if (["httpx", "tlsx", "sslscan", "testssl", "testssl.sh", "whatweb", "wafw00f", "cdncheck", "curl", "openssl", "wget"].includes(t)) return "web";
+      if (["hakrawler", "gospider", "katana", "xnlinkfinder"].includes(t)) return "crawl";
+      if (["nuclei", "nikto", "zap"].includes(t)) return "vuln";
       if (["nessus", "openvas", "gvm"].includes(t)) return "deep";
+      if (/^identity/i.test(String(r.phase || ""))) return "identity";
+      if (["subfinder", "dnsx", "gau", "amass", "bbot", "recon-ng", "assetfinder", "findomain", "dig", "host", "puredns", "whois"].includes(t)) return "recon";
       return "other";
     };
     const portsArg = (cmd) => { const m = / -p\s+([\d,\-]+)/.exec(" " + (cmd || "")); if (!m) return null;
@@ -3015,6 +3024,7 @@ const VIEWS = {
 
     const visible = () => cache.rows.filter((r) => (!state.artStage || stageOf(r) === state.artStage)
       && (!state.artHost || hostOf(r) === state.artHost)
+      && (!state.artTool || String(r.tool || "") === state.artTool)
       && (!state.artStatus || (state.artStatus === "bad" ? bad(r) : state.artStatus === "slow" ? !!r.timed_out : !bad(r)))
       && (!state.artQ || `${r.tool || ""} ${r.command || ""} ${r.output || ""} ${r.ip || ""}`.toLowerCase().includes(state.artQ.toLowerCase())));
     const keyOf = (r) => String(r.id ?? cache.rows.indexOf(r));
@@ -3040,27 +3050,46 @@ const VIEWS = {
         </div></div>`;
     };
 
+    /* a command opened in place: the exact argv (wrapped, copyable) and the last lines of what it printed */
+    const inlineHtml = (r) => {
+      const k = keyOf(r), secs_ = sections(r.output), tailN = 24;
+      return `<tr class="bg-surface2/40"><td colspan="5" class="px-4 pt-1 pb-3">
+        <div class="relative"><pre class="rounded-lg bg-[#0f141a] text-[#d7e2ee] pl-3 pr-16 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-all m-0 font-mono"><span class="text-[#7dd3fc]">$</span> ${esc(r.command || "")}</pre>
+          <button type="button" data-copy-cmd="${k}" class="absolute top-1.5 right-1.5 h-6 px-2 rounded bg-white/10 text-[#d7e2ee] text-[11px] hover:bg-white/20">Copy</button></div>
+        <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted"><span>exit ${r.exit_code == null ? "—" : esc(r.exit_code)}</span><span>${secs(r.duration_ms)}</span>${r.bytes_out ? `<span>${fmt(r.bytes_out)} bytes out${r.truncated ? " · tail kept" : ""}</span>` : ""}${r.created_at ? `<span>ended ${esc(new Date(r.created_at).toLocaleTimeString())}</span>` : ""}${r.phase ? `<span class="truncate max-w-[360px]">phase: ${esc(r.phase)}</span>` : ""}
+          <button type="button" data-row="${k}" class="ml-auto text-accent hover:underline">Open full output and arguments</button></div>
+        ${secs_.length ? secs_.map(([l, body]) => { const lines = String(body || "").replace(/\s+$/, "").split("\n"), tail = lines.slice(-tailN).join("\n");
+          return `<details class="mt-1.5" ${l === "stderr" && bad(r) ? "open" : ""}><summary class="cursor-pointer text-[11.5px] font-medium text-fg2 select-none">${esc(l.replace(/ \(.*/, ""))} <span class="font-normal text-muted">· ${plural(lines.length, "line")}${lines.length > tailN ? `, last ${tailN} shown` : ""}</span></summary>
+            <pre class="mt-1 rounded-lg ${l === "stderr" ? "bg-[#1c1214] text-[#f3c7c7]" : "bg-[#0f141a] text-[#d7e2ee]"} px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-[260px] overflow-auto m-0">${esc(tail.trim() || "(empty)")}</pre></details>`; }).join("")
+          : `<div class="mt-1.5 text-[11.5px] text-muted">The command printed nothing.</div>`}</td></tr>`;
+    };
     const tableHtml = () => {
       for (const k in discovered) delete discovered[k];
       cache.rows.filter((r) => stageOf(r) === "ports").forEach(result);   // discovery first: verify rows read it
       const shown = visible();
       if (!shown.length) return `<tbody><tr><td colspan="5" class="px-4 py-10 text-center text-[12.5px] text-muted">${cache.rows.length ? "No command matches these filters." : cache.sel ? "This run recorded no commands. Passive-only runs call APIs, not tools." : "No run has recorded commands yet. Start a scan and its commands appear here live."}</td></tr></tbody>`;
       const order = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
-      const groups = {};
-      shown.forEach((r) => (groups[stageOf(r)] = groups[stageOf(r)] || []).push(r));
-      return Object.keys(groups).sort((a, b) => order[a] - order[b]).map((g) => {
-        const [, label, icon] = STAGES.find(([k]) => k === g);
+      const byTool = state.artGroup === "tool", gkey = (r) => (byTool ? String(r.tool || "tool") : stageOf(r));
+      const groups = {}, gms = {};
+      shown.forEach((r) => { const g = gkey(r); (groups[g] = groups[g] || []).push(r); gms[g] = (gms[g] || 0) + (r.duration_ms || 0); });
+      /* stages in pipeline order; tools by the time they cost */
+      return Object.keys(groups).sort((a, b) => (byTool ? gms[b] - gms[a] : order[a] - order[b])).map((g) => {
+        const [, label, icon] = byTool ? [g, g, ""] : STAGES.find(([k]) => k === g);
         const rows = groups[g].sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
-        const ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0), nb = rows.filter(bad).length;
-        return `<tbody><tr><td colspan="5" class="pl-4 pr-4 pt-3.5 pb-1.5 border-t border-border/60"><span class="inline-flex items-center gap-2 text-[12px] font-semibold text-fg">${ph(icon, "text-[14px] text-[#2f6bed]")}${label}
-            <span class="font-normal text-muted text-[11.5px]">${plural(rows.length, "command")} · ${secs(ms)}${nb ? ` · <span class="text-crit">${nb} failed</span>` : ""}</span></span></td></tr>
-          ${rows.map((r) => { const k = keyOf(r), on = cache.drawer === k, res = result(r), fn = feedNote(r);
+        const ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0), nb = rows.filter(bad).length, nto = rows.filter((r) => r.timed_out).length;
+        const sub = byTool ? [...new Set(rows.map(stageOf))].map((k) => (STAGES.find(([x]) => x === k) || [k, k])[1]).join(", ") : [...new Set(rows.map((r) => r.tool))].slice(0, 6).join(", ");
+        return `<tbody><tr><td colspan="5" class="pl-4 pr-4 pt-3.5 pb-1.5 border-t border-border/60"><span class="inline-flex flex-wrap items-center gap-2 text-[12px] font-semibold text-fg">${byTool ? engIcon(g, "14px") : ph(icon, "text-[14px] text-[#2f6bed]")}${esc(label)}
+            <span class="font-normal text-muted text-[11.5px]">${plural(rows.length, "command")} · ${secs(ms)} tool time${nb - nto > 0 ? ` · <span class="text-crit">${nb - nto} failed</span>` : ""}${nto ? ` · <span class="text-warn">${nto} timed out</span>` : ""}</span>
+            <span class="font-normal text-muted text-[11px]">${esc(sub)}</span></span></td></tr>
+          ${rows.slice(0, cache.more.has(g) ? rows.length : GROUP_CAP).map((r) => { const k = keyOf(r), on = cache.drawer === k, res = result(r), fn = feedNote(r);
             return `<tr data-row="${k}" class="cursor-pointer transition-colors ${on ? "bg-[#f3f7fe]" : "hover:bg-[#f7f9fc]"}">
               <td class="pl-4 pr-2 py-2.5 w-[150px]"><span class="inline-flex items-center gap-2">${engIcon(r.tool, "15px")}<span class="text-[12.5px] font-semibold">${esc(r.tool || "tool")}</span></span></td>
               <td class="px-2 py-2.5 font-mono text-[11.5px] text-fg2 max-w-[200px] overflow-hidden"><span class="block truncate" title="${esc(targetOf(r))}">${esc(targetOf(r))}</span></td>
               <td class="px-2 py-2.5 text-[12px] min-w-0 overflow-hidden"><span class="block truncate ${res.n ? "text-fg" : "text-muted"}" title="${esc(res.text)}">${proxied(r) ? `<span class="inline-flex items-center rounded px-1.5 py-px mr-1.5 text-[10.5px] font-medium" style="color:#9a6200;background:#fff3dc" title="The answer came from the scanner's own TLS-inspecting proxy, not from the target">proxy</span>` : ""}${esc(res.text)}</span>${fn ? `<span class="block truncate text-[11px] mt-0.5">${fn}</span>` : ""}</td>
               <td class="px-2 py-2.5 text-[11.5px] text-muted tnum whitespace-nowrap text-right">${secs(r.duration_ms)}</td>
-              <td class="pl-2 pr-4 py-2.5 text-right whitespace-nowrap">${pill(r)} ${ph("caret-right", "text-[11px] text-muted ml-1")}</td></tr>`; }).join("")}</tbody>`;
+              <td class="pl-2 pr-4 py-2.5 text-right whitespace-nowrap">${pill(r)}<button type="button" data-expand="${k}" class="ml-1.5 size-6 inline-grid place-items-center rounded hover:bg-surface2 align-middle" title="${cache.open.has(k) ? "Hide" : "Show"} the command and its output tail" aria-expanded="${cache.open.has(k)}">${ph(cache.open.has(k) ? "caret-down" : "caret-right", "text-[11px] text-muted")}</button></td></tr>
+              ${cache.open.has(k) ? inlineHtml(r) : ""}`; }).join("")}
+          ${rows.length > GROUP_CAP ? `<tr><td colspan="5" class="px-4 py-2"><button type="button" data-more="${esc(g)}" class="text-[12px] font-medium text-accent hover:underline">${cache.more.has(g) ? `Show the first ${GROUP_CAP} only` : `Show all ${fmt(rows.length)} commands of this group (${fmt(rows.length - GROUP_CAP)} more)`}</button></td></tr>` : ""}</tbody>`;
       }).join("");
     };
     const stageChips = () => {
@@ -3120,12 +3149,18 @@ const VIEWS = {
     const hostOptions = () => { const hs = [...new Set(cache.rows.map(hostOf).filter(Boolean))].sort((a, b) => (typeof ipaddrNum === "function" ? ipaddrNum(a) - ipaddrNum(b) : a.localeCompare(b, undefined, { numeric: true })));
       if (state.artHost && !hs.includes(state.artHost)) state.artHost = "";
       return `<option value="">All hosts (${hs.length})</option>` + hs.map((h) => `<option value="${esc(h)}" ${h === state.artHost ? "selected" : ""}>${esc(h)}</option>`).join(""); };
+    const toolOptions = () => { const cnt = {}; cache.rows.forEach((r) => { const t = String(r.tool || ""); if (t) cnt[t] = (cnt[t] || 0) + 1; });
+      const ts = Object.keys(cnt).sort();
+      if (state.artTool && !ts.includes(state.artTool)) state.artTool = "";
+      return `<option value="">All tools (${ts.length})</option>` + ts.map((t) => `<option value="${esc(t)}" ${t === state.artTool ? "selected" : ""}>${esc(t)} · ${fmt(cnt[t])}</option>`).join(""); };
     const paint = () => {
       const tl = $("#art-timeline", v), tw = $("#art-tablewrap", v), sl = $("#art-slow", v);
       if (tl && tw) { tl.classList.toggle("hidden", state.artView !== "timeline"); tw.classList.toggle("hidden", state.artView === "timeline"); }
       if (tl && state.artView === "timeline") tl.innerHTML = timelineHtml();
       if (sl) sl.innerHTML = slowest();
       const hs = $("#art-host", v); if (hs) hs.innerHTML = hostOptions();
+      const tsel = $("#art-tool", v); if (tsel) tsel.innerHTML = toolOptions();
+      v.querySelectorAll("[data-agroup]").forEach((x) => { const on = x.dataset.agroup === state.artGroup; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
       v.querySelectorAll("[data-aview]").forEach((x) => { const on = x.dataset.aview === state.artView; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
       const t = $("#art-table", v); if (t) t.innerHTML = `<colgroup><col style="width:170px"><col style="width:190px"><col><col style="width:80px"><col style="width:110px"></colgroup>
         <thead><tr class="border-b border-border text-left text-[11.5px] text-muted bg-[#fafbfc]"><th class="pl-4 py-2.5 font-medium">Tool</th><th class="px-2 py-2.5 font-medium">Target</th><th class="px-2 py-2.5 font-medium">What it found</th><th class="px-2 py-2.5 font-medium text-right">Time</th><th class="pl-2 pr-4 py-2.5 font-medium text-right">Status</th></tr></thead>${tableHtml()}`;
@@ -3175,13 +3210,15 @@ const VIEWS = {
       paint();
     };
     const bindRows = () => {
-      v.querySelectorAll("[data-row]").forEach((b) => b.onclick = () => openDrawer(b.dataset.row));
+      v.querySelectorAll("[data-row]").forEach((b) => b.onclick = (e) => { if (e.target.closest("[data-expand],[data-copy-cmd],details")) return; openDrawer(b.dataset.row); });
+      v.querySelectorAll("[data-more]").forEach((b) => b.onclick = () => { const g = b.dataset.more; cache.more.has(g) ? cache.more.delete(g) : cache.more.add(g); paint(); });
+      v.querySelectorAll("[data-expand]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); const k = b.dataset.expand; cache.open.has(k) ? cache.open.delete(k) : cache.open.add(k); paint(); });
       v.querySelectorAll("[data-astatus-tile]").forEach((b) => b.onclick = () => { state.artStatus = b.dataset.astatusTile;
         v.querySelectorAll("[data-astatus]").forEach((x) => { const on = x.dataset.astatus === state.artStatus; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
         paint(); });
       v.querySelectorAll("[data-stage]").forEach((b) => b.onclick = () => { state.artStage = b.dataset.stage; paint(); });
       v.querySelectorAll("[data-otab]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); cache.tab[b.dataset.otab] = b.dataset.t; paint(); });
-      v.querySelectorAll("[data-copy-cmd]").forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText(rowBy(b.dataset.copyCmd)?.command || ""); toast("Command copied"); } catch (e) { toast("Copy failed", true); } });
+      v.querySelectorAll("[data-copy-cmd]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await navigator.clipboard.writeText(rowBy(b.dataset.copyCmd)?.command || ""); toast("Command copied"); } catch (e2) { toast("Copy failed", true); } });
       v.querySelectorAll("[data-copy-out]").forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText(rowBy(b.dataset.copyOut)?.output || ""); toast("Output copied"); } catch (e) { toast("Copy failed", true); } });
       v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
         const r = cache.rows.find((x) => String(x.id) === b.dataset.del); if (!r) return;
@@ -3194,6 +3231,14 @@ const VIEWS = {
       const params = sel.key.startsWith("job:") ? `job_id=${sel.key.slice(4)}` : `scan_id=${sel.key.slice(5)}`;
       const data = await api(`/scan/artifacts?${params}&limit=1000`).catch(() => ({ rows: [], live: [] }));
       if (viewStale(v)) return null;
+      // a large run records more than one page of commands: read on, oldest pages last, up to 5,000 commands
+      for (let page = 1; page < 5 && !(data.live && data.live.length) && (data.rows || []).length === 1000 * page; page++) {
+        const before = Math.min(...data.rows.map((r) => r.id));
+        const more = await api(`/scan/artifacts?${params}&limit=1000&before_id=${before}`).catch(() => null);
+        if (viewStale(v)) return null;
+        if (!more || !(more.rows || []).length) break;
+        data.rows = data.rows.concat(more.rows);
+      }
       cache.rows = (data.live && data.live.length) ? data.live : (data.rows || []);
       return !!(sel.key.startsWith("job:") && (data.live || []).length);
     };
@@ -3220,8 +3265,11 @@ const VIEWS = {
           <div class="ml-auto flex flex-wrap items-center gap-2">
             <label class="relative">${ph("magnifying-glass", "absolute left-2.5 top-1/2 -translate-y-1/2 text-[14px] text-muted pointer-events-none")}<input id="art-q" value="${esc(state.artQ)}" placeholder="Search commands and output" class="h-9 w-[240px] rounded-lg border border-border bg-white pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></label>
             <select id="art-host" class="h-9 rounded-lg border border-border bg-white px-2 text-[12.5px] max-w-[180px]" aria-label="Host"></select>
+            <select id="art-tool" class="h-9 rounded-lg border border-border bg-white px-2 text-[12.5px] max-w-[170px]" aria-label="Tool"></select>
+            <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Group by">${[["stage", "By stage"], ["tool", "By tool"]].map(([k, l]) => `<button type="button" data-agroup="${k}" class="px-3 rounded-md text-[12px] font-medium transition-colors ${state.artGroup === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
             <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Result">${[["", "All"], ["ok", "Succeeded"], ["bad", "Failed"], ["slow", "Timed out"]].map(([k, l]) => `<button type="button" data-astatus="${k}" class="px-3 rounded-md text-[12px] font-medium transition-colors ${state.artStatus === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${l}</button>`).join("")}</div>
             <div class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="View">${[["table", "Table", "list-bullets"], ["timeline", "Timeline", "chart-bar-horizontal"]].map(([k, l, i]) => `<button type="button" data-aview="${k}" class="px-3 rounded-md text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors ${state.artView === k ? "bg-white text-fg shadow-sm" : "text-muted hover:text-fg"}">${ph(i, "text-[13px]")}${l}</button>`).join("")}</div>
+            ${cache.sel && cache.sel.key.startsWith("scan:") ? `<a href="#scanrun?scan=${cache.sel.key.slice(5)}" class="btn btn-ghost h-9 px-3 inline-flex items-center gap-1.5 text-[12.5px]" title="Where this run spent its time: per stage, tool and host">${ph("chart-bar-horizontal", "text-[14px]")}Timing</a>` : ""}
             <button id="art-export" class="btn btn-ghost size-9 grid place-items-center" title="Download these commands (JSON)" aria-label="Download">${ph("download-simple", "text-[14px]")}</button>
             <button id="art-refresh" class="btn btn-ghost size-9 grid place-items-center" title="Refresh" aria-label="Refresh">${ph("arrows-clockwise", "text-[14px]")}</button>
             ${isAdmin && cache.sel && !cache.sel.live && cache.rows.length ? `<button id="art-del-run" class="btn btn-ghost size-9 grid place-items-center text-crit" title="Delete this run's commands" aria-label="Delete run">${ph("trash", "text-[15px]")}</button>` : ""}
@@ -3242,6 +3290,8 @@ const VIEWS = {
       $("#art-q", v).oninput = (e) => { state.artQ = e.target.value.trim(); paint(); };
       $("#art-refresh", v).onclick = () => load();
       $("#art-host", v).onchange = (e) => { state.artHost = e.target.value; paint(); };
+      $("#art-tool", v).onchange = (e) => { state.artTool = e.target.value; paint(); };
+      v.querySelectorAll("[data-agroup]").forEach((b) => b.onclick = () => { state.artGroup = b.dataset.agroup; paint(); });
       v.querySelectorAll("[data-aview]").forEach((b) => b.onclick = () => { state.artView = b.dataset.aview; paint(); });
       $("#art-export", v).onclick = () => {
         const blob = new Blob([JSON.stringify(visible().map(({ _lane, ...r }) => r), null, 2)], { type: "application/json" });

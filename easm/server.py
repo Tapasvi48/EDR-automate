@@ -80,6 +80,7 @@ app.include_router(auth.router)
 # single sign-on (OpenID Connect: Entra ID / Azure AD, Okta, Keycloak) — the login page asks it whether to offer the door
 app.include_router(sso.router)
 app.include_router(ui_certweb.router)   # certificates + web exposure views (read-only)
+from . import ui_scanlive as _ui_scanlive; app.include_router(_ui_scanlive.router)   # scan timing per stage / tool / host
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -1336,7 +1337,7 @@ def _job_view(job):
 
 @app.get("/api/easm/scan/artifacts")
 def scan_artifacts(job_id: int = None, scan_id: int = None, tool: str = "", phase: str = "",
-                   q: str = "", limit: int = 200):
+                   q: str = "", limit: int = 200, before_id: int = None):
     """The exact commands a scan ran, with exit codes, duration and bounded output tails.
 
     Query by `scan_id` (a finished run's durable trail) or `job_id` (a live job before/while it has a scan row).
@@ -1360,6 +1361,9 @@ def scan_artifacts(job_id: int = None, scan_id: int = None, tool: str = "", phas
         args += [f"%{q}%"] * 3
     if not where:
         raise HTTPException(400, "Pass scan_id or job_id (or a filter) to list artifacts")
+    if before_id:   # the next (older) page of a run with more commands than one response holds
+        where.append("id<?")
+        args.append(int(before_id))
     rows = db.rows(f"""SELECT id, scan_id, job_id, target_id, ip, phase, tool, command, exit_code, duration_ms,
                               bytes_out, truncated, timed_out, cancelled, output, created_at
                        FROM scan_artifacts WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?""",
