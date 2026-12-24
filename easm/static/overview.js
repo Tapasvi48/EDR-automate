@@ -29,10 +29,10 @@
   const secHead = (title, go, btn, sub, id) => `<div class="flex flex-wrap items-end justify-between gap-2 pt-5"${id ? ` id="${id}"` : ""}><div><h2 class="text-[19px] font-semibold text-fg">${title}</h2>${sub ? `<div class="text-[12.5px] text-muted mt-0.5">${sub}</div>` : ""}</div>${go ? `<a href="${go}" class="r7btn">${btn}</a>` : ""}</div>`;
 
   /* ring gauge: pct 0-100 (null = no data), drawn with currentColor so the token class sets the colour */
-  function ring(pct, size, stroke, tone, inner) {
+  function ring(pct, size, stroke, tone, inner, sizeCls) {
     const r = (size - stroke) / 2, c = 2 * Math.PI * r, v = pct == null ? 0 : Math.max(0, Math.min(100, pct));
-    return `<span class="relative inline-grid place-items-center shrink-0" style="width:${size}px;height:${size}px">
-      <svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" class="-rotate-90" aria-hidden="true">
+    return `<span class="relative inline-grid place-items-center shrink-0 ${sizeCls || ""}" ${sizeCls ? "" : `style="width:${size}px;height:${size}px"`}>
+      <svg viewBox="0 0 ${size} ${size}" ${sizeCls ? `class="w-full h-full -rotate-90"` : `width="${size}" height="${size}" class="-rotate-90"`} aria-hidden="true">
         <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="currentColor" stroke-width="${stroke}" class="text-surface2"/>
         ${v ? `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="currentColor" stroke-width="${stroke}" stroke-linecap="round" class="${tone}" stroke-dasharray="${(c * v / 100).toFixed(2)} ${c.toFixed(2)}"/>` : ""}</svg>
       <span class="absolute inset-0 grid place-items-center text-center">${inner || ""}</span></span>`;
@@ -95,7 +95,7 @@
           <h2 class="flex items-center gap-2.5 text-[18px] sm:text-[20px] font-normal text-fg">${icon("hexagon")}Your Attack Surface</h2>
           <div class="flex items-center gap-3.5 flex-wrap">
             <button id="ov-info" type="button" class="inline-flex items-center gap-1.5 text-[13px] text-fg2 hover:text-fg" aria-label="Understanding your data">${ph("info", "text-[14px]")}<span class="hidden sm:inline">Understanding your data</span></button>
-            <a href="#workspace" class="h-8 px-3 inline-flex items-center rounded-md text-[12.5px] font-medium bg-fg text-surface hover:opacity-90">Query<span class="hidden sm:inline">&nbsp;your Attack Surface</span></a></div></div>
+            <a href="#workspace" class="h-8 px-3 inline-flex items-center rounded-md text-[12.5px] font-medium bg-fg text-surface hover:opacity-90 dark:bg-elevated dark:text-fg dark:border dark:border-borderStrong">Query<span class="hidden sm:inline">&nbsp;your Attack Surface</span></a></div></div>
         <div class="flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
           <div class="min-w-0 w-full md:w-auto md:min-w-[300px] flex-1 max-w-[680px]">
             <div class="flex items-end justify-between text-[24px] sm:text-[30px] font-bold tnum text-fg">
@@ -135,13 +135,13 @@
   /* ---------------------------------------------------------------- Your Security Program: counts + three rings */
   function programCard(P, inv) {
     if (!P) return "";
-    const cnt = (n, label, go) => `<a href="${go}" class="group flex items-baseline gap-2"><span class="text-[22px] sm:text-[24px] font-semibold tnum text-fg leading-tight">${fmt(n0(n))}</span><span class="text-[13.5px] text-fg2 group-hover:text-accent whitespace-nowrap">${label} ›</span></a>`;
+    const cnt = (n, label, short, go) => `<a href="${go}" class="group flex items-baseline gap-2 min-w-0"><span class="text-[20px] sm:text-[24px] font-semibold tnum text-fg leading-tight">${fmt(n0(n))}</span><span class="text-[13px] sm:text-[13.5px] text-fg2 group-hover:text-accent whitespace-nowrap truncate"><span class="sm:hidden">${short}</span><span class="hidden sm:inline">${label}</span> ›</span></a>`;
     const gauge = (g, ic, subs) => {
       const p = g.pct, tone = pctTone(p);
       return `<div class="min-w-0 flex flex-col items-center text-center">
-        <a href="${safeHref(g.href)}" class="text-[12.5px] sm:text-[13.5px] font-medium text-fg hover:text-accent leading-snug min-h-[36px] flex items-start justify-center">${esc(g.title)} ›</a>
+        <a href="${safeHref(g.href)}" class="text-[11.5px] sm:text-[13.5px] font-medium text-fg hover:text-accent leading-snug min-h-[48px] sm:min-h-[36px] flex items-start justify-center">${esc(g.title)} ›</a>
         <a href="${safeHref(g.href)}" class="mt-2 block hover:opacity-90" title="${esc(g.detail)}" aria-label="${esc(g.title)}: ${p == null ? "no data" : p + "%"}">
-          ${ring(p, 116, 11, tone, `<span>${ph(ic, "text-[18px] text-fg2 block mx-auto")}<span class="block text-[22px] font-bold tnum text-fg leading-tight">${p == null ? "—" : p + "%"}</span></span>`)}</a>
+          ${ring(p, 116, 11, tone, `<span>${ph(ic, "text-[15px] sm:text-[18px] text-fg2 block mx-auto")}<span class="block text-[17px] sm:text-[22px] font-bold tnum text-fg leading-tight">${p == null ? "—" : p + "%"}</span></span>`, "size-[86px] sm:size-[116px]")}</a>
         <div class="mt-2 text-[11.5px] text-muted tnum leading-snug">${p == null ? "No data yet" : `${fmt(g.n)} of ${fmt(g.of)}`}</div>
         <div class="mt-0.5 text-[11.5px] leading-snug flex flex-wrap justify-center gap-x-2">${subs}</div></div>`;
     };
@@ -149,14 +149,14 @@
     const sub = (n, label, go, tone) => n0(n) ? `<a href="${safeHref(go)}" class="${tone} hover:underline tnum">${fmt(n)} ${label}</a>` : "";
     return `<div class="r7card relative overflow-hidden">
       <div class="absolute inset-0 pointer-events-none bg-gradient-to-r from-accent/[.05] via-surface to-surface"></div>
-      <div class="relative p-5 sm:p-6 grid lg:grid-cols-[minmax(220px,1fr)_3fr] gap-6 lg:gap-8 items-center">
+      <div class="relative p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-[minmax(220px,1fr)_3fr] gap-6 lg:gap-8 items-center">
         <div><a href="#assets" class="inline-flex items-center gap-2.5 text-[17px] text-fg hover:text-accent">${icon("hexagon", "text-[20px]")}Attack Surface ›</a>
-          <div class="mt-4 grid grid-cols-2 lg:grid-cols-1 gap-x-6 gap-y-3 lg:pl-8">
-            ${cnt(inv.hosts, "Live hosts", "#qips")}
-            ${cnt(inv.services, "Services", "#qservices")}
-            ${cnt(inv.subdomains, "External Discoveries", "#domains")}
-            ${cnt(inv.cloud, "Cloud Assets", "#assets")}</div></div>
-        <div class="grid grid-cols-3 gap-2 sm:gap-6">
+          <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-x-4 sm:gap-x-6 gap-y-3 lg:pl-8">
+            ${cnt(inv.hosts, "Live hosts", "Hosts", "#qips")}
+            ${cnt(inv.services, "Services", "Services", "#qservices")}
+            ${cnt(inv.subdomains, "External Discoveries", "Discoveries", "#domains")}
+            ${cnt(inv.cloud, "Cloud Assets", "Cloud", "#assets")}</div></div>
+        <div class="grid grid-cols-3 gap-1.5 sm:gap-6">
           ${gauge(H, "hard-drives", sub(H.rest, "not verified", H.rest_href, "text-warn"))}
           ${gauge(C, "certificate", sub(C.expired, "expired", C.expired_href, "text-crit") + sub(C.self_signed, "self-signed", C.self_href, "text-warn"))}
           ${gauge(F, "clipboard-text", sub(F.untriaged, "untriaged", F.rest_href, "text-warn"))}</div></div></div>`;
@@ -207,7 +207,7 @@
       return `<a href="${safeHref(c.href)}" class="group flex items-center gap-2.5 py-[3px] min-w-0"><span class="w-[118px] shrink-0 truncate text-[12.5px] ${c.ready ? "text-fg" : "text-fg2"} group-hover:text-accent">${esc(c.title)}</span>
         <span class="flex-1 h-1.5 rounded-full bg-surface2 overflow-hidden min-w-[24px]"><span class="block h-full rounded-full ${c.ready === c.total ? "bg-good" : c.ready ? "bg-accent" : "bg-crit/60"}" style="width:${Math.max(c.ready ? 4 : 0, q)}%"></span></span>
         <span class="w-9 text-right text-[11.5px] tnum text-muted">${c.ready}/${c.total}</span></a>`; };
-    return `<div class="r7card p-4 sm:p-5 md:col-span-2 flex flex-col sm:flex-row sm:items-center gap-5">
+    return `<div class="r7card min-w-0 p-4 sm:p-5 md:col-span-2 flex flex-col sm:flex-row sm:items-center gap-5">
       <div class="flex items-center gap-4 sm:w-[270px] shrink-0">
         ${ring(p, 96, 9, p === 100 ? "text-good" : "text-accent", `<span class="text-[22px] font-bold tnum text-fg">${n0(C.ready)}/${n0(C.total)}</span>`)}
         <div class="min-w-0 text-[12.5px] text-fg2 leading-snug"><div class="text-[14.5px] font-medium text-fg mb-1">Recommended coverage</div>
@@ -282,7 +282,7 @@
       <div class="px-5 pt-3.5 flex flex-wrap items-center gap-x-3 gap-y-1"><span class="eyebrow">Trend · last ${plural(pts.length, "scan")}</span>
         <span class="text-[11.5px] text-muted">${span ? esc(span) : ""}<span class="hidden md:inline">${span ? " · " : ""}surface at the end of each scan · dots open the run</span></span>
         <a href="#dashboard" class="ml-auto text-[12px] text-accent font-medium hover:underline">Scan Console</a></div>
-      <div class="grid sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-border/70">
+      <div class="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-border/70">
         ${cell("hosts", "Live hosts", "#qips", "text-accent", null, "hard-drives")}
         ${cell("ports", "Open ports", "#qservices", "text-info", null, "plugs-connected")}
         ${cell("findings", "Open findings", href("vulns", { evidence: "all" }), "text-crit", true, "warning")}</div>
@@ -326,7 +326,7 @@
       ${emergentBanner(HM.emergent)}
       ${hero(inv, X.since)}
       ${secHead("Priority Actions", "#dashboards", "View Dashboards")}
-      <div class="grid md:grid-cols-3 ${edrCard ? "xl:grid-cols-4" : ""} gap-4 sm:gap-5">
+      <div class="grid grid-cols-1 md:grid-cols-3 ${edrCard ? "xl:grid-cols-4" : ""} gap-4 sm:gap-5">
         ${actionCard("shield-warning", kev, "Known-exploited vulnerabilities", "Remediate the CISA KEV findings on your surface first", href("vulns", { kev: 1, evidence: "all" }), kev ? "text-crit" : "text-fg")}
         ${actionCard("plugs-connected", n0(ov.risky_ports), "High-risk services exposed", "Restrict remote desktop, databases and cleartext logins scoring 80 or more", href("qservices", { risky: 1 }))}
         ${actionCard("certificate", n0(C.expired), "Certificates expired", `Renew TLS certificates past their expiry date${n0(C.soon) ? ` · ${fmt(C.soon)} more expire within 30 days` : ""}`, href("certificates", { bucket: "expired" }))}
@@ -334,16 +334,16 @@
       </div>
       ${HM.program ? secHead("Your Security Program", "#exposure", "View Exposure", "How much of the surface is measured, trusted and handled") + programCard(HM.program, inv) : ""}
       ${cov.categories.length ? secHead("Coverage", "#connectors", "Set Up Connectors", `${fmt(n0(cov.tools_ready))} of ${fmt(n0(cov.tools_total))} tools and sources ready across ${plural(n0(cov.total), "category", "categories")}`, "ov-coverage") +
-        `<div class="grid md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">${covSummary(cov)}${cov.categories.map(covTile).join("")}</div>` : ""}
+        `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">${covSummary(cov)}${cov.categories.map(covTile).join("")}</div>` : ""}
       ${secHead("External Attack Surface", "#attacksurface", "View All")}
-      <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5">
-        ${actionCard("globe-hemisphere-west", n0(inv.domains) + n0(inv.subdomains), "Domains", `Externally accessible domains and sub-domains · ${plural(n0(inv.domains), "seed")}`, "#domains")}
+      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5">
+        ${actionCard("globe-hemisphere-west", n0(inv.domains) + n0(inv.subdomains), "Domains", `Externally accessible domains and sub-domains${n0(inv.domains) ? ` · ${plural(n0(inv.domains), "seed")}` : ""}`, "#domains")}
         ${actionCard("wifi-high", n0(inv.hosts), "IP Addresses", "Externally accessible hosts proved live", "#qips")}
         ${actionCard("certificate", n0(inv.certificates), "Certificates", "SSL / TLS certificates on external hosts", "#certificates")}
         ${actionCard("plugs-connected", n0(inv.services), "Services", "Running services exposed on external hosts", "#qservices")}
       </div>
       ${secHead("Attack surface insights", "", "", "Top observations by severity — each opens the list filtered to exactly what it counts")}
-      <div class="grid xl:grid-cols-3 gap-4 sm:gap-5 items-start">${insightsPanel(X.insights || [])}<div class="space-y-4 sm:space-y-5 min-w-0">${seedsPanel(X.seeds)}${portsPanel(ov.port_dist, ov.open_ports)}</div></div>
+      <div class="grid grid-cols-1 xl:grid-cols-3 gap-4 sm:gap-5 items-start">${insightsPanel(X.insights || [])}<div class="space-y-4 sm:space-y-5 min-w-0">${seedsPanel(X.seeds)}${portsPanel(ov.port_dist, ov.open_ports)}</div></div>
       ${trendCard(X.trend, ov)}
       ${internalStrip(SF.internal || {})}
       <div class="flex flex-wrap items-center justify-between gap-3 pt-5 mt-2 border-t border-border">

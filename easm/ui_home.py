@@ -201,7 +201,7 @@ def program(c):
                         "self_signed": selfs, "href": "#certificates",
                         "expired_href": _q("certificates", bucket="expired"),
                         "self_href": _q("certificates", self_signed=1),
-                        "title": "HTTPS services with a valid certificate",
+                        "title": "HTTPS with a valid certificate",
                         "detail": f"{valid:,} of {len(certs):,} TLS endpoints · {expired:,} expired · {selfs:,} self-signed"},
         "findings_triaged": {"pct": _pct(ftri, ftot), "n": ftri, "of": ftot, "untriaged": ftot - ftri,
                              "href": _q("vulns", status="in-progress|accepted", evidence="all"),
