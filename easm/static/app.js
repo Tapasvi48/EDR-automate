@@ -713,7 +713,8 @@ function setActive() {
   const f = cur, fb = FOLDED[state.route];
   // the sign-in page replaces the shell, so the title slots can be absent while a render is still in flight
   const pt = $("#page-title"), ps = $("#page-sub");
-  if (pt) pt.textContent = f ? f[1] : fb ? fb[0] : "";
+  const listed = !f && !fb && areas.flatMap((a) => a.groups.flatMap((g) => g.links)).find((l) => l.id === state.route);
+  if (pt) pt.textContent = f ? f[1] : fb ? fb[0] : listed ? listed.label : "";
   if (ps) ps.textContent = f ? f[4] : fb ? fb[1] : "";
   setPageActions(PAGE_ACTIONS[state.route] ? PAGE_ACTIONS[state.route]() : "");
   expandToRoute();
@@ -4880,7 +4881,10 @@ function parseHash() {
   let [route, qs] = raw.split("?");
   if (HIDDEN.has(route) || HIDDEN.has(NAV_PARENT[route])) { route = "overview"; qs = ""; history.replaceState(null, "", "#overview"); }
   const pseudo = NAV.find((n) => n[0] === route && n[5]);   // Search is an action, not a page
-  const moved = !VIEWS[route] && ROUTE_ALIASES[route];   // a page of its own (merged later) wins over the old alias
+  // a page of its own wins over the old alias; so does a page the navigation already lists (it opens "Page not found"
+  // until the branch that builds it is merged, instead of jumping to another page and lighting another link)
+  const listed = AREAS.some((a) => a.groups.some((g) => g.links.some((l) => (Array.isArray(l) ? l[0] : l) === route)));
+  const moved = !VIEWS[route] && !listed && ROUTE_ALIASES[route];
   state.route = pseudo ? "overview" : (moved || route || "overview");   // empty hash lands on the Overview (Rapid7-style landing)
   state.routeQuery = Object.fromEntries(new URLSearchParams(qs || ""));
   if (moved) { const next = `#${moved}${qs ? "?" + qs : ""}`; history.length > 1 ? history.replaceState(null, "", next) : (location.hash = moved); }
