@@ -320,6 +320,18 @@ def source_values(lst):
 
 
 # ------------------------------------------------------------------ Python lists (rows already built as dicts)
+def _cert_severity(c):
+    """The Severity cell of the Certificates table (certweb.js certSeverity): expired = High, < 30 days or grade F = Medium."""
+    d = c.get("days")
+    if d is None:
+        return "Unspecified"
+    if d < 0:
+        return "High"
+    if d < 30 or re.search(r"(?i)\bf\b|f$", str(c.get("grade") or "")):
+        return "Medium"
+    return "Unspecified"
+
+
 PY_LISTS = {
     # Certificates page (ui_certweb.certificates): one dict per certificate endpoint
     "certs": {
@@ -335,6 +347,8 @@ PY_LISTS = {
         "grade": {"get": lambda c: c.get("grade") or "—", "param": "grade"},
         "bucket": {"get": lambda c: c.get("bucket") or "", "param": "bucket"},
         "hostname": {"get": lambda c: c.get("hostname") or ""},
+        "status": {"get": lambda c: "Unknown" if c.get("days") is None else "Not Reviewed"},
+        "severity": {"get": lambda c: _cert_severity(c)},
         "serial": {"get": lambda c: c.get("serial") or ""},
         "first_seen": {"get": lambda c: str(c.get("first") or "")[:10], "order": "value_desc"},
         "last_seen": {"get": lambda c: str(c.get("last") or "")[:10], "order": "value_desc"},

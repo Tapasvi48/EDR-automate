@@ -218,6 +218,40 @@
     return pop;
   };
 
+  /* Column funnels for a table whose filter object (qpage's fetch_.filters) has its own keys: wraps it so every
+     column key "col:<name>" keeps a cf_<name> / cq_<name> filter of ui_filters.py, lists its values from the server
+     (o.path?values=<name>) and shows as a pill; every other key goes to the wrapped object unchanged.
+     o = { path, heads: {header: column}, base() -> the page's own parameters, apply() -> reload } ; returns the wrapper,
+     whose params() are the column parameters to send with every fetch. */
+  AQ.columnFilters = (inner, o) => {
+    const G = {}, pre = "col:";
+    const isC = (k) => String(k).startsWith(pre), cn = (k) => String(k).slice(pre.length);
+    const label = (c) => Object.keys(o.heads).find((h) => o.heads[h] === c) || c;
+    const setG = (p, val) => { if (val) G[p] = val; else delete G[p]; o.apply(); };
+    const show = (x) => (x === "__empty__" ? "(blank)" : x);
+    const out = Object.assign({}, inner, {
+      field: (k) => (isC(k) ? { label: label(cn(k)) } : inner.field(k)),
+      values: (k) => (isC(k) ? [] : inner.values(k)),
+      loadable: (k) => isC(k),
+      containsOk: (k) => isC(k),
+      load: (k, search) => EX.colValues(o.path, cn(k), { ...o.base(), ...G }, search),
+      get: (k) => (isC(k) ? (G["cf_" + cn(k)] ? G["cf_" + cn(k)].split("|") : []) : inner.get(k)),
+      set: (k, vals, opt) => (isC(k) ? setG("cf_" + cn(k), (vals || []).join("|")) : inner.set(k, vals, opt)),
+      getContains: (k) => (isC(k) ? G["cq_" + cn(k)] || "" : ""),
+      setContains: (k, t) => setG("cq_" + cn(k), t),
+      colOn: (k) => (isC(k) ? !!(G["cf_" + cn(k)] || G["cq_" + cn(k)]) : inner.get(k).length > 0),
+      clearKey: (k) => { if (isC(k)) { delete G["cf_" + cn(k)]; delete G["cq_" + cn(k)]; o.apply(); } else inner.set(k, []); },
+      chips: () => [...inner.chips(), ...Object.entries(G).filter(([, x]) => x).map(([p, x]) => { const c = p.slice(3), vals = x.split("|");
+        return { key: pre + c, k: label(c) + (p.startsWith("cq_") ? " contains" : ""), v: p.startsWith("cq_") ? `“${x}”` : vals.slice(0, 2).map(show).join(", ") + (vals.length > 2 ? ` +${vals.length - 2}` : ""),
+          clear: () => { delete G[p]; o.apply(); } }; })],
+      clearAll: () => { Object.keys(G).forEach((k) => delete G[k]); inner.clearAll(); },
+      qs: () => [inner.qs(), new URLSearchParams(G).toString()].filter(Boolean).join("&"),
+      apply: (qs, view) => { Object.keys(G).forEach((k) => delete G[k]); new URLSearchParams(qs || "").forEach((x, k) => { if (/^c[fq]_/.test(k)) G[k] = x; }); inner.apply(qs, view); },
+      params: () => ({ ...G }),
+    });
+    return out;
+  };
+
   /* engine chips for a Sources cell: two chips and "+N more" (the full list in the tooltip) */
   AQ.tokens = (src) => [...new Set(String(src || "").split(/[+,]/).map((x) => x.trim().toLowerCase().replace(/-(udp|tcp)$/, "")).filter(Boolean))];
   AQ.srcCell = (list) => { const lab = (t) => (window.EX && EX.srcLabel ? EX.srcLabel(t) : t); const a = (list || []).map(lab); if (!a.length) return `<span class="text-muted">—</span>`;
