@@ -291,13 +291,14 @@
     if (viewStale(v)) return;
     const camps = pt.rows || [];
     const assets = (ov.assets && ov.assets.assets) || ov.hosts_up || 0;
-    const validated = (pr.rows || []).length || ov.open_ports || 0;
+    // every open service (the /ports call above is a 500-row sample for the target hint; its length capped this at 500)
+    const validated = ov.open_ports || (pr.rows || []).length || 0;
     const paths = camps.reduce((a, c) => a + ((c.steps || []).filter((s) => s.status === "done").length), 0);
     const findings = camps.reduce((a, c) => a + (c.findings || 0), 0);
     const crit = (ov.vulns && ov.vulns.critical) || 0;
     const dayAgo = Date.now() - 864e5;
     const sameDay = camps.filter((c) => c.last_run_at && tsDate(c.last_run_at).getTime() >= dayAgo).length;
-    const coverage = assets ? Math.max(6, Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100))) : 0;
+    const coverage = assets ? Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100)) : 0;   // no invented 6 % floor
     const stat = (n, l, go) => `<button ${go ? `data-vgo="${go}"` : "disabled"} class="text-left ${go ? "group cursor-pointer" : "cursor-default"}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 inline-flex items-center gap-1 ${go ? "group-hover:text-accent" : ""} transition-colors">${l}${go ? ph("caret-right", "text-[11px]") : ""}</div></button>`;
     const kpis = `<div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5 gap-x-4">
       ${stat(assets, "Assets under continuous validation", "assets")}
