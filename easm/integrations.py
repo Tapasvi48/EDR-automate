@@ -90,6 +90,10 @@ def _log(job, ok, detail):
 def _http(method, url, body=None, headers=None, auth=None, verify=True, timeout=15):
     """One HTTP request. Returns (status, data) — data is parsed JSON when the answer is JSON, else text.
     status 0 means no answer (DNS / connect / TLS error) and data holds the reason."""
+    from . import outside
+    why = outside.offline_destination_refusal(url)
+    if why:   # an offline install talks only to on-premises Jira / ServiceNow / SIEM endpoints
+        return 0, why
     hdrs = {"Accept": "application/json", **(headers or {})}
     data = None
     if body is not None:

@@ -29,7 +29,7 @@ from . import attribution, auth, confidence, db, evidence, integrations, intel, 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source", with_likely=True)
 from .cache import cached_call
-from . import gzipbody, nettrust, sync, ui_certweb
+from . import gzipbody, nettrust, outside, sync, ui_certweb
 
 # a console behind a TLS-inspecting proxy (Zscaler …) trusts its root CA for intel feeds and local scans:
 # EASM_EXTRA_CA_FILE=/path/to/root.crt, or a folder mounted at /certs (docs/zscaler-and-https.md)
@@ -2055,12 +2055,11 @@ def ports(request: Request):
 @app.get("/api/easm/vulns")
 def vulns(request: Request):
     p = dict(request.query_params)
-    # status: one value, several separated by | (open|in-progress), or "all"; in-progress also matches the old
-    # "accepted" state the table shows under the same label
-    st = str(p.get("status") or "open").strip().lower() or "open"
+    # status: one value, several separated by | (open|in-progress), or "all"
+    # each status matches only itself (in-progress used to pull in every risk-accepted row too); no status given =
+    # vulnview's "open" (open + in progress), the definition every dashboard count uses
+    st = str(p.get("status") or "").strip().lower() or "open|in-progress"
     sts = [x for x in st.split("|") if x in _VULN_STATUSES + (vulnview.RETIRED,)]
-    if "in-progress" in sts and "accepted" not in sts:
-        sts.append("accepted")
     # Telecom exposure classifications are useful inventory context, not vulnerability findings.
     w, prm = ([f"v.status IN ({','.join('?' * len(sts))})"], list(sts)) if sts else ([], [])
     w.append("v.vuln_id NOT LIKE 'telco-exposure-%'")
@@ -3565,16 +3564,18 @@ def asn_resolve(data: dict = Body(...)):
     if not m:
         raise HTTPException(400, "Enter an AS number such as AS64500")
     num = m.group(1)
-    import requests
+    if outside.offline():   # this used to call RIPEstat even on an offline install
+        raise HTTPException(503, "Offline install (EASM_OFFLINE=1): outside lookups are switched off, nothing was contacted")
+    sess = outside.Session()   # short connect limit and the per-service back-off of every other outside lookup
     try:
-        r = requests.get("https://stat.ripe.net/data/announced-prefixes/data.json", params={"resource": f"AS{num}"}, timeout=20)
+        r = sess.get("https://stat.ripe.net/data/announced-prefixes/data.json", params={"resource": f"AS{num}"}, timeout=20)
         r.raise_for_status()
         prefixes = sorted({p["prefix"] for p in (r.json().get("data") or {}).get("prefixes", []) if ":" not in p.get("prefix", "")},
                           key=lambda x: (db.ip_to_num(x.split("/")[0]) or 0))
         holder = ""
         for _try in range(2):  # RIPEstat occasionally drops a request; one retry is enough
             try:
-                h = requests.get("https://stat.ripe.net/data/as-overview/data.json", params={"resource": f"AS{num}"}, timeout=15).json()
+                h = sess.get("https://stat.ripe.net/data/as-overview/data.json", params={"resource": f"AS{num}"}, timeout=15).json()
                 holder = (h.get("data") or {}).get("holder") or ""
                 if holder:
                     break
