@@ -460,3 +460,33 @@ class FirstScanDeepPassAndBatches(unittest.TestCase):
         self.assertIsNone(scanner._auto_deep_reason([self.a], self.s))
         self.assertIsNone(scanner._auto_deep_reason([self.b], self.s))
         self.assertEqual(scanner._auto_deep_reason([self.a], self.s, sid), "first scan of this seed")   # this very run
+
+
+class LaptopBatchPushCarriesCoveredHosts(unittest.TestCase):
+    """A batch scan goes up one push per seed with that seed's hosts. They were picked by hosts.target_id, the seed
+    that found a host first, so a host inside the seed that another seed had found was left out of the push and the
+    central console counted it as a miss (offline after a few batches)."""
+
+    def setUp(self):
+        _fresh_db()
+
+    def test_batch_push_holds_every_host_inside_the_seed(self):
+        from easm import sync
+        c = db.get_conn()
+        add = lambda v, k: c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES (?,?,?,?)", (v, k, v, db.iso())).lastrowid
+        net, other, single = add("203.0.113.0/29", "cidr"), add("203.0.113.64/29", "cidr"), add("203.0.113.5", "ip")
+        sync.ensure()
+        sid = c.execute("""INSERT INTO scans(target_id, scope, kind, status, started_at, finished_at, trigger, target_ids)
+                           VALUES (NULL, 'batch', 'full', 'ok', ?, ?, 'scheduled', ?)""",
+                        (db.iso(), db.iso(), f"[{net}, {other}]")).lastrowid
+        for ip, tid in (("203.0.113.5", single), ("203.0.113.6", net), ("203.0.113.66", other)):
+            c.execute("INSERT INTO hosts(ip, ip_num, target_id, up, last_scan_id) VALUES (?,?,?,1,?)",
+                      (ip, db.ip_to_num(ip), tid, sid))
+            c.execute("INSERT INTO ports(ip, port, proto, state, source, last_scan_id) VALUES (?,443,'tcp','open','nmap',?)",
+                      (ip, sid))
+        c.commit()
+        rows = {r["target_id"]: r for r in sync.pending(include_old=True)}
+        body = sync.build(rows[net])
+        self.assertEqual(sorted(h["ip"] for h in body["payload"]["hosts"]), ["203.0.113.5", "203.0.113.6"])
+        self.assertEqual(sorted(p["ip"] for p in body["payload"]["ports"]), ["203.0.113.5", "203.0.113.6"])
+        self.assertEqual([h["ip"] for h in sync.build(rows[other])["payload"]["hosts"]], ["203.0.113.66"])
