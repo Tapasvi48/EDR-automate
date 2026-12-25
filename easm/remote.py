@@ -512,9 +512,15 @@ def ingest(job, payload, cancelled=False):
         if not ({"nmap", "discovery", "naabu", "masscan"} & failed_global):
             live = {r["ip"]: dict(r) for r in db.rows("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id=?", (tid,))}
             live.update({r["ip"]: dict(r) for r in scanner.seed_range_live_hosts(db.get_conn(), [seed_value])})
+            # a host is seen only when one of the worker's own engines got an answer from it, as in a local scan: an
+            # InternetDB record still listing a dead address in the payload kept it up for ever
+            # (the worker's host list holds the hosts it found live)
+            answered = {str(h.get("ip") or "") for h in host_rows} | {
+                ip for ip, r in recs.items()
+                if any(evidence.classify(x.get("source")) != "passive" for x in (r.get("ports") or []) + (r.get("web") or []))}
             for h in sorted(live.values(), key=lambda r: r["ip"]):
                 ip = h["ip"]
-                if ip in recs:
+                if ip in answered:
                     continue
                 failed = failed_by_ip.get(ip, set())
                 if {"nmap", "discovery", "naabu", "masscan"} & failed:

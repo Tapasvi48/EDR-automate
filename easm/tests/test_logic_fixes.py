@@ -613,3 +613,25 @@ class PassiveOnlyHostIsNotLive(unittest.TestCase):
         self.apply(1, "nmap")
         self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='10.1.2.3'")["up"], 1)
         self.assertEqual(db.one("SELECT COUNT(*) n FROM changes WHERE kind='new_host'")["n"], 1)
+
+
+class RemoteOfflineIgnoresThirdPartyListings(RemoteBase):
+    """The remote / laptop ingest kept a host up whenever the payload mentioned it, so a dead address that InternetDB
+    still listed (a passive port in the payload) never went offline on the central console."""
+
+    def test_passive_listing_does_not_keep_a_host_up(self):
+        net = db.one("SELECT * FROM targets WHERE id=?", (self.tid,))
+        rid, _ = self.remote.dispatch(self.auth["id"], net)
+        self.remote.next_job(self.auth, {}, "127.0.0.1")
+        self.remote.finish(self.auth, rid, {"ok": True, "payload": {**self.payload((22,)),
+                                                                   "hosts": [{"ip": "203.0.113.1"}, {"ip": "203.0.113.2"}],
+                                                                   "ports": self.payload((22,))["ports"] + [
+                                                                       {"ip": "203.0.113.2", "port": 80, "proto": "tcp", "source": "nmap"}]}})
+        for _ in range(2):
+            rid, _ = self.remote.dispatch(self.auth["id"], net)
+            self.remote.next_job(self.auth, {}, "127.0.0.1")
+            body = {**self.payload((22,)), "hosts": [{"ip": "203.0.113.1"}],
+                    "ports": self.payload((22,))["ports"] + [{"ip": "203.0.113.2", "port": 80, "proto": "tcp", "source": "internetdb"}]}
+            self.remote.finish(self.auth, rid, {"ok": True, "payload": body})
+        self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='203.0.113.2'")["up"], 0)
+        self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='203.0.113.1'")["up"], 1)
