@@ -121,3 +121,39 @@ class SeedFindingCounts(ApiBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImportKeepsTriage(ApiBase):
+    """Re-importing a scanner export set status='open' on every finding it listed: a finding marked false positive,
+    risk-accepted or in progress went back to open (the scanner itself keeps those), and host risk scores were not
+    recomputed after an import."""
+    CSV = "Plugin ID,CVE,Risk,Host,Port,Name\n10001,CVE-2021-41773,Critical,198.18.0.9,443,Apache path traversal\n" \
+          "10002,,High,198.18.0.9,22,Weak SSH\n"
+
+    def _import(self):
+        r = self.client().post("/api/easm/import/nessus", json={"format": "nessus-csv", "csv": self.CSV})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def test_reimport_keeps_false_positive_and_in_progress(self):
+        from easm import workflow
+        self._import()
+        ids = {r["vuln_id"]: r["id"] for r in db.rows("SELECT id, vuln_id FROM vulns WHERE ip='198.18.0.9'")}
+        workflow.update([ids["CVE-2021-41773"]], {"status": "false_positive"})
+        workflow.update([ids["nessus-10002"]], {"status": "in-progress"})
+        self._import()
+        st = {r["vuln_id"]: r["status"] for r in db.rows("SELECT vuln_id, status FROM vulns WHERE ip='198.18.0.9'")}
+        self.assertEqual(st["CVE-2021-41773"], "accepted")
+        self.assertEqual(st["nessus-10002"], "in-progress")
+        w = db.one("SELECT resolution FROM finding_workflow WHERE vid=?", (ids["CVE-2021-41773"],))
+        self.assertEqual(w["resolution"], "false_positive")
+
+    def test_reimport_reopens_a_fixed_finding_and_scores_the_host(self):
+        self._import()
+        self.assertGreater(db.one("SELECT risk FROM hosts WHERE ip='198.18.0.9'")["risk"], 0)
+        db.get_conn().execute("UPDATE vulns SET status='fixed', miss_count=2 WHERE ip='198.18.0.9'")
+        db.get_conn().execute("UPDATE hosts SET risk=0 WHERE ip='198.18.0.9'")
+        self._import()
+        rows = db.rows("SELECT status, miss_count FROM vulns WHERE ip='198.18.0.9'")
+        self.assertEqual({(r["status"], r["miss_count"]) for r in rows}, {("open", 0)})
+        self.assertGreater(db.one("SELECT risk FROM hosts WHERE ip='198.18.0.9'")["risk"], 0)

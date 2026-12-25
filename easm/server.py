@@ -3198,11 +3198,17 @@ def import_nessus(data: dict = Body(...)):
         c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
                      VALUES (?,?,?,?,?,?,?, 'open', ?,?, ?, ?)
                      ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
-                       cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open',
+                       cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, miss_count=0,
+                       status=CASE WHEN vulns.status IN ('accepted','in-progress') THEN vulns.status ELSE 'open' END,
                        source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END""",
                   (ip, port, vid, r.get("name") or vid, sev, float(r.get("cvss") or 0), vsrc, now, now,
                    {"nessus": "Nessus", "openvas": "OpenVAS", "qualys": "Qualys"}.get(engine, "Imported"), r.get("solution") or ""))
         nv += 1
+    if hosts:
+        # the imported findings count towards each host's confidence and risk score, as a scan's would
+        from . import findings as _findings   # `findings` is the /api/easm/findings handler in this module
+        confidence.refresh(hosts, commit=False)
+        _findings.rescore_hosts(hosts)
     c.commit()
     if not hosts:
         raise HTTPException(400, f"No rows with an IP address were found for the {label} template — check the template matches the file")
@@ -3266,11 +3272,17 @@ def import_nessus_results(data: dict = Body(default={})):
             c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
                          VALUES (?,?,?,?,?,?,?, 'open', ?,?, ?, ?)
                          ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
-                           cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open',
+                           cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, miss_count=0,
+                           status=CASE WHEN vulns.status IN ('accepted','in-progress') THEN vulns.status ELSE 'open' END,
                            source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END""",
                       (ip, v.get("port") or 0, v.get("vuln_id"), v.get("name"), v.get("severity"),
                        v.get("cvss") or 0, vsrc, now, now, v.get("category") or "Nessus", v.get("remediation") or ""))
             nv += 1
+    imported = [ip for ip in res if db.ip_to_num(ip) is not None]
+    if imported:
+        from . import findings as _findings
+        confidence.refresh(imported, commit=False)
+        _findings.rescore_hosts(imported)
     c.commit()
     return {"ok": True, "hosts": nhosts, "findings": nv,
             "message": f"Imported {nv} findings across {nhosts} host(s) from Nessus."}
