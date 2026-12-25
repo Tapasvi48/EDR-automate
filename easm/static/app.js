@@ -2631,7 +2631,9 @@ if (!window.__tagEvents) {
 }
 
 /* Shared column filters use values already present in the table and support multi-select. */
-const _tableColFilters = new Map();
+// kept for the browser tab's session, so a reload keeps every table's column filters (they were lost on reload)
+const _tableColFilters = (() => { try { return new Map(JSON.parse(sessionStorage.getItem("easm.colFilters") || "[]")); } catch (_e) { return new Map(); } })();
+const _cfSave = () => { try { sessionStorage.setItem("easm.colFilters", JSON.stringify([..._tableColFilters].filter(([, f]) => f && Object.keys(f).length))); } catch (_e) { /* private mode */ } };
 /* What one cell means to a column filter: the values a cell declares (data-fvm="a|b", data-fv), the CHOSEN option
    of a dropdown (a select's text is every option run together — "OpenIn ProgressFixed"), else its readable text
    without buttons and option lists. A cell can hold several values; a row matches when any of them is selected. */
@@ -2665,6 +2667,7 @@ const _cfRowOk = (tr, fs, skip) => {
 };
 function _cfApply(table) {
   const key = table.dataset.columnFilterKey, fs = _tableColFilters.get(key) || {};
+  _cfSave();
   // a detail row (one cell spanning the table, e.g. an expanded risk) follows the row above it
   let last = false;
   table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length > 1) { last = !_cfRowOk(tr, fs); tr.hidden = last; } else tr.hidden = Object.keys(fs).length ? last : false; });

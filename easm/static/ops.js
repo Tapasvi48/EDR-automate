@@ -618,6 +618,9 @@
         <div id="ru-foot" class="px-5 py-2.5 border-t border-border text-[12px] text-muted"></div></div>
       <div id="ru-chan"></div></div>`;
     const paint = () => {
+      // the filters stay in the address, so opening a rule and coming Back (or a reload) keeps them
+      if (state.route === "rules" && v.isConnected) { const o = { tab: f.tab === "all" ? "" : f.tab, q: f.q, severity: f.severity, evaluation: f.evaluation, tag: f.tag };
+        const h = "#rules" + (qs(o) ? "?" + qs(o) : ""); if (h !== location.hash) { history.replaceState(null, "", h); state.routeQuery = Object.fromEntries(new URLSearchParams(qs(o))); } }
       const rows = filt();
       $("#ru-tabs", v).innerHTML = [["all", "All rules", d.total], ["alerting", "Alerting", d.alerting]].map(([k, l, n]) => `<button data-rut="${k}" class="h-8 px-3 rounded-md text-[12.5px] font-medium ${f.tab === k ? "bg-surface shadow-sm text-fg" : "text-fg2 hover:text-fg"}">${l} <span class="text-muted tnum ml-1">${n}</span></button>`).join("");
       $("#ru-rows", v).innerHTML = rows.length ? rows.map((r) => `<tr data-ru-open="${r.key}" class="border-b border-border/60 last:border-0 hover:bg-surface2/40 cursor-pointer">
@@ -645,7 +648,7 @@
     $("#ru-sev", v).onchange = (e) => { f.severity = e.target.value; paint(); };
     $("#ru-ev", v).onchange = (e) => { f.evaluation = e.target.value; paint(); };
     $("#ru-tag", v).onchange = (e) => { f.tag = e.target.value; paint(); };
-    $("#ru-clear", v).onclick = () => { f.q = f.severity = f.evaluation = f.tag = ""; qi.value = ""; ["ru-sev", "ru-ev", "ru-tag"].forEach((id) => { $("#" + id, v).value = ""; }); paint(); };
+    $("#ru-clear", v).onclick = () => { f.q = f.severity = f.evaluation = f.tag = ""; f.tab = "all"; qi.value = ""; ["ru-sev", "ru-ev", "ru-tag"].forEach((id) => { $("#" + id, v).value = ""; }); paint(); };
     paint();
     channelsCard($("#ru-chan", v), ch, admin, async () => { d = await api("/ops/rules"); paint(); paintChannels(); });
   }
