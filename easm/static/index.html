@@ -477,6 +477,7 @@
       .r7card .p-6 { padding: 16px; }
       /* tables never push the page sideways: the card scrolls instead */
       #view table.table-fixed { min-width: 880px; }   /* fixed-layout tables would squeeze to 360 px; the card scrolls instead */
+      #view table.table-fixed.vuln-table { min-width: 1160px; }   /* eleven columns: an IP, a CVE id and "Severity" stay whole */
       #view .card:has(> table), #view .r7card:has(> table), #view .card > .overflow-x-auto, #view .r7card > .overflow-x-auto { overflow-x: auto; -webkit-overflow-scrolling: touch; }
       #view .card:has(> table), #view .r7card:has(> table) { max-width: 100%; }
       /* drawers and dialogs fill the phone instead of overflowing it */
