@@ -2038,7 +2038,13 @@ async function render() {
   v.onclick = v.onkeydown = v.oninput = v.onchange = null;   // delegated handlers a previous page hung on #view
   if (state._scTimer && route !== "dashboard") { clearInterval(state._scTimer); state._scTimer = null; }
   const view = VIEWS[route];
-  if (!view) { if (token === render._t) v.innerHTML = notFound(route); return; }
+  if (!view) {
+    if (token === render._t) v.innerHTML = notFound(route);
+    // a deep link can render before the file that registers its view has run (sign-in answered between two
+    // <script> tags): draw it again once every script has loaded instead of leaving "Page not found"
+    if (document.readyState !== "complete") window.addEventListener("load", () => { if (token === render._t && VIEWS[route]) render(); }, { once: true });
+    return;
+  }
   try { await view(v); } catch (e) { if (token === render._t) v.innerHTML = viewError(e); }
 }
 /* a page that failed to load says what failed and offers the one useful next step */
