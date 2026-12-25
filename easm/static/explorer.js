@@ -271,7 +271,9 @@
       Object.keys(o.fixed || {}).forEach((k) => delete u[k]);
       if ((flt.source_mode || [])[0] === "not") u.source_mode = "not";
       if (o.urlExtra) Object.assign(u, o.urlExtra());
-      EX.setUrl(o.route, u, pushNext); pushNext = false;
+      // a page change is a step of its own too: Back from page 2 returns to page 1 (it used to leave the list)
+      const pageMoved = (+((state.routeQuery || {}).page) || 1) !== s.page;
+      EX.setUrl(o.route, u, pushNext || pageMoved); pushNext = false;
       if (o.onData) o.onData(d);
       return d;
     };
