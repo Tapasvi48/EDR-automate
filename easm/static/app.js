@@ -756,7 +756,7 @@ async function pollStatus() {
       const meta = $("#page-meta"); if (meta && ov.last_scan) { const ls = ov.last_scan, lst = String(ls.status || "").toLowerCase();
         // the newest run, said with its outcome: "Last scan 14m ago" for a run that died on a restart read as a healthy scan
         const tail = lst === "error" || lst === "failed" ? ` · <span class="text-crit">failed</span>` : lst === "cancelled" ? " · cancelled" : ["running", "queued", "pending", "ingesting"].includes(lst) ? ` · <span class="text-accent">running</span>` : "";
-        meta.innerHTML = `<span class="inline-flex items-center gap-1.5" title="${esc(tsDate(ls.finished_at || ls.started_at).toLocaleString())}">${ph("clock-counter-clockwise", "text-[14px]")}Last scan ${rel(ls.started_at)}${tail}</span>`; }
+        meta.innerHTML = `<span class="inline-flex items-center gap-1.5" title="${esc(tsDate(ls.finished_at || ls.started_at).toLocaleString())}">${ph("clock-counter-clockwise", "text-[14px]")}Last scan ${rel(["running", "queued", "pending", "ingesting"].includes(lst) ? ls.started_at : (ls.finished_at || ls.started_at))}${tail}</span>`; }
     }
     // live propagation: while a scan runs, inventory results land in the DB continuously. Auto-re-rendering the
     // whole table every few seconds flickered and reset scroll/selection, so instead we show an unobtrusive pill
@@ -863,8 +863,8 @@ function fmtDur(sec) {
 }
 const PHASES = [["passive", "Passive intel"], ["fast", "Port discovery"], ["active", "Service scan"], ["nuclei", "Vuln templates"], ["web & tls", "Web & TLS"], ["identity", "ASN / whois"], ["diffing", "Baseline diff"]];
 function scanPhaseIndex(phase) { const p = (phase || "").toLowerCase(); let idx = 0; PHASES.forEach(([k], i) => { if (p.includes(k)) idx = i; }); return idx; }
-const portRow = (p) => `<a href="#" data-host="${esc(p.ip)}" class="flex items-center gap-2.5 px-3 py-1.5 hover:bg-surface2 rounded-lg transition-colors"><span class="shrink-0">${riskDot(p.risk)}</span><span class="font-mono text-[12px] text-fg2 w-28 truncate">${esc(p.ip)}</span><span class="font-semibold text-[12px] tnum w-16">${p.port}/${esc(p.proto)}</span><span class="text-[12px] text-muted truncate">${esc(p.service || "")} ${esc(p.product || "")}</span></a>`;
-const vulnLiveRow = (x) => `<a href="#" data-host="${esc(x.ip)}" class="flex items-center gap-2.5 px-3 py-1.5 hover:bg-surface2 rounded-lg transition-colors">${badge(x.severity)}${x.kev ? kev() : ""}<span class="text-[12px] truncate flex-1">${esc(x.name || x.vuln_id)}</span><span class="font-mono text-[11px] text-muted w-24 truncate">${esc(x.ip)}</span></a>`;
+const portRow = (p) => `<a href="#" data-host="${esc(p.ip)}" class="flex items-center gap-2.5 px-3 py-1.5 hover:bg-surface2 rounded-lg transition-colors min-w-0"><span class="shrink-0">${riskDot(p.risk)}</span><span class="font-mono text-[12px] text-fg2 w-28 shrink-0 truncate">${esc(p.ip)}</span><span class="font-semibold text-[12px] tnum w-16 shrink-0">${p.port}/${esc(p.proto)}</span><span class="text-[12px] text-muted truncate min-w-0">${esc(p.service || "")} ${esc(p.product || "")}</span></a>`;
+const vulnLiveRow = (x) => `<a href="#" data-host="${esc(x.ip)}" class="flex items-center gap-2.5 px-3 py-1.5 hover:bg-surface2 rounded-lg transition-colors">${badge(x.severity)}${x.kev ? kev() : ""}<span class="text-[12px] truncate flex-1 min-w-0" title="${esc(x.name || x.vuln_id)}">${esc(x.name || x.vuln_id)}</span><span class="font-mono text-[11px] text-muted w-24 shrink-0 truncate text-right">${esc(x.ip)}</span></a>`;
 function jobShell(job) {
   const panel = el(`<div data-job="${job.job_id}" class="card p-5 border-l-2 border-l-accent anim">
     <div class="flex flex-wrap items-center gap-3 mb-3">
@@ -874,21 +874,23 @@ function jobShell(job) {
         <span class="text-fg2">Elapsed <b data-f="elapsed" class="tnum text-fg"></b></span>
         <span class="text-fg2">Est. remaining <b data-f="eta" class="tnum text-accent"></b></span>
         <button data-cancel-job="${job.job_id}" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">${ph("x-circle", "text-[14px]")}Cancel</button></div></div>
-    <div class="flex items-center gap-3 mb-2"><div class="flex-1 h-2 rounded-full bg-surface2 overflow-hidden"><div data-f="bar" class="h-full bg-accent rounded-full transition-[width] duration-700" style="width:3%"></div></div><span data-f="pct" class="text-[12px] tnum text-fg2 w-16 text-right"></span></div>
+    <div class="flex items-center gap-3 mb-2"><div class="flex-1 h-2 rounded-full bg-surface2 overflow-hidden"><div data-f="bar" class="h-full bg-accent rounded-full transition-[width] duration-700" style="width:3%"></div></div><span data-f="pct" class="text-[12px] tnum text-fg2 w-12 text-right"></span></div>
+    <div data-f="count" class="text-[11.5px] text-muted tnum -mt-1 mb-2 empty:hidden"></div>
     <div data-f="steps" class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-4"></div>
     <div class="grid grid-cols-3 gap-3 mb-4">
       <div class="rounded-xl border border-border bg-bg/40 px-4 py-3"><div class="text-[11px] text-muted">Live hosts</div><div data-f="hosts" class="text-[22px] font-semibold tnum mt-0.5">0</div></div>
       <div class="rounded-xl border border-border bg-bg/40 px-4 py-3"><div class="text-[11px] text-muted">Open ports</div><div data-f="ports-n" class="text-[22px] font-semibold tnum mt-0.5">0</div></div>
       <div class="rounded-xl border border-border bg-bg/40 px-4 py-3"><div class="text-[11px] text-muted">Findings</div><div data-f="vulns-n" class="text-[22px] font-semibold tnum mt-0.5">0</div></div></div>
     <div class="grid md:grid-cols-2 gap-4">
-      <div><div class="eyebrow mb-1.5">Latest open ports</div><div data-f="portfeed" class="rounded-xl border border-border bg-bg/40 py-1 min-h-[64px]"></div></div>
-      <div><div class="eyebrow mb-1.5">Latest findings</div><div data-f="vulnfeed" class="rounded-xl border border-border bg-bg/40 py-1 min-h-[64px]"></div></div></div></div>`);
+      <div class="min-w-0"><div class="eyebrow mb-1.5">Latest open ports</div><div data-f="portfeed" class="rounded-xl border border-border bg-bg/40 py-1 min-h-[64px] overflow-hidden"></div></div>
+      <div class="min-w-0"><div class="eyebrow mb-1.5">Latest findings</div><div data-f="vulnfeed" class="rounded-xl border border-border bg-bg/40 py-1 min-h-[64px] overflow-hidden"></div></div></div></div>`);
   return panel;
 }
 function patchJob(panel, job) {
   const live = job.live || {}, pct = Math.round((job.overall || 0) * 100), set = (f, html, isText) => { const e = panel.querySelector(`[data-f="${f}"]`); if (!e) return; if (isText) e.textContent = html; else e.innerHTML = html; };
   set("title", "Scanning · " + esc(job.target || "") + (job.node ? ` <span class="text-[12px] font-normal text-muted">on ${esc(job.node)}</span>` : ""));
-  set("phase", esc(job.phase || "working"), true);
+  set("phase", job.cancel_requested ? "stopping at the next safe checkpoint…" : (job.phase || "working"), true);
+  set("count", job.total ? `${fmt(Math.min(job.done || 0, job.total))} / ${fmt(job.total)} in this step` : "", true);
   set("elapsed", fmtDur(job.elapsed), true);
   set("eta", job.eta == null ? "estimating…" : "~" + fmtDur(job.eta), true);
   set("pct", pct + "%", true);
@@ -2959,28 +2961,29 @@ const VIEWS = {
     const rowHtml = (r) => {
       const st = STP[r.live] || STP.idle;
       const pct = r.job ? Math.round((r.job.overall || 0) * 100) : null;
-      const phase = r.job ? `${esc(r.job.phase || "scanning")}${r.job.eta ? " · ~" + fmtDur(r.job.eta) + " left" : ""}` : esc(r.phase || "");
+      const md = String((r.job && r.job.mode) || r.kind || "full").toLowerCase();
+      const phase = (r.job ? `${esc(r.job.phase || "scanning")}${r.job.eta ? " · ~" + fmtDur(r.job.eta) + " left" : ""}` : esc(r.phase || "")) + (md !== "full" ? ` · ${esc(md)}` : "");
       const known = CAD.some(([mv]) => mv === (r.schedule_minutes || 0));
-      const cadSel = `<select data-sc-cad="${r.id}" class="h-8 rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer">${CAD.map(([mv, ml]) => `<option value="${mv}" ${mv === (r.schedule_minutes || 0) ? "selected" : ""}>${ml}</option>`).join("")}${known || !r.schedule_minutes ? "" : `<option value="${r.schedule_minutes}" selected>Every ${Math.round(r.schedule_minutes / 60)} hours</option>`}</select>`;
+      const cadSel = `<select data-sc-cad="${r.id}" class="h-8 max-w-[150px] rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer">${CAD.map(([mv, ml]) => `<option value="${mv}" ${mv === (r.schedule_minutes || 0) ? "selected" : ""}>${ml}</option>`).join("")}${known || !r.schedule_minutes ? "" : `<option value="${r.schedule_minutes}" selected>Every ${Math.round(r.schedule_minutes / 60)} hours</option>`}</select>`;
       return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 align-middle">
         <td class="pl-5 pr-2 py-3"><a href="#assets?target=${r.id}" class="block text-[12.5px] font-medium text-fg hover:text-accent truncate max-w-[240px]" title="${esc(r.label || r.value)}">${esc(r.label || r.value)}</a><span class="block font-mono text-[11px] text-muted truncate max-w-[240px]">${esc(r.value)}</span></td>
-        <td class="px-2 py-3"><div class="flex items-center gap-2.5">${r.live === "running" ? ring(pct) : `<span class="size-9 shrink-0 grid place-items-center text-muted">${ph(r.live === "scheduled" ? "calendar-dots" : r.live === "pending" ? "hourglass-medium" : "pause-circle", "text-[17px]")}</span>`}<span class="min-w-0">${pill(st)}<span class="block text-[11px] text-muted mt-1 truncate max-w-[170px]">${phase}</span></span></div></td>
-        <td class="px-2 py-3 text-fg2 whitespace-nowrap text-[12px] capitalize">${esc((r.job && r.job.mode) || r.kind || "full")}</td>
-        <td class="px-2 py-3 whitespace-nowrap">${pill(LST[r.lastSt] || LST.never)}<span class="block text-[11px] text-muted mt-1" title="${r.lastAt ? esc(tsDate(r.lastAt).toLocaleString()) : ""}">${r.lastAt ? rel(r.lastAt) : "—"}${r.lastSt !== "ok" && r.last_ok_at ? ` · last OK ${rel(r.last_ok_at)}` : ""}</span></td>
+        <td class="px-2 py-3"><div class="flex items-center gap-2.5">${r.live === "running" ? ring(pct) : `<span class="size-9 shrink-0 grid place-items-center text-muted">${ph(r.live === "scheduled" ? "calendar-dots" : r.live === "pending" ? "hourglass-medium" : "pause-circle", "text-[17px]")}</span>`}<span class="min-w-0">${pill(st)}<span class="block text-[11px] text-muted mt-1 truncate max-w-[140px]" title="${phase}">${phase}</span></span></div></td>
+        <td class="px-2 py-3 whitespace-nowrap">${pill(LST[r.lastSt] || LST.never)}<span class="block text-[11px] text-muted mt-1" title="${r.lastAt ? esc(tsDate(r.lastAt).toLocaleString()) : ""}">${r.lastAt ? rel(r.lastAt) : "—"}</span>${r.lastSt !== "ok" && r.last_ok_at ? `<span class="block text-[11px] text-muted">last OK ${rel(r.last_ok_at)}</span>` : ""}</td>
         <td class="px-2 py-3">${cadSel}</td>
         <td class="px-2 py-3">${nodeSel(r)}</td>
-        <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">
-          <button data-sc-run="${r.id}" class="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("play", "text-[12px]")}Run now</button>
-          ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="ml-1.5 inline-flex items-center h-8 px-2.5 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">Cancel</button>` : ""}
-          <a href="#assets?target=${r.id}" class="inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-fg2 hover:text-accent hover:border-borderStrong transition-colors ml-1.5" title="This seed's assets" aria-label="Assets of ${esc(r.label || r.value)}">${ph("monitor", "text-[14px]")}</a>
-          ${isAdmin_ ? `<button data-sc-del="${r.id}" class="ml-1.5 inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-muted hover:text-crit hover:border-crit/40 transition-colors" title="Delete this seed and its scan configuration">${ph("trash", "text-[14px]")}</button>` : ""}
-          ${r.job ? `<a href="#artifacts?job=${r.job.job_id}" class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5" title="Commands this scan ran">${ph("scroll", "text-[12px]")}Artifacts</a>` : ""}</td></tr>`;
+        <td class="pl-2 pr-4 py-3 text-right whitespace-nowrap">
+          ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="inline-flex items-center justify-center gap-1 h-8 w-[80px] rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">${ph("x-circle", "text-[12px]")}Cancel</button>`
+            : `<button data-sc-run="${r.id}" class="inline-flex items-center justify-center gap-1 h-8 w-[80px] rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("play", "text-[12px]")}Run now</button>`}
+          ${r.job ? `<a href="#scanrun?scan=${r.job.scan_id || ""}" class="ml-1 inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-fg2 hover:text-accent hover:border-borderStrong transition-colors" title="Live run details: stages, tools and hosts" aria-label="Run details">${ph("chart-bar-horizontal", "text-[14px]")}</a>` : ""}
+          <a href="#assets?target=${r.id}" class="inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-fg2 hover:text-accent hover:border-borderStrong transition-colors ml-1" title="This seed's assets" aria-label="Assets of ${esc(r.label || r.value)}">${ph("monitor", "text-[14px]")}</a>
+          ${isAdmin_ ? `<button data-sc-del="${r.id}" class="ml-1 inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-muted hover:text-crit hover:border-crit/40 transition-colors" title="Delete this seed and its scan configuration">${ph("trash", "text-[14px]")}</button>` : ""}
+</td></tr>`;
     };
     const remoteOnly_ = (typeof AUTH !== "undefined") && AUTH.user && AUTH.user.scan_mode === "remote";
     const isAdmin_ = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
     /* the scanner every scan of this seed runs on: pinned here, or the default ("this server" on a console with
        tools, the default / least-busy scanner on a remote-only console) */
-    const nodeSel = (r) => `<select data-sc-node="${r.id}" class="h-8 max-w-[170px] rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer" title="Where this seed is scanned">
+    const nodeSel = (r) => `<select data-sc-node="${r.id}" class="h-8 max-w-[150px] rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer" title="Where this seed is scanned">
       <option value="">${remoteOnly_ ? "Default scanner" : "This server"}</option>${(state.nodes || []).map((n) => `<option value="${n.id}" ${String(n.id) === String(r.scanner_id || "") ? "selected" : ""}>${esc(n.name)}${n.online ? "" : " (offline)"}</option>`).join("")}</select>`;
     const TRIG = { "manual": "Manual", "seed-added": "Seed added", "schedule": "Scheduled", "daily-delta": "Scheduled", "weekly-full": "Scheduled", "api": "API" };
     const kpi = (rows, n, label, tone, icon, tab) => `<button data-sc-tab="${tab}" class="card card-hover p-4 text-left block"><div class="flex items-center justify-between"><span class="text-[12px] text-muted">${label}</span>${ph(icon, "text-[16px] " + (tone || "text-muted"))}</div><div class="text-[26px] font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div></button>`;
@@ -2988,20 +2991,22 @@ const VIEWS = {
       <div id="dash-scan"></div>
       <div id="sc-kpis" class="grid grid-cols-2 xl:grid-cols-4 gap-3">${Array(4).fill('<div class="skel h-[88px] rounded-xl"></div>').join("")}</div>
       <div class="card overflow-hidden">
-        <div class="px-4 pt-3.5 flex flex-wrap items-center gap-2 border-b border-border">
-          <div class="flex items-center gap-1 flex-wrap pb-3" id="sc-tabs"></div>
-          <div class="ml-auto flex flex-wrap items-center gap-2 pb-3">
-            <label class="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-border bg-surface text-[12.5px] text-fg2 cursor-pointer select-none" title="The full scan always runs. Turn this on to also run the deep vulnerability scan (Nessus / OpenVAS) with it.">
-              <input id="sc-deep" type="checkbox" class="size-4 accent-[#2b4bf2]" ${state.deepScan ? "checked" : ""}/>Include deep scan</label>
-            <select id="sc-profile" title="Scan profile for Run now / Scan all seeds (this run only). On-demand policy = the steps saved on Scan Policies." class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
-            <select id="sc-node" title="Run the selected scan on this server or on a remote scanner" class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
-            <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
-        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1000px] w-full"><thead><tr class="border-b border-border text-left text-muted">
-          <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="px-2 py-2.5 font-medium">Scanner</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
-          <tbody id="sc-rows">${skelRows(7)}</tbody></table></div></div>
-      <div class="card p-5"><div class="text-[13.5px] font-medium mb-1">Recent runs</div><div class="text-[11.5px] text-muted mb-3">The last scans across every seed — pick a task above to drill into its assets.</div>
-        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[760px] w-full"><thead><tr class="border-b border-border text-left text-muted"><th class="pl-5 pr-2 py-2.5 font-medium">Scope</th><th class="px-2 py-2.5 font-medium">Type</th><th class="px-2 py-2.5 font-medium">Trigger</th><th class="px-2 py-2.5 font-medium">Started</th><th class="px-2 py-2.5 font-medium">Duration</th><th class="px-2 py-2.5 font-medium">Status</th><th class="pl-2 pr-5 py-2.5 font-medium">Results</th></tr></thead>
-          <tbody id="sc-hist">${skelRows(7, 3)}</tbody></table></div></div>
+        <div class="px-4 pt-3 pb-2.5 border-b border-border"><div class="flex items-center gap-1 flex-wrap" id="sc-tabs"></div></div>
+        <div class="px-4 py-2.5 border-b border-border bg-surface2/40 flex flex-wrap items-center gap-x-3 gap-y-2" aria-label="Run options">
+          <span class="text-[12px] font-medium text-fg2 inline-flex items-center gap-1.5">${ph("sliders-horizontal", "text-[14px] text-muted")}Run with</span>
+          <label class="inline-flex items-center gap-1.5 text-[12px] text-muted">Profile
+            <select id="sc-profile" title="Scan profile for Run now / Scan all seeds (this run only). On-demand policy = the steps saved on Scan Policies." class="h-8 w-[200px] 2xl:w-[240px] max-w-[60vw] rounded-lg border border-border bg-surface px-2 text-[12.5px] text-fg outline-none focus:border-borderStrong"></select></label>
+          <label class="inline-flex items-center gap-1.5 text-[12px] text-muted">Scanner
+            <select id="sc-node" title="Run the selected scan on this server or on a remote scanner" class="h-8 w-[150px] max-w-[50vw] rounded-lg border border-border bg-surface px-2 text-[12.5px] text-fg outline-none focus:border-borderStrong"></select></label>
+          <label class="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-border bg-surface text-[12.5px] text-fg2 cursor-pointer select-none" title="The full scan always runs. Turn this on to also run the deep vulnerability scan (Nessus / OpenVAS) with it.">
+            <input id="sc-deep" type="checkbox" class="size-4 accent-[#2b4bf2]" ${state.deepScan ? "checked" : ""}/>Include deep scan</label>
+          <button id="sc-run-all" class="sm:ml-auto inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div>
+        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[880px] w-full"><thead><tr class="border-b border-border text-left text-muted">
+          <th class="pl-5 pr-2 py-2.5 font-medium min-w-[160px]">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="px-2 py-2.5 font-medium">Scanner</th><th class="pl-2 pr-5 py-2.5 font-medium text-right"><span class="sr-only">Actions</span></th></tr></thead>
+          <tbody id="sc-rows">${skelRows(6)}</tbody></table></div></div>
+      <div class="card p-5"><div class="flex items-center gap-2 mb-1"><div class="text-[13.5px] font-medium flex-1">Recent runs</div><a href="#scans?status=all" class="text-[12px] font-medium text-accent hover:underline inline-flex items-center gap-1">All scan records${ph("arrow-right", "text-[12px]")}</a></div><div class="text-[11.5px] text-muted mb-3">The last scans across every seed. Open a run's record, its timing or its commands on the right.</div>
+        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[900px] w-full"><thead><tr class="border-b border-border text-left text-muted"><th class="pl-5 pr-2 py-2.5 font-medium">Run</th><th class="px-2 py-2.5 font-medium">Type</th><th class="px-2 py-2.5 font-medium">Trigger</th><th class="px-2 py-2.5 font-medium">Started</th><th class="px-2 py-2.5 font-medium">Duration</th><th class="px-2 py-2.5 font-medium">Status</th><th class="px-2 py-2.5 font-medium">Results</th><th class="pl-2 pr-5 py-2.5"><span class="sr-only">Open</span></th></tr></thead>
+          <tbody id="sc-hist">${skelRows(8, 3)}</tbody></table></div></div>
     </div>`;
     const paint = () => {
       const rows = build(), n = (t) => inTab(rows, t).length;
@@ -3011,7 +3016,7 @@ const VIEWS = {
         + kpi(rows, n("completed"), "Completed", "", "seal-check", "completed");
       $("#sc-tabs", v).innerHTML = TABS.map(([k, l]) => `<button data-sc-tab="${k}" class="h-8 px-3 rounded-lg text-[12.5px] font-medium transition-colors ${state.scTab === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${l}<span class="ml-1.5 tnum ${state.scTab === k ? "text-accent/70" : "text-muted"}">${n(k)}</span></button>`).join("");
       const list = inTab(rows, state.scTab);
-      $("#sc-rows", v).innerHTML = list.length ? list.map(rowHtml).join("") : emptyRow(7, state.scTab === "all" ? "No seeds yet — add one on Discovery Seeds." : `Nothing in ${state.scTab}.`, state.scTab === "all" ? ["Add seeds", "#seeds"] : null);
+      $("#sc-rows", v).innerHTML = list.length ? list.map(rowHtml).join("") : emptyRow(6, state.scTab === "all" ? "No seeds yet — add one on Discovery Seeds." : `Nothing in ${state.scTab}.`, state.scTab === "all" ? ["Add seeds", "#seeds"] : null);
       const paintNodes = () => {
         const sel = $("#sc-node", v); if (!sel) return;
         const cur = String(state.scanNode || "");
@@ -3027,8 +3032,19 @@ const VIEWS = {
         // a run that ended without a finish time (interrupted by a restart) has no duration — counting to "now" grew forever
         const live = ["running", "queued", "pending", "ingesting", "retrying"].includes(st);
         const dur = r.started_at && (r.finished_at || live) ? fmtDur(Math.max(0, Math.round(((r.finished_at ? tsDate(r.finished_at) : new Date()) - tsDate(r.started_at)) / 1000))) : "—";
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}${r.scan_profile ? `<span class="normal-case text-muted"> · ${esc(profileLabel(r.scan_profile))}</span>` : ""}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" || st === "failed" ? LST.error : st === "cancelled" ? LST.cancelled : st === "queued" || st === "pending" ? ["Queued", "#c77700", "#fdf1e7"] : live ? ["Running", "#2f6bed", "#e7ecfe"] : [esc(st || "Unknown"), "#6b7280", "#eef0f3"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#scanrun?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline" title="Where this run spent its time: per stage, tool and host">${ph("chart-bar-horizontal", "text-[11px]")}Timing</a><a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
-      }).join("") : emptyRow(7, "No scans have run yet.");
+        const stp = st === "ok" ? LST.ok : st === "error" || st === "failed" ? LST.error : st === "cancelled" ? LST.cancelled : st === "queued" || st === "pending" ? ["Queued", "#c77700", "#fdf1e7"] : live ? ["Running", "#2f6bed", "#e7ecfe", "circle-notch"] : [esc(st || "Unknown"), "#6b7280", "#eef0f3"];
+        const ended = st === "error" || st === "failed" || st === "cancelled";
+        const icon = (href, ic, tip) => `<a href="${href}" class="inline-grid place-items-center size-7 rounded-lg border border-border text-fg2 hover:text-accent hover:border-borderStrong transition-colors" title="${tip}" aria-label="${tip}">${ph(ic, "text-[13px]")}</a>`;
+        return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 align-top">
+          <td class="pl-5 pr-2 py-2.5"><a href="#scans?id=${r.id}" class="text-[12.5px] font-medium text-fg hover:text-accent" title="Open the scan record">#${r.id}</a><span class="block font-mono text-[11px] text-muted leading-snug line-clamp-2 break-all max-w-[230px]" title="${esc(r.scope || "")}">${esc(r.scope || "—")}</span></td>
+          <td class="px-2 py-2.5 text-fg2 capitalize whitespace-nowrap">${esc(r.kind || "full")}${r.scan_profile ? `<span class="normal-case text-muted"> · ${esc(profileLabel(r.scan_profile))}</span>` : ""}</td>
+          <td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td>
+          <td class="px-2 py-2.5 text-muted whitespace-nowrap" title="${r.started_at ? esc(tsDate(r.started_at).toLocaleString()) : ""}">${r.started_at ? rel(r.started_at) : "—"}</td>
+          <td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td>
+          <td class="px-2 py-2.5"><span title="${esc(r.message || "")}">${pill(stp)}</span>${ended && r.message ? `<span class="block text-[11px] text-muted mt-1 leading-snug line-clamp-2 max-w-[240px]" title="${esc(r.message)}">${esc(r.message)}</span>` : ""}</td>
+          <td class="px-2 py-2.5 text-fg2 tnum min-w-[150px]"><span class="whitespace-nowrap">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")}</span><span class="block text-[11.5px] text-muted whitespace-nowrap">${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <a href="#changes?scan=${r.id}" class="text-accent hover:underline" title="The changes this run recorded">${plural(r.changes, "change")}</a>` : ""}</span></td>
+          <td class="pl-2 pr-5 py-2 text-right whitespace-nowrap"><span class="inline-flex gap-1.5">${icon(`#scans?id=${r.id}`, "clock-counter-clockwise", "Scan record: issues, targets and evidence")}${icon(`#scanrun?scan=${r.id}`, "chart-bar-horizontal", "Run details: where this run spent its time")}${icon(`#artifacts?scan=${r.id}`, "scroll", "Commands this run ran")}</span></td></tr>`;
+      }).join("") : emptyRow(8, "No scans have run yet.");
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
       if (typeof window.scanliveDash === "function") window.scanliveDash(v, s);   // live stage timing (scanlive.js)
       v.querySelectorAll("[data-sc-tab]").forEach((b) => b.onclick = () => { state.scTab = b.dataset.scTab; paint(); });

@@ -202,6 +202,29 @@ class OpsApiTests(unittest.TestCase):
         one = self.get("/api/easm/ops/scans/10/issue", id=top["occurrences"][0]["id"])
         self.assertEqual(one["evidence"]["tool"], "nmap")
         self.assertIn("CVE-2024-6387", one["evidence"]["output"])
+        self.assertTrue(one["evidence"]["exact"])
+
+    def test_issue_evidence_from_another_tool_is_marked(self):
+        """A finding whose own tool kept no command in the scan falls back to the last command on the address; the
+        page must not show that as the finding's scanner output (it read "(the command printed nothing)" of nuclei
+        under a whatweb finding)."""
+        vid = self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, source, status, first_seen, last_seen, last_scan_id)
+                                VALUES('198.18.1.1',443,'WW-1','WhatWeb thing','low','whatweb','open',?,?,10)""",
+                             (_iso(-1), _iso(hours=-2))).lastrowid
+        self.c.commit()
+        one = self.get("/api/easm/ops/scans/10/issue", id=vid)
+        self.assertIsNotNone(one["evidence"])
+        self.assertFalse(one["evidence"]["exact"])
+        hsts = self.c.execute("SELECT id FROM vulns WHERE vuln_id='HTTP-MISSING-HSTS'").fetchone()[0]
+        self.assertTrue(self.get("/api/easm/ops/scans/10/issue", id=hsts)["evidence"]["exact"])   # curl reported it, curl ran
+
+    def test_interruption_time_is_readable(self):
+        self.c.execute("UPDATE scans SET interrupted_at='2026-12-25T08:47:49Z' WHERE id=11")
+        self.c.commit()
+        cov = [c for c in self.get("/api/easm/ops/scans/11")["coverage"] if c["kind"] == "interrupted"][0]
+        self.assertIn("2026-12-25 08:47 UTC", cov["text"])
+        self.assertNotIn("T08:47:49Z", cov["text"])
+        self.assertEqual(cov["at"], "2026-12-25T08:47:49Z")
 
     def test_scan_targets_urls_shots_evidence(self):
         t = self.get("/api/easm/ops/scans/10/targets")
