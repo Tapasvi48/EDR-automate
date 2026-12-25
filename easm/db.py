@@ -289,9 +289,11 @@ DEFAULT_SETTINGS = {
                                            # masscan plus 16 nmaps at --min-rate 1,000 filled a home router's NAT table (Dec 24)
     "fast_rate": "1000",                   # discovery rate (packets/sec), never above scan_rate_pps: 10k lost ports on a 1-host test
     "masscan_wait": "5",                   # masscan --wait: seconds after the last probe for late SYN-ACKs (was a fixed 10)
-    "full_sweep_one_stage_secs": "30",     # a one-pass 65,535-port sweep only when it fits this many seconds at the discovery rate
-                                           # (1 address at 1,000 pps = 66 s: two stages); otherwise top ports first, then all ports on
-                                           # the hosts that answered or are known, so a silent address costs seconds. 0 = by count only
+    "full_sweep_one_stage_secs": "180",    # a one-pass 65,535-port sweep only when it fits this many seconds at the discovery rate
+                                           # (1 address at 1,000 pps = 66 s: one pass, no redundant top-port pre-pass; a few addresses
+                                           # still fit); a larger scope, or a low rate where the full sweep is slow, does top ports first,
+                                           # then all ports on the hosts that answered or are known, so a silent address costs seconds.
+                                           # 0 = by count only
     "full_sweep_max_minutes": "60",        # time limit for one unit's all-port sweep of live hosts; hosts that do not fit wait for
                                            # the next scan (noted, not stamped as swept). 0 = no limit
     "tcp_discovery_engine": "masscan",     # one engine by default (masscan: fastest raw SYN sweep); naabu or both are optional
