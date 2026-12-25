@@ -1857,14 +1857,26 @@ def scan_targets_breakdown(sid: int, request: Request):
     run = db.one("SELECT * FROM scans WHERE id=?", (sid,))
     if not run:
         raise HTTPException(404, "No such scan")
-    tgts = db.rows("SELECT id, label, value, kind FROM targets WHERE last_scan_id=?", (sid,))
-    if not tgts and run["target_id"]:
-        tgts = db.rows("SELECT id, label, value, kind FROM targets WHERE id=?", (run["target_id"],))
+    # the seeds this run covered: its own seed, a batch's target_ids, and for an all-seeds run the seeds it stamped.
+    # (Reading only targets.last_scan_id lost a batch's seeds as soon as they were scanned again: an empty breakdown.)
+    try:
+        ids = {int(x) for x in json.loads(run.get("target_ids") or "[]")}
+    except (TypeError, ValueError):
+        ids = set()
+    if run["target_id"]:
+        ids.add(int(run["target_id"]))
+    ids |= {r["id"] for r in db.rows("SELECT id FROM targets WHERE last_scan_id=?", (sid,))}
+    tgts = db.rows(f"SELECT id, label, value, kind FROM targets WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id",
+                   sorted(ids)) if ids else []
     out = []
     for t in tgts:
-        up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND target_id=? AND up=1", (sid, t["id"]))["n"]
-        ports = db.one("SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.last_scan_id=? AND h.target_id=? AND p.state='open'", (sid, t["id"]))["n"]
-        vt = vulnview.totals("v.last_scan_id=? AND v.ip IN (SELECT ip FROM hosts WHERE target_id=?)", (sid, t["id"]))
+        # a seed's hosts: those it found first and every host inside its range / under its domain (db.seed_match_sql);
+        # by hosts.target_id alone a /26 over hosts another seed had found read 0 hosts
+        msql, mprm = db.seed_match_sql([t], "h")
+        up = db.one(f"SELECT COUNT(*) n FROM hosts h WHERE h.last_scan_id=? AND h.up=1 AND {msql}", [sid, *mprm])["n"]
+        ports = db.one(f"SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.last_scan_id=? AND {msql} AND p.state='open'",
+                       [sid, *mprm])["n"]
+        vt = vulnview.totals(f"v.last_scan_id=? AND v.ip IN (SELECT h.ip FROM hosts h WHERE {msql})", [sid, *mprm])
         fails = db.one("SELECT COUNT(*) n FROM scan_engine_failures WHERE scan_id=? AND target_id=? AND status='failed'", (sid, t["id"]))["n"]
         status = "error" if (run["status"] or "").lower() == "error" else ("partial" if fails else "ok")
         out.append({"id": t["id"], "label": t["label"], "value": t["value"], "kind": t["kind"],

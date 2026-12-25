@@ -490,3 +490,30 @@ class LaptopBatchPushCarriesCoveredHosts(unittest.TestCase):
         self.assertEqual(sorted(h["ip"] for h in body["payload"]["hosts"]), ["203.0.113.5", "203.0.113.6"])
         self.assertEqual(sorted(p["ip"] for p in body["payload"]["ports"]), ["203.0.113.5", "203.0.113.6"])
         self.assertEqual([h["ip"] for h in sync.build(rows[other])["payload"]["hosts"]], ["203.0.113.66"])
+
+
+class ScanSeedBreakdown(ApiBase):
+    """GET /api/easm/scan/{id}/targets found a run's seeds by targets.last_scan_id only (a batch's seeds vanished from
+    its breakdown once they were scanned again) and counted a seed's hosts by hosts.target_id (a /26 over hosts another
+    seed had found first read 0 hosts)."""
+
+    def test_batch_breakdown_lists_its_seeds_and_their_hosts(self):
+        c = db.get_conn()
+        add = lambda v, k: c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES (?,?,?,?)", (v, k, v, db.iso())).lastrowid
+        net, single, other = add("198.18.0.0/26", "cidr"), add("198.18.0.5", "ip"), add("198.18.1.1", "ip")
+        sid = c.execute("INSERT INTO scans(target_id, target_ids, scope, kind, status, started_at) VALUES (NULL, ?, 'b', 'full', 'ok', ?)",
+                        (f"[{net}, {other}]", db.iso())).lastrowid
+        later = c.execute("INSERT INTO scans(target_id, scope, kind, status, started_at) VALUES (?, 'x', 'full', 'ok', ?)",
+                          (other, db.iso())).lastrowid
+        c.execute("UPDATE targets SET last_scan_id=? WHERE id=?", (later, other))
+        for ip, tid in (("198.18.0.5", single), ("198.18.0.9", net)):
+            _host(ip, tid)
+            c.execute("UPDATE hosts SET last_scan_id=? WHERE ip=?", (sid, ip))
+            c.execute("INSERT INTO ports(ip, port, proto, state, source, last_scan_id) VALUES (?,443,'tcp','open','nmap',?)", (ip, sid))
+        v = _vuln("198.18.0.5", "CVE-2021-41773", "nuclei")
+        c.execute("UPDATE vulns SET last_scan_id=? WHERE id=?", (sid, v))
+        c.commit()
+        rows = {r["id"]: r for r in self.get(f"/scan/{sid}/targets")["targets"]}
+        self.assertEqual(sorted(rows), [net, other])
+        self.assertEqual((rows[net]["hosts_up"], rows[net]["ports"], rows[net]["vulns"]), (2, 2, 1))
+        self.assertEqual(rows[other]["hosts_up"], 0)
