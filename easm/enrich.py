@@ -2139,6 +2139,9 @@ def _ripestat_prefixes(asn):
 
 
 def _asn_of_ip(ip):
+    from . import intel
+    if not intel.may_lookup(ip)[0]:
+        return None   # no routing record outside the public address space (or an offline install)
     data, _ = sources._get(f"https://stat.ripe.net/data/prefix-overview/data.json?resource={ip}", timeout=20, retries=2)
     asns = ((data or {}).get("data") or {}).get("asns") or []
     return str(asns[0]["asn"]) if asns else None

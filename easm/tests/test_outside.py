@@ -83,12 +83,12 @@ class OutsideBackoffTests(unittest.TestCase):
             proxies = {"https": f"http://127.0.0.1:{bh.port}"}
             t = time.monotonic()
             with self.assertRaises(requests.exceptions.RequestException):
-                s.get("https://rdap.example.test/ip/192.0.2.1", timeout=20, proxies=proxies)
+                s.get("https://rdap.example.test/ip/1.1.1.1", timeout=20, proxies=proxies)
             first = time.monotonic() - t
             self.assertLess(first, 3.0)   # the connect limit (0.5 s), not the caller's 20 s
             t = time.monotonic()
             with self.assertRaises(outside.Blocked) as cm:
-                s.get("https://rdap.example.test/ip/192.0.2.2", timeout=20, proxies=proxies)
+                s.get("https://rdap.example.test/ip/1.0.0.1", timeout=20, proxies=proxies)
             self.assertLess(time.monotonic() - t, 0.2)
             self.assertIn("rdap.example.test", str(cm.exception))
             self.assertEqual(bh.accepted, 1)   # the second lookup never touched the network

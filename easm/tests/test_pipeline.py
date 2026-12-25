@@ -281,7 +281,9 @@ class PipelineTests(unittest.TestCase):
         def on_nmap(ip):
             nmap_done.setdefault("first", time.monotonic())
         t0 = time.monotonic()
-        with mock.patch.object(scanner.intel, "identities", side_effect=identities):
+        # HOSTS are documentation addresses, which are never sent to an outside service: count them as public here
+        with mock.patch.object(scanner.intel, "identities", side_effect=identities), \
+                mock.patch.object(scanner.intel, "is_public", return_value=True):
             self.run_scan(lambda ip: 0.4 if ip == HOSTS[-1] else 0.05, on_nmap=on_nmap,
                           cached_call=lambda ns, key, ttl, fn, *a, **kw: fn())
             took = time.monotonic() - t0

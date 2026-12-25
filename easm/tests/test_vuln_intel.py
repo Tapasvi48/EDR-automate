@@ -242,7 +242,8 @@ class FindingsDB(unittest.TestCase):
         clean = {"malicious": 0, "suspicious": 0, "harmless": 70, "undetected": 20, "reputation": 0, "flagged": [], "tags": []}
         with mock.patch.object(sources, "virustotal_ip", return_value=(clean, None)), \
              mock.patch.object(sources, "cached_call", side_effect=lambda ns, k, ttl, fn, *a, **kw: fn()):
-            out = sources.passive_lookup("198.51.100.7", {"vt_key": "test", "passive_sources": "virustotal"}, sources=["virustotal"])
+            # a globally routable address: a documentation address (198.51.100.0/24) is never sent to an outside service
+            out = sources.passive_lookup("1.1.1.1", {"vt_key": "test", "passive_sources": "virustotal"}, sources=["virustotal"])
         self.assertEqual(out["intel"]["virustotal"]["harmless"], 70)
         self.assertFalse([v for v in out["vulns"] if v["source"] == "virustotal"])   # no finding when nobody flags it
 

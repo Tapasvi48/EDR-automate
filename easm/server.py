@@ -2387,6 +2387,9 @@ def host_intel_refresh(ip: str):
     s = db.get_settings()
     if not s.get("vt_key"):
         raise HTTPException(400, "Add a VirusTotal API key in Settings → Integrations first")
+    ok, why = intel.may_lookup(ip)
+    if not ok:
+        raise HTTPException(400, f"VirusTotal not asked: {why}")
     data, err = sources.virustotal_ip(ip, s["vt_key"])
     if err:
         raise HTTPException(502, f"VirusTotal: {err}")
@@ -3936,6 +3939,9 @@ ENGINE_SWITCH = {
 
 def _rdap_probe():
     import requests
+    from . import outside
+    if outside.offline():
+        return {"ok": False, "detail": _OFFLINE_PROBE}
     try:
         r = requests.get("https://rdap.org/ip/1.1.1.1", timeout=15)
         return {"ok": r.status_code == 200, "detail": "RDAP answered" if r.status_code == 200 else f"RDAP HTTP {r.status_code}"}
@@ -3943,10 +3949,17 @@ def _rdap_probe():
         return {"ok": False, "detail": f"RDAP unreachable: {sources.net_reason(e)}"[:300]}
 
 
+_OFFLINE_PROBE = "Offline install (EASM_OFFLINE=1): outside lookups are switched off, nothing was contacted"
+# connectors whose live check asks a third-party internet service (not the admin's own Nessus / OpenVAS / webhook)
+_OUTSIDE_PROBES = {"rdap", "kev", "epss", "nvd", "abuseipdb", "leakix", "urlhaus", "internetdb", "virustotal", "alienvault"}
+
+
 def _connector_probe(name: str):
-    from . import egress
+    from . import egress, outside
     if egress.banned(name):
         return {"ok": False, "detail": f"{name} is {egress.BANNED_REASON} (removed from the scanner)", "proves": "binary"}
+    if outside.offline() and (name in _OUTSIDE_PROBES or name in SUBDOMAIN_PROBES):
+        return {"ok": False, "detail": _OFFLINE_PROBE}
     if name == "rdap":
         return _rdap_probe()
     if name == "takeover":   # pure DNS + fingerprint logic on the scanner: nothing external to reach

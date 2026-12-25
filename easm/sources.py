@@ -339,7 +339,12 @@ _IDB_COOLDOWN = {"until": 0.0}
 
 def internetdb(ip):
     """Shodan InternetDB — keyless. Returns ({ports, vulns, cpes, hostnames, tags}, err). {} means 'not seen'.
-    A 403/429 means we are rate-limited: back off for 6 h instead of hammering the endpoint on every scan."""
+    A 403/429 means we are rate-limited: back off for 6 h instead of hammering the endpoint on every scan.
+    Never asked about an address that is not globally routable, nor from an offline install."""
+    from . import intel
+    ok, why = intel.may_lookup(ip)
+    if not ok or not intel.is_ip(ip):
+        return None, why or "not an IP address"
     if time.time() < _IDB_COOLDOWN["until"]:
         return None, "InternetDB rate-limited — backing off, using cached data only"
     try:
@@ -376,6 +381,10 @@ def crtsh_names(host, limit=5):
 def virustotal_ip(ip, key):
     """VirusTotal IP report (v3 API, needs a free key). Returns ({verdict counts, reputation, flagging engines, network,
     owner, tags, community votes}, err) — passive only: VirusTotal is asked about the address, the address is never touched."""
+    from . import intel
+    ok, why = intel.may_lookup(ip)
+    if not ok:
+        return None, why
     data, err = _get(f"https://www.virustotal.com/api/v3/ip_addresses/{ip}", timeout=15, retries=2,
                      headers={"x-apikey": key})
     if err or not isinstance(data, dict):
@@ -440,8 +449,9 @@ def passive_lookup(ip, s, sources=None):
            {x.strip().lower() for x in (s.get("passive_sources") or "internetdb").split(",") if x.strip()}
     out = {"ports": [], "vulns": [], "hostnames": [], "source": "passive", "errors": {}}
     from . import intel
-    if intel.is_ip(ip) and not intel.is_public(ip):
-        return out   # a private / loopback / reserved address has no internet-database record: nothing is asked
+    if not intel.may_lookup(ip)[0]:
+        return out   # a private / loopback / reserved address has no internet-database record (or the install is
+        #              offline): nothing is asked
     seen_ports, seen_cves = set(), set()
 
     def add_ports(plist, via):
@@ -710,8 +720,9 @@ def _epss_batch(cves):
     download does: a scan calls this for its CVE findings on every verify thread, and on a network that drops first.org
     each host waited out the 20 s timeout again (2,000 hosts / 16 threads: ~40 minutes of a scan)."""
     import requests
+    from . import outside
     got = {}
-    if time.time() < _EPSS_DOWN["until"]:
+    if time.time() < _EPSS_DOWN["until"] or outside.offline():
         return got
     for i in range(0, len(cves), 100):
         chunk = cves[i:i + 100]
