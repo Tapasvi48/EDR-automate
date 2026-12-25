@@ -30,7 +30,7 @@
     { title: "Discovery", rows: [
       { key: "passive", label: "Passive sources", icon: "binoculars", short: "Internet databases — no packets to the target" },
       { key: "ports", label: "Port discovery", icon: "target", short: "Finds the open TCP ports", rate: true },
-      { key: "verify", label: "Service detection", icon: "crosshair", short: "nmap -sV: confirms, versions and CVE-matches each port" },
+      { key: "verify", label: "Service detection", icon: "crosshair", short: "nmap -sV: confirms and versions each port, safe checks" },
       { key: "udp", label: "UDP services", icon: "broadcast", short: "nmap UDP probe of DNS, SNMP, NTP, IKE, SIP …" },
     ] },
     { title: "Web & vulnerabilities", rows: [
