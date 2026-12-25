@@ -54,7 +54,9 @@
   }
   const bindProf = (root, list) => root.querySelectorAll("[data-sdprof]").forEach((x) => x.onchange = async () => {
     const t = list.find((s) => s.id === +x.dataset.sdprof); if (!t) return;
-    if (await setSeedProfile(t, x.value, x)) { x.classList.toggle("text-accent", !!x.value); x.classList.toggle("font-medium", !!x.value); x.classList.toggle("border-accent/40", !!x.value); }
+    // every picker of this seed follows (the side panel's and the table row's: the row kept the old profile)
+    if (await setSeedProfile(t, x.value, x)) document.querySelectorAll(`[data-sdprof="${t.id}"]`).forEach((y) => { y.value = x.value;
+      y.classList.toggle("text-accent", !!x.value); y.classList.toggle("font-medium", !!x.value); y.classList.toggle("border-accent/40", !!x.value); y.classList.toggle("text-fg2", !x.value); y.classList.toggle("border-border", !x.value); });
   });
 
   /* ------------------------------------------------------------------ page shell */

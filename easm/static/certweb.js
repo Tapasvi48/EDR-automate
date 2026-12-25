@@ -189,6 +189,7 @@
     };
     const certFetch = async (st) => {
       const d = await api(`/certificates?${certQ(st).toString()}`);
+      if (d.summary && d.total_all == null) d.total_all = d.summary.total;   // the footer's "Filtered from N items", as on every other list
       if (d.summary && v.isConnected) {
         const first = !lastSummary;
         lastSummary = d.summary;
