@@ -1126,6 +1126,16 @@ def del_target(tid: int):
             c.execute(f"DELETE FROM {t} WHERE seed_id=?", (tid,))
         except sqlite3.OperationalError:
             pass
+    # A host belongs to the seed that found it first (hosts.target_id), but another seed may still cover it: a /26 seed
+    # over a single-IP seed, a domain seed over the host's name. Such a host moves to that seed with its ports,
+    # findings and history; deleting it wiped the /26's view of it and the next /26 scan re-raised it as a new host
+    # with new ports.
+    others = [o for o in db.rows("SELECT id, value FROM targets WHERE id<>?", (tid,))]
+    for ip in ips:
+        h = db.one("SELECT ip_num, hostname FROM hosts WHERE ip=?", (ip,)) or {}
+        keep = next((o["id"] for o in others if _seed_covers(o["value"], h.get("ip_num"), h.get("hostname"))), None)
+        if keep is not None:
+            c.execute("UPDATE hosts SET target_id=? WHERE ip=?", (keep, ip))
     c.execute("DELETE FROM hosts WHERE target_id=?", (tid,))
     # now drop IP-keyed rows for IPs this seed owned that are no longer any host (not shared with another seed)
     for ip in ips:
@@ -1140,6 +1150,17 @@ def del_target(tid: int):
     c.commit()
     _OV_CACHE["at"] = 0
     return {"ok": True, "deleted_hosts": len(ips), "stopped_scans": stopped}
+
+
+def _seed_covers(value, ip_num, hostname):
+    """True when a seed (IP / CIDR / range, or a domain) covers a host with this address number and name."""
+    span = db.seed_span(value)
+    if span:
+        return ip_num is not None and span[0] <= int(ip_num) <= span[1]
+    if db.parse_scope(value)[0] == "host":
+        v, n = str(value).strip().lower(), str(hostname or "").strip().lower()
+        return bool(n) and (n == v or n.endswith("." + v))
+    return False
 
 
 def _stop_seed_scans(tid, wait_seconds=20):

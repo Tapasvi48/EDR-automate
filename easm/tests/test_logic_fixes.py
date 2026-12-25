@@ -381,3 +381,29 @@ class RemoteSubnetSeedOverEarlierSeed(RemoteBase):
             self.remote.finish(self.auth, rid, {"ok": True, "payload": {**self.payload(()), "hosts": [{"ip": "203.0.113.2"}],
                                                                         "ports": [{"ip": "203.0.113.2", "port": 80, "proto": "tcp", "source": "nmap"}]}})
         self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='203.0.113.1'")["up"], 0)
+
+
+class DeleteSeedKeepsHostsAnotherSeedCovers(ApiBase):
+    """Deleting a seed deleted every host it had found first, with their ports and findings, even a host another seed
+    still covers (a /26 over a single-IP seed): the /26 lost it, and its next scan raised it as a new host."""
+
+    def test_covered_host_moves_to_the_covering_seed(self):
+        c = db.get_conn()
+        one = c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES ('one','ip','198.18.0.5',?)", (db.iso(),)).lastrowid
+        net = c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES ('net','cidr','198.18.0.0/26',?)", (db.iso(),)).lastrowid
+        dom = c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES ('d','host','demo.example',?)", (db.iso(),)).lastrowid
+        _host("198.18.0.5", one)
+        _host("198.18.1.9", one)          # outside the /26
+        c.execute("UPDATE hosts SET hostname='www.demo.example' WHERE ip='198.18.1.9'")
+        _host("198.18.2.9", one)          # covered by no other seed
+        for ip in ("198.18.0.5", "198.18.1.9", "198.18.2.9"):
+            c.execute("INSERT INTO ports(ip, port, proto, state, source) VALUES (?,443,'tcp','open','nmap')", (ip,))
+            _vuln(ip, "CVE-2021-41773", "nuclei")
+        c.commit()
+        r = self.client().delete(f"/api/easm/targets/{one}")
+        self.assertEqual(r.status_code, 200, r.text)
+        owners = {h["ip"]: h["target_id"] for h in db.rows("SELECT ip, target_id FROM hosts")}
+        self.assertEqual(owners, {"198.18.0.5": net, "198.18.1.9": dom})
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE ip='198.18.0.5'")["n"], 1)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM vulns WHERE ip='198.18.1.9'")["n"], 1)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE ip='198.18.2.9'")["n"], 0)
