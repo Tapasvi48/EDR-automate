@@ -1,5 +1,52 @@
+# Run from the repository root:
+#   docker compose up -d          -> Aether EASM console + scanner, http://127.0.0.1:8770
+#   docker compose pull           -> fetch the newest published image first (tapasvi11qwe/aether-scan:latest)
+#   docker compose up -d --build  -> build the image from this checkout instead (easm/Dockerfile, target console)
+#   docker compose logs aether-easm   -> the first-run admin password is printed here unless EASM_ADMIN_PASSWORD is set
+# The older EDR asset console is still here, behind a profile:
+#   docker compose --profile edr up -d   -> http://127.0.0.1:8765
+# Settings go in a .env file next to this one (EASM_ADMIN_PASSWORD, EASM_BIND=0.0.0.0 to reach it from another
+# machine, EASM_OFFLINE=1 on a VM with no internet, EASM_IMAGE to pin a version such as tapasvi11qwe/aether-scan:v17).
+# Full options and the laptop-to-VM sync: easm/docker-compose.yml and easm/docs/laptop-scanner.md.
 services:
+  aether-easm:
+    image: ${EASM_IMAGE:-tapasvi11qwe/aether-scan:latest}
+    pull_policy: missing          # use the local copy when there is one; `docker compose pull` updates it
+    build:                        # only used with --build (or when the image can't be pulled)
+      context: .
+      dockerfile: easm/Dockerfile
+      target: console
+    container_name: aether-easm
+    restart: unless-stopped
+    # headless Chrome (page screenshots) crashes with Docker's default 64 MB /dev/shm
+    shm_size: "1gb"
+    ports:
+      - "${EASM_BIND:-127.0.0.1}:8770:8770"
+    volumes:
+      - easm-data:/data           # SQLite DB + captured screenshots
+      - ./easm/certs:/certs:ro    # every .crt / .cer / .pem here is trusted by the console and its scan tools
+    # raw-socket capabilities so nmap SYN scans and masscan work inside the container
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      EASM_PORT: "8770"
+      TZ: ${TZ:-UTC}
+      EASM_ADMIN_USER: ${EASM_ADMIN_USER:-admin}
+      EASM_ADMIN_PASSWORD: ${EASM_ADMIN_PASSWORD:-}
+      EASM_API_TOKEN: ${EASM_API_TOKEN:-}
+      EASM_COOKIE_SECURE: ${EASM_COOKIE_SECURE:-auto}
+      EASM_PUBLIC_URL: ${EASM_PUBLIC_URL:-}
+      EASM_TRUST_PROXY: ${EASM_TRUST_PROXY:-0}
+      EASM_OFFLINE: ${EASM_OFFLINE:-0}
+      EASM_SYNC_URL: ${EASM_SYNC_URL:-}
+      EASM_SYNC_NODE_ID: ${EASM_SYNC_NODE_ID:-}
+      EASM_SYNC_TOKEN: ${EASM_SYNC_TOKEN:-}
+      EASM_CENTRAL_CA: ${EASM_CENTRAL_CA:-}
+      EASM_EXTRA_CA_FILE: ${EASM_EXTRA_CA_FILE:-}
+
   edr-dashboard:
+    profiles: ["edr"]             # not started by a plain `docker compose up -d`
     image: ${EDR_IMAGE:-edr-asset-console:latest}
     build: .
     container_name: edr-asset-console
@@ -15,4 +62,6 @@ services:
       TZ: ${TZ:-UTC}
 
 volumes:
+  easm-data:
+    name: easm-data               # the same data volume the easm/ compose files use
   edr-data:

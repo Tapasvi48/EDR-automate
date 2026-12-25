@@ -8,7 +8,7 @@
 
   /* ---------------------------------------------------------------- tokens + tiny helpers ---------------------------------------------------------------- */
   const r7ORANGE = "#2f6bed", r7INK = "#17181c", r7HAIR = "#e4e6eb", r7HAIR2 = "#edeff2";
-  const r7BLUE = "#2b4bf2", r7GRAY = "#6b7280", r7INK2 = "#3c4048";
+  const r7INDIGO = "#3b4cc0", r7BLUE = "#2b4bf2", r7GRAY = "#6b7280", r7INK2 = "#3c4048";
   const r7PERI = "#5a67d8";
 
   /* dform is a top-level helper in app.js — use it when present, otherwise a local equivalent. */
@@ -16,6 +16,7 @@
     : (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))));
   const r7dates = (s) => (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
   /* "Started 19 May 2025, 8:38" — the Import Feeds sub-line shape (spec §5). */
+  const r7stamp = (s) => { const d = tsDate(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
   /* /overview.last_scan is a scan RECORD object, not a timestamp — normalise to a valid ISO string.
      null when no scan has completed, so callers show a dash instead of presenting "today" as a scan date. */
   const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? tsDate(s) : null; return d && !isNaN(d.getTime()) ? d.toISOString() : null; };
@@ -23,14 +24,19 @@
   const r7link = (txt, attrs) => `<a href="#" ${attrs || ""} class="r7link hover:underline block max-w-[340px] truncate" title="${esc(txt)}">${esc(txt)}</a>`;
   const r7unspec = `<span class="inline-flex items-center gap-1.5 text-[#3c4048]">${ph("prohibit", "text-[13px] text-muted")}Unspecified</span>`;
   const r7notRev = `<span class="pill-amber">Not Reviewed</span>`;
-  /* the inventory writes Severity ⓘ / Status ⓘ — qpage inserts head labels raw, so the glyph is carried in the label */
-  const r7qi = (l) => `${l}<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
-  /* the last column of these cards is the row-action column: no label, no funnel/sort glyphs */
+  const r7unknown = `<span class="pill-grey">Unknown</span>`;
   const r7status = `<span class="r7pill-nr">Not Reviewed</span>`;
+  const r7boolPill = (on) => on
+    ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>`
+    : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`;
+  const r7nessusPill = (s) => { const v = typeof s === "object" ? s.status : s; const cfg = { pending: ["Pending", "#fff4d6", "#8a5b00"], running: ["Running", "#e9efff", "#3156b5"], ok: ["Complete", "#dcefe4", "#1e7f4f"], error: ["Failed", "#fde8e7", "#b42318"], not_configured: ["Not configured", "#eef0f3", "#6b7280"] }[String(v || "unknown").toLowerCase()] || [String(v || "Unknown"), "#eef0f3", "#6b7280"]; return `<span title="${esc(typeof s === "object" ? s.message || s.finished_at || "" : "")}" class="inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-medium" style="background:${cfg[1]};color:${cfg[2]}">${cfg[0]}</span>`; };
 
   /* header cell with the funnel + sort glyphs (and ⓘ where the product shows one) */
   const r7info = `<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
-  const r7th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5 ${c[0] ? "" : "w-[1%]"}">${c[0]}${c[0] && c[2] ? r7info : ""}</th>`;   // the working funnel is added by the shared column filters (app.js)
+  /* the inventory writes Severity ⓘ / Status ⓘ — qpage inserts head labels raw, so the glyph is carried in the label */
+  const r7qi = (l) => `${l}<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
+  /* the last column of these cards is the row-action column: no label, no funnel/sort glyphs */
+  const r7th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5 ${c[0] ? "" : "w-[1%]"}">${c[0]}${c[0] ? `<span class="ml-1.5 inline-flex gap-1 text-muted align-middle">${c[2] ? r7info : ""}${ph("funnel", "text-[12px]")}${ph("arrows-down-up", "text-[12px]")}</span>` : ""}</th>`;
 
   /* Search + Refresh + Export caret cluster (spec §2 / §4.3). ids are namespaced by qid so a page
      can hold more than one table card without duplicate ids. */
@@ -52,6 +58,7 @@
       <span class="inline-flex items-center gap-2"><button id="${qid}-prev" class="r7btn h-8 !px-3 text-[13px]">Previous</button><span class="tnum text-[13px]">Page ${fmt(page || 1)} of ${fmt(pages || 1)}</span><button id="${qid}-next" class="r7btn h-8 !px-3 text-[13px]">Next</button></span>`;
 
   const r7tr = (cells) => `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">${cells}</tr>`;
+  const r7td = (html, cls) => `<td class="px-2 py-3.5 ${cls || "text-[#3c4048]"}">${html}</td>`;
 
   /* Search / Refresh / Export / pager + row-slide-over + kebab workflow menu for one table card. */
   function r7wire(root, o) {
@@ -97,11 +104,376 @@
     const f = panel.querySelector("input:not([readonly]),select,textarea"); if (f && !o.readonly) setTimeout(() => f.focus(), 30);
     return { panel, close };
   }
+  /* deterministic sample values for a reference-list type */
+  const R7_RL_SAMPLES = {
+    ASN: ["AS16509 Amazon", "AS15169 Google", "AS8075 Microsoft", "AS13335 Cloudflare", "AS45102 Alibaba", "AS24940 Hetzner", "AS14061 DigitalOcean", "AS31898 Oracle"],
+    CIDR: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "203.0.113.0/24"],
+    Country: ["US", "GB", "DE", "IN", "SG", "NL", "JP", "AU", "CA", "BR"],
+    Organization: ["Finance", "Engineering", "Marketing", "Sales", "IT Operations", "Security", "HR", "Legal", "Support", "Research"],
+    "Cloud Account": ["aws-prod-112233445566", "gcp-analytics-2024", "azure-core-net", "aws-staging-9988776655", "gcp-ml-shared"],
+  };
+  const r7rlSamples = (type, n) => { const base = R7_RL_SAMPLES[type] || ["item-1", "item-2", "item-3", "item-4"]; const out = []; for (let i = 0; i < n; i++) out.push(base[i % base.length] + (i >= base.length ? " #" + (i + 1) : "")); return out; };
 
 
+  /* ---------------------------------------------------------------- 2.3 Assets ---------------------------------------------------------------- */
+  /* OS family for the Rapid7-style grouping. Only names we actually hold (a fingerprint, a banner the host served,
+     or the OS of a correlated internal record) are grouped here — a web server string is not an operating system. */
+  const r7osGuess = (r) => {
+    const a = r.asset || {};
+    const cand = [r.os_guess, a.os];
+    const winTest = /win|windows|microsoft/i;
+    for (const c of cand) { if (c && winTest.test(c)) return "Windows Server"; }
+    for (const c of cand) { if (c && /cisco|junos|eos|nx-os|bigip|palo|pan-os|fortios|netgear/i.test(c)) return "Network OS"; }
+    for (const c of cand) { if (c && /linux|ubuntu|centos|debian|red hat|coreos|alpine/i.test(c)) return "Linux"; }
+    return "Other";
+  };
 
-  /* Assets: the list is explorer.js (exAssets) and the seeds are seeds.js (#seeds); the old r7assets view that
-     drew both was retired in the round-6 bug sweep (nothing routed to it any more). */
+  const r7assetRow = (r) => {
+    const ip = r.ip || "";
+    const ports = (r.ports || []);
+    const os = r.os_guess || (r.asset && r.asset.os) || "—";
+    const pub = isPublicIp(ip);
+    const org = r.org || r.asn_holder || "—";
+    const name = r.hostname || ip;
+    return { ip, name, os, org, network: r.netname || "—", version: ip.includes(":") ? "IPv6" : "IPv4", pub, cloud: cloudOf(org) || "—", ports, last: r.last_seen, risk: r.risk || 0, vulns: r.vulns || 0 };
+  };
+
+  /* Assets — the unified host inventory: a live search box, the watchlist / critical / new-port filters and
+     seed deep-links, all resolved by /hosts in SQL, plus client-side pagination of the returned page.
+     Rows open the shared host drawer via data-host/ipLink. */
+  async function r7assets(v) {
+    const st = state.r7as = Object.assign({ q: "", page: 1, size: 25 }, state.r7as || {});
+    st.watched = !!st.watched; st.critical = !!st.critical; st.newports = !!st.newports;
+    // scope deep-links from a seed click: #assets?target=|cidr=|domain=|ips= — the table then shows that seed's assets only
+    const arq = state.routeQuery || {};
+    if (arq.target || arq.cidr || arq.domain || arq.ips) st.scope = arq.target ? "target=" + arq.target : arq.cidr ? "cidr=" + encodeURIComponent(arq.cidr) : arq.domain ? "domain=" + encodeURIComponent(arq.domain) : "ips=" + encodeURIComponent(arq.ips);
+    else if (location.hash.split("?")[0] === "#assets") st.scope = "";
+    if (state.r7asTab === "seeds") {
+      // Seeds live here now: external and internal scopes in one table (the separate External Attack Surface page is retired)
+      const tg = await api("/targets").catch(() => ({ rows: [] }));
+      if (viewStale(v)) return;
+      const all = tg.rows || [];
+      const scope = state.r7seedScope === "internal" ? "internal" : "external";
+      const isInt = (r) => r.surface === "internal";
+      const inScope = all.filter((r) => (scope === "internal" ? isInt(r) : !isInt(r)));
+      const counts = { external: all.filter((r) => !isInt(r)).length, internal: all.filter(isInt).length };
+      const seg = (k, label) => `<button data-seed-scope="${k}" class="r7tab ${scope === k ? "on" : ""} shrink-0">${label} <span class="tnum text-muted">${fmt(counts[k])}</span></button>`;
+      const typeOf = (r) => /cidr|range/i.test(r.kind || "") ? "Network range" : /ip/i.test(r.kind || "") ? "IP address" : "Domain";
+      const prefixOf = (r) => { const m = /\/(\d{1,3})$/.exec(String(r.value || "")); return m ? +m[1] : null; };
+      const fromAsn = (r) => /^Expanded from /.test(r.note || "");
+      // filters and selection survive re-renders (scan / enable / delete repaint the tab)
+      const F = state.r7seedF = Object.assign({ q: "", type: "", prefix: "", status: "", src: "" }, state.r7seedF || {});
+      const sel = state.r7seedSel = state.r7seedSel instanceof Set ? state.r7seedSel : new Set();
+      const prefixes = [...new Set(inScope.map(prefixOf).filter((x) => x != null))].sort((a, b) => b - a);
+      const shown = () => inScope.filter((r) => (!F.q || `${r.value} ${r.label} ${r.owner || ""} ${r.lob || ""} ${r.asns || ""} ${r.tags || ""}`.toLowerCase().includes(F.q.toLowerCase()))
+        && (!F.type || typeOf(r) === F.type) && (!F.prefix || prefixOf(r) === +F.prefix)
+        && (!F.status || (F.status === "on" ? !!r.enabled : !r.enabled)) && (!F.src || (F.src === "asn" ? fromAsn(r) : !fromAsn(r))));
+      const selectCls = "h-9 rounded-xl border border-border bg-surface px-2.5 text-[13px] outline-none cursor-pointer focus:border-borderStrong";
+      const opt = (val, label, cur) => `<option value="${esc(val)}" ${String(cur) === String(val) ? "selected" : ""}>${esc(label)}</option>`;
+      const rowHtml = (r) => `<tr class="border-b border-[#edeff2] last:border-0 ${r.enabled ? "" : "opacity-60"}">
+        <td class="pl-5 pr-1 py-3.5 w-9"><input type="checkbox" data-sel="${r.id}" ${sel.has(r.id) ? "checked" : ""} class="size-4 accent-[#2f6bed]" aria-label="Select ${esc(r.value)}"/></td>
+        <td class="px-2 py-3.5 font-mono"><button data-seed-open="${r.id}" class="block truncate max-w-[200px] text-left text-accent hover:underline" title="Open seed details">${esc(r.value)}</button>${fromAsn(r) ? `<div class="text-[11px] text-muted font-sans">${esc((r.note || "").replace(/^Expanded from (\S+).*/, "from $1"))}</div>` : ""}</td>
+        <td class="px-2 py-3.5">${typeOf(r)}</td>
+        <td class="px-2 py-3.5">${r.enabled ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-good"><span class="size-2 rounded-full bg-good"></span>Enabled</span>` : `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>Disabled</span>`}</td>
+        <td class="px-2 py-3.5"><span class="block truncate max-w-[150px]">${esc(r.owner || "—")}</span></td>
+        <td class="px-2 py-3.5 font-mono"><span class="block truncate max-w-[150px]" title="${esc(r.asns || "")}">${esc(r.asns || "Pending")}</span></td>
+        <td class="px-2 py-3.5 tnum">${fmt(r.hosts_up || 0)}</td>
+        <td class="px-2 py-3.5 tnum">${fmt(r.open_ports || 0)}</td>
+        <td class="px-2 py-3.5">${r.schedule_minutes ? (r.schedule_minutes % 1440 === 0 ? `Every ${plural(r.schedule_minutes / 1440, "day")}` : `Every ${plural(Math.round(r.schedule_minutes / 60), "hour")}`) : "Manual"}</td>
+        <td class="px-2 py-3.5">${r7date(r.last_scan_at)}</td>
+        <td class="px-2 py-3.5"><a href="#assets?target=${r.id}" class="text-accent text-[13px] hover:underline">View</a></td>
+        <td class="pl-2 pr-5 py-3.5"><div class="flex items-center justify-end gap-1"><button data-seed-scan="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-accent hover:bg-[#eef3fb]" title="Scan this seed now" aria-label="Scan seed">${ph("play", "text-[14px]")}</button><button data-seed-del="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-crit hover:bg-[#fdecec]" title="Delete this seed and all its data" aria-label="Delete seed">${ph("trash", "text-[15px]")}</button></div></td></tr>`;
+      v.innerHTML = `<div class="space-y-4 anim"><div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab on shrink-0">Seeds</button></div>
+        <div class="inline-flex rounded-xl border border-border bg-surface p-0.5">${seg("external", "External")}${seg("internal", "Internal")}</div>
+        <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold"><span id="seed-n"></span></div><div class="flex gap-2"><button id="seed-export" class="r7btn h-9">Export CSV</button><button id="seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add ${scope} seeds</button></div></div>
+        <div class="px-5 py-3 flex flex-wrap items-center gap-2 border-b border-[#e4e6eb]">
+          <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sf-q" value="${esc(F.q)}" placeholder="Search seed, owner, ASN or tag" class="h-9 w-[240px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong"/></div>
+          <select id="sf-type" class="${selectCls}" aria-label="Seed type">${opt("", "All types", F.type)}${["IP address", "Network range", "Domain"].map((x) => opt(x, x, F.type)).join("")}</select>
+          <select id="sf-prefix" class="${selectCls}" aria-label="Subnet size">${opt("", "Any subnet size", F.prefix)}${prefixes.map((x) => opt(x, `/${x} subnets`, F.prefix)).join("")}</select>
+          <select id="sf-status" class="${selectCls}" aria-label="Status">${opt("", "Enabled and disabled", F.status)}${opt("on", "Enabled only", F.status)}${opt("off", "Disabled only", F.status)}</select>
+          <select id="sf-src" class="${selectCls}" aria-label="Source">${opt("", "Any source", F.src)}${opt("asn", "Expanded from an ASN", F.src)}${opt("manual", "Added directly", F.src)}</select>
+          <button id="sf-clear" class="text-[12.5px] text-accent hover:underline ml-1">Clear filters</button></div>
+        <div id="seed-bulk" class="hidden px-5 py-2.5 flex flex-wrap items-center gap-2 border-b border-[#e4e6eb] bg-[#f3f7ff]"></div>
+        <div class="overflow-x-auto"><table class="w-full min-w-[1100px] text-[14px]"><thead><tr class="border-b border-[#e4e6eb] text-left"><th class="pl-5 pr-1 py-3 w-9"><input type="checkbox" id="sel-all" class="size-4 accent-[#2f6bed]" aria-label="Select all shown seeds"/></th><th class="px-2 py-3">Seed</th><th class="px-2 py-3">Type</th><th class="px-2 py-3">Status</th><th class="px-2 py-3">Owner / LOB</th><th class="px-2 py-3">ASN</th><th class="px-2 py-3">Live hosts</th><th class="px-2 py-3">Open ports</th><th class="px-2 py-3">Repeat</th><th class="px-2 py-3">Last scan</th><th class="px-2 py-3">Assets</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead><tbody id="seed-body"></tbody></table></div></div></div>`;
+      const body = $("#seed-body", v), bulk = $("#seed-bulk", v);
+      const paintBulk = () => {
+        const n = sel.size;
+        bulk.classList.toggle("hidden", !n);
+        bulk.innerHTML = n ? `<span class="text-[13px] font-medium">${plural(n, "seed")} selected</span>
+          <button data-bulk="scan" class="r7btn h-8">${ph("play", "text-[13px]")}Scan</button>
+          <button data-bulk="enable" class="r7btn h-8">Enable</button>
+          <button data-bulk="disable" class="r7btn h-8">Disable</button>
+          <button data-bulk="delete" class="r7btn h-8 !text-crit">${ph("trash", "text-[13px]")}Delete</button>
+          <button data-bulk="none" class="text-[12.5px] text-accent hover:underline ml-auto">Clear selection</button>` : "";
+        bulk.querySelectorAll("[data-bulk]").forEach((b) => b.onclick = () => runBulk(b.dataset.bulk));
+      };
+      const paint = () => {
+        const rows = shown();
+        $("#seed-n", v).textContent = `${fmt(rows.length)} of ${plural(inScope.length, scope + " seed")}`;
+        body.innerHTML = rows.map(rowHtml).join("") || emptyRow(12, inScope.length ? "No seeds match these filters." : `No ${scope} seeds yet.`);
+        const allBox = $("#sel-all", v);
+        allBox.checked = rows.length > 0 && rows.every((r) => sel.has(r.id));
+        allBox.indeterminate = !allBox.checked && rows.some((r) => sel.has(r.id));
+        body.querySelectorAll("[data-sel]").forEach((c) => c.onchange = () => { const id = +c.dataset.sel; c.checked ? sel.add(id) : sel.delete(id); paint(); });
+        body.querySelectorAll("[data-seed-open]").forEach((b) => b.onclick = () => { const r = all.find((x) => String(x.id) === b.dataset.seedOpen); if (r) openSeedPanel(r); });
+        body.querySelectorAll("[data-seed-scan]").forEach((b) => b.onclick = async () => {
+          try { const r = await api("/scan", { method: "POST", body: { target_id: +b.dataset.seedScan, mode: "full", deep: !!state.deepScan, ...(state.scanProfile ? { profile: state.scanProfile } : {}) } }); toast(r.ok ? "Full scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+          catch (e) { toast(e.message, true); }
+        });
+        body.querySelectorAll("[data-seed-del]").forEach((b) => b.onclick = async () => {
+          const r = all.find((x) => String(x.id) === b.dataset.seedDel);
+          if (!r || !(await askConfirm({ title: `Delete the seed ${r.value}?`, danger: true, verb: "Delete seed and its data",
+            body: "Every host, port, finding, sub-domain, scan and change this seed produced is deleted with it. This cannot be undone." }))) return;
+          try { await api(`/targets/${r.id}`, { method: "DELETE" }); sel.delete(r.id); toast("Seed and its data deleted"); r7assets(v); } catch (e) { toast(e.message, true); }
+        });
+        paintBulk();
+      };
+      const runBulk = async (what) => {
+        if (what === "none") { sel.clear(); paint(); return; }
+        const picked = all.filter((r) => sel.has(r.id));
+        if (!picked.length) return;
+        if (what === "delete" && !(await askConfirm({ title: `Delete ${plural(picked.length, "seed")}?`, danger: true, verb: `Delete ${plural(picked.length, "seed")}`,
+          body: `Every host, port, finding, sub-domain, scan and change these seeds produced is deleted with them. This cannot be undone.\n\n${picked.slice(0, 8).map((r) => r.value).join("\n")}${picked.length > 8 ? `\n…and ${picked.length - 8} more` : ""}` }))) return;
+        if (what === "scan" && picked.length > 3 && !(await askConfirm({ title: `Scan ${plural(picked.length, "seed")}?`, verb: "Start scans",
+          body: `Up to ${state.maxScans || 3} scans run at a time; the rest are refused until one finishes. Disabled seeds are skipped.` }))) return;
+        let ok = 0; const fails = [];
+        for (const r of picked) {
+          try {
+            if (what === "delete") await api(`/targets/${r.id}`, { method: "DELETE" });
+            else if (what === "enable" || what === "disable") await api(`/targets/${r.id}`, { method: "PUT", body: { enabled: what === "enable" ? 1 : 0 } });
+            else if (what === "scan") { if (!r.enabled) { fails.push(`${r.value}: disabled`); continue; } const res = await api("/scan", { method: "POST", body: { target_id: r.id, mode: "full" } }); if (!res.ok) { fails.push(`${r.value}: ${res.message || "not started"}`); continue; } }
+            ok++;
+          } catch (e) { fails.push(`${r.value}: ${e.message}`); }
+        }
+        const verb = { delete: "deleted", enable: "enabled", disable: "disabled", scan: "scan started" }[what];
+        toast(`${plural(ok, "seed")} ${verb}${fails.length ? ` · ${fails.length} not: ${fails[0]}${fails.length > 1 ? " …" : ""}` : ""}`, !!fails.length && !ok);
+        if (what === "delete") picked.forEach((r) => sel.delete(r.id));
+        if (what === "scan" && ok && typeof pollStatus === "function") pollStatus();
+        r7assets(v);
+      };
+      $("#sel-all", v).onchange = (e) => { shown().forEach((r) => e.target.checked ? sel.add(r.id) : sel.delete(r.id)); paint(); };
+      $("#sf-q", v).oninput = (e) => { F.q = e.target.value.trim(); paint(); };
+      [["#sf-type", "type"], ["#sf-prefix", "prefix"], ["#sf-status", "status"], ["#sf-src", "src"]].forEach(([id, k]) => { $(id, v).onchange = (e) => { F[k] = e.target.value; paint(); }; });
+      $("#sf-clear", v).onclick = () => { Object.assign(F, { q: "", type: "", prefix: "", status: "", src: "" }); r7assets(v); };
+      v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; r7assets(v); });
+      v.querySelectorAll("[data-seed-scope]").forEach((b) => b.onclick = () => { state.r7seedScope = b.dataset.seedScope; r7assets(v); });
+      $("#seed-add", v).onclick = () => openAddSeedsModal(() => { state.r7asTab = "seeds"; r7assets(v); }, scope);
+      $("#seed-export", v).onclick = () => { const rows = shown(); qsDownload(`${scope}_seeds.csv`, qsCsv([["Seed", "Type", "Status", "Owner / LOB", "ASN", "Live hosts", "Open ports", "Repeat hours", "Last scan"], ...rows.map((r) => [r.value, typeOf(r), r.enabled ? "enabled" : "disabled", r.owner || "", r.asns || "", r.hosts_up || 0, r.open_ports || 0, r.schedule_minutes ? r.schedule_minutes / 60 : "", r.last_scan_at || ""])])); toast(`Exported ${plural(rows.length, scope + " seed")}`); };
+      paint();
+      return;
+    }
+    if (typeof window.exAssets === "function") return window.exAssets(v);   // explorer.js: server-side search, facets and paging
+    const COLS = 15;
+    st.selected = st.selected || [];
+    st.colFilters = st.colFilters || {};
+    const distinct = (rows, f) => [...new Set(rows.map(f).map((x) => (x == null ? "" : String(x).trim())).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+    /* Column facets. Each returns one clean value per row so the funnel menu reads as data, not as the
+       concatenation of a stacked cell: Asset = IP only, Open ports = comma-separated ports, Findings =
+       "1,203 total · 2 critical · 76 high". */
+    const portNums = (r) => [...new Set((r.ports || []).map((p) => +p.port).filter((n) => Number.isFinite(n)))].sort((a, b) => a - b);
+    const orgOf = (r) => r.org || (r.asset && r.asset.lobs) || "—";
+    const osLabel = (r) => String(r.os_guess || (r.asset && r.asset.os) || "").trim() || "—";
+    const nessusLabel = (r) => { const s = typeof r.nessus_status === "object" && r.nessus_status ? (r.nessus_status.status || r.nessus_status.state) : r.nessus_status; return String(s || "Unknown").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()); };
+    const findingsLabel = (r) => { const parts = []; if (r.vulns) parts.push(`${fmt(r.vulns)} total`); if (r.vulns_critical) parts.push(`${fmt(r.vulns_critical)} critical`); if (r.vulns_high) parts.push(`${fmt(r.vulns_high)} high`); return parts.join(" · ") || "None"; };
+    const riskBand = (r) => { const n = r.risk || 0; return n >= 80 ? "Critical" : n >= 40 ? "High" : n > 0 ? "Medium" : "None"; };
+    const AF = {
+      ip: ["Asset", (r) => r.ip || "—"],
+      type: ["Type", () => "IP address"],
+      ipver: ["IP version", (r) => (r.ip || "").includes(":") ? "IPv6" : "IPv4"],
+      network: ["Network", (r) => r.netname || "—"],
+      asn: ["ASN", (r) => r.asn || "—"],
+      public: ["Public?", (r) => isPublicIp(r.ip) ? "True" : "False"],
+      cloud: ["Cloud provider", (r) => cloudOf(orgOf(r)) || "—"],
+      owner: ["Owner / Org", orgOf],
+      os: ["Operating System", osLabel],
+      // one facet value per port, so selecting "22" returns every asset listening on 22
+      ports: ["Open ports", (r) => { const l = portNums(r); return l.length ? l.map(String) : ["—"]; }],
+      nessus: ["Nessus scan", nessusLabel],
+      findings: ["Findings", findingsLabel],
+      risk: ["Risk", riskBand],
+      last: ["Last seen", (r) => dshort(r.last_seen)],
+    };
+    const activeFacets = () => Object.entries(st.colFilters).filter(([k, vals]) => vals && vals.length && AF[k]);
+    const facetVals = (r, k) => { const v = AF[k][1](r); return (Array.isArray(v) ? v : [v]).map((x) => (x == null ? "" : String(x).trim())).filter(Boolean); };
+    // a row passes when it matches any selected value of each active column (ports are multi-valued: 22, 80, 443)
+    const passesFacets = (r) => activeFacets().every(([k, vals]) => { const own = facetVals(r, k); return vals.some((v) => own.includes(v)); });
+    const anyFilter = () => !!(st.q || st.watched || st.critical || st.newports || activeFacets().length);
+    const fh = (key, label, cls) => { const on = activeFacets().some(([k]) => k === key); return `<th class="${cls} py-3 font-semibold whitespace-nowrap"><span class="inline-flex items-center gap-1">${label}<button type="button" data-afilter="${key}" title="Filter by ${esc(label)}" class="inline-grid place-items-center size-5 rounded align-middle ${on ? "text-accent bg-accent/10" : "text-muted hover:text-accent hover:bg-surface2"}">${ph("funnel-simple", "text-[12px]")}</button></span></th>`; };
+
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab on shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab shrink-0">Seeds</button></div>
+      <div class="flex items-end justify-between gap-3">
+        <div><div class="text-[22px] font-semibold tracking-tight">Assets</div>
+          <div class="text-[12px] text-muted uppercase tracking-wide mt-0.5"><span id="as-total">—</span> assets in the unified model</div></div>
+        <div class="flex items-center gap-2">
+          <button id="as-scan" class="btn btn-accent h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px]">${ph("play", "text-[13px]")}Scan surface</button>
+          <button id="as-nessus" ${st.selected.length ? "" : "disabled"} class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px] disabled:opacity-40 disabled:cursor-not-allowed">${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}</button>
+          <button id="as-wf" ${st.selected.length ? "" : "disabled"} class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5 text-[13px] disabled:opacity-40 disabled:cursor-not-allowed">${ph("flow-arrow", "text-[14px]")}Run workflow ${ph("caret-down", "text-[11px]")}</button></div></div>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="as-q" value="${esc(st.q)}" placeholder="Search IP, hostname, ASN or org" class="h-9 w-[290px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong transition-colors"/></div>
+        ${st.scope ? `<span class="inline-flex items-center gap-1.5 h-8 px-3 rounded-[14px] text-[12.5px] bg-[#e8ebf0] text-[#3c4048]">${ph("crosshair", "text-[13px]")}Scoped to ${esc(decodeURIComponent(st.scope.split("=")[1] || ""))}<button id="as-scope-x" class="ml-0.5 cursor-pointer hover:text-crit">×</button></span>` : ""}
+        <button id="as-watch" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.watched ? "bg-[#fff4d6] border-[#e6c15a] text-[#7a5a00]" : "border-border text-fg2 hover:border-borderStrong"}">${ph(st.watched ? "star-fill" : "star", "text-[13px]")}Watchlist</button>
+        <button id="as-crit" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.critical ? "bg-[#fbe9e1] border-[#e3a48f] text-[#8a2d16]" : "border-border text-fg2 hover:border-borderStrong"}">${ph("warning-octagon", "text-[13px]")}Critical only</button>
+        <button id="as-newp" class="h-8 px-3 rounded-[14px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${st.newports ? "bg-[#e7ecfe] border-[#a9bcf2] text-[#1d3fa8]" : "border-border text-fg2 hover:border-borderStrong"}">${ph("clock-counter-clockwise", "text-[13px]")}New ports · 7d</button>
+        ${activeFacets().length ? `<button id="as-clearf" class="h-8 px-3 rounded-[14px] border border-accent/30 bg-accent/10 text-[12.5px] text-accent inline-flex items-center gap-1.5">${ph("funnel-simple", "text-[13px]")}Clear ${plural(activeFacets().length, "column filter")}</button>` : ""}
+        <span class="ml-auto text-[12px] text-muted">Search, or use the funnel on a column heading</span></div>
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="text-[13px] w-full min-w-[1440px]">
+        <thead><tr class="border-b border-border text-left text-fg2">
+          <th class="pl-5 pr-2 py-3"><input id="as-select-page" type="checkbox" aria-label="Select page assets"/></th>
+          ${fh("ip", "Asset", "pl-5 pr-2")}
+          ${fh("type", "Type", "px-2")}
+          ${fh("ipver", "IP version", "px-2")}
+          ${fh("network", "Network", "px-2")}
+          ${fh("asn", "ASN", "px-2")}
+          ${fh("public", "Public?", "px-2")}
+          ${fh("cloud", "Cloud provider", "px-2")}
+          ${fh("owner", "Owner / Org", "px-2")}
+          ${fh("os", "Operating System", "px-2")}
+          ${fh("ports", "Open ports", "px-2")}
+          ${fh("nessus", "Nessus scan", "px-2")}
+          ${fh("findings", "Findings", "px-2")}
+          ${fh("risk", "Risk", "px-2")}
+          ${fh("last", "Last seen", "pl-2 pr-5")}</tr></thead>
+        <tbody id="as-body"></tbody></table></div>
+        <div id="as-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
+
+    const skelBar = (w) => `<span class="inline-block h-3 ${w} rounded bg-surface2 animate-pulse align-middle"></span>`;
+    const skeleton = () => { $("#as-body", v).innerHTML = Array.from({ length: 8 }).map(() => `<tr class="border-b border-border/50 last:border-0">
+      <td class="pl-5 pr-2 py-3.5">${skelBar("w-4")}</td><td class="pl-5 pr-2 py-3.5">${skelBar("w-40")}<div class="mt-1.5">${skelBar("w-24")}</div></td>
+      <td class="px-2 py-3.5">${skelBar("w-32")}</td><td class="px-2 py-3.5">${skelBar("w-28")}</td>
+      <td class="px-2 py-3.5">${skelBar("w-10")}</td><td class="px-2 py-3.5">${skelBar("w-8")}</td>
+      <td class="px-2 py-3.5">${skelBar("w-14 rounded-full")}</td><td class="pl-2 pr-5 py-3.5">${skelBar("w-20")}</td></tr>`).join(""); };
+
+    const rowTr = (r) => {
+      const ip = r.ip || "";
+      const a = r.asset || {};
+      const sub = r.hostname || a.name || "";
+      const ports = r.ports || [];
+      const portAll = portNums(r);
+      const portShow = portAll.slice(0, 6).join(", ") + (portAll.length > 6 ? ` +${portAll.length - 6}` : "");
+      const org = r.org || a.lobs || "—";
+      const meta = [r.country, a.lobs].filter(Boolean).join(" · ");
+      const findings = r.vulns || 0;
+      return `<tr data-host="${esc(ip)}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
+        <td class="pl-5 pr-2 py-3.5"><input data-select-ip="${esc(ip)}" type="checkbox" ${st.selected.includes(ip) ? "checked" : ""} aria-label="Select ${esc(ip)}"/></td>
+        <td class="pl-5 pr-2 py-3.5" data-fv="${esc(ip)}"><div class="flex items-start gap-1.5"><button data-watch="${esc(ip)}" class="shrink-0 mt-0.5 ${r.watched ? "text-[#d29a00]" : "text-muted hover:text-[#d29a00]"} transition-colors" title="${r.watched ? "Remove from watchlist" : "Add to watchlist"}" aria-label="${r.watched ? "Remove from watchlist" : "Add to watchlist"}">${ph(r.watched ? "star-fill" : "star", "text-[15px]")}</button><div class="min-w-0">${ipLink(ip)}${sub ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]">· ${esc(sub)}</div>` : ""}</div></div></td>
+        <td class="px-2 py-3.5 text-fg2">IP address</td>
+        <td class="px-2 py-3.5 text-fg2">${r.ip.includes(":") ? "IPv6" : "IPv4"}</td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[200px]" title="${esc(r.netname || '')}">${esc(r.netname || "—")}</span></td>
+        <td class="px-2 py-3.5 text-fg2 font-mono">${esc(r.asn || "—")}</td>
+        <td class="px-2 py-3.5">${r7boolPill(isPublicIp(ip))}</td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[140px]">${esc(cloudOf(org) || "—")}</span></td>
+        <td class="px-2 py-3.5"><div class="text-fg2 truncate max-w-[220px]" title="${esc(org)}">${esc(org)}</div>${meta ? `<div class="text-[11.5px] text-muted mt-0.5 truncate max-w-[220px]" title="${esc(meta)}">${esc(meta)}</div>` : ""}</td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: a.os })}</span></td>
+        <td class="px-2 py-3.5" data-fv="${esc(portAll.join(", ") || "—")}"><span class="tnum text-fg">${fmt(r.open_ports || portAll.length || 0)}</span>${portShow ? `<span class="text-[11.5px] text-muted font-mono"> · ${esc(portShow)}</span>` : ""}</td>
+        <td class="px-2 py-3.5">${r7nessusPill(r.nessus_status)}</td>
+        <td class="px-2 py-3.5" data-fv="${esc(findingsLabel(r))}"><span class="tnum ${findings ? "text-crit font-medium" : "text-muted"}">${fmt(findings)}</span>${r.vulns_critical ? `<span class="text-[11px] text-crit font-medium"> · ${fmt(r.vulns_critical)} critical</span>` : ""}${r.vulns_high ? `<span class="text-[11px] text-serious"> · ${fmt(r.vulns_high)} high</span>` : ""}</td>
+        <td class="px-2 py-3.5">${riskPill(r.risk || 0)}${r.critical_ports ? `<div class="text-[10.5px] text-crit mt-0.5">${plural(r.critical_ports, "critical port")}</div>` : ""}</td>
+        <td class="pl-2 pr-5 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}${r.new_ports_7d ? `<div class="text-[10.5px] text-accent mt-0.5">${plural(r.new_ports_7d, "new port")} · 7d</div>` : ""}${r.last_change_at ? `<div class="text-[10.5px] text-muted mt-0.5">changed ${rel(r.last_change_at)}</div>` : ""}</td></tr>`;
+    };
+
+    v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; r7assets(v); });
+
+    /* Funnel menu for one column. Options come from the facet accessors above, so ports are offered as a
+       comma-separated list and Asset as the bare IP — never as one mashed-together display string. */
+    const openAssetFilter = (anchor, key) => {
+      if (!AF[key]) return;
+      const label = AF[key][0], valOf = AF[key][1];
+      const values = [...new Set((st._rows || []).flatMap((r) => { const v = valOf(r); return Array.isArray(v) ? v : [v]; }).map((v) => (v == null ? "" : String(v).trim())).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+      const sel = st.colFilters[key] || [];
+      const opts = values.map((val) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-cv value="${esc(val)}" ${sel.includes(val) ? "checked" : ""}/><span class="truncate" title="${esc(val)}">${esc(val)}</span></label>`).join("");
+      const pop = qsMenu(anchor, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(label)}</div><div class="flex gap-3 px-2 py-1 text-[11px]"><button type="button" data-ca class="text-accent">Select all</button><button type="button" data-cn class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${opts || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-cd class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
+      pop.querySelector("[data-ca]").onclick = () => pop.querySelectorAll("[data-cv]").forEach((x) => { x.checked = true; });
+      pop.querySelector("[data-cn]").onclick = () => pop.querySelectorAll("[data-cv]").forEach((x) => { x.checked = false; });
+      pop.querySelector("[data-cd]").onclick = () => {
+        const checked = [...pop.querySelectorAll("[data-cv]:checked")].map((x) => x.value);
+        if (!checked.length || checked.length === values.length) delete st.colFilters[key]; else st.colFilters[key] = checked;
+        st.page = 1; pop.remove(); r7assets(v);
+      };
+    };
+    v.querySelectorAll("[data-afilter]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openAssetFilter(b, b.dataset.afilter); });
+    const clearFacets = $("#as-clearf", v); if (clearFacets) clearFacets.onclick = () => { st.colFilters = {}; st.page = 1; r7assets(v); };
+
+    const draw = (rows) => {
+      const total = rows.length, pages = Math.max(1, Math.ceil(total / st.size));
+      const serverTotal = Math.max(total, st._total || 0);
+      st.page = Math.min(Math.max(1, st.page), pages);
+      const from = (st.page - 1) * st.size, slice = rows.slice(from, from + st.size), to = Math.min(total, from + st.size);
+      $("#as-total", v).textContent = fmt(serverTotal);
+      $("#as-body", v).innerHTML = slice.length ? slice.map(rowTr).join("")
+        : emptyRow(COLS, anyFilter() ? "No assets match these filters." : "No internal assets yet — run a scan to populate the unified model.", anyFilter() ? null : ["Run a scan", "#dashboard"]);
+      $("#as-pager", v).innerHTML = `<span class="tnum">${total ? fmt(from + 1) : 0}–${fmt(to)} of ${fmt(total)}${serverTotal > total ? ` (loaded ${fmt(total)} of ${fmt(serverTotal)})` : ""}</span><div class="flex items-center gap-2"><button id="as-prev" ${st.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${fmt(st.page)} of ${fmt(pages)}</span><button id="as-next" ${to >= total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
+      $("#as-prev", v).onclick = () => { if (st.page > 1) { st.page--; draw(rows); } };
+      $("#as-next", v).onclick = () => { if (st.page < pages) { st.page++; draw(rows); } };
+      // The whole row opens the asset, matching the vulnerability table's row interaction. Controls inside the row
+      // (watch star, checkbox, links) keep their own behaviour.
+      v.querySelectorAll("#as-body tr[data-host]").forEach((tr) => tr.onclick = (e) => {
+        if (e.target.closest("button,a,input,select,label")) return;
+        if (typeof openHost === "function") openHost(tr.dataset.host);
+      });
+      const updateNessus = () => { const w = $("#as-wf", v); if (w) w.disabled = !st.selected.length; const b = $("#as-nessus", v); if (b) { b.disabled = !st.selected.length; b.innerHTML = `${ph("shield-check", "text-[14px]")}Nessus for selected${st.selected.length ? ` (${st.selected.length})` : ""}`; } };
+      v.querySelectorAll("[data-select-ip]").forEach((cb) => { cb.onclick = (e) => e.stopPropagation(); cb.onchange = (e) => { e.stopPropagation(); st.selected = e.target.checked ? [...new Set([...st.selected, e.target.dataset.selectIp])] : st.selected.filter((ip) => ip !== e.target.dataset.selectIp); updateNessus(); }; });
+      v.querySelectorAll("[data-watch]").forEach((b) => b.onclick = async (e) => {
+        e.preventDefault(); e.stopPropagation(); b.disabled = true;
+        const on = !(rows.find((r) => r.ip === b.dataset.watch) || {}).watched;
+        try { await api(`/hosts/${encodeURIComponent(b.dataset.watch)}/watch`, { method: "PUT", body: { watched: on } }); toast(on ? "Added to watchlist" : "Removed from watchlist"); load(); }
+        catch (err) { toast(err.message, true); b.disabled = false; }
+      });
+      const pageSelect = $("#as-select-page", v);
+      if (pageSelect) { pageSelect.checked = slice.length > 0 && slice.every((r) => st.selected.includes(r.ip)); pageSelect.onchange = () => { const ips = slice.map((r) => r.ip); st.selected = pageSelect.checked ? [...new Set([...st.selected, ...ips])] : st.selected.filter((ip) => !ips.includes(ip)); draw(rows); }; }
+      updateNessus();   // "select page" changed the bulk buttons but draw() used to leave them stale
+    };
+
+    let loadSeq = 0;
+    const load = async () => {
+      const seq = ++loadSeq;
+      skeleton();
+      const qs = new URLSearchParams({ size: 500 });
+      if (st.q) qs.set("q", st.q);
+      if (st.watched) qs.set("watched", "1");
+      if (st.critical) qs.set("critical", "1");
+      if (st.newports) qs.set("new_ports", "1");
+      if (st.scope) st.scope.split("&").forEach((kv) => { const [k, val] = kv.split("="); if (k) qs.set(k, decodeURIComponent(val || "")); });
+      let d; try { d = await api("/hosts?" + qs); } catch (e) { const b = $("#as-body", v); if (b) b.innerHTML = emptyRow(COLS, e.message || "Could not load assets."); return; }
+      if (seq !== loadSeq || !$("#as-total", v)) return;   // stale response, or the user navigated away mid-fetch
+      st._rows = d.rows || [];
+      st._total = d.total || st._rows.length;
+      draw(st._rows.filter(passesFacets));
+    };
+
+    let timer;
+    $("#as-q", v).oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { st.q = e.target.value.trim(); st.page = 1; load(); }, 280); };
+    $("#as-watch", v).onclick = () => { st.watched = !st.watched; st.page = 1; r7assets(v); };
+    $("#as-crit", v).onclick = () => { st.critical = !st.critical; st.page = 1; r7assets(v); };
+    $("#as-newp", v).onclick = () => { st.newports = !st.newports; st.page = 1; r7assets(v); };
+    const sx = $("#as-scope-x", v); if (sx) sx.onclick = () => { st.scope = ""; st.page = 1; history.replaceState(null, "", location.pathname + location.search + "#assets"); r7assets(v); };
+    const kick = async (mode, label) => {
+      try { const r = await api("/scan", { method: "POST", body: { mode } }); toast(r.ok ? `${label} started` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+      catch (e) { toast(e.message, true); }
+    };
+    $("#as-scan", v).onclick = () => kick("full", "Surface scan");
+    $("#as-wf", v).onclick = (e) => {
+      e.stopPropagation();
+      if (!st.selected.length) { toast("Select one or more assets first", true); return; }
+      const ips = [...st.selected];
+      const pop = qsMenu(e.currentTarget, `<div class="px-2 py-1.5 text-[11px] uppercase tracking-wide text-muted font-semibold">Run workflow · ${ips.length} selected</div>` + WF_ITEMS.map((t) => `<button data-bw="${esc(t)}" class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-surface2 truncate">${esc(t)}</button>`).join(""));
+      pop.querySelectorAll("[data-bw]").forEach((b) => b.onclick = () => {
+        pop.remove();
+        if (b.dataset.bw === "Scan now") scanIpsNow(ips);
+        else if (b.dataset.bw === "Set owner & LOB") setOwnerLobFor(ips);
+        else if (ips.length !== 1) toast("Tag applies to one asset at a time — select just one", true);
+        else runWorkflow("Tag Object", ips[0]);
+      });
+    };
+    $("#as-nessus", v).onclick = async () => {
+      if (!st.selected.length) { toast("Select one or more assets first", true); return; }
+      try { const r = await api("/scan", { method: "POST", body: { mode: "nessus", ips: st.selected } }); toast(r.ok ? `Nessus scan started for ${st.selected.length} selected assets` : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
+      catch (e) { toast(e.message, true); }
+    };
+    await load();
+  }
 
   /* ---------------------------------------------------------------- 2.4 Identities — only what reconnaissance actually collected (no directory / AD / agent source) ---------------------------------------------------------------- */
   const R7_PRIV_LOCAL = ["root", "admin", "administrator", "postmaster", "webmaster", "hostmaster", "abuse", "sysadmin", "devops", "security"];
@@ -134,8 +506,61 @@
   }
 
   /* ---------------------------------------------------------------- 2.6 Certificates ---------------------------------------------------------------- */
+  function r7certList(raw, ip, port, first, last) {
+    const t = jparse(raw, null); if (!t || typeof t !== "object") return null;
+    if (!Object.keys(t).length) return null;
+    const subj = String(t.subject || "");
+    const cn = subj.includes("=") ? subj.split("=").slice(1).join("=") : subj;
+    const exp = t.expires || (t.not_valid_after || null);
+    // days left from the expiry date against today (floor, like the Certificates page); the scan-time days_left only
+    // when no date is stored — reading it first froze the countdown at the day of the scan
+    const expMs = exp ? tsDate(exp).getTime() : NaN;
+    const dl = !isNaN(expMs) ? Math.floor((expMs - Date.now()) / 864e5) : (t.days_left != null ? t.days_left : null);
+    const key = ip + ":" + port;
+    return {
+      key, ip, port,
+      name: `${ip}-tcp-${port}`,
+      cn: cn || `CN=${ip}`,
+      issuer: t.self_signed ? "Self-signed" : (t.issuer || "Unknown issuer"),
+      expires: exp, days: dl,
+      serial: t.serial || "—",
+      ksize: t.key || "—",
+      sig: t.sig_algo ? String(t.sig_algo).toUpperCase().replace(/-with-/i, " with ") : "—",
+      proto: (t.protocols || [])[0] || (t.tls_version ? String(t.tls_version).toUpperCase() : "—"),
+      wild: String(cn).startsWith("*"),
+      first, last, grade: t.grade || "",
+    };
+  }
 
-  /* Certificates: certweb.js (VIEWS.certificates) */
+  async function r7certificates(v) {
+    const rq = state.routeQuery || {};
+    state.qcertsFilter = rq.ips ? { ips: rq.ips, domain: rq.domain || "" } : null;
+    const [wb, pr] = await Promise.all([api("/web?size=500").catch(() => ({ rows: [] })), api("/ports?state=open&size=500").catch(() => ({ rows: [] }))]);
+    const by = {};
+    (wb.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen); if (c && !by[c.key]) { c.asn = r.asn; by[c.key] = c; } });
+    (pr.rows || []).forEach((r) => { const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen); if (c && !by[c.key]) { c.asn = r.asn; by[c.key] = c; } });
+    const rows = Object.values(by).filter((c) => !state.qcertsFilter?.ips || state.qcertsFilter.ips.split(",").includes(c.ip)).sort((a, b) => (a.days == null ? 9e9 : a.days) - (b.days == null ? 9e9 : b.days));
+    rows.forEach((c) => { c._s = [c.name, c.cn, c.issuer, c.proto, c.sig, c.ksize, c.serial].join(" "); });
+    await qpage(v, "qcerts", state.qcertsFilter?.domain ? `Certificates · ${state.qcertsFilter.domain}` : "All Certificates", "CERTIFICATE",
+      ["Name", "Common Name", "Issuer", "ASN", "Expires", "Days Until Expiration", "Key Size", "Signature Algorithm", "Protocol", "Testing Status", r7qi("Severity"), "First Discovered", "Last Discovered"], "Name",
+      r7local(rows),
+      (c) => { const ck = qreg("cert", c.key, c); const sev = c.days == null ? "" : c.days < 0 ? "High" : c.days < 30 ? "Medium" : (/\bf\b|f$/i.test(String(c.grade)) ? "Medium" : ""); return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
+        <td class="pl-5 pr-2 py-3.5">${r7link(c.name, `data-qkind="cert" data-qrow="${esc(ck)}"`)}</td>
+        <td class="px-2 py-3.5 text-fg2 break-all">${esc(c.cn)}</td>
+        <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[260px]" title="${esc(c.issuer)}">${esc(c.issuer)}</span></td>
+        <td class="px-2 py-3.5 font-mono">${esc(c.asn || "—")}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.expires)}</td>
+        <td class="px-2 py-3.5 tnum ${c.days == null ? "text-fg2" : c.days < 0 ? "text-crit font-semibold" : c.days < 30 ? "text-serious" : "text-fg2"}" data-sv="${c.days == null ? 9e9 : c.days}">${c.days == null ? "—" : c.days < 0 ? "Expired" : c.days}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${esc(c.ksize)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${esc(c.sig)}</td>
+        <td class="px-2 py-3.5 text-fg2">${esc(c.proto)}</td>
+        <td class="px-2 py-3.5">${c.days == null ? r7unknown : r7notRev}</td>
+        <td class="px-2 py-3.5">${r7sev(sev)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.first)}</td>
+        <td class="px-2 py-3.5 text-fg2 whitespace-nowrap">${r7date(c.last)}</td>
+        <td class="relative px-2 py-3.5 text-right"><button data-qm-open class="btn btn-ghost size-7 grid place-items-center text-muted" aria-label="Workflows">${ph("dots-three-vertical", "text-[14px]")}</button>${wfMenu("CERTIFICATE", c.ip)}</td></tr>`; },
+      "No SSL certificates yet. A certificate is read from every HTTPS service a full scan reaches. Run a full scan on a seed that exposes port 443 or another TLS service to start.");
+  }
 
   /* ---------------------------------------------------------------- 2.7 Domains ---------------------------------------------------------------- */
   const r7isAddr = (v) => /^\d{1,3}(\.\d{1,3}){3}$/.test(String(v || "")) || String(v || "").includes(":");
@@ -291,14 +716,13 @@
     if (viewStale(v)) return;
     const camps = pt.rows || [];
     const assets = (ov.assets && ov.assets.assets) || ov.hosts_up || 0;
-    // every open service (the /ports call above is a 500-row sample for the target hint; its length capped this at 500)
-    const validated = ov.open_ports || (pr.rows || []).length || 0;
+    const validated = (pr.rows || []).length || ov.open_ports || 0;
     const paths = camps.reduce((a, c) => a + ((c.steps || []).filter((s) => s.status === "done").length), 0);
     const findings = camps.reduce((a, c) => a + (c.findings || 0), 0);
     const crit = (ov.vulns && ov.vulns.critical) || 0;
     const dayAgo = Date.now() - 864e5;
     const sameDay = camps.filter((c) => c.last_run_at && tsDate(c.last_run_at).getTime() >= dayAgo).length;
-    const coverage = assets ? Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100)) : 0;   // no invented 6 % floor
+    const coverage = assets ? Math.max(6, Math.min(100, Math.round((Math.min(validated, assets * 6) / Math.max(1, assets * 6)) * 100))) : 0;
     const stat = (n, l, go) => `<button ${go ? `data-vgo="${go}"` : "disabled"} class="text-left ${go ? "group cursor-pointer" : "cursor-default"}"><div class="stat-indigo">${fmt(n)}</div><div class="text-[14px] text-[#3c4048] mt-1.5 inline-flex items-center gap-1 ${go ? "group-hover:text-accent" : ""} transition-colors">${l}${go ? ph("caret-right", "text-[11px]") : ""}</div></button>`;
     const kpis = `<div class="r7card px-5 py-5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-y-5 gap-x-4">
       ${stat(assets, "Assets under continuous validation", "assets")}
@@ -390,8 +814,384 @@
     });
   }
 
-  /* Workspace (Query Builder), Saved Queries and Widgets: query.js. The old client-side query console that sampled
-     500 rows per type was retired in the round-6 bug sweep (query.js replaced it; nothing routed to it). */
+  /* ---------------------------------------------------------------- 2.10 Workspace — query console ---------------------------------------------------------------- */
+  const R7_QUERIES = [
+    { k: "ipaddress", label: "IP Addresses", q: "MATCH (m:IpAddress) return m.value, m.ip_version, m.network, m.public, m.first_seen order by m.last_seen desc" },
+    { k: "networkservice", label: "Network Services", q: "MATCH (m:NetworkService) return m.ip, m.port, m.protocol, m.service, m.application_protocol, m.risk order by m.risk desc" },
+    { k: "domain", label: "Domains", q: "MATCH (m:Domain) return m.value, m.registrar, m.active, m.first_seen order by m.last_seen desc" },
+    { k: "certificate", label: "Certificates", q: "MATCH (m:Certificate) return m.subject_common_name, m.issuer, m.not_valid_after, m.days_until_expiration order by m.days_until_expiration asc" },
+    { k: "machine", label: "Assets", q: "MATCH (m:Machine) return m.name, m.os_family, m.class, m.asset_type, m.last_seen order by m.last_seen desc" },
+    { k: "identity", label: "Identities", q: "MATCH (m:Identity) return m.name, m.type, m.source, m.target, m.first_seen, m.last_seen order by m.last_seen desc" },
+    { k: "user", label: "Users", q: "MATCH (m:Identity) return m.name, m.type, m.source, m.target order by m.name asc" },
+  ];
+
+  /* Query engine. MATCH (m:Label) loads that label's rows from the stored model, then the query's own
+     RETURN / WHERE / ORDER BY / LIMIT are applied to them. A filter on a property the label does not carry
+     is an error, not a silent no-op — the console never returns rows the query did not ask for. */
+  const R7_WS_LAB = { IpAddress: "ipaddress", NetworkService: "networkservice", Domain: "domain", Certificate: "certificate", Machine: "machine", Identity: "identity", User: "identity" };
+
+  async function r7wsVulnIndex() {
+    const d = await api("/vulns?status=open&size=2000").catch(() => ({ rows: [] }));
+    const byIp = {}, bySvc = {};
+    const add = (m, k, v) => { const s = m[k] || (m[k] = { count: 0, max_cvss: 0, kev: false }); s.count++; s.max_cvss = Math.max(s.max_cvss, Number(v.cvss) || 0); s.kev = s.kev || !!v.kev; };
+    (d.rows || []).forEach((v) => { if (!v.ip) return; add(byIp, v.ip, v); if (v.port != null) add(bySvc, v.ip + ":" + v.port, v); });
+    return { byIp, bySvc };
+  }
+  const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - tsDate(iso).getTime()) / 864e5)));
+
+  async function r7wsRows(key) {
+    if (key === "identity") {
+      const ids = await r7identityRows();
+      return { total: ids.length, rows: ids.map((x) => ({ name: x.name, type: x.type, source: x.src, target: x.scope || "",
+        privileged: !!x.adm, first_seen: x.first, last_seen: x.last, _r: x })) };
+    }
+    if (key === "machine") {
+      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const rows = (d.rows || []).map((r) => { const a = r7assetRow(r), s = vi.byIp[a.ip] || { count: 0, max_cvss: 0, kev: false };
+        return { name: a.name, ip: a.ip, os_family: r7osGuess(r), class: "Machine", asset_type: a.pub ? "Internet-facing host" : "Private-range host",
+          network: a.network, public: a.pub, organization: a.org, risk: a.risk, open_ports: (r.ports || []).length || r.open_ports || 0,
+          first_seen: r.first_seen, last_seen: a.last, seen_days: ageDays(r.first_seen), idle_days: ageDays(a.last),
+          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+      return { total: d.total ?? rows.length, rows };
+    }
+    if (key === "ipaddress") {
+      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const rows = (d.rows || []).map((r) => { const s = vi.byIp[r.ip] || { count: 0, max_cvss: 0, kev: false };
+        return { value: r.ip, ip_version: String(r.ip).includes(":") ? "V6" : "V4", network: r.netname || "—", public: isPublicIp(r.ip),
+          hostname: r.hostname || "", organization: r.org || r.asn_holder || "—", country: r.country || "", risk: r.risk || 0,
+          first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
+          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+      return { total: d.total ?? rows.length, rows };
+    }
+    if (key === "networkservice") {
+      const [d, vi] = await Promise.all([api("/ports?state=open&size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
+      const rows = (d.rows || []).map((r) => { const s = vi.bySvc[r.ip + ":" + r.port] || { count: 0, max_cvss: 0, kev: false };
+        return { ip: r.ip, port: r.port, protocol: r.proto || "tcp", service: r.service || "", application_protocol: r.http || "",
+          product: [r.product, r.version].filter(Boolean).join(" ") || "", tls: !!r.tls, risk: r.risk || 0, evidence: r.evidence || "",
+          first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
+          vuln_count: r.findings || s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
+      return { total: d.total ?? rows.length, rows };
+    }
+    if (key === "domain") {
+      const [dm, sd, hs] = await Promise.all([api("/domains").catch(() => ({ rows: [] })), api("/subdomains").catch(() => ({ rows: [] })), api("/hosts?size=500").catch(() => ({ rows: [] }))]);
+      const rows = [...(dm.rows || []).map((r) => ({ value: r.value, type: r7domType(r.value), registrar: r.registrar || "", active: (r.hosts || 0) > 0,
+          subdomains: r.subdomains || 0, expiry: r.expiry || "", first_seen: r.created_at, last_seen: r.last_scan_at || "", _r: r })),
+        ...(sd.rows || []).map((r) => ({ value: r.host, type: r7domType(r.host), registrar: "", active: (jparse(r.ips, []) || []).length > 0,
+          subdomains: 0, expiry: "", first_seen: r.first_seen, last_seen: r.last_seen, _r: r }))];
+      // hostnames seen on assets are listed on the Domains page, so :Domain must expose the same set of names
+      (hs.rows || []).forEach((h) => {
+        if (!h.hostname || rows.some((x) => x.value === h.hostname)) return;
+        rows.push({ value: h.hostname, type: r7domType(h.hostname), registrar: "", active: !!h.up, subdomains: 0, expiry: "", first_seen: h.first_seen, last_seen: h.last_seen, _r: h });
+      });
+      return { total: rows.length, rows };
+    }
+    const [wb, pr] = await Promise.all([api("/web?size=500").catch(() => ({ rows: [] })), api("/ports?state=open&size=500").catch(() => ({ rows: [] }))]);
+    const seen = {}, rows = [];
+    [...(wb.rows || []), ...(pr.rows || [])].forEach((r) => {
+      const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen);
+      if (!c || seen[c.key]) return; seen[c.key] = 1;
+      rows.push({ name: c.name, ip: c.ip, port: c.port, subject_common_name: c.cn, issuer: c.issuer,
+        not_valid_after: c.expires || "", days_until_expiration: c.days == null ? null : c.days,
+        key_size: c.ksize, signature_algorithm: c.sig, protocol: c.proto, wildcard: c.wild,
+        first_seen: c.first, last_seen: c.last, _r: c });
+    });
+    return { total: rows.length, rows };
+  }
+
+  const r7wsLit = (raw) => { const s = String(raw || "").trim().replace(/[();]+$/, "");
+    if (/^'[^']*'$/.test(s) || /^"[^"]*"$/.test(s)) return s.slice(1, -1);
+    if (/^(true|false)$/i.test(s)) return s.toLowerCase() === "true";
+    if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+    return s.replace(/^`+/, ""); };
+  const r7wsNum = (v) => (v === true ? 1 : v === false ? 0 : v == null || v === "" ? NaN : Number(v));
+  const r7wsStr = (v) => (v == null ? "" : String(v).toLowerCase());
+  function r7wsTest(val, op, lit) {
+    if (op === "contains") return r7wsStr(val).includes(r7wsStr(lit));
+    if (op === "starts with") return r7wsStr(val).startsWith(r7wsStr(lit));
+    if (op === "ends with") return r7wsStr(val).endsWith(r7wsStr(lit));
+    const bothNum = !Number.isNaN(r7wsNum(val)) && !Number.isNaN(r7wsNum(lit));
+    const eq = bothNum ? r7wsNum(val) === r7wsNum(lit) : typeof lit === "boolean" ? !!val === lit : r7wsStr(val) === r7wsStr(lit);
+    if (op === "=" || op === "==") return eq;
+    if (op === "!=" || op === "<>") return !eq;
+    const cmp = bothNum ? (r7wsNum(val) < r7wsNum(lit) ? -1 : r7wsNum(val) > r7wsNum(lit) ? 1 : 0)
+      : r7wsStr(val).localeCompare(r7wsStr(lit));
+    return op === "<" ? cmp < 0 : op === ">" ? cmp > 0 : op === "<=" ? cmp <= 0 : cmp >= 0;
+  }
+
+  const r7wsField = (t) => { const x = String(t || "").trim().replace(/\s+as\s+\w+$/i, ""); return x.includes(".") ? x.replace(/^[^.]+\./, "") : ""; };
+  const r7wsFieldsOf = (q) => { const m = / return (.*?)(?: order | limit |$)/i.exec(" " + String(q || "").replace(/\s+/g, " ").trim() + " ");
+    return m ? [...new Set(m[1].split(",").map(r7wsField).filter(Boolean))] : []; };
+
+  function r7wsParse(q) {
+    const s = " " + String(q || "").replace(/\s+/g, " ").trim() + " ";
+    if (/match[\s\S]*?\)\s*-|->|<-/i.test(s)) throw new Error("Relationship patterns are not evaluated by this console — query one object type at a time, e.g. MATCH (m:Machine) RETURN m.name.");
+    if ((s.match(/\bmatch\b/gi) || []).length > 1) throw new Error("One MATCH clause per query — this console reads a single object type at a time.");
+    const lab = (/match\s*\(\s*\w+\s*:\s*(\w+)/i.exec(s) || [])[1] || "";
+    const key = R7_WS_LAB[lab.replace(/^./, (c) => c.toUpperCase())] || R7_WS_LAB[lab] || "";
+    if (!key) throw new Error("Expected a single node pattern, e.g. MATCH (m:IpAddress).");
+    const wm = / where (.*?)(?: return | order | limit |$)/i.exec(s);
+    const rm = / return (.*?)(?: order | limit |$)/i.exec(s);
+    if (rm && /\(/.test(rm[1])) throw new Error("Aggregations such as count() or collect() are not evaluated by this console — return properties instead.");
+    const om = / order (?:by )?(.*?)(?: limit |$)/i.exec(s);
+    const lm = / limit (\d+)/i.exec(s);
+    return { key, lab, fields: r7wsFieldsOf(s), distinct: /\bdistinct\b/i.test(s), where: wm ? wm[1].trim() : "", order: om ? om[1].trim() : "", limit: lm ? +lm[1] : 0 };
+  }
+
+  function r7wsConds(where) {
+    if (!where) return [];
+    if (/\bor\b/i.test(where)) throw new Error("This console filters with AND only — OR expressions are not evaluated.");
+    return where.split(/\band\b/i).map((c) => {
+      const m = /^([\w.]+)\s*(>=|<=|<>|!=|starts with|ends with|contains|=|<|>)\s*(.+)$/i.exec(c.trim());
+      if (!m) throw new Error(`Could not parse the filter “${c.trim()}”.`);
+      return { field: r7wsField(m[1]) || m[1].trim(), op: m[2].toLowerCase(), lit: r7wsLit(m[3]) };
+    });
+  }
+
+  function r7wsApply(rows, p) {
+    const props = rows.length ? Object.keys(rows[0]).filter((k) => k !== "_r") : [];
+    const check = (label, fields) => {
+      if (!rows.length || !fields.length) return;
+      const missing = fields.filter((f) => !(f in rows[0]));
+      if (missing.length) throw new Error(`:${p.lab} has no property ${missing.map((f) => "m." + f).join(", ")} (${label}). Properties on this type: ${props.join(", ")}.`);
+    };
+    const conds = r7wsConds(p.where);
+    check("used in WHERE", conds.map((c) => c.field));
+    check("used in RETURN", p.fields);
+    let out = conds.length ? rows.filter((r) => conds.every((c) => r7wsTest(r[c.field], c.op, c.lit))) : rows.slice();
+    const total = out.length;
+    if (p.order) {
+      const terms = p.order.split(",").map((t) => { const m = /^([\w.]+)(?:\s+(asc|desc))?$/i.exec(t.trim()); return m ? { field: r7wsField(m[1]) || m[1], dir: (m[2] || "asc").toLowerCase() } : null; }).filter(Boolean);
+      check("used in ORDER BY", terms.map((t) => t.field));
+      const known = terms.filter((t) => t.field in (out[0] || rows[0] || {}));
+      if (known.length) out.sort((a, b) => known.reduce((d, t) => {
+        const num = !Number.isNaN(r7wsNum(a[t.field])) && !Number.isNaN(r7wsNum(b[t.field]));
+        const c = num ? r7wsNum(a[t.field]) - r7wsNum(b[t.field]) : r7wsStr(a[t.field]).localeCompare(r7wsStr(b[t.field]));
+        return d || (t.dir === "desc" ? -c : c);
+      }, 0));
+    }
+    if (p.limit) out = out.slice(0, p.limit);
+    return { rows: out, matched: total };
+  }
+
+  const R7_WS_BOOL = { public: 1, active: 1, privileged: 1, kev: 1, tls: 1, wildcard: 1 };
+  const R7_WS_NUM = { port: 1, risk: 1, vuln_count: 1, max_cvss: 1, open_ports: 1, subdomains: 1, seen_days: 1, idle_days: 1, days_until_expiration: 1 };
+  const R7_WS_DATE = { first_seen: 1, last_seen: 1, not_valid_after: 1, expiry: 1 };
+  const R7_WS_IP = { value: 1, ip: 1 };
+  function r7wsCell(field, v) {
+    if (v == null || v === "") return `<span class="text-[#6b7280]">—</span>`;
+    if (R7_WS_DATE[field]) return `<span class="tnum">${r7date(v)}</span>`;
+    if (field === "kev") return r7boolPill(!!v);
+    if (R7_WS_BOOL[field]) return r7boolPill(!!v);
+    if (field === "risk") return riskPill(Number(v) || 0);
+    if (R7_WS_NUM[field]) return `<span class="tnum ${field === "days_until_expiration" && Number(v) < 0 ? "text-crit" : ""}">${esc(typeof v === "number" ? String(v) : fmt(v))}</span>`;
+    if (R7_WS_IP[field] && /^[0-9a-f:.]{4,}$/i.test(String(v))) return `<span class="r7link font-mono text-[12.5px]">${esc(v)}</span>`;
+    return esc(v);
+  }
+
+  /* visual query builder — composes an openCypher MATCH from object type + one filter + order + limit */
+  function openQueryBuilder(st, v) {
+    const labelOf = (q) => { const m = /:\s*(\w+)/.exec(q || ""); return m ? m[1] : "Machine"; };
+    const fieldsOf = (q) => { const seg = /return\s+([\s\S]+?)(?:\s+order\b|$)/i.exec(q || ""); if (!seg) return []; return seg[1].split(",").map((s) => s.trim().replace(/\s+as\s+\w+$/i, "")).filter((s) => /^m\./.test(s)); };
+    let pick = st.sel || "ipaddress";
+    const props = state.r7wsProps = state.r7wsProps || {};   // per type, read once from the rows the engine actually loads
+    let fs = [];
+    const opts = R7_QUERIES.map((x) => `<option value="${x.k}" ${x.k === pick ? "selected" : ""}>${esc(x.label)}</option>`).join("");
+    const render = () => {
+      const fldOpts = (sel) => fs.map((f) => `<option value="${esc(f)}" ${f === sel ? "selected" : ""}>${esc(f.replace("m.", ""))}</option>`).join("") || '<option value="m.name">name</option>';
+      m.panel.querySelector("[data-fields]").innerHTML = `
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Filter field</span><select data-f1 class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
+        <div class="grid grid-cols-2 gap-2"><label class="block"><span class="text-[12px] text-[#3c4048]">Operator</span><select data-op class="${r7inp} mt-1.5 cursor-pointer">${["=", "!=", "CONTAINS", ">", "<"].map((o) => `<option>${o}</option>`).join("")}</select></label>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Value</span><input data-val class="${r7inp} mt-1.5" placeholder="value"/></label></div>
+        <div class="grid grid-cols-2 gap-2"><label class="block"><span class="text-[12px] text-[#3c4048]">Order by</span><select data-ord class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Direction</span><select data-dirn class="${r7inp} mt-1.5 cursor-pointer"><option value="desc">desc</option><option value="asc">asc</option></select></label></div>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Limit</span><input data-lim type="number" value="50" class="${r7inp} mt-1.5"/></label>`;
+    };
+    const build = async () => {
+      const cur = R7_QUERIES.find((x) => x.k === pick) || R7_QUERIES[0];
+      m.panel.dataset.label = labelOf(cur.q);
+      if (!props[pick]) {
+        m.panel.querySelector("[data-fields]").innerHTML = `<div class="text-[12.5px] text-[#6b7280]">${ph("circle-notch", "text-[13px] spin")} Reading ${esc(m.panel.dataset.label)} properties from stored rows…</div>`;
+        const loaded = await r7wsRows(pick).catch(() => ({ rows: [] }));
+        props[pick] = Object.keys(loaded.rows[0] || {}).filter((k) => k !== "_r").map((k) => "m." + k);
+      }
+      fs = props[pick].length ? props[pick] : fieldsOf(cur.q);
+      render();
+    };
+    const m = r7modal({ title: "Query Builder", icon: "stack", submitLabel: "Build query", wide: true,
+      body: `<div class="text-[12.5px] text-[#6b7280]">Compose a query across the unified model. The fields listed are the properties this deployment has on ${esc((R7_QUERIES.find((x) => x.k === pick) || {}).label || "objects")} rows. The generated openCypher loads into the editor.</div>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Object type</span><select data-type class="${r7inp} mt-1.5 cursor-pointer">${opts}</select></label>
+        <div data-fields class="space-y-3"></div>`,
+      onSubmit: (panel, close) => {
+        const lab = panel.dataset.label || "Machine";
+        const f1 = panel.querySelector("[data-f1]").value, op = panel.querySelector("[data-op]").value, val = panel.querySelector("[data-val]").value.trim();
+        const ord = panel.querySelector("[data-ord]").value, dirn = panel.querySelector("[data-dirn]").value, lim = +panel.querySelector("[data-lim]").value || 50;
+        const ret = (fs.length ? fs : ["m"]).join(", ");
+        const lit = /^[\d.]+$/.test(val) ? val : `'${val}'`;
+        const where = (f1 && val) ? ` WHERE ${f1} ${op === "CONTAINS" ? `CONTAINS '${val}'` : `${op} ${lit}`}` : "";
+        const order = ord ? ` ORDER BY ${ord} ${dirn.toUpperCase()}` : "";
+        const q = `MATCH (m:${lab})${where} RETURN ${ret}${order} LIMIT ${lim}`;
+        st.sel = pick; st.q = q; st.ran = false;
+        const ta = $("#ws-q", v); if (ta) ta.value = q; close(); $("#ws-run", v)?.click();
+      } });
+    m.panel.querySelector("[data-type]").onchange = (e) => { pick = e.target.value; build(); };
+    build();
+  }
+
+  async function r7workspace(v) {
+    const st = state.r7ws = Object.assign({ sel: "identity", q: "", ran: false }, state.r7ws || {});
+    const cur = () => R7_QUERIES.find((x) => x.k === st.sel) || R7_QUERIES[5];
+    if (!st.q) st.q = cur().q;
+    const chip = (x) => `<button data-wsq="${x.k}" class="r7chip transition-colors" style="${x.k === st.sel ? "background:#17181c;color:#fff" : ""}">${esc(x.label)}</button>`;
+    v.innerHTML = `<div class="space-y-4 anim">
+      <div class="flex flex-wrap items-center gap-2">
+        ${R7_QUERIES.map(chip).join("")}
+        <span class="ml-auto flex flex-wrap items-center gap-2">
+          <button id="ws-builder" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("stack", "text-[14px]")}Query Builder</button>
+          <button id="ws-types" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("eye", "text-[14px]")}Show all types</button>
+          <button id="ws-model" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("graph", "text-[14px]")}Unified asset model</button></span></div>
+      <div class="r7card overflow-hidden">
+        <div class="px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b border-[#e4e6eb]">
+          <div class="flex items-center gap-2.5">${ph("terminal-window", "text-[17px] text-[#3c4048]")}
+            <div class="text-[18px] font-semibold text-[#17181c]">Workspace</div>
+            <span class="r7pill-nr">Advanced query</span></div>
+          <div class="text-[13px] text-[#6b7280] break-all hidden md:block" id="ws-kind">${esc((R7_QUERIES.find((x) => x.k === st.sel) || R7_QUERIES[0]).label)} · openCypher</div></div>
+        <div style="background:#1c1f24" class="px-4 py-4">
+          <textarea id="ws-q" spellcheck="false" rows="8" class="w-full rounded-lg p-4 outline-none tnum-none" style="background:#12141a;color:#e8edf5;border:1px solid #2a2f38;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:13.5px;line-height:1.6;min-height:170px;resize:vertical">${esc(st.q)}</textarea>
+          <div class="flex flex-wrap items-center gap-2 mt-3">
+            <button id="ws-run" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("play-circle", "text-[15px]")}Run query</button>
+            <button id="ws-save" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("bookmark-simple", "text-[14px]")}Save</button>
+            <span id="ws-meta" class="ml-auto text-[12.5px] tnum" style="color:#8b94a3">No results yet</span></div></div>
+        <div id="ws-out" class="border-t border-[#e4e6eb]"></div></div></div>`;
+    const out = $("#ws-out", v), meta = $("#ws-meta", v);
+    const fail = (msg) => { out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]">${esc(msg)}</div>`; };
+    const table = (cols, rows, note) => {
+      out.innerHTML = `<div class="overflow-x-auto"><table class="text-[14px] w-full min-w-[720px]"><thead><tr class="border-b border-[#e4e6eb] text-left">${cols.map((c) => `<th class="px-3 py-2.5 text-[13px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5">${esc(c)}</th>`).join("")}</tr></thead>
+        <tbody>${rows.length ? rows.map((r) => r7tr(r.map((c, i) => `<td class="px-3 py-2.5 ${i ? "text-[#3c4048]" : ""} ${i ? "" : "font-medium text-[#17181c]"}">${c}</td>`).join(""))).join("")
+          : `<tr><td colspan="${cols.length}" class="px-5 py-10 text-center text-[13px] text-[#6b7280]">No records match this query.</td></tr>`}</tbody></table></div>
+        ${note ? `<div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280]">${esc(note)}</div>` : ""}`;
+    };
+    const run = async () => {
+      meta.textContent = "Executing query…";
+      out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]"><span class="animate-pulse">Executing…</span></div>`;
+      const t0 = Date.now();
+      try {
+        const p = r7wsParse(st.q);
+        const loaded = await r7wsRows(p.key);
+        if (viewStale(v)) return;
+        const res = r7wsApply(loaded.rows, p);
+        const allCols = p.fields.length ? p.fields : r7wsFieldsOf((R7_QUERIES.find((x) => x.k === p.key) || {}).q);
+        const cols = allCols.slice(0, 10);
+        const shown = p.distinct ? [...new Map(res.rows.map((r) => [cols.map((c) => String(r[c] ?? "")).join("\u0001"), r])).values()] : res.rows;
+        st.sel = p.key;
+        const kindEl = $("#ws-kind", v); if (kindEl) kindEl.textContent = `${(R7_QUERIES.find((x) => x.k === p.key) || {}).label || p.lab} · openCypher`;
+        v.querySelectorAll("[data-wsq]").forEach((x) => { const on = x.dataset.wsq === p.key; x.style.background = on ? "#17181c" : "#e8ebf0"; x.style.color = on ? "#fff" : "#17181c"; });
+        table(cols, shown.map((r) => cols.map((c) => r7wsCell(c, r[c]))),
+          `${fmt(shown.length)} of ${fmt(loaded.total)} :${p.lab} ${shown.length === res.matched ? "returned" : `returned · ${fmt(res.matched)} matched`}`
+          + `${p.distinct ? " · DISTINCT" : ""}${p.where ? ` · WHERE ${p.where}` : ""}${p.limit ? ` · LIMIT ${fmt(p.limit)}` : ""}`
+          + (allCols.length > cols.length ? ` · table shows the first ${cols.length} of ${allCols.length} returned properties` : "")
+          + (p.key === "identity" ? " · identities come from reconnaissance and imported breach data; there is no directory source, so MFA state is not known" : "")
+          + (["machine", "ipaddress", "networkservice"].includes(p.key) ? " · every property shown is measured by this deployment's scans" : ""));
+        st.ran = true;
+        meta.textContent = `${fmt(shown.length)} result${shown.length === 1 ? "" : "s"} · ${Date.now() - t0} ms`;
+      } catch (e) { fail("Query failed: " + (e && e.message ? e.message : "unreachable")); meta.textContent = "Error"; }
+    };
+    v.querySelectorAll("[data-wsq]").forEach((b) => b.onclick = () => {
+      st.sel = b.dataset.wsq; st.q = cur().q;
+      v.querySelectorAll("[data-wsq]").forEach((x) => { x.style.background = x === b ? "#17181c" : "#e8ebf0"; x.style.color = x === b ? "#fff" : "#17181c"; });
+      $("#ws-q", v).value = st.q;
+      run();
+    });
+    $("#ws-q", v).oninput = (e) => { st.q = e.target.value; };
+    $("#ws-run", v).onclick = run;
+    $("#ws-save", v).onclick = async () => {
+      const label = (R7_QUERIES.find((x) => x.k === st.sel) || {}).label || "Assets";
+      const name = await askText({ title: "Save this query", label: "Query name", value: `${label} query`, verb: "Save query", icon: "bookmark-simple", hint: "Saved queries are kept in this browser and listed under Saved Queries." }); if (!name) return;
+      const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type: label, q: st.q, by: "aether.admin", vis: "Private", last: new Date().toISOString() }); store.set(SQ_KEY, c.slice(0, 100));
+      toast(`Saved “${name}” to Saved Queries`);
+    };
+    $("#ws-builder", v).onclick = () => openQueryBuilder(st, v);
+    $("#ws-types", v).onclick = () => {
+      const body = `<div class="text-[12.5px] text-[#6b7280]">Every object type in the unified asset model. Pick one to load its list query.</div>
+        <div class="grid sm:grid-cols-2 gap-2 mt-1">${R7_QUERIES.map((x) => `<button data-wtype="${x.k}" class="text-left rounded-lg border border-[#e4e6eb] p-3 hover:border-[#2b4bf2] hover:bg-[#f7f9ff] transition-colors">
+          <div class="text-[14px] font-semibold text-[#17181c]">${esc(x.label)}</div>
+          <div class="text-[12px] text-[#6b7280] font-mono mt-1 break-all">${esc(x.q.slice(0, 64))}…</div></button>`).join("")}</div>`;
+      const m = r7modal({ title: "Unified asset model types", icon: "graph", readonly: true, cancelLabel: "Close", body });
+      m.panel.querySelectorAll("[data-wtype]").forEach((b) => b.onclick = () => { const k = b.dataset.wtype; st.sel = k; st.q = (R7_QUERIES.find((x) => x.k === k) || {}).q || st.q; $("#ws-q", v).value = st.q; m.close(); render(); });
+    };
+    $("#ws-model", v).onclick = () => { location.hash = "assetgraph"; };
+    out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]">Press <span class="text-[#17181c] font-medium">Run query</span> to execute against the unified model.</div>`;
+    meta.textContent = "No results yet";
+    if (state.r7wsRun) { state.r7wsRun = false; run(); }
+  }
+
+  /* ---------------------------------------------------------------- 2.11 Saved Queries ---------------------------------------------------------------- */
+  /* Shipped queries are real: each one is a query this console's engine can execute against stored data,
+     so a saved query's name describes what its WHERE clause actually selects. */
+  const sqDefault = (type) => { const w = R7_QUERIES.find((q) => q.k === SQ_TYPE_WS[type]); return w ? w.q : "MATCH (m:Machine) RETURN m.name, m.ip, m.asset_type, m.risk, m.last_seen ORDER BY m.risk DESC"; };
+  const R7_SHIPPED = [
+    ["Assets with no vulnerability findings", "Assets", "MATCH (m:Machine) WHERE m.vuln_count = 0 RETURN m.name, m.ip, m.asset_type, m.open_ports, m.last_seen ORDER BY m.last_seen DESC LIMIT 50"],
+    ["Assets with a CVSS 9 or higher finding", "Assets", "MATCH (m:Machine) WHERE m.max_cvss >= 9 RETURN m.name, m.ip, m.vuln_count, m.max_cvss, m.risk ORDER BY m.max_cvss DESC LIMIT 50"],
+    ["Internet-facing assets with a high-risk service", "Assets", "MATCH (m:Machine) WHERE m.public = true AND m.risk >= 80 RETURN m.name, m.ip, m.risk, m.open_ports, m.last_seen ORDER BY m.risk DESC LIMIT 50"],
+    ["Discovered in the last 30 days", "IP Addresses", "MATCH (m:IpAddress) WHERE m.seen_days <= 30 RETURN m.value, m.hostname, m.network, m.public, m.first_seen ORDER BY m.first_seen DESC LIMIT 50"],
+    ["sys.ipaddress-list-query", "IP Addresses", ""],
+    ["sys.networkservice-list-query", "Network Services", ""],
+    ["sys.certificate-list-query", "Certificates", ""],
+    ["sys.domain-list-query", "Domains", ""],
+    ["sys.machine-list-query", "Assets", ""],
+    ["sys.user-list-query", "Identities", ""],
+    ["Privileged identities", "Identities", "MATCH (m:Identity) WHERE m.privileged = true RETURN m.name, m.type, m.source, m.target ORDER BY m.name ASC LIMIT 50"],
+    ["Expired or expiring certificates", "Certificates", "MATCH (m:Certificate) WHERE m.days_until_expiration <= 30 RETURN m.subject_common_name, m.issuer, m.not_valid_after, m.days_until_expiration ORDER BY m.days_until_expiration ASC LIMIT 50"],
+    ["Services with a CISA KEV finding", "Network Services", "MATCH (m:NetworkService) WHERE m.kev = true RETURN m.ip, m.port, m.service, m.vuln_count, m.max_cvss ORDER BY m.max_cvss DESC LIMIT 50"],
+  ];
+  const SQ_KEY = "aether.savedqueries.v1";   // user-created / workspace-saved queries
+  const SQ_DEL = "aether.savedqueries.del";  // names of shipped queries the user removed
+  const SQ_TYPE_WS = { "IP Addresses": "ipaddress", "Network Services": "networkservice", "Assets": "machine", "Identities": "identity", "Certificates": "certificate", "Domains": "domain", "Users": "user" };
+  async function r7savedqueries(v) {
+    const [ov, tg] = await Promise.all([api("/overview").catch(() => ({})), api("/targets").catch(() => ({ rows: [] }))]);
+    const custom = store.get(SQ_KEY, []);
+    const del = store.get(SQ_DEL, []);
+    const rows = R7_SHIPPED.map(([name, type, q], i) => ({
+      id: "sys:" + name, name, type, lock: true, q: q || sqDefault(type), by: "Aether Attack Surface Management",
+      last: null, vis: "Organization",
+      _s: name + " " + type,
+    })).filter((r) => !del.includes(r.name));
+    (tg.rows || []).forEach((t) => rows.push({
+      id: "tgt:" + t.id, name: `${t.label || t.value} — shadow discovery`, type: "IP Addresses", lock: false, q: sqDefault("IP Addresses"), by: t.owner || "aether.admin",
+      last: t.last_scan_at, vis: "Private", _s: (t.label || "") + " " + (t.value || "") + " IP Addresses",
+    }));
+    custom.forEach((c) => rows.unshift({ id: c.id, name: c.name, type: c.type || "Assets", lock: false, q: c.q, by: c.by || "aether.admin", last: c.last || null, vis: c.vis || "Private", _s: c.name + " " + (c.type || "") }));
+    if (viewStale(v)) return;
+    v.innerHTML = `<div class="space-y-4 anim"><div id="sq-body"></div></div>`;
+    r7cardTable($("#sq-body", v), {
+      key: "r7sq", qid: "sq-q", ph: "Search queries…",
+      cols: [["Name", 1], ["Type", 1], ["Last Run", 1], ["Created By", 1], ["Visibility", 1], ["", 0]],
+      rows: () => rows, title: (n) => `${fmt(n)} Saved Queries`,
+      empty: "No saved queries yet — build one in Workspace and press Save.",
+      ctrl: `<a href="#workspace" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}Query</a>`,
+      row: (r) => r7tr(`
+        <td class="pl-5 pr-2 py-3.5"><span class="inline-flex items-center gap-2">${r.lock ? `<span class="text-[#6b7280] shrink-0">${ph("lock", "text-[13px]")}</span>` : ""}${r7link(r.name, `data-sqgo="${esc(r.type)}"`)}</span></td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r.last ? r7date(r.last) : r7unspec}</td>
+        <td class="px-2 py-3.5 text-[#17181c] whitespace-nowrap">${esc(r.by)}</td>
+        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.vis)}</td>
+        <td class="px-2 py-3.5 text-right whitespace-nowrap">
+          <button data-sq-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
+          <button data-sq-act="Execute" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Execute</button>
+          <button data-sq-act="Copy" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Copy</button>
+          <button data-sq-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
+      after: (host) => {
+        const find = (id) => rows.find((x) => x.id === id);
+        host.querySelectorAll("[data-sqgo]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); location.hash = ({ "IP Addresses": "qips", "Network Services": "qservices", "Assets": "assets", "Identities": "identities", "Certificates": "certificates", "Domains": "domains" })[a.dataset.sqgo] || "workspace"; });
+        host.querySelectorAll("[data-sq-act]").forEach((b) => b.onclick = (e) => {
+          e.preventDefault(); e.stopPropagation();
+          const r = find(b.dataset.id); if (!r) return; const act = b.dataset.sqAct;
+          if (act === "Execute" || act === "Edit") { state.r7ws = { sel: SQ_TYPE_WS[r.type] || "machine", q: r.q, ran: false }; state.r7wsRun = act === "Execute"; location.hash = "workspace"; }
+          else if (act === "Copy") { const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name: r.name + " (copy)", type: r.type, q: r.q, by: "aether.admin", vis: "Private" }); store.set(SQ_KEY, c.slice(0, 100)); toast("Query copied — edit it in Saved Queries"); render(); }
+          else if (act === "Delete") { if (r.lock) return; if (r.id.startsWith("sys:")) { const d = store.get(SQ_DEL, []); d.push(r.name); store.set(SQ_DEL, d); } else { store.set(SQ_KEY, store.get(SQ_KEY, []).filter((x) => x.id !== r.id)); } toast("Saved query removed"); render(); }
+        });
+      },
+    });
+  }
 
   /* ---------------------------------------------------------------- 2.12 Reference Lists ---------------------------------------------------------------- */
   const RL_KEY = "aether.referencelists.v1";
@@ -622,7 +1422,7 @@
     nmap: { sw: "nmap_enabled", i: "target", cat: "Port & Service Discovery", note: "Without masscan it also finds the open ports (top 1,000 + major ports; the full 65,535 sweep needs masscan unless switched on below).",
       fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)"), r7f("udp_host_timeout", "UDP per-host timeout (seconds)"),
                r7f("nmap_version_intensity", "Version probes: light / full / 0-9 (empty = light, full on Complete)"), r7f("nmap_script_timeout", "Time limit per NSE script (seconds)"),
-               r7f("nmap_vuln_scripts", "Vulnerability scripts: ssl-heartbleed, smb-protocols (0 / 1)"),
+               r7f("nmap_vuln_scripts", "Vulnerability scripts: vulners, ssl-heartbleed, smb-protocols (0 / 1)"),
                r7f("nmap_full_sweep_without_masscan", "Full 65,535-port nmap sweep when masscan is missing (0 / 1, slow)"),
                r7f("verify_workers", "Hosts verified at once (one nmap each)"), r7f("identity_workers", "RDAP / whois lookups at once")] },
     naabu: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Runs in the fast discovery phase — switch it with “Fast port discovery” in Settings → Scan pipeline." },
@@ -1294,6 +2094,20 @@
 
   /* ---------------------------------------------------------------- 2.15 Import Feeds — spec §5 ---------------------------------------------------------------- */
 
+  function openFeedSchedule(f) {
+    const inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
+    const back = el(`<div class="easm-drawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
+    const panel = el(`<div class="easm-drawer fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] r7card p-0">
+      <div class="px-5 py-4 border-b border-[#e4e6eb] flex items-center gap-2.5">${ph("clock", "text-[18px]")}<div class="text-[15px] font-semibold text-[#17181c]">Schedule · ${esc(f.name)}</div><button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7] text-[#6b7280]">${ph("x", "text-[16px]")}</button></div>
+      <form data-form class="p-5 space-y-3">
+        <div class="text-[12.5px] text-[#6b7280]">Set how often this feed re-imports scan data for <span class="font-mono text-[#17181c]">${esc(f.prof.split("· ")[1] || "")}</span>.</div>
+        <label class="block"><span class="text-[12px] text-[#3c4048]">Repeat every</span><select data-mins class="${inp} mt-1.5 cursor-pointer">${[[0, "Off (manual only)"], [60, "Hourly"], [360, "Every 6 hours"], [1440, "Daily"], [10080, "Weekly"]].map(([v, l]) => `<option value="${v}" ${(+f.mins === v) ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <div class="flex justify-end gap-2 pt-1"><button type="button" data-x2 class="r7btn h-10 px-4">Cancel</button><button type="submit" class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">Save schedule</button></div></form></div>`);
+    document.body.append(back, panel);
+    const close = () => { back.remove(); panel.remove(); };
+    back.onclick = close; panel.querySelectorAll("[data-x],[data-x2]").forEach((b) => b.onclick = close); escClose(panel, close);
+    panel.querySelector("[data-form]").onsubmit = async (e) => { e.preventDefault(); const m = +panel.querySelector("[data-mins]").value; try { await api("/targets/" + f.tid, { method: "PUT", body: { schedule_minutes: m, enabled: 1 } }); toast(m ? `Scheduled — ${f.name} now runs ${m >= 1440 ? "daily" : m >= 60 ? "hourly" : "every " + m + " min"}` : `${f.name} set to manual only`); close(); render(); } catch (err) { toast(err.message, true); } };
+  }
 
   async function r7importfeeds(v) {
     const tg = await api("/targets").catch(() => ({ rows: [] }));
@@ -1348,10 +2162,10 @@
   }
 
   /* ---------------------------------------------------------------- register the views ---------------------------------------------------------------- */
-  const R7_ROUTES = ["identities", "domains", "vector", "referencelists", "workflows", "connectors", "importfeeds"];
+  const R7_ROUTES = ["assets", "identities", "certificates", "domains", "vector", "workspace", "savedqueries", "referencelists", "workflows", "connectors", "importfeeds"];
   Object.assign(VIEWS, {
-    identities: r7identities, domains: r7domains,
-    vector: r7vector, referencelists: r7referencelists,
+    assets: r7assets, identities: r7identities, certificates: r7certificates, domains: r7domains,
+    vector: r7vector, workspace: r7workspace, savedqueries: r7savedqueries, referencelists: r7referencelists,
     workflows: r7workflows, connectors: r7connectors, importfeeds: r7importfeeds,
   });
 

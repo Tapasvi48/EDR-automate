@@ -117,31 +117,10 @@ def _scope_ips(sc):
     return [r["ip"] for r in db.rows(f"SELECT ip FROM hosts WHERE {s}", prm)]
 
 
-def _seed_counts(where, prm):
-    """Hosts per seed under `where` (a hosts-table condition on alias h), counted by the one seed rule every list uses
-    (db.seed_match_sql: scanned under it, inside its range, or a name under its domain), so a bar equals the
-    #qips?target= list it opens. Grouping by hosts.target_id used to show a domain seed with 17 hosts while its list,
-    and the Overview's By seed card, held 689. A host can belong to several seeds; hosts under none count as "No seed"."""
-    seeds = db.rows("SELECT id, COALESCE(NULLIF(label,''), value) label, value FROM targets ORDER BY id")
-    out = []
-    for t in seeds:
-        ms, mp = db.seed_match_sql([t], "h")
-        out.append({"id": t["id"], "label": t["label"], "value": t["value"],
-                    "n": _n(f"SELECT COUNT(*) FROM hosts h WHERE {where} AND {ms}", list(prm) + mp)})
-    if seeds:
-        ms, mp = db.seed_match_sql(seeds, "h")
-        none = _n(f"SELECT COUNT(*) FROM hosts h WHERE {where} AND NOT ({ms})", list(prm) + mp)
-    else:
-        none = _n(f"SELECT COUNT(*) FROM hosts h WHERE {where}", list(prm))
-    if none:
-        out.append({"id": None, "label": "No seed", "value": "", "n": none})
-    out.sort(key=lambda x: (-x["n"], x["id"] is None, x["id"] or 0))
-    return out
-
-
 def _options():
     """Choices for the scope filter bar, with host counts."""
-    seeds = [x for x in _seed_counts("h.up=1", []) if x["id"] is not None]
+    seeds = db.rows("""SELECT t.id, COALESCE(NULLIF(t.label,''), t.value) label, t.value, COUNT(h.ip) n FROM targets t
+                       LEFT JOIN hosts h ON h.target_id=t.id AND h.up=1 GROUP BY t.id ORDER BY n DESC, t.id""")
     asns = db.rows("""SELECT asn value, MAX(asn_holder) label, COUNT(*) n FROM hosts WHERE up=1 AND COALESCE(asn,'')<>''
                       GROUP BY asn ORDER BY n DESC, asn LIMIT 60""")
     ccs = db.rows("""SELECT UPPER(country) value, COUNT(*) n FROM hosts WHERE up=1 AND COALESCE(country,'')<>''
@@ -188,21 +167,11 @@ def _cumulative_daily(sql_from_where, prm, col, days=30):
 
 
 # ------------------------------------------------------------------ Summary
-def _open_findings(sc, kind):
-    """The dashboard's open findings: open + in-progress, not retired / fixed / risk-accepted, not a telecom roll-up row
-    (vulnview.open_sql), of the evidence kind — the one definition vulnview.totals counts, so a tile's number and the
-    "N active · M total" beside it read the same rows. finding_where's own default (status 'open' alone) left the
-    in-progress findings out of the tiles while the totals counted them."""
-    fw, st = finding_where(dict(sc, vuln_evidence=kind, status="all"))
-    fw.add("status", vulnview.open_sql("v"))
-    return fw, st
-
-
 def tab_summary(sc, kind="active"):
     hs, hp = host_where(sc).sql()
     ss, sp = service_where(sc).sql()
     svc_from = "FROM ports p LEFT JOIN hosts h ON h.ip=p.ip"
-    fw, _st = _open_findings(sc, kind)
+    fw, _st = finding_where(dict(sc, vuln_evidence=kind))
     fs, fp = fw.sql()
     f_from = "FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip"
     ws, wp = _ip_scope(sc, "w.ip")
@@ -236,7 +205,9 @@ def tab_summary(sc, kind="active"):
     kpis["domains"] = len(dom["registered"])
     kpis["hostnames"] = dom["hostnames"]
 
-    by_seed = [x for x in _seed_counts(hs, hp) if x["n"]][:12]
+    by_seed = db.rows(f"""SELECT h.target_id id, COALESCE(NULLIF(t.label,''), t.value, 'No seed') label, COUNT(*) n
+                          FROM hosts h LEFT JOIN targets t ON t.id=h.target_id WHERE {hs} GROUP BY h.target_id
+                          ORDER BY n DESC LIMIT 12""", hp)
     by_asn = db.rows(f"""SELECT h.asn asn, MAX(h.asn_holder) holder, COUNT(*) n FROM hosts h WHERE {hs} AND COALESCE(h.asn,'')<>''
                          GROUP BY h.asn ORDER BY n DESC, h.asn LIMIT 10""", hp)
     by_country = db.rows(f"""SELECT UPPER(h.country) country, COUNT(*) n FROM hosts h WHERE {hs} AND COALESCE(h.country,'')<>''
@@ -286,7 +257,7 @@ def _engine(token):
 
 
 def tab_vulns(sc, kind="active"):
-    fw, _st = _open_findings(sc, kind)
+    fw, _st = finding_where(dict(sc, vuln_evidence=kind))
     fs, fp = fw.sql()
     f_from = "FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip"
     tot = db.one(f"""SELECT COUNT(*) n, COUNT(DISTINCT v.ip) hosts, SUM(v.kev=1) kev,
@@ -640,11 +611,10 @@ def tab_changes(sc):
         except (TypeError, ValueError):
             s["duration_s"] = None
     latest = next((s for s in scans if s["status"] in ("ok", "done", "finished", "completed") and s.get("finished_at")), None)
-    totals, seen = {}, {}
+    totals = {}
     for r in db.rows(f"SELECT c.kind, COUNT(*) n FROM changes c WHERE {cs} GROUP BY c.kind", cp):
         f = change_family(r["kind"])
         totals[f] = totals.get(f, 0) + r["n"]
-        seen.setdefault(f, set()).add(str(r["kind"] or ""))
     days = 30
     base = db.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
     daily = {k: [0] * days for k, _l, _x in _CHANGE_FAMILIES}
@@ -661,8 +631,7 @@ def tab_changes(sc):
     top_hosts = db.rows(f"""SELECT c.ip, MAX(h.hostname) hostname, COUNT(*) n FROM changes c LEFT JOIN hosts h ON h.ip=c.ip
                             WHERE {cs} AND c.at>=? GROUP BY c.ip ORDER BY n DESC, c.ip LIMIT 8""", cp + [db.iso(base)])
     return {
-        # the change kinds behind each family, so a family's number opens #changes?kind=… holding exactly those rows
-        "families": [{"key": k, "label": lab, "kinds": sorted(set(kinds) | seen.get(k, set()))} for k, lab, kinds in _CHANGE_FAMILIES],
+        "families": [{"key": k, "label": lab} for k, lab, _ in _CHANGE_FAMILIES],
         "latest": {"scan": latest["id"], "started_at": latest["started_at"], "finished_at": latest["finished_at"],
                    "changes": latest["changes"], "total": latest["total_changes"]} if latest else None,
         "kpis": {"total": sum(totals.values()), "open": open_n, **{k: totals.get(k, 0) for k in fam_labels}},

@@ -48,10 +48,6 @@ def channels(s):
 
 def _post(url, body, headers=None, verify=True, timeout=10):
     """POST JSON. Returns (ok, detail). TLS verification can be turned off for an on-box Splunk with a self-signed cert."""
-    from . import outside
-    why = outside.offline_destination_refusal(url)
-    if why:   # an offline install posts only to on-premises endpoints
-        return False, why
     data = body if isinstance(body, bytes) else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **(headers or {})})
     ctx = None

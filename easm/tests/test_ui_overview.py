@@ -218,7 +218,7 @@ class OverviewInsightsTests(unittest.TestCase):
         self.assertEqual((inv["identities"], inv["privileged_identities"]), (2, 1))   # admin@ counted once
         seeds = {s["id"]: s for s in d["seeds"]}
         self.assertEqual((seeds[1]["hosts"], seeds[1]["services"], seeds[1]["findings"], seeds[1]["critical"], seeds[1]["kev"]),
-                         (3, 5, 3, 3, 2))   # .3 was scanned under seed 2 but lies in seed 1's range: both lists hold it
+                         (2, 5, 3, 3, 2))
         self.assertEqual(seeds[2]["hosts"], 1)
 
     def test_fast_on_many_rows(self):

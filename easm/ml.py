@@ -256,7 +256,7 @@ def insights():
     if risky_n:
         cards.append({
             "title": "High-risk services facing the internet",
-            "body": "%d open service%s scored >=80 risk. Each is a candidate for firewalling or removal."
+            "body": "%d open service%s scored >=80 risk. Each is a prioritised candidate for firewalling or removal."
                     % (risky_n, "" if risky_n == 1 else "s"),
             "severity": "high", "metric": risky_n, "href": "#qservices",
         })
@@ -311,8 +311,7 @@ def insights():
         })
 
     # g) most-exploitable single asset
-    from . import priority as _prio   # the exploitability ranking is prioritisation: only while it is switched on
-    top = asset_priority(limit=1) if _prio.enabled() else []
+    top = asset_priority(limit=1)
     if top:
         t = top[0]
         drv = t["drivers"][0] if t["drivers"] else "combined exposure"

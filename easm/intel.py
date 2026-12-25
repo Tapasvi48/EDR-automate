@@ -51,22 +51,23 @@ def _get(url, timeout=20, params=None, retries=2):
     return None, last or "request failed"
 
 
+# addresses no outside registry or internet database knows: private (RFC 1918 / ULA), loopback, link-local, CGNAT,
+# "this network", multicast and reserved. (The documentation ranges stay "public": they appear only in examples.)
+_NON_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"))
+
+
 def is_public(value):
-    """True only for a globally routable address: false for private (RFC 1918 / ULA), loopback, link-local, CGNAT
-    (100.64.0.0/10), benchmarking (198.18.0.0/15), documentation, "this network", multicast and reserved addresses.
-    No RDAP / routing / InternetDB service has a record of those, so such an address is never sent to one."""
-    from . import outside
-    return outside.is_global_address(value)
-
-
-def may_lookup(ip):
-    """(ok, reason): whether an outside lookup about this address may be made at all."""
-    from . import outside
-    if outside.offline():
-        return False, "offline install (EASM_OFFLINE=1): outside lookups are switched off"
-    if is_ip(ip) and not is_public(ip):
-        return False, "private / reserved address: no public registry or internet-database record"
-    return True, ""
+    """False for an address no RDAP / routing / InternetDB service has a record of (private, loopback, link-local,
+    CGNAT, multicast, reserved): such an address is never sent to an outside service."""
+    try:
+        a = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return not any(a.version == n.version and a in n for n in _NON_PUBLIC)
 
 
 def is_ip(value):
@@ -106,9 +107,6 @@ def _event(obj, action):
 
 def rdap_ip(ip):
     """RDAP whois for an IP via rdap.org (follows the bootstrap redirect to the owning RIR). Returns (dict, err)."""
-    ok, why = may_lookup(ip)
-    if not ok or not is_ip(ip):
-        return None, why or "not an IP address"
     data, err = _get(f"https://rdap.org/ip/{ip}")
     if err or not isinstance(data, dict):
         return None, err or "no RDAP data"
@@ -203,9 +201,6 @@ def _rir_of(data):
 # ------------------------------------------------------------------ BGP routing (RIPEstat, keyless)
 def routing(ip):
     """The announced BGP prefix and its origin AS(es) for an IP. Returns (dict, err)."""
-    ok, why = may_lookup(ip)
-    if not ok or not is_ip(ip):
-        return None, why or "not an IP address"
     data, err = _get("https://stat.ripe.net/data/prefix-overview/data.json", params={"resource": ip})
     if err or not isinstance(data, dict):
         return None, err or "no routing data"
@@ -221,8 +216,8 @@ def routing(ip):
 def host_identity(ip):
     """{asn, asn_holder, netname, country, org} for one IP — the 'who owns this / where is it routed' summary used to
     group hosts on the dashboard and the host page. Cached per /24 so a whole range costs one pair of lookups."""
-    if not may_lookup(ip)[0] or not is_ip(ip):
-        return {}   # no registry record outside the public address space (or an offline install): nothing to ask
+    if not is_public(ip):
+        return {}   # no registry record outside the public address space: nothing to ask
     try:
         key = ".".join(ip.split(".")[:3]) if "." in ip else ip
     except Exception:  # noqa: BLE001
@@ -274,12 +269,6 @@ def passive_profile(ip_or_host, settings=None):
     host = ip_or_host.strip()
     ip = host
     resolved = ""
-    from . import outside
-    if outside.offline() and not is_ip(host):
-        out = {"query": host, "ip": "", "resolved": "", "whois": None, "routing": None,
-               "passive": {"ports": [], "vulns": [], "hostnames": [], "cpes": [], "tags": []},
-               "errors": {"scope": "offline install (EASM_OFFLINE=1): outside lookups are switched off"}}
-        return out
     if not is_ip(host):
         import socket
         try:
@@ -292,9 +281,8 @@ def passive_profile(ip_or_host, settings=None):
     if not ip:
         out["errors"]["resolve"] = "could not resolve host name"
         return out
-    ok, why = may_lookup(ip)
-    if not ok:
-        out["errors"]["scope"] = why
+    if not is_public(ip):
+        out["errors"]["scope"] = "private / reserved address: no public registry or internet-database record"
         return out
     # the three lookups are independent remote calls — run them together so a cold profile costs the slowest one,
     # not the sum (sequentially this took ~25s and the host drawer looked frozen)
