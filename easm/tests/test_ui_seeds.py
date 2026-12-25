@@ -148,7 +148,9 @@ class SeedsApiTests(unittest.TestCase):
         self.assertEqual(d["total"], 31)
         self.assertEqual(len(d["rows"]), 25)
         self.assertEqual(d["ports"], 31)
-        self.assertEqual(d["assets_link"], "#assets?cidr=198.18.0.0/24")
+        self.assertEqual(d["assets_link"], "#assets?tab=hosts&target=1")
+        # the list the link opens holds exactly the assets the panel counts (?cidr= left out 198.18.1.1)
+        self.assertEqual(self.get("/api/easm/explore/hosts", target=1, size=1)["total"], d["total"])
         d2 = self.get("/api/easm/discovery/seeds/1/assets", size=25, page=2)
         self.assertEqual(len(d2["rows"]), 6)
         d3 = self.get("/api/easm/discovery/seeds/1/assets", q="mysql")
@@ -163,7 +165,8 @@ class SeedsApiTests(unittest.TestCase):
         self.assertEqual(d["total"], 1)
         self.assertEqual(d["subdomains"][0]["host"], "api.demo.example")
         self.assertEqual(d["subdomains"][0]["ips"], ["198.19.1.2"])
-        self.assertEqual(d["assets_link"], "#assets?domain=demo.example")
+        self.assertEqual(d["assets_link"], "#assets?tab=hosts&target=2")
+        self.assertEqual(self.get("/api/easm/explore/hosts", target=2, size=1)["total"], d["total"])
 
     # -------------------------------------------------- validation
     def test_validate_entries(self):

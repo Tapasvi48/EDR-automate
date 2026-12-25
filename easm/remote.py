@@ -42,6 +42,20 @@ def _iso(dt=None):
     return db.iso(dt)
 
 
+def _norm_ts(v):
+    """A pushed time stamp as this console's own UTC ISO form, or '' when it is not a date-time. A laptop that sent
+    '2026-12-23T15:30:00+05:30' (or no 'Z') was compared as text with stored UTC stamps, so an older scan could pass as
+    newer (or the reverse) and be applied over newer results."""
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    return db.iso(d if d.tzinfo else d.replace(tzinfo=timezone.utc))
+
+
 def _age_seconds(ts):
     if not ts:
         return None
@@ -452,7 +466,7 @@ def ingest(job, payload, cancelled=False):
         failed_by_ip.setdefault(str(f.get("ip") or ""), set()).add(str(f.get("engine") or "").lower())
 
     recs = {}
-    host_rows = payload.get("hosts") or []
+    host_rows = [h for h in (payload.get("hosts") or []) if isinstance(h, dict)]
 
     def rec(ip):
         if ip not in recs:
@@ -468,23 +482,35 @@ def ingest(job, payload, cancelled=False):
         r["os_guess"] = h.get("os_guess") or ""
         r["os_source"] = h.get("os_source") or ""
     refuted = {}   # ip -> {(port, proto)} the worker's nmap probed and did not find open (check_note set)
+    errors = []
+    # one malformed row (no port, a port that is not a number, a row that is not an object) used to raise here, outside
+    # the per-host guard below, and the whole upload was lost as "Could not ingest"; it is now skipped and named
     for p in payload.get("ports") or []:
-        ip = str(p.get("ip") or "")
-        if ip:
-            rec(ip)["ports"].append(_port(p))
-            if p.get("check_note"):
-                refuted.setdefault(ip, set()).add((int(p["port"]), p.get("proto") or "tcp"))
+        try:
+            ip = str(p.get("ip") or "")
+            if ip:
+                row = _port(p)
+                rec(ip)["ports"].append(row)
+                if p.get("check_note"):
+                    refuted.setdefault(ip, set()).add((row["port"], row["proto"]))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            errors.append(f"ignored a malformed port row ({str(p)[:60]})")
     for v in payload.get("vulns") or []:
-        ip = str(v.get("ip") or "")
-        if ip:
-            rec(ip)["vulns"].append(_vuln(v))
+        try:
+            ip = str(v.get("ip") or "")
+            if ip:
+                rec(ip)["vulns"].append(_vuln(v))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            errors.append(f"ignored a malformed finding row ({str(v)[:60]})")
     files = store_media(payload.get("media"), f"node{job.get('node_id') or 0}")
     for w in payload.get("web") or []:
-        ip = str(w.get("ip") or "")
-        if ip:
-            rec(ip)["web"].append(_web(w, files))
+        try:
+            ip = str(w.get("ip") or "")
+            if ip:
+                rec(ip)["web"].append(_web(w, files))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            errors.append(f"ignored a malformed web row ({str(w)[:60]})")
 
-    errors = []
     applied = 0
     for ip in sorted(recs):
         try:
@@ -650,8 +676,13 @@ def push(node, body):
     than one already applied for the same seed is refused, so a late or replayed upload cannot undo newer results. A
     seed this console does not have yet is created, pinned to the laptop's scanner entry and with no schedule of its
     own, so this console never starts scans of it by itself."""
-    src_id = int(body.get("source_scan_id") or 0)
+    try:
+        src_id = int(body.get("source_scan_id") or 0)
+    except (TypeError, ValueError):
+        src_id = 0   # a malformed id was a 500; it is the sender's bad request
     target = body.get("target") or {}
+    if not isinstance(target, dict):
+        target = {}
     payload = body.get("payload")
     value = str(target.get("value") or "").strip()
     if src_id <= 0 or not value or not isinstance(payload, dict):
@@ -671,18 +702,22 @@ def push(node, body):
             if res is not None and not res.get("duplicate"):
                 return {"ok": True, "scan_id": done["scan_id"], "target_id": rj["target_id"], **res}
         return {"ok": True, "duplicate": True, "scan_id": done["scan_id"]}
-    started = str(body.get("started_at") or "")
+    started = _norm_ts(body.get("started_at"))
     newer = db.one("""SELECT MAX(source_started_at) t FROM sync_pushes WHERE node_id=? AND LOWER(target_value)=LOWER(?)""",
                    (node["id"], value))
     if newer and newer.get("t") and started and started < newer["t"]:
         raise PushRefused(409, "a newer scan of this seed was already synced; this older one is not applied over it")
     c = db.get_conn()
     t = db.one("SELECT * FROM targets WHERE LOWER(value)=LOWER(?)", (value,))
+    try:
+        max_ips = int(target.get("max_ips") or max(1, min(size or 1, 65536)))
+    except (TypeError, ValueError):
+        max_ips = max(1, min(size or 1, 65536))
     if not t:
         cur = c.execute("""INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, profile,
                                                note, created_at, surface, created_by, scanner_id)
                            VALUES (?,?,?,1,1,0,?, 'standard', ?, ?, 'external', ?, ?)""",
-                        (str(target.get("label") or value)[:200], kind, value, int(target.get("max_ips") or max(1, min(size or 1, 65536))),
+                        (str(target.get("label") or value)[:200], kind, value, max_ips,
                          f"Added by the synced console {node['name']}", _iso(), f"sync:{node['name']}"[:80], node["id"]))
         c.commit()
         t = db.one("SELECT * FROM targets WHERE id=?", (cur.lastrowid,))

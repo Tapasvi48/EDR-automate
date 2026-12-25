@@ -21,6 +21,7 @@
   };
   // replaceState while typing, pushState for a deliberate filter change — back / forward then walk the filters
   EX.setUrl = (route, obj, push) => {
+    if (state.route !== route) return;   // a late answer for a page the reader already left must not rewrite the address
     // the page's Active / Passive / All choice (active.js) stays in the address next to the filters
     if (window.FMODE && FMODE.ROUTES.has(route)) obj = Object.assign({}, obj, FMODE.link(route));
     const q = EX.qs(obj), h = "#" + route + (q ? "?" + q : "");
@@ -34,7 +35,9 @@
   EX.download = async (path, label) => {
     toast(`Preparing ${label || "the export"}…`);
     try {
-      const r = await fetch("/api/easm" + path, { credentials: "same-origin" });
+      // the page's Active / Passive / All choice rides along as it does on every api() read (active.js), so the
+      // Findings counts in the file are the ones the table shows (the download used to fall back to active)
+      const r = await fetch("/api/easm" + (typeof fmodePath === "function" ? fmodePath(path) : path), { credentials: "same-origin" });
       if (r.status === 401 && typeof onAuthLost === "function") onAuthLost();
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
       const blob = await r.blob();

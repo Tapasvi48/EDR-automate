@@ -29,7 +29,7 @@ from . import attribution, auth, confidence, db, evidence, integrations, intel, 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source", with_likely=True)
 from .cache import cached_call
-from . import gzipbody, nettrust, sync, ui_certweb
+from . import gzipbody, nettrust, outside, sync, ui_certweb
 
 # a console behind a TLS-inspecting proxy (Zscaler …) trusts its root CA for intel feeds and local scans:
 # EASM_EXTRA_CA_FILE=/path/to/root.crt, or a folder mounted at /certs (docs/zscaler-and-https.md)
@@ -131,7 +131,7 @@ def _startup():
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
     threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings),
-                                     None if scanner.offline() else _quiet(sources.backfill_cves),
+                                     None if outside.offline() else _quiet(sources.backfill_cves),
                                      _quiet(scanner.recompute_host_risks),
                                      # re-assess what depends on code / settings, not on a scan: confidence of every
                                      # finding, its priority, and why each asset is attributed to the organisation
@@ -2055,12 +2055,11 @@ def ports(request: Request):
 @app.get("/api/easm/vulns")
 def vulns(request: Request):
     p = dict(request.query_params)
-    # status: one value, several separated by | (open|in-progress), or "all"; in-progress also matches the old
-    # "accepted" state the table shows under the same label
-    st = str(p.get("status") or "open").strip().lower() or "open"
+    # status: one value, several separated by | (open|in-progress), or "all"
+    # each status matches only itself (in-progress used to pull in every risk-accepted row too); no status given =
+    # vulnview's "open" (open + in progress), the definition every dashboard count uses
+    st = str(p.get("status") or "").strip().lower() or "open|in-progress"
     sts = [x for x in st.split("|") if x in _VULN_STATUSES + (vulnview.RETIRED,)]
-    if "in-progress" in sts and "accepted" not in sts:
-        sts.append("accepted")
     # Telecom exposure classifications are useful inventory context, not vulnerability findings.
     w, prm = ([f"v.status IN ({','.join('?' * len(sts))})"], list(sts)) if sts else ([], [])
     w.append("v.vuln_id NOT LIKE 'telco-exposure-%'")
@@ -2092,8 +2091,11 @@ def vulns(request: Request):
         w.append("v.ip=?")
         prm.append(p["ip"])
     if p.get("port"):
+        try:
+            prm.append(int(p["port"]))
+        except ValueError:
+            raise HTTPException(400, "port must be a number")
         w.append("v.port=?")
-        prm.append(int(p["port"]))
     if p.get("new") == "1":
         w.append("v.baselined=0")
     if p.get("source"):
@@ -2733,6 +2735,8 @@ def host_tags(ip: str, data: dict = Body(...)):
     tags = data.get("tags")
     if isinstance(tags, str):
         tags = tags.split(",")
+    if tags is not None and not isinstance(tags, list):   # a number here was a 500 (iterating an int)
+        raise HTTPException(400, "tags must be a list or a comma-separated text")
     joined = ",".join(dict.fromkeys(str(t).strip()[:40] for t in (tags or []) if str(t).strip()))
     conn = db.get_conn()
     changed = conn.execute("UPDATE hosts SET tags=? WHERE ip=?", (joined, ip)).rowcount
@@ -3565,16 +3569,18 @@ def asn_resolve(data: dict = Body(...)):
     if not m:
         raise HTTPException(400, "Enter an AS number such as AS64500")
     num = m.group(1)
-    import requests
+    if outside.offline():   # this used to call RIPEstat even on an offline install
+        raise HTTPException(503, "Offline install (EASM_OFFLINE=1): outside lookups are switched off, nothing was contacted")
+    sess = outside.Session()   # short connect limit and the per-service back-off of every other outside lookup
     try:
-        r = requests.get("https://stat.ripe.net/data/announced-prefixes/data.json", params={"resource": f"AS{num}"}, timeout=20)
+        r = sess.get("https://stat.ripe.net/data/announced-prefixes/data.json", params={"resource": f"AS{num}"}, timeout=20)
         r.raise_for_status()
         prefixes = sorted({p["prefix"] for p in (r.json().get("data") or {}).get("prefixes", []) if ":" not in p.get("prefix", "")},
                           key=lambda x: (db.ip_to_num(x.split("/")[0]) or 0))
         holder = ""
         for _try in range(2):  # RIPEstat occasionally drops a request; one retry is enough
             try:
-                h = requests.get("https://stat.ripe.net/data/as-overview/data.json", params={"resource": f"AS{num}"}, timeout=15).json()
+                h = sess.get("https://stat.ripe.net/data/as-overview/data.json", params={"resource": f"AS{num}"}, timeout=15).json()
                 holder = (h.get("data") or {}).get("holder") or ""
                 if holder:
                     break
@@ -5227,6 +5233,13 @@ def _own_404_detail(request: Request, exc):
     if _UNSAFE_DETAIL.search(detail):
         return None
     return detail[:300]
+
+
+@app.exception_handler(OverflowError)
+def number_out_of_range(request: Request, exc):
+    """An id or a day count past what SQLite / datetime can hold (/targets/99999999999999999999, ?first_days=1e11) was a
+    500 with a traceback in the log on ~20 endpoints; it is the caller's bad input."""
+    return JSONResponse({"detail": "A number in the request is out of range"}, status_code=400)
 
 
 @app.exception_handler(404)

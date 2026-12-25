@@ -67,7 +67,8 @@ def runtime_path():
 
 
 def offline():
-    return os.environ.get("EASM_OFFLINE", "0").strip().lower() in ("1", "true", "yes")
+    from . import outside   # one reading of EASM_OFFLINE (this copy missed "on")
+    return outside.offline()
 
 
 def _read(path):

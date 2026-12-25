@@ -256,7 +256,10 @@ def scan_detail(sid: int, request: Request):
     # coverage: every reason the scan may not have seen everything
     cov = []
     if r.get("interrupted_at"):
-        cov.append({"kind": "interrupted", "text": f"The scan was interrupted at {r['interrupted_at']} and resumed or stopped there"})
+        # the raw ISO stamp read as "2026-12-25T08:47:49Z" on the page: say it as a readable UTC time
+        at = str(r["interrupted_at"]).replace("T", " ").rstrip("Z")[:16]
+        cov.append({"kind": "interrupted", "at": r["interrupted_at"],
+                    "text": f"The scan was interrupted at {at} UTC and resumed or stopped there"})
     if str(r.get("status") or "").lower() in ("error", "cancelled", "partial"):
         cov.append({"kind": "status", "text": r.get("message") or f"The scan ended as {r['status']}"})
     if row["hosts_down"]:
@@ -357,6 +360,9 @@ def scan_issue(sid: int, id: int = 0):
                         FROM scan_artifacts WHERE scan_id=? AND ip=? ORDER BY id DESC LIMIT 1""", (sid, v["ip"]))
     if art:
         art["output"] = _tail(art.get("output"), 6000)
+        # exact = the command of the tool that reported the finding; otherwise the latest command on the address, which
+        # the page must not present as the finding's own scanner output
+        art["exact"] = bool(tools) and art.get("tool") in tools
     return {"finding": v, "evidence": art}
 
 

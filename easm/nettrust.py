@@ -305,12 +305,17 @@ def check_interception(tls_host=None, tcp_probes=None, timeout=4.0, leaf=_leaf_d
                        tcp_open=_tcp_open):
     """Probe the path from this machine to the internet. -> dict with 'verdict' ('clean' | 'intercepted' |
     'unknown'), 'reasons' (list of plain sentences) and the raw observations."""
+    from . import outside
     tls_host = tls_host or os.environ.get("EASM_NETCHECK_TLS_HOST") or DEFAULT_TLS_HOST
     probes_spec = tcp_probes if tcp_probes is not None else (os.environ.get("EASM_NETCHECK_TCP") or DEFAULT_TCP_PROBES)
     res = {"tls_host": tls_host, "issuer": "", "interceptor": None, "public_chain": None, "tcp": [],
            "phantom_open": False, "proxy_env": [], "reasons": [], "verdict": "unknown", "checked_at": int(time.time())}
-    host, _, port = tls_host.partition(":")
-    port = int(port or 443)
+    if outside.offline():   # an offline install has no path to the internet to test: nothing is contacted
+        res["tls_error"] = "offline install (EASM_OFFLINE=1): the internet path is not tested"
+        res["offline"] = True
+        return res
+    host, _, port = tls_host.rpartition(":") if tls_host.count(":") == 1 else (tls_host, "", "")
+    port = int(port) if str(port).isdigit() else 443
     try:
         der = leaf(host, port, timeout)
         res["issuer"] = cert_issuer(der) if der else ""
@@ -361,6 +366,9 @@ def describe_check(res):
 
 
 def mode():
+    from . import outside
+    if outside.offline():   # EASM_OFFLINE=1: no interception check, it would reach out to the internet
+        return "off"
     m = (os.environ.get("EASM_NETCHECK") or "warn").strip().lower()
     return m if m in ("off", "warn", "strict") else "warn"
 

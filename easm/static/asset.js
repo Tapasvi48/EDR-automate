@@ -197,7 +197,7 @@
       const t = (id, label, icon, extra) => `<button data-ax-tab="${esc(id)}" class="apx-tab group h-11 shrink-0 inline-flex items-center gap-2 px-3 border-b-2 text-[13.5px] ${ui.tab === id ? "border-fg text-fg font-semibold" : "border-transparent text-muted hover:text-fg"}">${icon}<span>${esc(label)}</span>${extra || ""}</button>`;
       return t("general", "General", `<span class="size-[20px] rounded-full bg-fg text-surface grid place-items-center">${ph("target", "text-[12px]")}</span>`)
         + (d.sources || []).map((s) => t(s.id, s.label, `<span class="size-[20px] rounded-full bg-surface ring-1 ring-border grid place-items-center overflow-hidden">${srcIcon(s.id, 13)}</span>`,
-          `<span data-ax-copysrc="${esc(s.id)}" role="button" tabindex="0" class="text-muted hover:text-accent opacity-70" title="Copy the source record key">${ph("copy", "text-[13px]")}</span>`)).join("");
+          `<span data-ax-copysrc="${esc(s.id)}" role="button" tabindex="-1" aria-label="Copy the source record key" class="text-muted hover:text-accent transition-opacity ${ui.tab === s.id ? "opacity-70" : "opacity-0 group-hover:opacity-70"}" title="Copy the source record key">${ph("copy", "text-[13px]")}</span>`)).join("");
     }
 
     function openSrcPop(btn, key) {
@@ -259,8 +259,11 @@
       $p("[data-ax-title]").textContent = d.hostname ? `${d.hostname}` : ip;
       $p("[data-ax-title]").title = d.hostname ? `${d.hostname} · ${ip}` : ip;
       const last = (d.general || []).find((g) => g.key === "last_seen");
-      $p("[data-ax-sub]").innerHTML = `${d.hostname ? `<span class="font-mono">${esc(ip)}</span><span class="text-border">|</span>` : ""}<span>Risk</span>${typeof riskPill === "function" ? riskPill(d.risk || 0) : esc(d.risk)}
-        <span class="text-border">|</span><span>${(d.sources || []).length} sources</span>${last ? `<span class="text-border">|</span><span>Last seen ${esc(rel(last.values[0]))}</span>` : ""}
+      // each fact keeps its "|" with it, so a wrapped line never ends on a dangling separator (phone width)
+      const sep = (inner, first) => `<span class="inline-flex items-center gap-2 whitespace-nowrap">${first ? "" : `<span class="text-border" aria-hidden="true">|</span>`}${inner}</span>`;
+      $p("[data-ax-sub]").innerHTML = (d.hostname ? sep(`<span class="font-mono">${esc(ip)}</span>`, true) : "")
+        + sep(`<span>Risk</span>${typeof riskPill === "function" ? riskPill(d.risk || 0) : esc(d.risk)}`, !d.hostname)
+        + sep(`<span>${(d.sources || []).length} sources</span>`) + (last ? sep(`<span>Last seen ${esc(rel(last.values[0]))}</span>`) : "") + `
         <button data-ax-graph class="ml-1 inline-flex items-center gap-1 text-accent font-medium hover:underline">${ph("graph", "text-[13px]")}View graph</button>`;
       $p("[data-ax-graph]").onclick = () => { close(); location.hash = "graph?ip=" + enc(ip); };
       paint();

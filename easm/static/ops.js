@@ -34,7 +34,10 @@
       <span class="flex gap-1.5"><button data-${attr}="${Math.max(0, offset - limit)}" ${offset ? "" : "disabled"} class="btn btn-ghost h-8 px-2.5 disabled:opacity-40">${ph("caret-left", "text-[13px]")}</button>
       <button data-${attr}="${offset + limit}" ${offset + limit < total ? "" : "disabled"} class="btn btn-ghost h-8 px-2.5 disabled:opacity-40">${ph("caret-right", "text-[13px]")}</button></span></div>`;
   const loading = () => `<div class="py-12 grid place-items-center text-muted">${ph("circle-notch", "spin text-[22px]")}</div>`;
-  const debounce = (fn, ms = 280) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+  // a search typed just before leaving the page is dropped: it used to fire on the next page (Scan Records pulled the
+  // reader back to the list, Logbook / Domain security rewrote the new page's address)
+  const debounce = (fn, ms = 280) => { let t; return (...a) => { clearTimeout(t); const r = state.route, src = a[0] && a[0].target;
+    t = setTimeout(() => { if (state.route !== r || (src && src.isConnected === false)) return; fn(...a); }, ms); }; };
   const copyText = async (t) => { try { await navigator.clipboard.writeText(t); toast("Copied"); } catch { toast("Copy is not allowed here", true); } };
   const download = (name, text) => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
 
@@ -50,7 +53,7 @@
   const sevChips = (r) => {
     if (r.result === "running") return `<span class="text-[12px] text-muted">In progress</span>`;
     if (!r.issues) return `<span class="text-[12px] text-muted">No issues</span>`;
-    if (r.breakdown_partial && !SEVS.some(([k]) => r.severity[k])) return `<span class="text-[12px] text-fg2 tnum">${fmt(r.issues)} issues</span><span class="block text-[11px] text-muted">by severity: only kept for each seed's latest scan</span>`;
+    if (r.breakdown_partial && !SEVS.some(([k]) => r.severity[k])) return `<span class="text-[12px] text-fg2 tnum">${plural(r.issues, "issue")}</span><span class="block text-[11px] text-muted" title="The split by severity is kept for each seed's latest scan only; this is an earlier scan">severity split not kept for older scans</span>`;
     return `<span class="inline-flex flex-wrap gap-1">${SEVS.slice(0, 4).map(([k, l, bg, tx]) => `<span title="${l}" class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold tnum ${r.severity[k] ? bg + " " + tx : "bg-surface2 text-muted/70"}">${l[0]} ${fmt(r.severity[k])}</span>`).join("")}</span>`;
   };
 
@@ -90,7 +93,7 @@
         <td class="px-2 py-3.5">${sevChips(r)}</td>
         <td class="px-2 py-3.5 text-fg2"><span class="tnum">${fmt(r.answered)} of ${fmt(r.addresses)}</span><span class="block text-[11px] text-muted">addresses answered</span></td>
         <td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${fmtDur(r.duration_s)}</td>
-        <td class="px-2 py-3.5 text-right whitespace-nowrap">${resultCell(r)}${r.incomplete ? `<span class="block mt-0.5 text-[11px] text-warn">${ph("warning", "text-[11px]")} Incomplete coverage</span>` : ""}<span class="block text-[11.5px] text-muted mt-0.5" title="${esc(dfull(r.started_at))}">${esc(dfull(r.finished_at || r.started_at))}</span></td>
+        <td class="px-2 py-3.5 text-right whitespace-nowrap">${resultCell(r)}${r.message && (r.result === "failed" || r.result === "cancelled") ? `<span class="block mt-0.5 text-[11px] text-muted truncate max-w-[240px] ml-auto" title="${esc(r.message)}">${esc(r.message)}</span>` : ""}${r.incomplete && !(r.message && (r.result === "failed" || r.result === "cancelled")) ? `<span class="block mt-0.5 text-[11px] text-warn">${ph("warning", "text-[11px]")} Incomplete coverage</span>` : ""}<span class="block text-[11.5px] text-muted mt-0.5" title="${esc(dfull(r.started_at))}">${esc(dfull(r.finished_at || r.started_at))}</span></td>
         <td class="pl-2 pr-5 py-3.5 text-right"><span class="size-8 inline-grid place-items-center rounded-full border border-border text-accent">${ph("dots-three", "text-[16px]")}</span></td></tr>`).join("")}</tbody></table></div>${pager(d.total, f.offset, 25, "srp")}`
       : empty(f.status === "failed" ? "No failed or cancelled scans." : f.status === "running" ? "Nothing is running right now." : "No scans match these filters.", "clock-counter-clockwise");
     v.querySelectorAll("[data-srt]").forEach((b) => b.onclick = () => set({ status: b.dataset.srt }));
@@ -124,7 +127,8 @@
     const done = d.bucket !== "running";
     const box = (label, n, k) => { const m = SEVL[k]; return `<div class="rounded-lg ${m[2]} px-3.5 py-2.5 min-w-0"><div class="text-[12px] font-medium text-fg2">${label}</div><div class="text-[20px] font-semibold tnum ${n ? m[3] : "text-muted"}">${d.breakdown_partial && !SEVS.some(([x]) => d.severity[x]) ? "—" : fmt(n)}</div></div>`; };
     const fact = (label, value, sub) => `<div class="min-w-0"><div class="text-[12px] font-semibold text-fg">${label}</div><div class="text-[15px] text-fg mt-1 tnum">${value}</div>${sub ? `<div class="text-[12px] text-muted mt-1 leading-relaxed line-clamp-3" title="${esc(String(sub).replace(/<[^>]+>/g, ""))}">${sub}</div>` : ""}</div>`;
-    const cov = d.coverage || [];
+    // a failed / cancelled scan says why under its headline; the coverage box keeps the other reasons
+    const cov = (d.coverage || []).filter((c) => !(c.kind === "status" && d.message && (d.result === "failed" || d.result === "cancelled")));
     v.innerHTML = `<div class="space-y-5 anim">
       <div class="card p-5 sm:p-6">
         <div class="flex flex-wrap items-start gap-3">
@@ -132,9 +136,12 @@
             <h1 class="text-[24px] font-semibold text-fg leading-tight">${esc(scanTitle(d))} <span class="text-muted font-normal text-[17px] tnum">#${d.id}</span></h1>
             <div class="flex items-center gap-1.5 text-[12.5px] mt-1.5"><a href="#scans" class="text-fg2 underline underline-offset-2 hover:text-accent">Scan records</a>${ph("caret-right", "text-[11px] text-muted")}<span class="text-fg">Scan detail</span></div>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2.5 text-[12.5px]">
-              ${d.issues ? `<span class="inline-flex items-center gap-1.5 font-semibold text-fg">${ph("warning-fill", "text-crit text-[15px]")}${fmt(d.issues)} issue${d.issues === 1 ? "" : "s"} found</span>` : `<span class="inline-flex items-center gap-1.5 font-semibold text-fg">${ph("check-circle-fill", "text-good text-[15px]")}No issues found</span>`}
-              <span class="text-fg2">${done ? `Scan ${d.result === "failed" ? "failed" : d.result === "cancelled" ? "cancelled" : "completed"} ${esc(dfull(d.finished_at || d.started_at))}` : `Running since ${esc(dfull(d.started_at))}`}</span>
-              <span class="text-muted">· ${esc(d.seed)}${d.scope && d.scope !== d.seed ? ` <span class="font-mono text-[11.5px]">${esc(d.scope)}</span>` : ""}</span></div>
+              ${d.result === "failed" || d.result === "cancelled" ? `<span class="inline-flex items-center gap-1.5 font-semibold ${d.result === "failed" ? "text-crit" : "text-fg2"}">${ph(d.result === "failed" ? "x-circle-fill" : "prohibit", "text-[15px]")}Scan ${d.result === "failed" ? "failed" : "cancelled"}${d.issues ? ` · ${plural(d.issues, "issue")} recorded before it stopped` : ""}</span>`
+                : !done ? `<span class="inline-flex items-center gap-1.5 font-semibold text-accent">${ph("circle-notch", "spin text-[15px]")}Running${d.issues ? ` · ${plural(d.issues, "issue")} so far` : ""}</span>`
+                : d.issues ? `<span class="inline-flex items-center gap-1.5 font-semibold text-fg">${ph("warning-fill", "text-crit text-[15px]")}${fmt(d.issues)} issue${d.issues === 1 ? "" : "s"} found</span>` : `<span class="inline-flex items-center gap-1.5 font-semibold text-fg">${ph("check-circle-fill", "text-good text-[15px]")}No issues found</span>`}
+              <span class="text-fg2">${done ? `${d.result === "failed" ? "Stopped" : d.result === "cancelled" ? "Cancelled" : "Completed"} ${esc(dfull(d.finished_at || d.started_at))}` : `Running since ${esc(dfull(d.started_at))}`}</span>
+              <span class="inline-flex items-center gap-1 text-muted min-w-0">${ph("crosshair", "text-[13px]")}<span class="text-fg2">${esc(d.seed)}</span>${d.scope && d.scope !== d.seed ? ` <span class="font-mono text-[11.5px] truncate">${esc(d.scope)}</span>` : ""}</span></div>
+            ${(d.result === "failed" || d.result === "cancelled") && d.message ? `<div class="mt-2 text-[12.5px] ${d.result === "failed" ? "text-crit" : "text-fg2"}">${esc(d.message)}</div>` : ""}
           </div>
           <div class="flex flex-wrap items-center gap-2 relative w-full sm:w-auto">
             ${d.screenshots ? `<button id="sd-shots" class="btn btn-ghost h-10 px-3.5 inline-flex items-center gap-1.5">${ph("images", "text-[15px]")}Screenshots <span class="tnum text-muted">${fmt(d.screenshots)}</span></button>` : ""}
@@ -193,7 +200,7 @@
         <input id="si-ip" value="${esc(st.ip)}" placeholder="Target address" class="${inp} w-[170px] font-mono"/>
         <button id="si-clear" class="size-9 grid place-items-center rounded-lg border border-border text-muted hover:text-fg" title="Clear filters">${ph("x", "text-[14px]")}</button>
         <span id="si-count" class="ml-auto text-[12px] text-muted"></span></div>
-      <div class="grid lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] rounded-xl border border-border overflow-hidden min-h-[420px]">
+      <div class="grid lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] rounded-xl border border-border overflow-hidden min-h-[260px]">
         <div id="si-list" class="p-3 space-y-2 lg:border-r border-border bg-bg/40 max-h-[720px] overflow-y-auto"></div>
         <div id="si-det" class="p-5 max-h-[720px] overflow-y-auto"></div></div>`;
     const det = $("#si-det", box);
@@ -219,6 +226,9 @@
       list.querySelectorAll("[data-si-g]").forEach((b) => b.onclick = () => { const g = r.rows[+b.dataset.siG]; st.open.has(g.vuln_id) ? st.open.delete(g.vuln_id) : st.open.add(g.vuln_id); load(); });
       list.querySelectorAll("[data-si-o]").forEach((b) => b.onclick = () => { st.sel = +b.dataset.siO; list.querySelectorAll("[data-si-o]").forEach((x) => { const on = +x.dataset.siO === st.sel; x.classList.toggle("bg-accent/10", on); }); showIssue(st.sel); });
       list.querySelectorAll("[data-sip]").forEach((b) => b.onclick = () => { st.offset = +b.dataset.sip; load(); });
+      $("#si-det", box).classList.toggle("hidden", !r.rows.length && !st.q && !st.severity && !st.ip);
+      list.parentElement.classList.toggle("lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]", !!(r.rows.length || st.q || st.severity || st.ip));
+      list.classList.toggle("lg:border-r", !!(r.rows.length || st.q || st.severity || st.ip));
       if (!st.open.size && r.rows[0]) { st.open.add(r.rows[0].vuln_id); const o = r.rows[0].occurrences[0]; if (o && !st.sel) { st.sel = o.id; showIssue(o.id); } load(); }
     };
     const showIssue = async (id) => {
@@ -229,7 +239,8 @@
       const kv = (k, val) => val == null || val === "" ? "" : `<div><div class="text-[12px] font-semibold text-fg">${k}</div><div class="text-[13px] text-fg2 mt-0.5">${val}</div></div>`;
       det.innerHTML = `<div class="flex items-start gap-3"><div class="min-w-0 flex-1"><div class="text-[16px] font-semibold text-fg">${esc(f.name || f.vuln_id)}</div>
           <div class="text-[12px] text-muted mt-0.5"><span class="font-mono">${esc(f.vuln_id)}</span> · ${esc(f.ip)}${f.port ? ":" + f.port : ""}</div></div>${sevPill(String(f.severity || "info").toLowerCase())}</div>
-        <div class="mt-4 text-[13px] font-semibold text-fg">Scanner output</div>
+        <div class="mt-4 text-[13px] font-semibold text-fg">${ev && ev.exact === false ? "Latest command on this address" : "Scanner output"}</div>
+        ${ev && ev.exact === false ? `<div class="mt-1 text-[12px] text-muted">The output of ${esc(f.source || "the reporting tool")} was not kept for this finding; this is the last command the scan ran on ${esc(f.ip)}.</div>` : ""}
         ${ev ? `<pre class="mt-2 rounded-lg bg-surface2 border border-border p-3 text-[11.5px] leading-relaxed font-mono text-fg2 whitespace-pre-wrap break-all max-h-[260px] overflow-auto">${esc(ev.output || "(the command printed nothing)")}</pre>
           <div class="flex flex-wrap items-center gap-3 mt-2 text-[12px]"><span class="text-muted min-w-0 truncate">Check: <span class="font-mono text-fg2" title="${esc(ev.command)}">${esc(ev.tool)}</span> · exit ${ev.timed_out ? "timed out" : esc(ev.exit_code ?? "—")} · ${fmtDur((ev.duration_ms || 0) / 1000)}</span>
             <span class="ml-auto flex gap-3"><button id="si-copy" class="text-accent hover:underline inline-flex items-center gap-1">${ph("copy", "text-[13px]")}Copy</button><button id="si-dl" class="text-accent hover:underline inline-flex items-center gap-1">${ph("download-simple", "text-[13px]")}Download .txt file</button></span></div>
@@ -369,18 +380,17 @@
     const paint = () => {
       const s = rows[i];
       let host = s.ip; try { host = new URL(s.url).hostname; } catch { /* keep the address */ }
-      panel.innerHTML = `<div class="px-5 sm:px-8 pt-6 pb-6">
-        <div class="flex items-start gap-4"><div class="min-w-0 flex-1"><div class="text-[22px] font-semibold text-fg font-mono">${esc(s.label)}</div>
-            <div class="text-[13px] text-fg2 mt-1">Screenshot captured at: ${esc(dfull(s.captured))}</div>
-            <div class="text-[20px] font-semibold text-fg mt-3 break-all">${esc(host)}</div>
-            <div class="text-[12px] text-muted mt-0.5 break-all"><span class="font-mono">${esc(s.url)}</span>${s.title ? ` · ${esc(s.title)}` : ""}</div></div>
-          <button data-x class="size-11 shrink-0 grid place-items-center rounded-full border border-border text-accent hover:border-accent" aria-label="Close">${ph("x", "text-[18px]")}</button></div>
-        <a href="/shots/${encodeURIComponent(s.file)}" target="_blank" rel="noopener" class="block mt-5 rounded-lg overflow-hidden border border-border bg-surface2"><img src="/shots/${encodeURIComponent(s.file)}" alt="Screenshot of ${esc(s.url)}" class="w-full max-h-[56vh] object-contain object-top"/></a>
-        <div class="flex flex-wrap items-center gap-3 mt-5">
-          <button data-prev ${i ? "" : "disabled"} class="h-12 px-6 rounded-full border border-border text-[14px] font-semibold text-accent inline-flex items-center gap-2 disabled:opacity-40 hover:border-accent outline-none focus-visible:ring-2 focus-visible:ring-accent/40">${ph("arrow-left", "text-[16px]")}Previous image</button>
-          <button data-next ${i < rows.length - 1 ? "" : "disabled"} class="h-12 px-6 rounded-full border border-border text-[14px] font-semibold text-accent inline-flex items-center gap-2 disabled:opacity-40 hover:border-accent outline-none focus-visible:ring-2 focus-visible:ring-accent/40">Next image${ph("arrow-right", "text-[16px]")}</button>
-          <span class="ml-auto text-[12.5px] text-muted tnum">${i + 1} of ${rows.length}</span>
-          <button data-host="${esc(s.ip)}" class="btn btn-ghost h-9 px-3 text-[12.5px]">Open asset</button></div></div>`;
+      panel.innerHTML = `<div class="px-5 sm:px-6 pt-4 pb-4 border-b border-border">
+        <div class="flex items-start gap-3"><span class="size-9 shrink-0 grid place-items-center rounded-lg bg-accent/10 text-accent">${ph("image", "text-[17px]")}</span>
+          <div class="min-w-0 flex-1"><div class="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5"><span class="text-[16px] font-semibold text-fg break-all">${esc(host)}</span><span class="font-mono text-[12.5px] text-fg2">${esc(s.label)}</span></div>
+            <div class="text-[12px] text-muted mt-0.5 break-all"><span class="font-mono">${esc(s.url)}</span>${s.title ? ` · ${esc(s.title)}` : ""} · captured ${esc(dfull(s.captured))}</div></div>
+          <button data-x class="size-9 shrink-0 grid place-items-center rounded-lg border border-border text-fg2 hover:text-accent hover:border-accent" aria-label="Close">${ph("x", "text-[16px]")}</button></div></div>
+        <div class="px-5 sm:px-6 py-4 bg-bg/40"><a href="/shots/${encodeURIComponent(s.file)}" target="_blank" rel="noopener" title="Open the full-size picture" class="block rounded-lg overflow-hidden border border-border bg-surface2"><img src="/shots/${encodeURIComponent(s.file)}" alt="Screenshot of ${esc(s.url)}" class="mx-auto max-w-full max-h-[62vh] object-contain object-top"/></a></div>
+        <div class="px-5 sm:px-6 py-3 border-t border-border flex flex-wrap items-center gap-2">
+          <button data-prev ${i ? "" : "disabled"} class="btn btn-ghost h-9 px-3 text-[12.5px] inline-flex items-center gap-1.5 disabled:opacity-40 outline-none focus-visible:ring-2 focus-visible:ring-accent/40">${ph("arrow-left", "text-[14px]")}Previous</button>
+          <button data-next ${i < rows.length - 1 ? "" : "disabled"} class="btn btn-ghost h-9 px-3 text-[12.5px] inline-flex items-center gap-1.5 disabled:opacity-40 outline-none focus-visible:ring-2 focus-visible:ring-accent/40">Next${ph("arrow-right", "text-[14px]")}</button>
+          <span class="text-[12px] text-muted tnum ml-1">${i + 1} of ${rows.length} · use the arrow keys</span>
+          <button data-host="${esc(s.ip)}" class="ml-auto btn btn-ghost h-9 px-3 text-[12.5px] inline-flex items-center gap-1.5">${ph("desktop-tower", "text-[14px]")}Open asset</button></div>`;
       panel.querySelector("[data-x]").onclick = close;
       panel.querySelector("[data-prev]").onclick = () => { if (i) { i--; paint(); } };
       panel.querySelector("[data-next]").onclick = () => { if (i < rows.length - 1) { i++; paint(); } };
@@ -493,6 +503,7 @@
       const more = $("#lb-more", list); if (more) more.onclick = async () => { more.disabled = true; offset += 50; const d = await api(`/ops/logbook?${qs({ ...f, offset, limit: 50 })}`).catch(() => null); if (d) { rows = rows.concat(d.rows); total = d.total; } paintList(); };
     };
     const reload = async () => {
+      if (viewStale(v)) return;
       url(); offset = 0; exp.clear();
       $("#lb-list", v).innerHTML = loading();
       let d;
@@ -614,6 +625,9 @@
         <div id="ru-foot" class="px-5 py-2.5 border-t border-border text-[12px] text-muted"></div></div>
       <div id="ru-chan"></div></div>`;
     const paint = () => {
+      // the filters stay in the address, so opening a rule and coming Back (or a reload) keeps them
+      if (state.route === "rules" && v.isConnected) { const o = { tab: f.tab === "all" ? "" : f.tab, q: f.q, severity: f.severity, evaluation: f.evaluation, tag: f.tag };
+        const h = "#rules" + (qs(o) ? "?" + qs(o) : ""); if (h !== location.hash) { history.replaceState(null, "", h); state.routeQuery = Object.fromEntries(new URLSearchParams(qs(o))); } }
       const rows = filt();
       $("#ru-tabs", v).innerHTML = [["all", "All rules", d.total], ["alerting", "Alerting", d.alerting]].map(([k, l, n]) => `<button data-rut="${k}" class="h-8 px-3 rounded-md text-[12.5px] font-medium ${f.tab === k ? "bg-surface shadow-sm text-fg" : "text-fg2 hover:text-fg"}">${l} <span class="text-muted tnum ml-1">${n}</span></button>`).join("");
       $("#ru-rows", v).innerHTML = rows.length ? rows.map((r) => `<tr data-ru-open="${r.key}" class="border-b border-border/60 last:border-0 hover:bg-surface2/40 cursor-pointer">
@@ -641,7 +655,7 @@
     $("#ru-sev", v).onchange = (e) => { f.severity = e.target.value; paint(); };
     $("#ru-ev", v).onchange = (e) => { f.evaluation = e.target.value; paint(); };
     $("#ru-tag", v).onchange = (e) => { f.tag = e.target.value; paint(); };
-    $("#ru-clear", v).onclick = () => { f.q = f.severity = f.evaluation = f.tag = ""; qi.value = ""; ["ru-sev", "ru-ev", "ru-tag"].forEach((id) => { $("#" + id, v).value = ""; }); paint(); };
+    $("#ru-clear", v).onclick = () => { f.q = f.severity = f.evaluation = f.tag = ""; f.tab = "all"; qi.value = ""; ["ru-sev", "ru-ev", "ru-tag"].forEach((id) => { $("#" + id, v).value = ""; }); paint(); };
     paint();
     channelsCard($("#ru-chan", v), ch, admin, async () => { d = await api("/ops/rules"); paint(); paintChannels(); });
   }
@@ -771,6 +785,7 @@
         <div class="card overflow-hidden"><div class="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2" id="ds-head"></div><div id="ds-body">${loading()}</div></div>
         <div id="ds-note" class="text-[11.5px] text-muted px-1"></div></div></div>`;
     const load = async () => {
+      if (!v.isConnected) return;   // a debounced search after leaving the page must not rewrite the new page's address
       url();
       try { d = await api(`/ops/domain-security?${qs({ q: f.q, check: f.check, status: f.status, severity: f.severity, limit: 200 })}`); }
       catch (e) { $("#ds-body", v).innerHTML = `<div class="p-4 text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }

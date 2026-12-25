@@ -38,7 +38,7 @@
   function gantt(d, opts = {}) {
     const st = (d.stages || []).filter((s) => s.t0 != null);
     const live = (d.live && d.live.phases) || [];
-    if (!st.length && !live.length) return `<div class="px-4 py-8 text-center text-[12.5px] text-muted">No command with a recorded time yet${d.overall && d.overall.status === "running" ? " — the first stages are starting" : ""}.</div>`;
+    if (!st.length && !live.length) return `<div class="px-4 py-8 text-center text-[12.5px] text-muted">${d.overall && d.overall.status === "running" ? "No command with a recorded time yet — the first stages are starting" : "No command of this run has a recorded time"}.</div>`;
     const o = d.overall || {};
     const t0 = Math.min(...st.map((s) => s.t0), ...live.map((p) => p.start), o.started || Infinity);
     const running = o.status === "running";
@@ -63,7 +63,7 @@
       const tos = s ? s.timeouts || 0 : 0, errs = s ? Math.max(0, (s.errors || 0) - tos) : 0;   // errors counts time-outs too
       const tone = errs ? "bg-crit/80" : tos ? "bg-warn/80" : "bg-accent";
       const tip = `${m.label}: ${clock(a)} → ${open ? "running" : clock(b)} · wall ${dur(b - a)}${s ? ` · ${plural(s.n, "command")} · ${dur(s.tool_s)} tool time${s.parallel ? ` · ~${s.parallel}× parallel` : ""}${errs ? ` · ${errs} failed` : ""}${tos ? ` · ${tos} timed out` : ""}` : ""}`;
-      const bar = `<div class="relative h-6 rounded-md bg-surface2/70">
+      const bar = `<div class="relative h-6 rounded-md bg-surface2/70 overflow-hidden">
           <div class="absolute top-1 bottom-1 rounded ${tone} ${open ? "animate-pulse" : ""}" style="left:${l}%;width:${w}%" title="${esc(tip)}"></div>
           ${w > 9 ? `<span class="absolute top-0 h-6 flex items-center text-[10.5px] font-medium text-white tnum pointer-events-none" style="left:calc(${l}% + 6px)">${dur(b - a)}</span>`
                   : `<span class="absolute top-0 h-6 flex items-center text-[10.5px] text-muted tnum pointer-events-none" style="left:calc(${Math.min(l + w, 88)}% + 6px)">${dur(b - a)}</span>`}</div>`;
@@ -140,10 +140,12 @@
         <span class="size-10 rounded-xl grid place-items-center bg-accent/10 text-accent shrink-0">${ph(running ? "crosshair" : "timer", "text-[20px]")}</span>
         <div class="min-w-0 flex-1"><div class="flex flex-wrap items-center gap-2"><h2 class="text-[16px] font-semibold">Run #${d.scan_id}</h2>${statusPill(o.status, run.message)}
             <span class="font-mono text-[12px] text-fg2">${esc(run.scope || "")}</span>${run.kind ? `<span class="text-[11.5px] text-muted capitalize">· ${esc(run.kind)}${run.trigger ? " · " + esc(run.trigger) : ""}</span>` : ""}</div>
-          <div class="text-[12px] text-muted mt-0.5">Started ${esc(o.started_at ? tsDate(o.started_at).toLocaleString() : "—")}${o.finished_at ? ` · finished ${esc(tsDate(o.finished_at).toLocaleString())}` : running ? " · still running" : ""}${run.message && o.status !== "ok" ? ` · <span class="text-fg2">${esc(run.message)}</span>` : ""}</div></div>
+          <div class="text-[12px] text-muted mt-0.5">Started ${esc(o.started_at ? tsDate(o.started_at).toLocaleString() : "—")}${o.finished_at ? ` · ${o.status === "error" ? "stopped" : o.status === "cancelled" ? "cancelled" : "finished"} ${esc(tsDate(o.finished_at).toLocaleString())}` : running ? " · still running" : ""}</div></div>
         <div class="flex items-center gap-2 shrink-0">
           <a href="#artifacts?scan=${d.scan_id}" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("scroll", "text-[13px]")}Commands</a>
+          <a href="#scans?id=${d.scan_id}" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]" title="Issues, targets and evidence of this run">${ph("clock-counter-clockwise", "text-[13px]")}Scan record</a>
           <a href="#dashboard" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("arrow-left", "text-[13px]")}Scan Console</a></div></div>
+      ${o.status === "error" || o.status === "cancelled" ? `<div class="mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-[12.5px] ${o.status === "error" ? "border-crit/30 bg-crit/5 text-crit" : "border-border bg-surface2 text-fg2"}">${ph(o.status === "error" ? "warning-octagon" : "prohibit", "text-[15px] mt-px shrink-0")}<span><b class="font-semibold">${o.status === "error" ? "This run did not finish" : "This run was cancelled"}</b>${run.message ? ` — ${esc(run.message)}` : ""}. <span class="text-fg2">The timings below cover the commands it ran before it stopped${run.ips_up ? `; ${plural(run.ips_up, "live host")} were kept` : ""}.</span></span></div>` : ""}
       ${running ? `<div class="mt-4"><div class="flex items-center gap-3"><div class="flex-1 h-2 rounded-full bg-surface2 overflow-hidden"><div class="h-full bg-accent rounded-full transition-[width] duration-700" style="width:${Math.max(3, pct || 3)}%"></div></div>
           <span class="text-[12px] tnum text-fg2 w-10 text-right">${pct != null ? pct + "%" : ""}</span><span class="text-[12px] font-medium text-accent tnum whitespace-nowrap">${esc(etaTxt)}</span></div>
           <div class="text-[11.5px] text-muted mt-1">${L && L.phase ? `Now: <span class="text-fg2">${esc(L.phase)}</span>` : L && !L.job ? "No live job on this console (a remote scanner's run, or the console restarted) — timings come from the commands recorded so far." : ""}${L && L.done != null && L.total ? ` · ${fmt(L.done)} / ${fmt(L.total)} in this step` : ""}${basis ? ` · estimate ${esc(basis)}` : ""}</div></div>` : ""}
@@ -152,8 +154,8 @@
         ${tile("Commands", fmt(o.commands), plural(o.tools || 0, "tool"))}
         ${tile("Tool time", dur(o.tool_s), o.parallel ? `~${o.parallel}× in parallel` : "")}
         ${tile("Hosts touched", fmt(o.hosts), run.ips_up ? `${fmt(run.ips_up)} up in this run` : "")}
-        ${tile("Failed", fmt(Math.max(0, (o.errors || 0) - (o.timeouts || 0))), o.errors - o.timeouts > 0 ? "non-zero exit or error" : "every command exited cleanly", o.errors - o.timeouts > 0 ? "text-crit" : "text-good")}
-        ${tile("Timed out", fmt(o.timeouts), o.timeouts ? "kept what they found so far" : "none hit a time limit", o.timeouts ? "text-warn" : "text-good")}</div>`;
+        ${tile("Failed commands", fmt(Math.max(0, (o.errors || 0) - (o.timeouts || 0))), o.errors - o.timeouts > 0 ? "non-zero exit or error" : o.commands ? "every command exited cleanly" : "no commands recorded", o.errors - o.timeouts > 0 ? "text-crit" : o.commands ? "text-good" : "text-muted")}
+        ${tile("Timed-out commands", fmt(o.timeouts), o.timeouts ? "kept what they found so far" : o.commands ? "none hit a time limit" : "no commands recorded", o.timeouts ? "text-warn" : o.commands ? "text-good" : "text-muted")}</div>`;
   }
 
   /* ---------- Run details view ---------- */
@@ -173,7 +175,10 @@
           <label class="ml-auto relative inline-flex items-center">${ph("clock-counter-clockwise", "absolute left-2.5 text-[14px] text-muted pointer-events-none")}
             <select id="sl-run" class="h-8 rounded-lg border border-border bg-surface pl-8 pr-2 text-[12.5px] max-w-[360px]" aria-label="Scan run">${runs.map((r) => `<option value="${r.id}" ${r.id === st.sid ? "selected" : ""}>Run #${r.id}${r.scope ? " · " + esc(r.scope) : ""}${r.status ? " · " + esc(r.status === "ok" ? "completed" : r.status) : ""}${r.started_at ? " · " + esc(rel(r.started_at)) : ""}</option>`).join("")}</select></label></div>
         <div id="sl-gantt" class="px-4 py-3 overflow-x-auto"><div class="min-w-[760px]"></div></div></section>
-      <div class="grid xl:grid-cols-2 gap-4">
+      <section id="sl-none" class="hidden card p-8 text-center"><span class="grid place-items-center size-11 rounded-xl bg-surface2 text-muted mx-auto">${ph("scroll", "text-[22px]")}</span>
+        <div class="text-[14px] font-semibold mt-3">This run recorded no commands</div>
+        <p class="text-[12.5px] text-muted mt-1 max-w-[56ch] mx-auto">Timings come from the commands a run records in Scan Artifacts. This run kept none (passive look-ups only, artifact capture turned off, or a scanner that did not send them), so there is nothing to time. Its findings and hosts are in its scan record.</p></section>
+      <div id="sl-detail" class="space-y-4"><div class="grid xl:grid-cols-2 gap-4">
         <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border text-[13.5px] font-semibold inline-flex items-center gap-2 w-full">${ph("gauge", "text-[15px] text-accent")}Slowest commands</div><div id="sl-slow"></div></section>
         <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border text-[13.5px] font-semibold inline-flex items-center gap-2 w-full">${ph("warning-circle", "text-[15px] text-crit")}Latest failures and time-outs</div><div id="sl-fail"></div></section></div>
       <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border text-[13.5px] font-semibold inline-flex items-center gap-2 w-full">${ph("wrench", "text-[15px] text-accent")}Per tool<span class="ml-auto text-[11.5px] font-normal text-muted">Click a tool for its commands</span></div><div id="sl-tools" class="overflow-x-auto"></div></section>
@@ -182,7 +187,7 @@
           <label class="ml-auto relative">${ph("magnifying-glass", "absolute left-2.5 top-1/2 -translate-y-1/2 text-[14px] text-muted pointer-events-none")}<input id="sl-q" placeholder="Filter by address or name" class="h-8 w-[220px] rounded-lg border border-border bg-surface pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></label>
           <select id="sl-sort" class="h-8 rounded-lg border border-border bg-surface px-2 text-[12.5px]" aria-label="Sort hosts">${[["time", "Most tool time"], ["max", "Slowest command"], ["commands", "Most commands"], ["errors", "Most failures"], ["timeouts", "Most time-outs"], ["span", "Longest first → last"], ["ip", "Address"]].map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></div>
         <div id="sl-hosts" class="overflow-x-auto"></div>
-        <div id="sl-pager" class="px-4 py-2.5 border-t border-border/60 flex items-center gap-2 text-[12px] text-muted"></div></section>
+        <div id="sl-pager" class="px-4 py-2.5 border-t border-border/60 flex items-center gap-2 text-[12px] text-muted"></div></section></div>
       <p class="flex items-start gap-1.5 text-[11.5px] text-muted leading-relaxed">${ph("info", "text-[13px] mt-px shrink-0")}<span>Built from the commands this run recorded (Scan Artifacts). A command's stage comes from its tool and flags. Tool time adds up every command, so it exceeds the wall clock when commands ran side by side. Passive API look-ups are not commands and are not timed here.</span></p></div>`;
 
     const paint = (d) => {
@@ -198,6 +203,8 @@
         <button type="button" data-sl-page="-1" class="btn btn-ghost h-7 px-2 ml-auto ${st.offset ? "" : "opacity-40 pointer-events-none"}">${ph("caret-left", "text-[12px]")}Previous</button>
         <button type="button" data-sl-page="1" class="btn btn-ghost h-7 px-2 ${b < d.hosts_total ? "" : "opacity-40 pointer-events-none"}">Next${ph("caret-right", "text-[12px]")}</button>` : "";
       $("#sl-live", v).classList.toggle("hidden", !(d.overall && d.overall.status === "running"));
+      const none = !(d.overall && (d.overall.commands || d.overall.status === "running")) && !st.q;
+      $("#sl-none", v).classList.toggle("hidden", !none); $("#sl-detail", v).classList.toggle("hidden", none);
       v.querySelectorAll("[data-sl-sort]").forEach((b2) => b2.onclick = () => { st.sort = b2.dataset.slSort; st.offset = 0; $("#sl-sort", v).value = st.sort; load(); });
       v.querySelectorAll("[data-sl-page]").forEach((b2) => b2.onclick = () => { st.offset = Math.max(0, st.offset + (+b2.dataset.slPage) * st.limit); load(); });
     };

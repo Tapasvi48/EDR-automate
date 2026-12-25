@@ -127,7 +127,7 @@ SQL_LISTS = {
             "asset": C("v.ip || CASE WHEN COALESCE(h.hostname,'')<>'' THEN ' · ' || h.hostname ELSE '' END"),
             "port": C("v.port", param="port", num=True),
             "category": C("v.category", param="category"),
-            "status": C("CASE WHEN v.status='accepted' THEN 'in-progress' ELSE v.status END"),
+            "status": C("v.status"),
             "exploit": C("CASE WHEN v.kev=1 THEN 'kev' WHEN COALESCE(v.epss,0)>=0.5 THEN 'likely' ELSE 'no' END"),
             "cvss": C("v.cvss", num=True, order="value_desc"),
             "asn": C("h.asn", param="asn", label="MAX(h.asn_holder)"),

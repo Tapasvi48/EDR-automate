@@ -108,6 +108,34 @@ def refuse_reason(url, params=None):
     return None
 
 
+def offline_destination_refusal(url):
+    """Why a call to an admin-configured endpoint (webhook, Teams, Splunk HEC, Jira, ServiceNow, SIEM) must not be
+    made from an offline install, or None. On EASM_OFFLINE=1 only on-premises endpoints are allowed: a URL whose host
+    is a private / internal address, or a name the local resolver maps to internal addresses only. A public address,
+    or a name that does not resolve here, is refused before any connection is attempted (the lookup itself goes to the
+    install's own resolver, never past it)."""
+    if not offline():
+        return None
+    host = host_of(url)
+    if not host:
+        return "offline install (EASM_OFFLINE=1): the endpoint has no host"
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        addrs = [host.strip("[]")]
+    except ValueError:
+        import socket
+        try:
+            addrs = sorted({i[4][0] for i in socket.getaddrinfo(host, None)})
+        except (OSError, UnicodeError):
+            addrs = []
+        if not addrs:
+            return f"offline install (EASM_OFFLINE=1): {host} does not resolve to an internal address"
+    pub = [a for a in addrs if is_global_address(a)]
+    if pub:
+        return f"offline install (EASM_OFFLINE=1): {host} is a public address ({pub[0]}), outside calls are switched off"
+    return None
+
+
 def _cfg():
     if time.monotonic() - _CFG["at"] > 30:
         try:

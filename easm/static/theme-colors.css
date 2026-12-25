@@ -233,6 +233,7 @@ html.dark .hover\:text-accent:hover { color: rgb(var(--c-accent) / 1); }
 html.dark .hover\:text-crit:hover { color: rgb(var(--c-crit) / 1); }
 html.dark .group:hover .group-hover\:text-fg,
 html.dark .hover\:text-fg:hover { color: rgb(var(--c-fg) / 1); }
+html.dark .group:hover .group-hover\:text-fg2,
 html.dark .hover\:text-fg2:hover { color: rgb(var(--c-fg2) / 1); }
 html.dark .hover\:text-serious:hover { color: rgb(var(--c-serious) / 1); }
 html .text-\[\#7dd3fc\] { color: #10759a; }

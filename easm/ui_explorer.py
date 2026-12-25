@@ -949,10 +949,10 @@ FIND_FACETS = ("port", "service", "asn", "country", "target", "category", "web",
 def finding_where(p):
     """The /api/easm/vulns filters (same names, same meaning) plus the explorer's host facets and token search.
     Returns (Where, severity list, status string)."""
-    st = str(p.get("status") or "open").strip().lower() or "open"
+    # each status matches only itself (in-progress used to pull in every risk-accepted row too); no status given =
+    # vulnview's "open" (open + in progress), the definition every dashboard count uses
+    st = str(p.get("status") or "").strip().lower() or "open|in-progress"
     sts = [x for x in st.split("|") if x in _VULN_STATUSES + (vulnview.RETIRED,)]
-    if "in-progress" in sts and "accepted" not in sts:
-        sts.append("accepted")
     w = Where(NOT_TELCO)
     if sts:
         s, prm = _in("v.status", sts)

@@ -94,6 +94,19 @@
        wrapping via .cell-wrap. No min-width, so the table never forces a horizontal scrollbar on a normal screen. */
     .vuln-table td { overflow: hidden; text-overflow: ellipsis; }
     .vuln-table td.cell-wrap { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+    /* findings table: sticky header inside its own scroll box (like every inventory table), quiet row hover, one tag look */
+    .v-scroll { max-height: calc(100vh - 220px); min-height: 240px; }
+    .vuln-table { border-collapse: separate; border-spacing: 0; }
+    #view .vuln-table thead th.v-th, .vuln-table thead th.v-th { position: sticky; top: 0; z-index: 2; background: rgb(var(--c-thead, var(--c-surface2))); box-shadow: inset 0 -1px 0 rgb(var(--c-border)); }
+    .vuln-table thead th.v-th + th.v-th:not(:nth-child(2)) { box-shadow: inset 0 -1px 0 rgb(var(--c-border)), inset 1px 0 0 rgb(var(--c-border) / .7); }
+    .vuln-table tbody tr.v-row td { border-bottom: 1px solid rgb(var(--c-border) / .75); }
+    .vuln-table tbody tr.v-row:last-child td { border-bottom: 0; }
+    .vuln-table tbody tr.v-row:hover { background: rgb(var(--c-row-hover, var(--c-surface2))); }
+    .vuln-table tbody tr.v-row:has(input[data-vck]:checked) { background: color-mix(in srgb, rgb(var(--c-accent)) 8%, rgb(var(--c-surface))); }
+    .vuln-table td[data-open]:focus-visible { box-shadow: inset 0 0 0 2px rgb(var(--c-accent) / .55); border-radius: 4px; }
+    .v-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 500; line-height: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg2)); }
+    .v-tag-crit { color: rgb(var(--c-crit)); background: rgb(var(--c-crit) / .1); border-color: rgb(var(--c-crit) / .25); font-weight: 600; }
     tbody tr { transition: background .12s; } tbody tr:hover { background: #f7f9fc; }
     .anim { animation: fade .32s var(--ease); } @keyframes fade { from { opacity: 0; transform: translateY(6px); } }
     .spin { animation: spin 1s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }
@@ -146,7 +159,7 @@
     .tile-slate { background: #e3e7ea; color: #1c1f24; }
     .tile-slate .t-num { color: #1c1f24; }
     .tile-r7blue { background: #2f6db5; color: #fff; }
-    .tile-salmon { background: #e0796f; color: #fff; }
+    .tile-salmon { background: #c4503f; color: #fff; }   /* white on the old #e0796f was 2.9:1 */
     .tile-r7dark { background: #1c1f24; color: #fff; }
     .tile-r7dark .t-num { color: #f2544b; }
     .pill-amber { display: inline-flex; align-items: center; border-radius: 4px; padding: 2px 10px; font-size: 13px; font-weight: 500; background: #f9edcb; color: #7a5a00; }
@@ -449,6 +462,8 @@
     .np-link.on { background: rgb(var(--c-accent) / .12); color: rgb(var(--c-accent)); font-weight: 600; }
     .np-foot { padding: 10px 18px 12px; font-size: 11px; color: rgb(var(--c-muted)); border-top: 1px solid rgb(var(--c-border)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; min-height: 36px; }
+    /* a phone wraps the title row (Active / Passive / All, last scan, actions) instead of pushing the page 50 px wide */
+    @media (max-width: 640px) { .page-head { flex-wrap: wrap; } .page-head > div:last-child { flex-wrap: wrap; flex-shrink: 1; max-width: 100%; row-gap: 8px; } }
     html.dark .rail-item.on, html.dark .np-link.on { background: rgb(var(--c-accent) / .16); }
     @media (max-width: 1023px) { #topbar .tb-md { display: none; } }
     @media (max-width: 640px) { #topbar .tb-wide { display: none; } }
@@ -462,7 +477,8 @@
       #user-menu { padding-left: 8px; margin-left: 0; }
       #main > div { padding-left: 14px; padding-right: 14px; padding-top: 18px; }
       #page-head { flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 16px; }
-      #page-meta { text-align: left; }
+      #page-meta { text-align: left; white-space: nowrap; }
+      #page-head > div:last-child { flex-wrap: wrap; row-gap: 6px; max-width: 100%; }   /* "Last scan … · failed" broke into four lines beside the Findings toggle */
       #page-title { font-size: 20px; }
       /* Overview hero: title row, then the two actions side by side; stats as an even three-column row */
       #ov-info, #ov-query { white-space: nowrap; }
@@ -480,7 +496,7 @@
       .r7card .p-6 { padding: 16px; }
       /* tables never push the page sideways: the card scrolls instead */
       #view table.table-fixed { min-width: 880px; }   /* fixed-layout tables would squeeze to 360 px; the card scrolls instead */
-      #view table.table-fixed.vuln-table { min-width: 1160px; }   /* eleven columns: an IP, a CVE id and "Severity" stay whole */
+      #view table.table-fixed.vuln-table { min-width: 1040px; }   /* eleven columns: an IP, a CVE id and "Severity" stay whole */
       #view .card:has(> table), #view .r7card:has(> table), #view .card > .overflow-x-auto, #view .r7card > .overflow-x-auto { overflow-x: auto; -webkit-overflow-scrolling: touch; }
       #view .card:has(> table), #view .r7card:has(> table) { max-width: 100%; }
       /* drawers and dialogs fill the phone instead of overflowing it */

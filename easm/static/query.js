@@ -810,7 +810,7 @@
         <div class="ml-auto flex gap-2"><a href="#widgets" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("squares-four", "text-[13px]")}Widget gallery</a>
           <button data-new class="btn btn-accent h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("plus", "text-[13px]")}Widget</button></div></div>
       ${rows.length ? `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">${rows.map((w, i) => `<section class="card p-4 flex flex-col min-w-0 ${span(w.width)}" data-w="${w.id}">
-          <div class="flex items-start gap-2"><div class="min-w-0 flex-1"><h3 class="text-[14px] font-semibold text-fg leading-tight truncate">${esc(w.title)}</h3><div data-sub class="text-[11.5px] text-muted mt-0.5 truncate font-mono"></div></div>
+          <div class="flex items-start gap-2"><div class="min-w-0 flex-1"><h3 class="text-[14px] font-semibold text-fg leading-tight truncate" title="${esc(w.title)}">${esc(w.title)}</h3><div data-sub class="text-[11.5px] text-muted mt-0.5 truncate font-mono"></div></div>
             <div class="flex items-center gap-0.5 shrink-0">
               <button data-mv="-1" data-id="${w.id}" ${i ? "" : "disabled"} class="size-7 grid place-items-center rounded text-muted hover:bg-surface2 disabled:opacity-30" aria-label="Move earlier">${ph("arrow-left", "text-[13px]")}</button>
               <button data-mv="1" data-id="${w.id}" ${i < rows.length - 1 ? "" : "disabled"} class="size-7 grid place-items-center rounded text-muted hover:bg-surface2 disabled:opacity-30" aria-label="Move later">${ph("arrow-right", "text-[13px]")}</button>
@@ -824,7 +824,7 @@
     host.querySelectorAll("[data-w]").forEach(async (sec) => {
       const w = rows.find((x) => String(x.id) === sec.dataset.w); const b = sec.querySelector("[data-body]");
       if (w.builtin) { sec.querySelector("[data-sub]").textContent = "Built-in report"; paintBuiltin(b, w.builtin, 240); return; }
-      try { const d = await api(`/query/widgets/${w.id}/data`); if (!b.isConnected) return; sec.querySelector("[data-sub]").textContent = d.text ? `${d.text}` : ""; w._text = d.text; paintChart(b, d, { height: 220 }); }
+      try { const d = await api(`/query/widgets/${w.id}/data`); if (!b.isConnected) return; const sb = sec.querySelector("[data-sub]"); sb.textContent = d.text ? `${d.text}` : ""; sb.title = d.text || ""; w._text = d.text; paintChart(b, d, { height: 220 }); }
       catch (e) { b.innerHTML = `<div class="text-[12.5px] text-crit">${esc(e.message)}</div>`; }
     });
     host.querySelectorAll("[data-mv]").forEach((b) => b.onclick = async () => {
