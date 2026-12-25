@@ -167,11 +167,21 @@ def _cumulative_daily(sql_from_where, prm, col, days=30):
 
 
 # ------------------------------------------------------------------ Summary
+def _open_findings(sc, kind):
+    """The dashboard's open findings: open + in-progress, not retired / fixed / risk-accepted, not a telecom roll-up row
+    (vulnview.open_sql), of the evidence kind — the one definition vulnview.totals counts, so a tile's number and the
+    "N active · M total" beside it read the same rows. finding_where's own default (status 'open' alone) left the
+    in-progress findings out of the tiles while the totals counted them."""
+    fw, st = finding_where(dict(sc, vuln_evidence=kind, status="all"))
+    fw.add("status", vulnview.open_sql("v"))
+    return fw, st
+
+
 def tab_summary(sc, kind="active"):
     hs, hp = host_where(sc).sql()
     ss, sp = service_where(sc).sql()
     svc_from = "FROM ports p LEFT JOIN hosts h ON h.ip=p.ip"
-    fw, _st = finding_where(dict(sc, vuln_evidence=kind))
+    fw, _st = _open_findings(sc, kind)
     fs, fp = fw.sql()
     f_from = "FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip"
     ws, wp = _ip_scope(sc, "w.ip")
@@ -257,7 +267,7 @@ def _engine(token):
 
 
 def tab_vulns(sc, kind="active"):
-    fw, _st = finding_where(dict(sc, vuln_evidence=kind))
+    fw, _st = _open_findings(sc, kind)
     fs, fp = fw.sql()
     f_from = "FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip"
     tot = db.one(f"""SELECT COUNT(*) n, COUNT(DISTINCT v.ip) hosts, SUM(v.kev=1) kev,

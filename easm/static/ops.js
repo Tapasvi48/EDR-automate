@@ -503,7 +503,7 @@
       if (rows[0] && !exp.size && !f.q) exp.add(rows[0].id);
       paintActive(); paintTree(); paintList();
     };
-    $("#lb-reset", v).onclick = () => { f.types = f.actions = f.q = f.ip = ""; $("#lb-q", v).value = ""; reload(); };
+    $("#lb-reset", v).onclick = () => { f.types = f.actions = f.q = f.ip = f.target = ""; $("#lb-q", v).value = ""; reload(); };
     const qi = $("#lb-q", v); qi.oninput = debounce(() => { f.q = qi.value.trim(); reload(); }, 400);
     reload();
     changesCard($("#lb-card", v));

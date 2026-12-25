@@ -98,3 +98,38 @@ class CountsTests(unittest.TestCase):
         self.assertLess(lb["total"], c.get("/api/easm/ops/logbook?limit=1").json()["total"])
         # a seed that matches nothing lists nothing, not everything
         self.assertEqual(c.get("/api/easm/changes?target=99").json()["total"], 0)
+
+    # ---------------------------------------------------------------- item 2: one open-findings definition
+    def _findings(self):
+        x = db.get_conn().execute
+        x("INSERT INTO targets(id,label,kind,value,enabled) VALUES (1,'Core','cidr','10.9.0.0/29',1)")
+        for i in range(1, 4):
+            x("INSERT INTO hosts(ip,ip_num,target_id,up,risk,open_ports) VALUES (?,?,1,1,50,1)", (f"10.9.0.{i}", 168361984 + i))
+        rows = [  # status, source, severity, kev
+            ("open", "nuclei", "critical", 1), ("open", "nuclei", "high", 0), ("in-progress", "nuclei", "high", 0),
+            ("in-progress", "nuclei", "medium", 1), ("open", "internetdb", "high", 0), ("in-progress", "internetdb", "low", 0),
+            ("accepted", "nuclei", "critical", 0), ("fixed", "nuclei", "high", 0), ("retired", "nmap-vulners", "critical", 0),
+        ]
+        for n, (st, src, sev, kev) in enumerate(rows):
+            x("""INSERT INTO vulns(ip,port,vuln_id,name,severity,status,kev,source,first_seen,last_seen)
+                 VALUES (?,443,?,?,?,?,?,?,?,?)""", (f"10.9.0.{n % 3 + 1}", f"CVE-2026-{1000 + n}", "x", sev, st, kev, src, db.iso(), db.iso()))
+        x("INSERT INTO vulns(ip,port,vuln_id,name,severity,status,source) VALUES ('10.9.0.1',443,'telco-exposure-ss7','t','high','open','nuclei')")
+
+    def test_dashboard_tiles_use_the_vulnview_definition(self):
+        self._findings()
+        c = self.login()
+        expect = {"active": 4, "passive": 2, "all": 6}   # open + in-progress; accepted, fixed, retired, telco left out
+        for k in ("active", "passive", "all"):
+            want = vulnview.totals()[k]
+            self.assertEqual(want, expect[k], k)
+            s = c.get(f"/api/easm/dashboards/tabs/summary?evidence={k}").json()
+            self.assertEqual(s["kpis"]["open_findings"], want, k)
+            self.assertEqual(sum(x["n"] for x in s["findings_by_severity"]), want, k)
+            self.assertEqual(s["kpis"]["open_findings_active"], vulnview.totals()["active"])
+            self.assertEqual(s["kpis"]["open_findings_all"], vulnview.totals()["all"])
+            v = c.get(f"/api/easm/dashboards/tabs/vulns?evidence={k}").json()
+            self.assertEqual(v["kpis"]["open"], want, k)
+            self.assertEqual(v["totals"], vulnview.totals())
+        # a scope narrows both the same way
+        s = c.get("/api/easm/dashboards/tabs/summary?evidence=all&target=1").json()
+        self.assertEqual(s["kpis"]["open_findings"], s["kpis"]["open_findings_all"])

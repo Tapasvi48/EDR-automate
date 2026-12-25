@@ -622,7 +622,7 @@
     nmap: { sw: "nmap_enabled", i: "target", cat: "Port & Service Discovery", note: "Without masscan it also finds the open ports (top 1,000 + major ports; the full 65,535 sweep needs masscan unless switched on below).",
       fields: [r7f("rate_limit", "Max packets/sec (--min-rate)"), r7f("host_timeout", "Per-host timeout (seconds)"), r7f("udp_host_timeout", "UDP per-host timeout (seconds)"),
                r7f("nmap_version_intensity", "Version probes: light / full / 0-9 (empty = light, full on Complete)"), r7f("nmap_script_timeout", "Time limit per NSE script (seconds)"),
-               r7f("nmap_vuln_scripts", "Vulnerability scripts: vulners, ssl-heartbleed, smb-protocols (0 / 1)"),
+               r7f("nmap_vuln_scripts", "Vulnerability scripts: ssl-heartbleed, smb-protocols (0 / 1)"),
                r7f("nmap_full_sweep_without_masscan", "Full 65,535-port nmap sweep when masscan is missing (0 / 1, slow)"),
                r7f("verify_workers", "Hosts verified at once (one nmap each)"), r7f("identity_workers", "RDAP / whois lookups at once")] },
     naabu: { sw: "fast_enabled", i: "lightning", cat: "Port & Service Discovery", note: "Runs in the fast discovery phase — switch it with “Fast port discovery” in Settings → Scan pipeline." },

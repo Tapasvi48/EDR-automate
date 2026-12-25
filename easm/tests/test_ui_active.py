@@ -184,12 +184,11 @@ class ActiveSwitchApiTests(unittest.TestCase):
 
     def test_dashboards(self):
         self.check("dashboards kev", lambda k: self.get("/api/easm/dashboards", k)["vuln"]["kev"], lambda r: r["kev"] == 1)
-        # the summary tab's findings tiles count status open (its finding_where default), the totals open + in progress
-        self.check("tab summary", lambda k: self.get("/api/easm/dashboards/tabs/summary", k)["kpis"]["open_findings"],
-                   lambda r: r["status"] == "open")
+        # the summary tab's findings tiles count what the totals beside them count: open + in progress (vulnview)
+        self.check("tab summary", lambda k: self.get("/api/easm/dashboards/tabs/summary", k)["kpis"]["open_findings"])
         s = self.get("/api/easm/dashboards/tabs/summary")["kpis"]
         self.assertEqual((s["open_findings_active"], s["open_findings_all"]), (self.ref("active"), self.ref("all")))
-        self.check("tab vulns", lambda k: self.get("/api/easm/dashboards/tabs/vulns", k)["kpis"]["open"], lambda r: r["status"] == "open")
+        self.check("tab vulns", lambda k: self.get("/api/easm/dashboards/tabs/vulns", k)["kpis"]["open"])
         self.assertEqual(self.get("/api/easm/dashboards/tabs/vulns", "passive")["totals"], self.three())
 
     def test_risks(self):
@@ -229,12 +228,10 @@ class ActiveSwitchApiTests(unittest.TestCase):
                                                 chart="number")["total"])
 
     def test_scan_records(self):
-        self.check("scan issues", lambda k: sum(g["count"] for g in self.get("/api/easm/ops/scans/2/issues", k, limit=100)["rows"]),
-                   lambda r: r["status"] == "open")
-        self.check("scan list", lambda k: sum(next(r for r in self.get("/api/easm/ops/scans", k)["rows"] if r["id"] == 2)["severity"].values()),
-                   lambda r: r["status"] == "open")
-        self.check("scan targets", lambda k: sum(h["findings"] for h in self.get("/api/easm/ops/scans/2/targets", k, limit=200)["rows"]),
-                   lambda r: r["status"] == "open")
+        # a scan's open findings: open + in progress, the one definition (vulnview) every count uses
+        self.check("scan issues", lambda k: sum(g["count"] for g in self.get("/api/easm/ops/scans/2/issues", k, limit=100)["rows"]))
+        self.check("scan list", lambda k: sum(next(r for r in self.get("/api/easm/ops/scans", k)["rows"] if r["id"] == 2)["severity"].values()))
+        self.check("scan targets", lambda k: sum(h["findings"] for h in self.get("/api/easm/ops/scans/2/targets", k, limit=200)["rows"]))
 
     def test_fast_on_a_large_surface(self):
         rows = []
