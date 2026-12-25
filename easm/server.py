@@ -813,14 +813,14 @@ _SEED_MATCH = """(h.target_id=t.id OR (sp.lo IS NOT NULL AND h.ip_num BETWEEN sp
 
 
 @app.get("/api/easm/targets")
-def targets(request: Request):
+def targets(request: Request = None):
     # A domain seed and the IP seed that resolves to it must still report the same live hosts / ports, and a subnet
     # seed every host inside it whichever seed scanned it last.
     match = _SEED_MATCH
     # open findings of the kind asked for (?evidence= active — the default, as on every other page — | passive | all):
     # this counted every status='open' row, passive claims included and in-progress left out, so a seed's number
     # disagreed with its own Vulnerabilities page
-    vk = vulnview.kind(dict(request.query_params))
+    vk = vulnview.kind(dict(request.query_params) if request is not None else {})
     rows = db.rows(f"""{_seed_spans_cte()}
                       SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
                       (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE {match}) assets,

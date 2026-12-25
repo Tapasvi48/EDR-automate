@@ -289,7 +289,8 @@ class SeedAssets(Base):
         self.assertEqual(by["198.51.100.1"]["match"], "seed")
         self.assertEqual(by["198.51.100.7"]["open_ports"], 1)
         self.assertEqual(by["198.51.100.63"]["vulns_high"], 1)
-        self.assertEqual(out["totals"], {"assets": 5, "live": 4, "open_ports": 1, "vulns_open": 1})   # assets: down too
+        self.assertEqual(out["totals"], {"assets": 5, "live": 4, "open_ports": 1, "vulns_open": 1,
+                                         "vulns_open_all": 1})   # assets: down too
         self.assertEqual(out["seed"]["first"], "198.51.100.0")
         self.assertEqual(out["seed"]["last"], "198.51.100.63")
         self.assertEqual(len(server.target_assets(self.net, self.req(up="all"))["rows"]), 5)
