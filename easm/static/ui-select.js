@@ -9,7 +9,9 @@
   const css = document.createElement("style");
   css.id = "ui-select-css";
   css.textContent = `
-    .ui-sel-native{position:absolute!important;width:1px!important;height:1px!important;opacity:0!important;pointer-events:none!important;overflow:hidden!important;margin:0!important;padding:0!important;border:0!important}
+    /* the hidden native select sits fixed at 0,0: absolutely positioned it escaped the table's scroll box and widened a
+       phone page to 700-825 px, which pushed every side panel off the screen */
+    .ui-sel-native{position:fixed!important;left:0!important;top:0!important;width:1px!important;height:1px!important;opacity:0!important;pointer-events:none!important;overflow:hidden!important;margin:0!important;padding:0!important;border:0!important}
     .ui-sel-btn{display:inline-flex!important;align-items:center;justify-content:space-between;gap:.5rem;text-align:left;cursor:pointer;min-width:0;background-image:none!important;transition:border-color .15s,box-shadow .15s}
     .ui-sel-btn:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(47,107,237,.18);border-color:#2f6bed!important}
     .ui-sel-btn[disabled]{cursor:not-allowed;opacity:.55}

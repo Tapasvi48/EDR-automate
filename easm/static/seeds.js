@@ -609,7 +609,7 @@
   if (VIEWS.assets) {
     const prev = VIEWS.assets;
     VIEWS.assets = (v) => { const rq = state.routeQuery || {};
-      if (rq.tab === "seeds" || (state.r7asTab === "seeds" && !Object.keys(rq).length)) { state.r7asTab = "assets"; location.replace("#seeds"); return; }
+      if (rq.tab === "seeds") { location.replace("#seeds"); return; }
       return prev(v); };
   }
   try { if (state.route === "seeds") render(); } catch (_e) { /* first paint only */ }

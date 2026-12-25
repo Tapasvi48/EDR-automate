@@ -416,19 +416,16 @@
   }
   window.exAssets = exAssets;
 
-  /* the Assets route: the Seeds tab stays in r7views.js, the asset list is drawn here */
-  if (typeof VIEWS !== "undefined" && VIEWS.assets) {
-    const seedsView = VIEWS.assets;
+  /* the Assets route: the asset list is drawn here; the old Seeds tab is the Discovery Seeds page (#seeds) */
+  if (typeof VIEWS !== "undefined") {
     VIEWS.assets = (v) => {
-      // a filtered link (a seed's "View", a facet, a search) always lands on the asset list, even from the Seeds tab
       const rq = state.routeQuery || {};
-      if (state.r7asTab === "seeds" && Object.keys(rq).some((k) => k !== "tab")) state.r7asTab = "assets";
-      if (rq.tab === "seeds") state.r7asTab = "seeds";
-      return state.r7asTab === "seeds" ? seedsView(v) : exAssets(v);
+      if (rq.tab === "seeds") { location.replace("#seeds"); return; }
+      return exAssets(v);
     };
   }
   try {   // a deep link that rendered before this file loaded painted the old view: draw it again
     const vw = document.getElementById("view");
-    if (vw && state.route === "assets" && state.r7asTab !== "seeds") render();
+    if (vw && state.route === "assets") render();
   } catch (e) { /* first paint only */ }
 })();

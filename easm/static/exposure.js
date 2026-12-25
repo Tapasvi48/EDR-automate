@@ -201,7 +201,7 @@
       <div class="flex items-center gap-2 px-4 sm:px-5 pt-4 pb-3"><span class="text-accent">${ph("crosshair", "text-[16px]")}</span><h2 class="text-[14px] font-semibold flex-1">By seed</h2>${tid ? `<a href="#exposure" class="text-[12px] font-medium text-accent hover:underline">Show all seeds</a>` : ""}</div>
       <div class="overflow-x-auto"><table class="w-full" data-native-filters="1"><thead><tr class="border-y border-border">
         <th class="pl-4 pr-2 py-2">Seed</th><th class="px-2 py-2 text-right">Live hosts</th><th class="px-2 py-2 text-right hidden sm:table-cell">Open ports</th><th class="px-2 py-2 text-right">Critical</th><th class="px-2 py-2 text-right">High</th><th class="px-2 py-2 text-right hidden md:table-cell">KEV</th><th class="px-2 py-2 hidden sm:table-cell">Last scan</th><th class="pl-2 pr-4 py-2 hidden md:table-cell"></th></tr></thead>
-        <tbody>${seedRows || emptyRow(8, "No seeds yet.", ["Add seeds", "#attacksurface?tab=seeds"])}</tbody></table></div>
+        <tbody>${seedRows || emptyRow(8, "No seeds yet.", ["Add seeds", "#seeds"])}</tbody></table></div>
       <div class="px-4 sm:px-5 py-2.5 text-[11.5px] text-muted border-t border-border">Hosts belong to the seed whose scan found them. Click a seed to see its exposure.</div></section>`;
 
     v.innerHTML = `<div class="space-y-4 anim">
