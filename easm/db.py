@@ -56,7 +56,12 @@ def now():
 
 
 def iso(d=None):
-    return (d or now()).strftime(ISO)
+    """UTC 'YYYY-MM-DDTHH:MM:SSZ'. An aware datetime in another zone is converted first (it used to be written with
+    its own wall-clock time and a Z, hours off); a naive one is taken as UTC."""
+    d = d or now()
+    if d.tzinfo is not None:
+        d = d.astimezone(timezone.utc)
+    return d.strftime(ISO)
 
 
 def get_conn():

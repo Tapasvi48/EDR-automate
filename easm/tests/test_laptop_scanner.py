@@ -234,6 +234,37 @@ class PushTests(_Console):
         with self.assertRaises(remote.PushRefused):
             remote.push(self.auth, {"source_scan_id": 22, "target": {"value": "-iL /etc/passwd"}, "payload": {}})
 
+    def test_a_malformed_row_is_skipped_not_the_whole_push(self):
+        """One port row with no / a non-numeric port raised outside the per-host guard and the whole upload was lost."""
+        body = self._body(41, "2026-12-23T10:00:00Z")
+        body["payload"]["ports"] = list(body["payload"]["ports"]) + [{"ip": "203.0.113.1", "port": "abc"}, "junk",
+                                                                     {"ip": "203.0.113.1"}]
+        body["payload"]["vulns"] = [{"ip": "203.0.113.1", "port": "x"}]
+        res = remote.push(self.auth, body)
+        self.assertTrue(res["ok"])
+        self.assertNotEqual(res.get("status"), "error")
+        self.assertEqual(db.one("SELECT state FROM ports WHERE port=443")["state"], "open")
+
+    def test_bad_push_fields_are_a_400_not_a_crash(self):
+        for bad in ({"source_scan_id": "abc", "target": {"value": "203.0.113.0/30"}, "payload": {}},
+                    {"source_scan_id": 5, "target": "203.0.113.0/30", "payload": {}}):
+            with self.assertRaises(remote.PushRefused) as ctx:
+                remote.push(self.auth, bad)
+            self.assertEqual(ctx.exception.status, 400)
+        res = remote.push(self.auth, {**self._body(51, "2026-12-23T10:00:00Z", value="198.51.100.9"),
+                                      "target": {"value": "198.51.100.9", "max_ips": "lots"}})
+        self.assertTrue(res["ok"])
+
+    def test_push_order_compares_times_in_utc(self):
+        """'15:30+05:30' is 10:00 UTC: older than an 11:00Z push already applied, so it is refused (as text it looked
+        newer)."""
+        remote.push(self.auth, self._body(61, "2026-12-23T11:00:00Z"))
+        with self.assertRaises(remote.PushRefused) as ctx:
+            remote.push(self.auth, self._body(62, "2026-12-23T15:30:00+05:30", ports=()))
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(db.iso(__import__("datetime").datetime.fromisoformat("2026-12-23T15:30:00+05:30")),
+                         "2026-12-23T10:00:00Z")
+
     def test_the_push_route_is_a_scanner_route(self):
         from easm import auth
         self.assertTrue(auth._NODE_AGENT_RX.match("/api/easm/nodes/3/push"))
