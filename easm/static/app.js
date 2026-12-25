@@ -187,7 +187,7 @@ const techLine = (list, n = 3) => (list || []).length ? `<span class="inline-fle
 const osCell = (r) => {
   const v = r.os_guess || r.os || "";
   if (!v) return `<span class="text-muted" title="No operating system identified — nmap -O runs on the next scan">—</span>`;
-  return `<span class="inline-flex items-center gap-1.5 max-w-full" title="${esc(osNote(r))}">${brandIcon(v, 15) || ph("desktop-tower", "text-[15px] text-muted")}<span class="truncate">${esc(v)}</span>${r.os_source === "banner" ? `<span class="ml-1 text-[10.5px] uppercase tracking-wide text-muted align-middle">inferred</span>` : ""}</span>`;
+  return `<span class="inline-flex items-center gap-1.5 max-w-full" title="${esc(osNote(r))}">${brandIcon(v, 15) || ph("desktop-tower", "text-[15px] text-muted")}<span class="truncate min-w-0">${esc(v)}</span>${r.os_source === "banner" ? `<span class="shrink-0 inline-flex text-muted" title="Inferred from a service banner, not an OS fingerprint" aria-label="inferred">${ph("question", "text-[12px]")}</span>` : ""}</span>`;
 };
 
 /* Chart.js follows the console palette: Inter, cool greys, one blue accent, light tooltip */
@@ -3886,7 +3886,8 @@ const VIEWS = {
           : `<span class="text-[12px] text-muted">No</span>`;
         const epss = r.epss ? `<div class="text-[11px] text-muted tnum mt-0.5" title="EPSS: chance of exploitation in the next 30 days">EPSS ${Math.round(r.epss * 100)}%</div>` : "";
         const stNorm = ["open", "in-progress", "accepted", "fixed"].includes(r.status) ? r.status : "open";
-        const stCls = stNorm === "open" ? "border-good/30 text-good bg-good/5" : stNorm === "fixed" ? "border-border text-muted bg-surface" : "border-warn/30 text-warn bg-warn/5";
+        // the same status colours as the asset page: open needs work (red), fixed is done (green), in between is amber
+        const stCls = stNorm === "open" ? "border-crit/30 text-crit bg-crit/5" : stNorm === "fixed" ? "border-good/30 text-good bg-good/5" : "border-warn/30 text-warn bg-warn/5";
         const sub = r.remediation || (cve ? "" : r.vuln_id);
         const long = String(r.name || "").length > 60 || String(sub || "").length > 70;
         const where = r.ip + (r.port ? ":" + r.port : "");

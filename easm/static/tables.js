@@ -130,6 +130,8 @@
       .aq-tab.on b { color: rgb(var(--c-accent)); }
       .aq-tab .nw { font-size: 11px; font-weight: 600; color: rgb(var(--c-accent)); margin-left: 6px; }
       .aq-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg2)); white-space: nowrap; }
+      .aq-chip-src { min-width: 0; max-width: 104px; overflow: hidden; text-overflow: ellipsis; display: inline-block; line-height: 18px; }
+      .aq-chip-n { flex-shrink: 0; font-weight: 600; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); }
       .aq-dot { width: 7px; height: 7px; border-radius: 999px; background: rgb(var(--c-accent)); display: inline-block; flex-shrink: 0; }
       @media (max-width: 640px) {
         .aq-scroll { max-height: none; }
@@ -268,7 +270,9 @@
   /* engine chips for a Sources cell: two chips and "+N more" (the full list in the tooltip) */
   AQ.tokens = (src) => [...new Set(String(src || "").split(/[+,]/).map((x) => x.trim().toLowerCase().replace(/-(udp|tcp)$/, "")).filter(Boolean))];
   AQ.srcCell = (list) => { const lab = (t) => (window.EX && EX.srcLabel ? EX.srcLabel(t) : t); const a = (list || []).map(lab); if (!a.length) return `<span class="text-muted">—</span>`;
-    return `<span class="inline-flex items-center gap-1 max-w-[240px] overflow-hidden" title="${esc(a.join(", "))}">${a.slice(0, 2).map((x) => `<span class="aq-chip">${esc(x)}</span>`).join("")}${a.length > 2 ? `<span class="text-[11.5px] text-accent font-medium whitespace-nowrap">+${a.length - 2} more</span>` : ""}</span>`; };
+    // the first engine as a chip and a "+N" count for the rest: two chips were cut mid-word ("Masscan Nm") in the
+    // narrower Sources columns of IP Addresses and Network Services; every engine is in the tooltip
+    return `<span data-ovf="keep" class="inline-flex items-center gap-1 max-w-full min-w-0" title="${esc(a.join(", "))}"><span class="aq-chip aq-chip-src">${esc(a[0])}</span>${a.length > 1 ? `<span class="aq-chip aq-chip-n" aria-label="and ${a.length - 1} more: ${esc(a.slice(1).join(", "))}">+${a.length - 1}</span>` : ""}</span>`; };
 
   /* a small menu of buttons (views menu, + Filter field list, row actions) */
   AQ.menu = (anchor, html, width) => { const pop = qsMenu(anchor, html); if (width) pop.style.width = width + "px"; return pop; };
