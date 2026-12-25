@@ -4356,7 +4356,8 @@ const VIEWS = {
     v.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { const k = b.dataset.sev; F.sev = F.sev.includes(k) ? F.sev.filter((x) => x !== k) : [...F.sev, k]; F.page = F.ppage = 1; load(); });
     v.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { F.mode = b.dataset.mode; v.querySelectorAll("[data-mode]").forEach((x) => { const on = x.dataset.mode === F.mode; x.className = `h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${on ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}`; }); load(); });
     v.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { F.status = b.dataset.state; F.page = F.ppage = 1; load(); });
-    $("#ev-clear")?.addEventListener("click", () => { Object.assign(F, { sev: [], type: "", source: "", status: "", q: "", page: 1, ppage: 1 }); load(); });
+    // Clear also empties the search box (it kept the old text while the list showed every event)
+    $("#ev-clear")?.addEventListener("click", () => { Object.assign(F, { sev: [], type: "", source: "", status: "", q: "", page: 1, ppage: 1 }); const qi = $("#ev-q", v); if (qi) qi.value = ""; load(); });
     const ty = $("#ev-type", v); if (ty) ty.onchange = () => { F.type = ty.value; F.page = F.ppage = 1; load(); };
     const srcSel = $("#ev-source", v); if (srcSel) srcSel.onchange = () => { F.source = srcSel.value; F.page = F.ppage = 1; load(); };
     const tlb = $("#ev-tl-box", v); if (tlb) tlb.ontoggle = () => { state.evTimeline = tlb.open; };
