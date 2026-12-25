@@ -127,7 +127,7 @@ class OverviewHomeTests(unittest.TestCase):
         self.assertEqual((e["n"], e["findings"], e["hosts"]), (1, 2, 2))
         self.assertEqual(e["items"][0]["vuln_id"], "CVE-2024-0001")
         self.assertEqual(e["items"][0]["severity"], "critical")          # worst severity across its rows
-        self.assertEqual(e["items"][0]["href"], "#vulns?cve_id=CVE-2024-0001&kev=1&evidence=active")
+        self.assertEqual(e["items"][0]["href"], "#vulns?cve_id=CVE-2024-0001&kev=1&evidence=active&first_days=3")
         # the earliest latest-scan started two days and an hour ago: the list link covers three days
         self.assertEqual(e["href"], "#vulns?kev=1&evidence=active&first_days=3")
 
@@ -140,7 +140,8 @@ class OverviewHomeTests(unittest.TestCase):
         self.assertEqual(al, {"webhook": "Ready", "teams": "Off", "splunk": "Not set up", "jira": "Ready",
                               "servicenow": "Not set up"})
         self.assertEqual(cats["alerts"]["ready"], 2)
-        self.assertEqual({i["key"]: i["chip"] for i in cats["vulns"]["items"]}["cve_match"], "Off")
+        # the retired version-to-CVE matcher is no coverage tool, switched on or off
+        self.assertNotIn("cve_match", {i["key"] for i in cats["vulns"]["items"]})
 
     def test_tool_states_from_policy_resolver(self):
         fake = {"naabu": {"state": "warn", "label": "Removed", "note": "not used"},
