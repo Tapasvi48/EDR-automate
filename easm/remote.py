@@ -427,7 +427,10 @@ def ingest(job, payload, cancelled=False):
     """Apply a worker's measured inventory to the central store, then diff/alert exactly like a local scan."""
     sid, tid = int(job["scan_id"]), int(job["target_id"])
     settings = db.get_settings()
-    first_baseline = not db.one("SELECT 1 FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=? LIMIT 1", (tid,))
+    seed_value = (db.one("SELECT value FROM targets WHERE id=?", (tid,)) or {}).get("value")
+    # a seed whose range holds hosts an earlier seed found first (hosts.target_id) is not on its first scan
+    first_baseline = not (db.one("SELECT 1 FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=? LIMIT 1", (tid,))
+                          or scanner.seed_range_has_ports(db.get_conn(), seed_value))
     scan_status = str((payload.get("scan") or {}).get("status") or "ok").lower()
     partial = bool(cancelled or scan_status == "error")
     ran = {str(x) for x in (payload.get("ran_engines") or [])}
@@ -507,7 +510,9 @@ def ingest(job, payload, cancelled=False):
         need = scanner._miss_threshold(settings)
         failed_global = {str(f.get("engine") or "").lower() for f in (payload.get("engine_failures") or [])}
         if not ({"nmap", "discovery", "naabu", "masscan"} & failed_global):
-            for h in db.rows("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id=?", (tid,)):
+            live = {r["ip"]: dict(r) for r in db.rows("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id=?", (tid,))}
+            live.update({r["ip"]: dict(r) for r in scanner.seed_range_live_hosts(db.get_conn(), [seed_value])})
+            for h in sorted(live.values(), key=lambda r: r["ip"]):
                 ip = h["ip"]
                 if ip in recs:
                     continue

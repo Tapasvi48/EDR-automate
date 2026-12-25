@@ -3748,6 +3748,12 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             with_ports.update(r[0] for r in c.execute(
                 f"""SELECT DISTINCT h.target_id FROM hosts h WHERE h.target_id IN ({','.join('?' * len(ch))})
                     AND EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip)""", ch))
+        # hosts.target_id is the seed that found a host FIRST: a subnet seed added over addresses an earlier seed (a
+        # single IP, a smaller range) had already measured owned none of them, so every scan of it was a silent
+        # "first baseline" — no new port, no fixed finding, no host-down — however often it ran
+        for tid in [x for x in tid_list if x not in with_ports]:
+            if seed_range_has_ports(c, by_target[tid][0].get("value")):
+                with_ports.add(tid)
         baseline_tids = {tid for tid in by_target if tid not in with_ports}
         first_baseline = bool(by_target) and baseline_tids == set(by_target)
 
@@ -5307,6 +5313,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             ph = ",".join("?" * len(down_tids))
             need = _miss_threshold(s)
             cand = c.execute(f"SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id IN ({ph})", down_tids).fetchall()
+            # and the live hosts inside each seed's range that another seed found first (hosts.target_id): this scan
+            # swept their addresses too, so their silence is a miss like any other
+            cand = list({r["ip"]: r for r in list(cand) + seed_range_live_hosts(
+                c, [by_target[x][0].get("value") for x in down_tids])}.values())
             for row in cand:
                 ip, mc = row["ip"], row["mc"] + 1
                 if ip in active_seen or ip in unreliable_ips or excl.excluded(ip):
@@ -5511,6 +5521,24 @@ def accept_baseline():
     c.execute("UPDATE ports SET baselined=1 WHERE state='open'")
     c.execute("UPDATE vulns SET baselined=1 WHERE status='open'")
     c.commit()
+
+
+def seed_range_has_ports(c, value):
+    """True when a host inside this IP / CIDR / range seed has a port on record, whichever seed found it."""
+    span = db.seed_span(value)
+    return bool(span and c.execute("""SELECT 1 FROM hosts h WHERE h.ip_num BETWEEN ? AND ?
+                                      AND EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip) LIMIT 1""", span).fetchone())
+
+
+def seed_range_live_hosts(c, values):
+    """Live hosts (ip, mc = miss_count) inside these IP / CIDR / range seeds, whichever seed found them."""
+    out = []
+    for v in values:
+        span = db.seed_span(v)
+        if span:
+            out += c.execute("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND ip_num BETWEEN ? AND ?",
+                             span).fetchall()
+    return out
 
 
 def due_targets(now=None):

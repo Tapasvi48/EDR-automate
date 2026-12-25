@@ -192,10 +192,8 @@ class SettingsThatBrokeScans(ApiBase):
         self.assertTrue(errs)
 
 
-class RestartWithRemoteScans(unittest.TestCase):
-    """A console restart marked every 'running' scan interrupted, the ones a remote scanner (or a laptop push) was still
-    running too, and left a job that was mid-ingest 'ingesting': the worker's retried upload was answered "already
-    closed" (409) and the laptop's retried push "duplicate", so the results were dropped."""
+class RemoteBase(unittest.TestCase):
+    """A seed 203.0.113.0/30 and a registered scanner; nothing is sent anywhere."""
 
     def setUp(self):
         from easm import remote, scanner
@@ -216,6 +214,12 @@ class RestartWithRemoteScans(unittest.TestCase):
         return {"scan": {"status": "ok"}, "hosts": [{"ip": "203.0.113.1"}],
                 "ports": [{"ip": "203.0.113.1", "port": p, "proto": "tcp", "service": "ssh", "source": "nmap"} for p in ports],
                 "vulns": [], "web": [], "ran_engines": ["nmap"], "close_vulns": True, "close_ports": True}
+
+
+class RestartWithRemoteScans(RemoteBase):
+    """A console restart marked every 'running' scan interrupted, the ones a remote scanner (or a laptop push) was still
+    running too, and left a job that was mid-ingest 'ingesting': the worker's retried upload was answered "already
+    closed" (409) and the laptop's retried push "duplicate", so the results were dropped."""
 
     def test_remote_scan_survives_a_restart_and_a_local_one_does_not(self):
         rid, sid = self.remote.dispatch(self.auth["id"], db.one("SELECT * FROM targets WHERE id=?", (self.tid,)))
@@ -260,3 +264,120 @@ class RestartWithRemoteScans(unittest.TestCase):
         self.remote.finish(self.auth, rid, {"ok": True, "payload": self.payload()})
         row = db.one("SELECT ips_total, ips_up FROM scans WHERE id=?", (sid,))
         self.assertEqual((row["ips_total"], row["ips_up"]), (4, 1))   # 203.0.113.0/30: one of four answered
+
+
+class WorkerHarness(unittest.TestCase):
+    """The scan worker with discovery and nmap faked (nothing is sent anywhere): `open` maps ip -> open ports."""
+
+    def setUp(self):
+        from easm import scanner
+        self.scanner = scanner
+        _fresh_db()
+        self.c = db.get_conn()
+        db.set_settings({"passive_enabled": "0", "udp_enabled": "0", "katana_enabled": "0", "enrich_enabled": "0",
+                         "snapshot_enabled": "0", "mirror_enabled": "0", "nuclei_enabled": "0", "cdncheck_enabled": "0",
+                         "nmap_enabled": "1", "port_close_misses": "2", "alert_new_host": "1", "alert_new_port": "1"})
+        self.open = {}
+        self.patches = [
+            mock.patch.object(scanner.notify, "dispatch", return_value={}),
+            mock.patch.object(scanner, "have", side_effect=lambda t: t == "nmap"),
+            mock.patch.object(scanner, "_fast_discover", side_effect=self._disc),
+            mock.patch.object(scanner, "_nmap_detail", side_effect=self._detail),
+            mock.patch.object(scanner, "cached_call", return_value={}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def _in(self, ip, value):
+        """`value` is what the scanner hands the tool: an address, a range / CIDR, or a list of them"""
+        vals = value if isinstance(value, (list, tuple, set)) else str(value).replace(",", " ").split()
+        for v in vals:
+            span = db.seed_span(v)
+            if span and span[0] <= db.ip_to_num(ip) <= span[1]:
+                return True
+        return False
+
+    def _disc(self, value, profile, s, phase, cancel_event=None, ports=None, errors=None, exclude=None, status=None):
+        return {ip: {p: {"masscan"} for p in ps} for ip, ps in self.open.items() if ps and self._in(ip, value)}, "masscan"
+
+    def _detail(self, value, ports, profile, s, phase, cancel_event=None, retries=1, errors=None):
+        out = {}
+        for ip, ps in self.open.items():
+            live = [p for p in ports if p in ps]
+            if live and self._in(ip, value):
+                out[ip] = {"hostname": "", "os_guess": "", "vulns": [],
+                           "ports": [{"port": p, "proto": "tcp", "service": "x", "product": "", "version": "",
+                                      "source": "nmap"} for p in live]}
+        return out
+
+    def add_seed(self, value):
+        tid = self.c.execute("INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, created_at)"
+                             " VALUES (?,?,?,1,1,60,1024,?)", (value, db.parse_scope(value)[0], value, db.iso())).lastrowid
+        self.c.commit()
+        return tid
+
+    def scan(self, tid):
+        with self.scanner._JOBS_LOCK:
+            job = self.scanner._new_job("t", "full", tid)
+        self.scanner._worker(job, tid, None, "manual", "full", [], False)
+        return db.one("SELECT * FROM scans ORDER BY id DESC LIMIT 1")
+
+    def changes(self, kind):
+        return db.one("SELECT COUNT(*) n FROM changes WHERE kind=?", (kind,))["n"]
+
+
+class SubnetSeedOverEarlierSeed(WorkerHarness):
+    """A host keeps the seed that found it first (hosts.target_id). A /26 seed added over an address an earlier seed had
+    measured owned none of its hosts, so every scan of the /26 was a silent first baseline: no new-port change, and a
+    host inside it that went offline was never marked down by the /26's scans."""
+    IP = "10.20.30.10"
+
+    def test_subnet_scans_diff_and_mark_hosts_down(self):
+        self.open = {self.IP: {22}}
+        single = self.add_seed(self.IP)
+        self.scan(single)
+        net = self.add_seed("10.20.30.0/26")
+        self.scan(net)
+        self.open = {self.IP: {22, 443}}
+        r = self.scan(net)
+        self.assertEqual(r["status"], "ok", r["message"])
+        self.assertEqual(self.changes("new_port"), 1)
+        self.open = {}
+        self.scan(net)
+        self.scan(net)
+        self.assertEqual(db.one("SELECT up FROM hosts WHERE ip=?", (self.IP,))["up"], 0)
+        self.assertEqual(self.changes("host_down"), 1)
+
+    def test_first_scan_of_a_new_seed_stays_silent(self):
+        self.open = {self.IP: {22, 443}}
+        net = self.add_seed("10.20.30.0/26")
+        self.scan(net)
+        self.assertEqual(self.changes("new_port"), 0)
+        self.assertEqual(self.changes("new_host"), 0)
+
+
+class RemoteSubnetSeedOverEarlierSeed(RemoteBase):
+    """The remote / laptop ingest decided "first scan of this seed" and "who may go offline" by hosts.target_id alone."""
+
+    def test_subnet_seed_result_is_diffed(self):
+        c = db.get_conn()
+        single = c.execute("INSERT INTO targets(label, kind, value, authorized, enabled, max_ips, created_at)"
+                           " VALUES ('one','ip','203.0.113.1',1,1,1,?)", (db.iso(),)).lastrowid
+        rid, _ = self.remote.dispatch(self.auth["id"], db.one("SELECT * FROM targets WHERE id=?", (single,)))
+        self.remote.next_job(self.auth, {}, "127.0.0.1")
+        self.remote.finish(self.auth, rid, {"ok": True, "payload": self.payload((22,))})
+        net = db.one("SELECT * FROM targets WHERE id=?", (self.tid,))
+        rid, _ = self.remote.dispatch(self.auth["id"], net)
+        self.remote.next_job(self.auth, {}, "127.0.0.1")
+        self.remote.finish(self.auth, rid, {"ok": True, "payload": self.payload((22, 443))})
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM changes WHERE kind='new_port'")["n"], 1)
+        for _ in range(2):   # the host stops answering: two results without it take it offline
+            rid, _ = self.remote.dispatch(self.auth["id"], net)
+            self.remote.next_job(self.auth, {}, "127.0.0.1")
+            self.remote.finish(self.auth, rid, {"ok": True, "payload": {**self.payload(()), "hosts": [{"ip": "203.0.113.2"}],
+                                                                        "ports": [{"ip": "203.0.113.2", "port": 80, "proto": "tcp", "source": "nmap"}]}})
+        self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='203.0.113.1'")["up"], 0)
