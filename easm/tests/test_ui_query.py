@@ -294,7 +294,7 @@ class QueryApiTests(Base):
         dom = h[("Domains", "crtsh")]
         self.assertEqual((dom["active"], dom["older"]), (0, 1))
         self.assertEqual(h[("Findings", "whatweb")]["total"], 1)
-        s = self.get("/api/easm/query/builtin/sla")
+        s = self.get("/api/easm/query/builtin/sla", evidence="all")
         self.assertEqual(s["open"], 3)
         by = {b["severity"]: b for b in s["by_severity"]}
         self.assertEqual(by["critical"]["open"], 1)

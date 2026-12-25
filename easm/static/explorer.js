@@ -146,6 +146,36 @@
   EX.searchHint = `<kbd class="hidden sm:inline-grid place-items-center absolute right-2.5 top-1/2 -translate-y-1/2 h-5 min-w-[20px] px-1 rounded border border-border bg-surface2 text-[11px] text-muted font-mono pointer-events-none" title="Press / to search">/</kbd>`;
   EX.SEARCH_HELP = SEARCH_HELP;
 
+  /* ---------------------------------------------------------------- column filters (ui_filters.py)
+     Every column of an explorer list has a server column key; ?values=<col> lists its distinct values with counts.
+     COLS[list][col] is the parameter that filters on one of its values: the list's own filter where it has one
+     (port, service, asn, …: deep links and saved views keep working), cf_<col> otherwise; cq_<col> is "contains". */
+  const OWN = { hosts: ["port", "service", "asn", "country", "attribution", "target", "tag", "source"],
+    services: ["asn", "port", "proto", "service", "product", "country", "target", "source"],
+    findings: ["port", "category", "asn", "country", "target", "source"], inventory: ["target", "source"] };
+  const COLKEYS = { hosts: ["ip", "hostname", "version", "port", "service", "asn", "org", "country", "os", "netname", "findings", "risk", "first_seen", "last_seen", "attribution", "target", "tag", "source"],
+    services: ["ip", "asn", "port", "proto", "hostname", "service", "product", "version", "response", "risk", "state", "country", "target", "first_seen", "last_seen", "source"],
+    findings: ["severity", "cve", "name", "ip", "hostname", "asset", "port", "category", "status", "exploit", "cvss", "asn", "country", "target", "first_seen", "last_seen", "source"],
+    inventory: ["name", "kind", "sub", "ip", "risk", "findings", "first_seen", "last_seen", "target", "source"] };
+  EX.COLS = Object.fromEntries(Object.entries(COLKEYS).map(([l, ks]) => [l, Object.fromEntries(ks.map((k) => [k, OWN[l].includes(k) ? k : "cf_" + k]))]));
+  EX.LIST_OF = { "/explore/hosts": "hosts", "/explore/services": "services", "/explore/findings": "findings", "/explore/inventory": "inventory" };
+  // one column's distinct values from the server, for the value-list popover ("" = blank cells, sent as __empty__)
+  EX.colValues = async (path, col, params, search, limit) => {
+    const d = await api(`${path}?${EX.qs({ ...params, page: "", size: "", facets: "", sort: "", dir: "", values: col, vsearch: search || "", vlimit: limit || 300 })}`);
+    const vals = (d.values || []).map((e) => ({ value: e.value === "" ? "__empty__" : String(e.value), label: e.value === "" ? "(blank)" : e.label, n: e.n }));
+    return { values: vals, distinct: d.distinct, truncated: d.truncated, param: d.param };
+  };
+  const GROUPS = [["Exposure", ["severity", "kev", "critical", "risky", "risk", "findings", "cert", "web", "vt", "exploit", "cvss"]],
+    ["Network", ["ip", "version", "port", "service", "product", "proto", "response", "hostname", "asn", "country", "netname", "org", "state"]],
+    ["Asset", ["name", "kind", "sub", "target", "os", "attribution", "tag", "watched", "category", "status", "cve", "asset"]],
+    ["Coverage", ["source", "evidence"]], ["Lifecycle", ["new7", "new30", "new_ports", "new", "first_seen", "last_seen"]]];
+  const GROUP_OF = Object.fromEntries(GROUPS.flatMap(([g, ks]) => ks.map((k) => [k, g])));
+  const TOGGLES = { kev: "1", critical: "1", watched: "1", new7: "1", new30: "1", new_ports: "1", risky: "1", new: "1" };
+  const STATIC = { vt: [{ value: "flagged", label: "Flagged" }, { value: "unchecked", label: "Not checked yet" }],
+    evidence: [{ value: "active", label: "Active (confirmed by a scan)" }, { value: "passive", label: "Passive only" }, { value: "unverified", label: "Unverified" }] };
+  const COLICON = { ip: "map-pin", hostname: "globe-simple", version: "hash", org: "buildings", findings: "bug", risk: "gauge", first_seen: "calendar-plus", last_seen: "calendar-check",
+    name: "cube", kind: "shapes", sub: "text-align-left", response: "terminal-window", state: "pulse", watched: "star", critical: "fire", risky: "fire", new7: "sparkle", new30: "sparkle", new_ports: "sparkle", new: "sparkle", evidence: "seal-check", vt: "shield-warning" };
+
   /* ---------------------------------------------------------------- qpage binding (IP Addresses, Network Services)
      o = { v, route, key, path, heads, colParams {head: param}, sortMap {colIndex: sortKey}, facets [keys],
            colFacets {param: facetKey}, extraFacets "os,netname", scope [param names passed through], noun }
@@ -179,23 +209,51 @@
       return f;
     };
     const reload = () => { const s = state[o.key]; s.page = 1; pushNext = true; if (fetch_.reload) fetch_.reload(); };
-    const LABEL = { watched: "Watched", critical: "Critical exposure", new30: "First seen", new7: "First seen", vt: "VirusTotal", ips: "Addresses", domain: "Domain",
-      cidr: "Range", state: "State", risky: "Risk", new: "New since baseline", evidence: "Evidence", ip: "IP", new_ports: "New ports", type: "Type" };
+    const LIST = o.list || EX.LIST_OF[o.path] || "";
+    const COLS = EX.COLS[LIST] || {};
+    const colLabel = {}; Object.entries(o.colKeys || {}).forEach(([h, c]) => { colLabel[c] = h; });
+    const isCol = (k) => k in COLS;
+    const pk = (k) => (isCol(k) ? COLS[k] : k);           // the URL / API parameter of a filter key
+    const LABEL = { watched: "Watched", critical: "Critical exposure", new30: "New in 30 days", new7: "New in 7 days", vt: "VirusTotal", ips: "Addresses", domain: "Domain",
+      cidr: "Range", state: "State", risky: "Risky (≥ 80)", new: "New since baseline", evidence: "Evidence", ip: "IP", new_ports: "New ports (7 days)", type: "Type",
+      hostname: "Hostname", version: "IP version", org: "Owner", findings: "Findings", risk: "Risk", first_seen: "First seen", last_seen: "Last seen", name: "Name", kind: "Type",
+      sub: "Details", response: "Response", exploit: "Exploit", cvss: "CVSS", cve: "CVE", asset: "Asset", status: "Status" };
     const VAL = { new30: () => "last 30 days", new7: () => "last 7 days", risky: () => "≥ 80", new: () => "yes", watched: () => "yes", critical: () => "yes", new_ports: () => "last 7 days", vt: (x) => x === "flagged" ? "flagged" : x };
-    const fdef = (k) => Object.assign({ label: LABEL[k] || cap(k), icon: "funnel-simple" }, EX.FACETS[k] || {});
-    const fmtV = (k, x) => { const e = (facets[k] || []).find((y) => String(y.value) === String(x)) || { value: x }; return VAL[k] ? VAL[k](x) : fmtVal(k, e); };
+    const fdef = (k) => Object.assign({ label: LABEL[k] || cap(k), icon: COLICON[k] || "funnel-simple" }, EX.FACETS[k] || {}, colLabel[k] ? { label: colLabel[k] } : {}, TOGGLES[k] && !(EX.FACETS[k] || {}).toggle ? { toggle: TOGGLES[k] } : {});
+    const fmtV = (k, x) => { if (x === "__empty__") return "(blank)"; const e = (facets[k] || []).find((y) => String(y.value) === String(x)) || (STATIC[k] || []).find((y) => y.value === x) || { value: x };
+      if (k === "target" && !e.label && vlabels[x]) return vlabels[x];
+      return VAL[k] ? VAL[k](x) : (e.label && !EX.FACETS[k] ? e.label : fmtVal(k, e)); };
+    const vlabels = {};    // labels the values API gave (seed names), for the pills
+    const keyOfParam = (p) => { if (p.startsWith("cq_")) return p.slice(3); const c = Object.keys(COLS).find((k) => COLS[k] === p); return c || p; };
+    // every filter the table offers: its facets, every column it maps, and the yes / no filters of its scope
+    const allKeys = () => [...new Set([...(o.facets || []), ...(o.extraFacets || []), ...Object.values(o.colKeys || {}), ...Object.values(o.colParams || {}).map(keyOfParam),
+      ...(o.scope || []).filter((k) => TOGGLES[k] || STATIC[k])])];
+    const on = (k) => (flt[pk(k)] || []).length > 0 || (isCol(k) && (flt["cq_" + k] || []).length > 0);
     const filters = {
-      fields: () => keys.filter((k) => (o.facets || []).includes(k) || (o.extraFacets || []).includes(k) || Object.values(o.colParams || {}).includes(k))
-        .map((k) => { const d = fdef(k); return { key: k, label: d.label, icon: d.icon, on: (flt[k] || []).length > 0 }; }),
-      field: (k) => { const d = fdef(k); return { label: d.label, single: !!d.single || !!d.toggle, mono: !!d.mono, gap: !!d.gap }; },
-      values: (k) => (facets[k] || []).map((e) => ({ value: String(e.value), label: fmtVal(k, e), n: e.n })),
-      get: (k) => flt[k] || [],
+      fields: () => allKeys().map((k) => { const d = fdef(k); return { key: k, label: d.label, icon: d.icon, on: on(k), toggle: d.toggle, group: GROUP_OF[k] || "More" }; }),
+      groups: () => { const fs = filters.fields(); const order = [...GROUPS.map(([g]) => g), "More"];
+        return order.map((g) => ({ title: g, fields: fs.filter((f) => f.group === g) })).filter((g) => g.fields.length); },
+      quick: () => (o.quick || (o.facets || []).filter((k) => !TOGGLES[k]).slice(0, 4)).filter((k) => allKeys().includes(k)),
+      field: (k) => { const d = fdef(k); return { label: d.label, single: !!d.single || !!d.toggle || (STATIC[k] && k !== "evidence") ? true : false, mono: !!d.mono, gap: !!d.gap, toggle: d.toggle || null }; },
+      values: (k) => (facets[k] || STATIC[k] || []).map((e) => ({ value: String(e.value), label: e.label && STATIC[k] ? e.label : fmtVal(k, e), n: e.n })),
+      label: (k, x) => fmtV(k, x),
+      loadable: (k) => isCol(k),
+      containsOk: (k) => isCol(k),
+      load: async (k, search) => { const d = await EX.colValues(o.path, k, params(state[o.key]), search);
+        d.values.forEach((e) => { if (e.label) vlabels[e.value] = e.label; if (EX.FACETS[k] && EX.FACETS[k].fmt && !e.label) e.label = fmtVal(k, e); }); return d; },
+      get: (k) => flt[pk(k)] || [],
+      getContains: (k) => (flt["cq_" + k] || [])[0] || "",
+      setContains: (k, t) => { flt["cq_" + k] = t ? [t] : []; reload(); },
+      colOn: (k) => on(k),
+      clearKey: (k) => { flt[pk(k)] = []; flt["cq_" + k] = []; if (k === "source") flt.source_mode = []; reload(); },
       isNot: (k) => k === "source" && (flt.source_mode || [])[0] === "not",
-      set: (k, vals, opt) => { flt[k] = vals || []; if (k === "source") flt.source_mode = vals && vals.length && opt && opt.not ? ["not"] : []; reload(); },
-      chips: () => Object.entries(flt).filter(([k, vals]) => k !== "source_mode" && vals && vals.length).map(([k, vals]) => {
-        const d = fdef(k), txt = vals.map((x) => fmtV(k, x));
+      set: (k, vals, opt) => { flt[pk(k)] = vals || []; if (k === "source") flt.source_mode = vals && vals.length && opt && opt.not ? ["not"] : []; reload(); },
+      chips: () => Object.entries(flt).filter(([k, vals]) => k !== "source_mode" && vals && vals.length).map(([p, vals]) => {
+        const k = keyOfParam(p), d = fdef(k);
+        if (p.startsWith("cq_")) return { key: k, k: `${d.label} contains`, v: `“${vals[0]}”`, clear: () => { flt[p] = []; reload(); } };
+        const txt = vals.map((x) => fmtV(k, x));
         return { key: k, k: d.label, v: d.toggle ? "yes" : txt.slice(0, 2).join(", ") + (txt.length > 2 ? ` +${txt.length - 2}` : ""), not: filters.isNot(k),
-          clear: () => { flt[k] = []; if (k === "source") flt.source_mode = []; reload(); } };
+          clear: () => { flt[p] = []; if (k === "source") flt.source_mode = []; reload(); } };
       }),
       clearAll: () => { flt = {}; reload(); },
       qs: () => EX.qs(Object.fromEntries(Object.entries(flt).filter(([, x]) => x && x.length))),
@@ -220,6 +278,7 @@
     fetch_.route = o.route;
     fetch_.serverSorts = o.sortMap || {};
     fetch_.colParams = o.colParams;
+    fetch_.colKeys = o.colKeys;
     fetch_.filters = filters;
     fetch_.views = o.views;
     fetch_.colValues = (head) => { const prm = (o.colParams || {})[head]; return (facets[prm] || []).map((e) => String(e.value)); };
@@ -283,9 +342,11 @@
     if (tab === "hosts") {
       const HEADS = ["Name", "Sources", "Hostname", "Open Ports", "ASN", "Owner / Organization", "Operating System", "Findings", "Risk", "Nessus Scan", "First Seen", "Last Seen"];
       const f = EX.qfetch({ v: body, route: "assets", key: "ashosts", path: "/explore/hosts", heads: HEADS, noun: "hosts",
-        colParams: { "Sources": "source", "Open Ports": "port", "ASN": "asn", "Operating System": "os", "Owner / Organization": "netname" },
+        colKeys: { "Name": "ip", "Sources": "source", "Hostname": "hostname", "Open Ports": "port", "ASN": "asn", "Owner / Organization": "org", "Operating System": "os",
+          "Findings": "findings", "Risk": "risk", "First Seen": "first_seen", "Last Seen": "last_seen" },
+        quick: ["severity", "port", "service", "target"],
         sortMap: { 0: "ip", 2: "hostname", 3: "ports", 4: "asn", 5: "org", 6: "os", 7: "findings", 8: "risk", 10: "first_seen", 11: "last_seen" },
-        facets: ASSET_FACETS, extraFacets: ["source", "os", "netname", "attribution", "tag"],
+        facets: ASSET_FACETS, extraFacets: [],
         scope: ["cidr", "domain", "ips", "watched", "critical", "new_ports", "new30", "new7", "vt"], urlExtra: keepTab,
         afterRender: (host) => host.querySelectorAll("[data-watch]").forEach((b) => b.onclick = async (e) => {
           e.preventDefault(); e.stopPropagation(); b.disabled = true; const on = b.dataset.on !== "1";
@@ -322,8 +383,10 @@
     const HEADS = ["Asset", "Type", "Sources", "Details", "IP Address", "Risk", "Findings", "First Seen", "Last Seen"];
     const KIND = { host: ["Host", "desktop-tower"], web: ["Web entity", "globe"], domain: ["Domain", "globe-hemisphere-west"], cert: ["Certificate", "certificate"] };
     const f = EX.qfetch({ v: body, route: "assets", key: "asinv-" + tab, path: "/explore/inventory", heads: HEADS, noun: "assets",
-      colParams: { "Sources": "source" }, sortMap: { 0: "name", 1: "kind", 4: "ip", 5: "risk", 7: "first_seen", 8: "last_seen" },
-      facets: [], extraFacets: ["source"], scope: ["new7", "target"], fixed: tab === "all" ? {} : { type: tab }, urlExtra: keepTab,
+      colKeys: { "Asset": "name", "Type": "kind", "Sources": "source", "Details": "sub", "IP Address": "ip", "Risk": "risk", "Findings": "findings", "First Seen": "first_seen", "Last Seen": "last_seen" },
+      quick: ["kind", "source", "target"].filter((k) => tab === "all" || k !== "kind"),
+      sortMap: { 0: "name", 1: "kind", 4: "ip", 5: "risk", 7: "first_seen", 8: "last_seen" },
+      facets: [], extraFacets: [], scope: ["new7", "target"], fixed: tab === "all" ? {} : { type: tab }, urlExtra: keepTab,
       searchPh: "Search name, address, title…",
       views: [[`All ${TABS.find(([k]) => k === tab)[1]}`, ""], ["First seen in the last 7 days", "new7=1"], ["Coverage gap: not seen by Nmap", "source=nmap&source_mode=not"], ["Passive only: InternetDB", "source=internetdb"]],
       onData: (d) => { if (d.tabs) { counts = { tabs: d.tabs, tabs_new: d.tabs_new }; if (!viewStale(v)) paintTabs(); } } });

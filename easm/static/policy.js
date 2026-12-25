@@ -6,8 +6,10 @@
        scan steps on and off, set their options and the packet rate, then Save as new / Update / Rename / Delete.
      · Each step row opens to its description and the exact commands it runs (the scanner's own command builders).
      · Collapsed at the bottom: the ports nmap always checks, the deep-scan profile, and every seed with its profile.
-   Backend: easm/ui_policies.py (/profiles, /profiles/assign, /profiles/seeds, /targets/{id}/profile, /scan-rate,
-   /policies/preview) and GET /policies (tool status, port lists). Editing is admin-only. */
+   Backend: the saved profiles of easm/ui_profiles.py (GET/POST/PUT/DELETE /profiles…, POST /profiles/preview), the
+   cadence links of PUT /policies {cadence_profiles}, a seed's profile through PUT /targets/{id} {scan_profile}, and
+   easm/ui_policies.py (GET /policies/seeds, GET /scan-rate, GET /policies/preview). The packet budget
+   (scan_rate_pps) saves through PUT /settings. Editing is admin-only. */
 (function () {
   if (typeof VIEWS === "undefined") return;
   if (!document.getElementById("cmd-pre-css")) {
@@ -62,14 +64,30 @@
     if (p.ports === "off" && !p.passive.length) p.passive = ["internetdb"];
   }
 
+  /* GET /profiles → the builder's lists: built-in templates, saved profiles, and what each cadence runs */
+  function shape(P) {
+    const all = (P.profiles || []).map((p) => ({ key: p.key, label: p.name, note: p.description || "", builtin: !!p.builtin,
+      steps: p.steps, tuning: p.tuning || {}, base: p.based_on || "", cads: (p.used_by || {}).cadences || [] }));
+    const names = Object.fromEntries(all.map((p) => [p.key, p.label]));
+    all.forEach((p) => { p.label_base = names[p.base] || p.base || "Standard"; });
+    const C = P.cadences || {};
+    return { builtin: all.filter((p) => p.builtin), custom: all.filter((p) => !p.builtin),
+      cadences: ["ondemand", "weekly"].map((k) => ({ key: k, label: (C[k] || {}).label || k, profile: (C[k] || {}).profile || "custom", follows: (C[k] || {}).follows || "" })),
+      weekly_enabled: !!(C.weekly || {}).enabled };
+  }
+  const TUNE = [["fast_rate", "Port sweep rate", "pps", 10, 100000], ["rate_limit", "nmap minimum rate", "pps", 1, 100000],
+    ["verify_workers", "nmap runs at once", "", 1, 64], ["warm_top_ports", "Top ports swept", "", 10, 65535]];
+
   async function policiesView(v) {
-    let d, pol, sp;
-    try { [d, pol, sp] = await Promise.all([api("/profiles"), api("/policies").catch(() => ({})), api("/profiles/seeds").catch(() => null)]); }
+    let d, pol, sp, R;
+    try { let P; [P, pol, sp, R] = await Promise.all([api("/profiles"), api("/policies"), api("/policies/seeds").catch(() => null), api("/scan-rate").catch(() => null)]); d = shape(P); }
     catch (e) { v.innerHTML = `<div class="card p-6 text-crit text-[13px]">${esc(e.message)}</div>`; return; }
     if (typeof viewStale === "function" && viewStale(v)) return;
     const canEdit = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
-    const byKey = Object.fromEntries(d.steps.map((s) => [s.key, s]));
-    const top = d.warm_top_ports || 1000;
+    const byKey = Object.fromEntries((pol.steps || []).map((s) => [s.key, s]));
+    const PS = pol.settings || {};
+    const top = PS.warm_top_ports || 1000;
+    const setting = (k) => k === "warm_top_ports" ? PS.warm_top_ports : ((R || {}).advanced || []).find((x) => x.key === k)?.value || PS[k] || "";
     let TS = pol.tool_status || {};
     const PL = pol.port_lists || {}, DP = pol.deep_profile || {};
     const all = () => [...d.builtin, ...d.custom];
@@ -84,7 +102,8 @@
     load(selKey);
     const dirty = () => JSON.stringify(draft) !== orig;
     const cur = () => find(selKey);
-    const seedCount = (k) => Object.values((sp || {}).seeds || {}).filter((x) => x === k).length;
+    const seedRows = () => (sp || {}).seeds || [];
+    const seedCount = (k) => seedRows().filter((x) => x.scan_profile === k && !x.scan_profile_missing).length;
 
     /* ---------------------------------------------------------------- small pieces */
     const sw = (on, attrs, dis) => `<button type="button" role="switch" aria-checked="${on}" ${attrs} ${dis ? "disabled" : ""}
@@ -117,24 +136,22 @@
     }
     const rowOn = (k) => k === "ports" ? draft.steps.ports !== "off" : isOn(draft.steps, k);
 
-    /* the packet-rate line under Port discovery */
+    /* the packet budget under Port discovery: scan_rate_pps, shared by every scanner running at once (all scans) */
     function rateLine() {
-      const R = d.rate || {}, t = draft.tuning || {};
-      const val = t.fast_rate || "", setting = R.fast_rate || R.fast_rate_default;
-      const eff = +(val || setting || 0), floor = R.scanner_floor || 0;
-      const preset = (R.presets || []).map((x) => `<button type="button" data-rate="${x.value}" ${canEdit ? "" : "disabled"} title="${esc(x.hint)}"
-        class="h-[26px] px-2 rounded-md border text-[12px] tnum whitespace-nowrap ${String(val) === String(x.value) ? "border-accent/40 bg-accent/10 text-accent font-semibold" : "border-border text-fg2 hover:border-borderStrong"}">${fmt(x.value)}</button>`).join("");
-      const isPreset = (R.presets || []).some((x) => String(x.value) === String(val));
-      const warn = eff > 1000 ? `<span class="inline-flex items-center gap-1 text-[11.5px] text-warn">${ph("warning", "text-[12px]")}High for a home router or Wi-Fi</span>`
-        : floor && eff && eff < floor ? `<span class="inline-flex items-center gap-1 text-[11.5px] text-warn" title="The scanner build in use never sends fewer than ${floor} packets/sec. The lower value is kept and takes effect once the scanner allows it.">${ph("info", "text-[12px]")}Scanner minimum is ${floor} pps today</span>` : "";
+      if (!R) return "";
+      const val = String(R.scan_rate_pps || R.default), n = +val, E = R.effective || {};
+      const isPreset = (R.presets || []).some((x) => String(x.value) === val);
+      const own = (draft.tuning || {}).fast_rate;
+      const btn = (x) => `<button type="button" data-budget="${x.value}" ${canEdit ? "" : "disabled"} title="${esc(x.hint)}"
+        class="h-[26px] px-2 rounded-md border text-[12px] tnum whitespace-nowrap ${String(x.value) === val ? "border-accent/40 bg-accent/10 text-accent font-semibold" : "border-border text-fg2 hover:border-borderStrong"}">${fmt(x.value)}</button>`;
       return `<div class="flex flex-wrap items-center gap-1.5 pl-[42px] pr-3 pb-2.5 -mt-0.5">
-        <span class="text-[11.5px] text-muted mr-1 w-[118px] shrink-0 inline-flex items-center gap-1">${ph("gauge", "text-[13px]")}Packet rate</span>
-        <button type="button" data-rate="" ${canEdit ? "" : "disabled"} title="Use the rate set in Settings for every scan"
-          class="h-[26px] px-2 rounded-md border text-[12px] whitespace-nowrap ${!val ? "border-accent/40 bg-accent/10 text-accent font-semibold" : "border-border text-fg2 hover:border-borderStrong"}">Settings · ${esc(pps(setting))}</button>
-        ${preset}
-        <label class="inline-flex items-center gap-1 h-[26px] pl-2 pr-1 rounded-md border ${val && !isPreset ? "border-accent/40 bg-accent/10" : "border-border"}"><span class="text-[11.5px] text-muted">Custom</span>
-          <input data-rate-custom type="number" min="${R.min || 10}" max="${R.max || 100000}" step="10" value="${val && !isPreset ? esc(val) : ""}" placeholder="pps" ${canEdit ? "" : "disabled"} class="w-[64px] h-5 bg-transparent text-right text-[12px] tnum outline-none"/></label>
-        <span class="text-[11.5px] text-muted">pps</span>${warn}</div>`;
+        <span class="text-[11.5px] text-muted mr-1 w-[118px] shrink-0 inline-flex items-center gap-1" title="One packets-per-second ceiling for every scanner running at once (masscan, nmap verify, UDP). Applies to every scan, not only this profile.">${ph("gauge", "text-[13px]")}Packet budget</span>
+        ${(R.presets || []).map(btn).join("")}
+        <label class="inline-flex items-center gap-1 h-[26px] pl-2 pr-1 rounded-md border ${!isPreset ? "border-accent/40 bg-accent/10" : "border-border"}"><span class="text-[11.5px] text-muted">Custom</span>
+          <input data-budget-custom type="number" min="${R.min || 10}" max="${R.max || 100000}" step="10" value="${isPreset ? "" : esc(val)}" placeholder="pps" ${canEdit ? "" : "disabled"} class="w-[64px] h-5 bg-transparent text-right text-[12px] tnum outline-none"/></label>
+        <span class="text-[11.5px] text-muted">pps · every scan</span>
+        ${n > 500 ? `<span class="inline-flex items-center gap-1 text-[11.5px] text-warn" title="100–500 pps suits a laptop behind a home router">${ph("warning", "text-[12px]")}High for a home router</span>` : ""}
+        <span class="basis-full text-[11px] text-muted">Sweeps at ${fmt(own ? Math.min(+own, n) : E.discovery || n)} pps${own ? " (this profile's sweep rate)" : ""}, each nmap run up to ${fmt(E.probe || n)} pps — together never above ${fmt(n)} pps.</span></div>`;
     }
 
     /* one step row: switch · name · options · expand */
@@ -168,13 +185,12 @@
       if (ps.has("osint")) out.push(["osint_sources", "OSINT databases"]);
       return out.map(([k, l]) => `<div class="flex flex-wrap items-center gap-1.5 pl-[42px] pr-3 pb-2.5"><span class="text-[11.5px] text-muted mr-1 w-[118px] shrink-0">${l} <span class="tnum">${(draft.steps[k] || []).length}/${byKey[k].tools.length}</span></span>${toolChips(k)}</div>`).join("");
     }
-    /* advanced tuning: the other per-profile numbers */
+    /* advanced tuning: this profile's own rates and sizes (empty = the Settings value) */
     function advanced() {
-      const keys = (d.tuning_keys || []).filter((t) => t.key !== "fast_rate");
-      return `<details data-adv class="group/adv border-t border-border" ${S.adv ? "open" : ""}><summary class="list-none cursor-pointer flex items-center gap-2 px-3 py-2 text-[12.5px] font-medium text-fg2 hover:bg-surface2/60">${ph("caret-right", "text-[11px] text-muted transition-transform group-open/adv:rotate-90")}Advanced limits <span class="text-[11.5px] font-normal text-muted">nmap rate, hosts at once, top-port count — empty = Settings</span></summary>
-        <div class="grid sm:grid-cols-3 gap-2 px-3 pb-3">${keys.map((t) => `<label class="flex items-center justify-between gap-2 rounded-lg border border-border px-2.5 py-1.5"><span class="min-w-0"><span class="block text-[12px] text-fg2 truncate" title="${esc(t.label)}">${esc(t.label)}</span><span class="block text-[11px] text-muted">Settings: ${esc(t.setting || "—")}</span></span>
-          <input data-tune="${t.key}" type="number" min="${t.min}" max="${t.max}" value="${esc((draft.tuning || {})[t.key] || "")}" placeholder="${esc(t.setting || "")}" ${canEdit ? "" : "disabled"} class="w-[76px] h-7 rounded-md border border-border bg-surface px-2 text-right text-[12px] tnum outline-none focus:border-accent"/></label>`).join("")}</div>
-        ${(d.rate || {}).notes ? `<p class="px-3 pb-3 text-[11.5px] text-muted leading-relaxed">${esc(d.rate.notes.rate_limit)} ${esc(d.rate.notes.nuclei)}</p>` : ""}</details>`;
+      return `<details data-adv class="group/adv border-t border-border" ${S.adv ? "open" : ""}><summary class="list-none cursor-pointer flex items-center gap-2 px-3 py-2 text-[12.5px] font-medium text-fg2 hover:bg-surface2/60">${ph("caret-right", "text-[11px] text-muted transition-transform group-open/adv:rotate-90")}Advanced limits <span class="min-w-0 truncate text-[11.5px] font-normal text-muted">sweep rate, nmap rate, hosts at once, top-port count — this profile only, empty = Settings</span></summary>
+        <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2 px-3 pb-3">${TUNE.map(([k, label, unit, lo, hi]) => `<label class="flex items-center justify-between gap-2 rounded-lg border border-border px-2.5 py-1.5"><span class="min-w-0"><span class="block text-[12px] text-fg2 truncate" title="${esc(label)}">${esc(label)}${unit ? ` <span class="text-muted">${unit}</span>` : ""}</span><span class="block text-[11px] text-muted">Settings: ${esc(setting(k) || "—")}</span></span>
+          <input data-tune="${k}" type="number" min="${lo}" max="${hi}" value="${esc((draft.tuning || {})[k] || "")}" placeholder="${esc(setting(k) || "")}" ${canEdit ? "" : "disabled"} class="w-[76px] h-7 rounded-md border border-border bg-surface px-2 text-right text-[12px] tnum outline-none focus:border-accent"/></label>`).join("")}</div>
+        <p class="px-3 pb-3 text-[11.5px] text-muted leading-relaxed">The packet budget (above, Settings → Scan speed) still caps every rate here. nuclei sends web requests, not raw packets, and is not counted.</p></details>`;
     }
 
     /* ---------------------------------------------------------------- the page */
@@ -197,15 +213,15 @@
     function summary() {
       const p = draft.steps, mains = GROUPS.flatMap((g) => g.rows).filter((r) => r.key !== "deep");
       const n = mains.filter((r) => rowOn(r.key)).length;
-      const rate = (draft.tuning || {}).fast_rate || (d.rate || {}).fast_rate;
+      const budget = +((R || {}).scan_rate_pps || 0), rate = (draft.tuning || {}).fast_rate ? Math.min(+draft.tuning.fast_rate, budget || Infinity) : ((R || {}).effective || {}).discovery || budget;
       const sweep = { off: "no port sweep", top: `top ${(draft.tuning || {}).warm_top_ports || top} ports`, auto: `top ${(draft.tuning || {}).warm_top_ports || top}, all when due`, full: "all 65,535 ports" }[p.ports];
-      return [`${n} of ${mains.length} steps on`, sweep, p.ports !== "off" ? `${pps(rate)}` : "", p.verify ? `nmap ${p.nmap_mode}` : "no nmap", p.deep !== "off" ? "deep scan" : ""].filter(Boolean)
+      return [`${n} of ${mains.length} steps on`, sweep, p.ports !== "off" && rate ? `${pps(rate)}` : "", p.verify ? `nmap ${p.nmap_mode}` : "no nmap", p.deep !== "off" ? "deep scan" : ""].filter(Boolean)
         .map((x) => `<span class="whitespace-nowrap">${esc(x)}</span>`).join(`<span class="text-border">·</span>`);
     }
 
     function paint() {
       const c = cur(), builtin = c.builtin, dt = dirty();
-      const seedsOwn = Object.values((sp || {}).seeds || {}).filter(Boolean).length;
+      const seedsOwn = seedRows().filter((x) => x.scan_profile && !x.scan_profile_missing).length;
       v.innerHTML = `<div class="anim space-y-3 pb-16">
         <div class="card px-3 py-2 flex flex-wrap items-center gap-2">
           <span class="text-[12px] font-semibold uppercase tracking-[.06em] text-muted mr-1">Runs with</span>
@@ -269,59 +285,70 @@
     }
     function seedsCard() {
       if (!sp) return "";
-      const rows = (pol.seeds || []);
-      const def = sp.default || {};
-      const note = sp.scheduler_uses_seed_profile ? "" : `<p class="px-3.5 pb-2 text-[11.5px] text-muted">${ph("info", "text-[12px] align-[-2px]")} Run now uses the seed's profile. Scheduled re-scans run the Weekly scan's profile (${esc(def.weekly_label || "")}) until the scanner's scheduler reads per-seed profiles.</p>`;
-      const opts = [["", `Policy default (${def.weekly_label || "Weekly"})`], ...(sp.options || []).map((o) => [o.key, o.label])];
-      const now = Date.now();
-      const nextRun = (s) => {
-        const mins = s.schedule_minutes || (d.weekly_enabled ? 7 * 1440 : 0);
-        if (!mins) return `<span class="text-muted">not scheduled</span>`;
-        const last = [s.last_scan_at, s.last_attempt].filter(Boolean).sort().pop();
-        if (!last) return "next tick";
-        const due = tsDate(last).getTime() + mins * 60000;
-        return due <= now ? "due now" : esc(dshort(new Date(due).toISOString()));
-      };
+      const rows = seedRows(), wk = d.cadences.find((c) => c.key === "weekly") || {};
       return `<details class="card overflow-hidden group/sc" ${S.seedsOpen ? "open" : ""} data-seedcard><summary class="list-none cursor-pointer flex items-center gap-2 px-3.5 py-2.5 text-[13px] font-semibold text-fg">${ph("caret-right", "text-[11px] text-muted transition-transform group-open/sc:rotate-90")}Seeds and the profile each runs
-        <span class="ml-auto text-[12px] font-normal text-muted">${plural(rows.length, "enabled seed")}${rows.length >= 200 ? " (first 200)" : ""}</span></summary>
-        <div class="border-t border-border">${note}
-          <div class="px-3.5 pb-2 pt-1"><input data-seedq type="search" placeholder="Filter seeds" class="h-8 w-full sm:w-[260px] rounded-lg border border-border bg-surface px-2.5 text-[12.5px] outline-none focus:border-accent"/></div>
-          <div class="max-h-[420px] overflow-auto"><table data-native-filters="1" class="w-full text-[12.5px] table-fixed min-w-[560px]"><colgroup><col><col style="width:240px"><col style="width:120px"><col style="width:110px"></colgroup>
-            <thead class="sticky top-0 bg-surface"><tr class="text-left text-[11px] text-muted border-b border-border"><th class="pl-3.5 py-1.5 font-medium">Seed</th><th class="px-2 py-1.5 font-medium">Profile</th><th class="px-2 py-1.5 font-medium">Repeats</th><th class="px-2 pr-3.5 py-1.5 font-medium text-right">Next run</th></tr></thead>
-            <tbody>${rows.map((s) => { const k = (sp.seeds || {})[String(s.id)] || ""; return `<tr data-seedrow="${esc((s.value + " " + (s.label || "")).toLowerCase())}" class="border-b border-border/50 last:border-0">
-              <td class="pl-3.5 pr-2 py-1.5 min-w-0"><span class="block truncate font-mono text-[12px] text-fg" title="${esc(s.value)}">${esc(s.value)}</span>${s.label && s.label !== s.value ? `<span class="block truncate text-[11px] text-muted" title="${esc(s.label)}">${esc(s.label)}</span>` : ""}</td>
-              <td class="px-2 py-1">${canEdit ? `<select data-seedprof="${s.id}" aria-label="Profile for ${esc(s.value)}" class="h-7 w-full rounded-md border ${k ? "border-accent/40 text-accent font-medium" : "border-border text-fg2"} bg-surface px-1.5 text-[12px] outline-none">${opts.map(([o, l]) => `<option value="${esc(o)}" ${o === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>` : esc(k ? labelOf(k) : opts[0][1])}</td>
-              <td class="px-2 py-1.5 text-fg2 truncate">${s.schedule_minutes ? "every " + hours(s.schedule_minutes) : d.weekly_enabled ? "weekly" : "—"}</td>
-              <td class="px-2 pr-3.5 py-1.5 text-right text-fg2 tnum">${nextRun(s)}</td></tr>`; }).join("") || `<tr><td colspan="4" class="px-3.5 py-4 text-muted">No enabled seeds.</td></tr>`}</tbody></table></div></div></details>`;
+        <span class="ml-auto text-[12px] font-normal text-muted">${plural(rows.length, "seed")} · default: ${esc(labelOf(wk.profile))}</span></summary>
+        <div class="border-t border-border">
+          <div class="flex flex-wrap items-center gap-2 px-3.5 pb-2 pt-2"><input data-seedq type="search" value="${esc(S.seedQ || "")}" placeholder="Filter seeds or profiles" class="h-8 w-full sm:w-[260px] rounded-lg border border-border bg-surface px-2.5 text-[12.5px] outline-none focus:border-accent"/>
+            <span class="text-[11.5px] text-muted">A seed set to the default runs the Weekly scan's profile when scheduled and the On-demand scan's on Scan now.</span></div>
+          <div class="max-h-[420px] overflow-auto"><table data-native-filters="1" class="w-full text-[12.5px] table-fixed min-w-[640px]"><colgroup><col><col style="width:230px"><col style="width:170px"><col style="width:110px"></colgroup>
+            <thead class="sticky top-0 bg-surface"><tr class="text-left text-[11px] text-muted border-b border-border"><th class="pl-3.5 py-1.5 font-medium">Seed</th><th class="px-2 py-1.5 font-medium">Profile</th><th class="px-2 py-1.5 font-medium">Next scheduled run uses</th><th class="px-2 pr-3.5 py-1.5 font-medium text-right">Next run</th></tr></thead>
+            <tbody data-seedrows>${seedBody()}</tbody></table></div></div></details>`;
+    }
+    function seedBody() {
+      const q = (S.seedQ || "").trim().toLowerCase(), wk = d.cadences.find((c) => c.key === "weekly") || {};
+      const opts = [["", `Default (${labelOf(wk.profile)})`], ...[...d.builtin, ...d.custom].map((p) => [p.key, p.label])];
+      const all = seedRows().filter((x) => !q || `${x.value} ${x.label || ""} ${x.scan_profile_name || ""} ${x.scheduled_profile_name || ""}`.toLowerCase().includes(q));
+      const rows = all.slice(0, 300), now = Date.now();
+      const next = (x) => !x.enabled ? `<span class="text-muted">disabled</span>` : !x.next_scan_at ? `<span class="text-muted">not scheduled</span>`
+        : tsDate(x.next_scan_at).getTime() <= now ? "due now" : `<span title="${esc(new Date(x.next_scan_at).toLocaleString())}">${esc(dshort(x.next_scan_at))}</span>`;
+      return rows.map((x) => { const k = x.scan_profile_missing ? "" : x.scan_profile || ""; return `<tr class="border-b border-border/50 last:border-0 ${x.enabled ? "" : "opacity-60"}">
+        <td class="pl-3.5 pr-2 py-1.5 min-w-0"><span class="block truncate font-mono text-[12px] text-fg" title="${esc(x.value)}">${esc(x.value)}</span>${x.label && x.label !== x.value ? `<span class="block truncate text-[11px] text-muted" title="${esc(x.label)}">${esc(x.label)}</span>` : ""}</td>
+        <td class="px-2 py-1">${canEdit ? `<select data-seedprof="${x.id}" aria-label="Profile for ${esc(x.value)}" class="h-7 w-full rounded-md border ${k ? "border-accent/40 text-accent font-medium" : "border-border text-fg2"} bg-surface px-1.5 text-[12px] outline-none">${opts.map(([o, l]) => `<option value="${esc(o)}" ${o === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>` : `<span class="block truncate">${esc(k ? labelOf(k) : opts[0][1])}</span>`}
+          ${x.scan_profile_missing ? `<span class="block text-[11px] text-warn truncate">${esc(x.scan_profile_name)}</span>` : ""}</td>
+        <td class="px-2 py-1.5 text-fg2"><span class="block truncate" title="${esc(x.scheduled_profile_name || "")}">${esc(x.scheduled_profile_name || "—")}</span><span class="block text-[11px] text-muted">${x.scheduled_source === "seed" ? "the seed's own" : "Weekly scan default"}${x.schedule_minutes ? ` · every ${hours(x.schedule_minutes)}` : ""}</span></td>
+        <td class="px-2 pr-3.5 py-1.5 text-right text-fg2 tnum whitespace-nowrap">${next(x)}</td></tr>`; }).join("")
+        + (all.length > rows.length ? `<tr><td colspan="4" class="px-3.5 py-2 text-[11.5px] text-muted">${fmt(all.length - rows.length)} more — filter to narrow the list.</td></tr>` : "")
+        || `<tr><td colspan="4" class="px-3.5 py-4 text-muted">${q ? "No seed matches the filter." : "No seeds yet."}</td></tr>`;
     }
 
     /* ---------------------------------------------------------------- command preview per row */
     const pvCache = {};
+    let nmCache = null;
     async function fillCmds() {
       const slots = [...v.querySelectorAll("[data-cmds]")]; if (!slots.length || !window.POLUI) return;
-      const key = JSON.stringify(draft.steps), tkey = JSON.stringify(draft.tuning || {}), ck = key + tkey;
+      const dt = dirty(), ck = dt ? JSON.stringify(draft) + selKey : "saved:" + selKey;
       const draw = (r) => slots.forEach((slot) => { if (!slot.isConnected) return;
         const k = slot.dataset.cmds;
-        slot.innerHTML = POLUI.stageCommands(r.profiles[0].commands, CMD_STEPS[k] ? [k] : [], { dirty: dirty() });
-        if (k === "verify" && draft.steps.verify) slot.insertAdjacentHTML("beforeend", POLUI.nmapModes(r.nmap_modes, draft.steps.nmap_mode));
+        slot.innerHTML = POLUI.stageCommands(r.commands, CMD_STEPS[k] ? [k] : [], { dirty: dt });
+        if (k === "verify" && draft.steps.verify && r.nmap_modes) slot.insertAdjacentHTML("beforeend", POLUI.nmapModes(r.nmap_modes, draft.steps.nmap_mode));
         POLUI.bindCopy(slot); });
       if (pvCache[ck]) { draw(pvCache[ck]); return; }
       slots.forEach((s) => { s.innerHTML = `<div class="text-[12px] text-muted inline-flex items-center gap-2">${ph("circle-notch", "spin text-[13px]")}Building the command preview…</div>`; });
-      try { pvCache[ck] = await api("/policies/preview?steps=" + encodeURIComponent(key) + "&tuning=" + encodeURIComponent(tkey)); draw(pvCache[ck]); }
-      catch (e) { slots.forEach((s) => { if (s.isConnected) s.innerHTML = `<div class="text-[12px] text-muted">Command preview unavailable: ${esc(e.message)}</div>`; }); }
+      try {
+        let r;
+        if (!dt || !canEdit) { const g = await api("/policies/preview?profile=" + encodeURIComponent(selKey)); nmCache = g.nmap_modes; r = { commands: g.profiles[0].commands, nmap_modes: g.nmap_modes }; }
+        else {   // an unsaved edit: the backend's draft preview (steps + this profile's rates laid over Settings)
+          const [p, g] = await Promise.all([api("/profiles/preview", { method: "POST", body: { from: selKey, steps: draft.steps, tuning: draft.tuning || {} } }),
+            nmCache ? null : api("/policies/preview?profile=" + encodeURIComponent(selKey)).catch(() => null)]);
+          if (g) nmCache = g.nmap_modes;
+          r = { commands: p.commands, nmap_modes: nmCache };
+        }
+        pvCache[ck] = r; draw(r);
+      } catch (e) { slots.forEach((s) => { if (s.isConnected) s.innerHTML = `<div class="text-[12px] text-muted">Command preview unavailable: ${esc(e.message)}</div>`; }); }
     }
 
     /* ---------------------------------------------------------------- actions */
     async function reload(keep) {
-      const fresh = await api("/profiles"); d = fresh;
-      try { sp = await api("/profiles/seeds"); } catch (_e) { /* keep */ }
+      const [P, S2, R2] = await Promise.all([api("/profiles"), api("/policies/seeds").catch(() => null), api("/scan-rate").catch(() => null)]);
+      d = shape(P); if (S2) sp = S2; if (R2) R = R2;
       if (keep && find(keep)) load(keep); else if (!find(selKey)) load("standard");
       paint();
     }
     const errIn = (dlg, err) => { const p = dlg.form.querySelector("[data-err]"); p.textContent = err.message; p.classList.remove("hidden"); };
     function nameDialog({ title, verb, value = "", withBase = false, onSave }) {
       const dlg = dialogShell({ title, verb, icon: "sliders-horizontal",
-        body: `<label class="block"><span class="text-[12px] text-fg2">Profile name</span><input data-name maxlength="40" value="${esc(value)}" placeholder="e.g. Home router (gentle)" class="mt-1.5 h-10 w-full rounded-lg border border-border bg-surface px-3 text-[13px] outline-none focus:border-accent"/></label>
+        body: `<label class="block"><span class="text-[12px] text-fg2">Profile name</span><input data-name maxlength="80" value="${esc(value)}" placeholder="e.g. Home router (gentle)" class="mt-1.5 h-10 w-full rounded-lg border border-border bg-surface px-3 text-[13px] outline-none focus:border-accent"/></label>
           ${withBase ? `<label class="block"><span class="text-[12px] text-fg2">Start from template</span><select data-base class="mt-1.5 h-10 w-full rounded-lg border border-border bg-surface px-3 text-[13px] outline-none">${d.builtin.map((p) => `<option value="${p.key}" ${p.key === "fast" ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label>` : ""}` });
       const inp = dlg.form.querySelector("[data-name]"); setTimeout(() => inp.focus(), 0);
       dlg.form.onsubmit = async (e) => { e.preventDefault();
@@ -400,36 +427,46 @@
         settle(p, k); paint();
       });
       on("select[data-opt]", (s) => { draft.steps[s.dataset.opt] = s.value; settle(draft.steps, s.dataset.opt); paint(); }, "onchange");
-      on("[data-rate]", (b) => { draft.tuning = draft.tuning || {}; if (b.dataset.rate) draft.tuning.fast_rate = b.dataset.rate; else delete draft.tuning.fast_rate; paint(); });
-      on("[data-rate-custom]", (i) => { const n = parseInt(i.value, 10); draft.tuning = draft.tuning || {};
-        if (!i.value) delete draft.tuning.fast_rate; else if (n >= (d.rate.min || 10) && n <= (d.rate.max || 100000)) draft.tuning.fast_rate = String(n); else { toast(`Rate must be ${d.rate.min || 10}–${fmt(d.rate.max || 100000)} pps`, true); }
+      const setBudget = async (n) => {   // Settings → scan_rate_pps: every scan, saved at once
+        if (!(n >= (R.min || 10) && n <= (R.max || 100000))) { toast(`The packet budget must be ${R.min || 10}–${fmt(R.max || 100000)} pps`, true); paint(); return; }
+        try { await api("/settings", { method: "PUT", body: { scan_rate_pps: String(n) } }); R = await api("/scan-rate"); toast(`Packet budget set to ${fmt(n)} pps for every scan`); }
+        catch (e) { toast(e.message, true); }
+        paint();
+      };
+      on("[data-budget]", (b) => setBudget(+b.dataset.budget));
+      on("[data-budget-custom]", (i) => { if (i.value) setBudget(parseInt(i.value, 10)); }, "onchange");
+      on("[data-tune]", (i) => { draft.tuning = draft.tuning || {}; const t = TUNE.find((x) => x[0] === i.dataset.tune), n = parseInt(i.value, 10);
+        if (i.value === "") delete draft.tuning[i.dataset.tune];
+        else if (t && (n < t[3] || n > t[4])) toast(`${t[1]} must be ${fmt(t[3])}–${fmt(t[4])}`, true);
+        else draft.tuning[i.dataset.tune] = String(n);
         paint(); }, "onchange");
-      on("[data-tune]", (i) => { draft.tuning = draft.tuning || {}; if (i.value === "") delete draft.tuning[i.dataset.tune]; else draft.tuning[i.dataset.tune] = String(parseInt(i.value, 10)); paint(); }, "onchange");
       on("[data-discard]", () => { load(selKey); paint(); });
       on("[data-update]", async (b) => {
         b.disabled = true;
-        try { const r = await api(`/profiles/${encodeURIComponent(selKey)}`, { method: "PUT", body: { steps: draft.steps, tuning: draft.tuning } });
-          toast(`${cur().label} updated${(r.policies_updated || []).length ? " — the " + r.policies_updated.map((x) => x === "ondemand" ? "On-demand" : "Weekly").join(" and ") + " scan runs it" : ""}`); await reload(selKey); }
+        try { await api(`/profiles/${encodeURIComponent(selKey)}`, { method: "PUT", body: { steps: draft.steps, tuning: draft.tuning || {} } });
+          const used = usedBy(selKey), n = seedCount(selKey);
+          const who = [...used.map((x) => `the ${x} scan`), n ? plural(n, "seed") : ""].filter(Boolean);
+          toast(`${cur().label} updated${who.length ? ` — used by ${who.join(" and ")}` : ""}`); await reload(selKey); }
         catch (e) { toast(e.message, true); b.disabled = false; }
       });
       on("[data-saveas]", () => nameDialog({ title: "Save as a new profile", verb: "Save profile", value: cur().builtin ? `${cur().label} (custom)` : `${cur().label} copy`,
-        onSave: async (label) => { const r = await api("/profiles", { method: "POST", body: { label, base: cur().builtin ? cur().key : cur().base, steps: draft.steps, tuning: draft.tuning } });
-          toast(`${r.profile.label} saved`); await reload(r.profile.key); } }));
+        onSave: async (name) => { const r = await api("/profiles", { method: "POST", body: { name, from: selKey, steps: draft.steps, tuning: draft.tuning || {} } });
+          toast(`${r.profile.name} saved`); await reload(r.profile.key); } }));
       on("[data-new]", () => nameDialog({ title: "New profile", verb: "Create", withBase: true,
-        onSave: async (label, base) => { const t = find(base); const r = await api("/profiles", { method: "POST", body: { label, base, steps: t.steps, tuning: {} } });
-          toast(`${r.profile.label} created — switch its steps on and off, then Update`); await reload(r.profile.key); } }));
+        onSave: async (name, base) => { const r = await api("/profiles", { method: "POST", body: { name, from: base } });
+          toast(`${r.profile.name} created — switch its steps on and off, then Update`); await reload(r.profile.key); } }));
       on("[data-rename]", () => nameDialog({ title: `Rename ${cur().label}`, verb: "Rename", value: cur().label,
-        onSave: async (label) => { await api(`/profiles/${encodeURIComponent(selKey)}`, { method: "PUT", body: { label } }); toast("Profile renamed"); const keep = JSON.stringify(draft); await reload(selKey); draft = JSON.parse(keep); paint(); } }));
+        onSave: async (label) => { await api(`/profiles/${encodeURIComponent(selKey)}`, { method: "PUT", body: { name: label } }); toast("Profile renamed"); const keep = JSON.stringify(draft); await reload(selKey); draft = JSON.parse(keep); paint(); } }));
       on("[data-delete]", async () => {
         const c = cur(), n = seedCount(c.key), used = usedBy(c.key);
         if (!(await askConfirm({ title: `Delete ${c.label}?`, danger: true, verb: "Delete profile",
           body: `${n ? `${plural(n, "seed")} that run${n === 1 ? "s" : ""} it go back to the policy default. ` : ""}${used.length ? `The ${used.join(" and ")} scan keeps its current steps. ` : ""}This cannot be undone.` }))) return;
-        try { await api(`/profiles/${encodeURIComponent(c.key)}`, { method: "DELETE" }); toast(`${c.label} deleted`); await reload((d.cadences.find((x) => x.key === "ondemand") || {}).profile); }
+        try { await api(`/profiles/${encodeURIComponent(c.key)}?reassign=`, { method: "DELETE" }); toast(`${c.label} deleted`); await reload((d.cadences.find((x) => x.key === "ondemand") || {}).profile); }
         catch (e) { toast(e.message, true); }
       });
       on("[data-assign]", async (s) => {
         const c = d.cadences.find((x) => x.key === s.dataset.assign), prev = c.profile;
-        try { await api("/profiles/assign", { method: "PUT", body: { cadence: c.key, profile: s.value } }); toast(`The ${c.label} now runs ${labelOf(s.value)}`); await reload(selKey); }
+        try { await api("/policies", { method: "PUT", body: { cadence_profiles: { [c.key]: s.value } } }); toast(`The ${c.label} now runs ${labelOf(s.value)}`); await reload(selKey); }
         catch (e) { toast(e.message, true); s.value = prev; }
       }, "onchange");
       on("#pol-weekly", async (b) => {
@@ -438,12 +475,14 @@
         catch (e) { toast(e.message, true); }
       });
       on("[data-seedjump]", (a, e) => { e.preventDefault(); S.seedsOpen = true; paint(); const c = v.querySelector("[data-seedcard]"); if (c) c.scrollIntoView({ behavior: "smooth", block: "start" }); });
-      on("select[data-seedprof]", async (s) => {
-        const id = s.dataset.seedprof, prev = (sp.seeds || {})[id] || "";
-        try { await api(`/targets/${id}/profile`, { method: "PUT", body: { profile: s.value } }); sp.seeds[id] = s.value; toast(s.value ? `Seed runs ${labelOf(s.value)}` : "Seed follows the policy again"); paint(); }
-        catch (e) { toast(e.message, true); s.value = prev; }
-      }, "onchange");
-      on("[data-seedq]", (i) => { const q = i.value.trim().toLowerCase(); v.querySelectorAll("[data-seedrow]").forEach((r) => r.classList.toggle("hidden", !!q && !r.dataset.seedrow.includes(q))); }, "oninput");
+      const bindSeeds = () => v.querySelectorAll("select[data-seedprof]").forEach((s) => { s.onchange = async () => {
+        const x = seedRows().find((r) => String(r.id) === s.dataset.seedprof), prev = x ? x.scan_profile : "";
+        try { await api(`/targets/${s.dataset.seedprof}`, { method: "PUT", body: { scan_profile: s.value } }); toast(s.value ? `${x ? x.value : "Seed"} runs ${labelOf(s.value)}` : `${x ? x.value : "Seed"} uses the default again`);
+          const S2 = await api("/policies/seeds").catch(() => null); if (S2) sp = S2; paint(); }
+        catch (e) { toast(e.message, true); s.value = prev || ""; }
+      }; });
+      bindSeeds();
+      on("[data-seedq]", (i) => { S.seedQ = i.value; const tb = v.querySelector("[data-seedrows]"); if (tb) { tb.innerHTML = seedBody(); bindSeeds(); } }, "oninput");
       on("[data-testall]", (b) => runTests(b));
       on("[data-ports]", (b) => editPorts(b.dataset.ports));
       on("[data-deepprof]", (b) => deepProfile(b.dataset.deepprof));

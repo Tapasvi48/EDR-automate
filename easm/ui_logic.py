@@ -29,14 +29,16 @@ def domain_names():
 
 
 @router.get("/api/easm/logic/consistency")
-def consistency():
-    from . import server   # late import: server includes this router
-    ov = server._overview_build()
+def consistency(evidence: str = "active"):
+    """?evidence=active (default) | passive | all: the finding numbers compared are of that kind (easm/vulnview.py)."""
+    from . import server, vulnview   # late import: server includes this router
+    kind = vulnview.kind({"evidence": evidence})
+    ov = server._overview_build(kind)
     from . import ui_exposure, ui_certweb
-    ex = ui_exposure.build(None)
+    ex = ui_exposure.build(None, kind=kind)
     certs, groups, intercepted = ui_certweb._load_certs()
     cs = ui_certweb._summary(certs, groups, intercepted)
-    ds = server.dashboards()
+    ds = server._dashboards_build(kind)
     ident_total, ident_priv = server._identity_totals()
     nums = {
         "hosts_live": ov["hosts_up"],
@@ -76,4 +78,5 @@ def consistency():
     ]
     checks = [{"number": k, "where": where, "expected": nums[k], "got": got, "ok": nums[k] == got}
               for k, where, got in pairs]
-    return {"numbers": nums, "checks": checks, "ok": all(c["ok"] for c in checks), "generated_at": db.iso()}
+    return {"numbers": nums, "checks": checks, "ok": all(c["ok"] for c in checks), "generated_at": db.iso(),
+            "evidence_kind": kind}

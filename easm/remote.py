@@ -145,9 +145,10 @@ def pick_node():
 
 
 def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual", profile=None):
-    """Queue one scan for a node. Returns (remote_job_id, scan_id). `profile` (a policy.PROFILES key) runs that
-    profile's steps instead of the policy's for this scan only; the scanner receives them in the job's settings."""
-    profile = profile if _policy_mod.is_profile(profile) else None   # built-in or saved (Scan Policies)
+    """Queue one scan for a node. Returns (remote_job_id, scan_id). `profile` (a built-in or saved profile key) runs
+    that profile's steps instead of the policy's for this scan only; the scanner receives them in the job's settings
+    (resolved here when it claims the job, so a saved profile never has to exist on the scanner)."""
+    profile = str(profile).strip().lower() if profile and _policy_mod.is_profile(profile) else None
     node = db.one("SELECT * FROM scanner_nodes WHERE id=?", (int(node_id),))
     if not node:
         raise ValueError("No such scanner")
@@ -216,8 +217,7 @@ def next_job(node, meta=None, ip=""):
         "asset_ips": asset_ips,
         "cancel_requested": bool(row.get("cancel_requested")),
         "target": target,
-        "settings": policy.effective_settings(db.get_settings(), policy.for_run(row.get("policy") or "ondemand", row.get("profile")),
-                                              row.get("profile")),
+        "settings": policy.run_settings(db.get_settings(), row.get("policy") or "ondemand", row.get("profile")),
     }
 
 
@@ -581,7 +581,9 @@ def ingest(job, payload, cancelled=False):
 
     total_up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND up=1", (sid,))["n"]
     total_ports = db.one("SELECT COUNT(*) n FROM ports WHERE last_scan_id=? AND state='open'", (sid,))["n"]
-    total_vulns = db.one(f"SELECT COUNT(*) n FROM vulns WHERE last_scan_id=? AND {evidence.counted_sql('source', with_likely=True)}", (sid,))["n"]
+    from . import vulnview   # active findings of this scan (open, measured or confirmed / likely); all beside it
+    vt_scan = vulnview.totals("v.last_scan_id=?", (sid,))
+    total_vulns = vt_scan["active"]
     total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
     state = "cancelled" if cancelled else ("error" if scan_status == "error" else "ok")
     summary = "Baseline captured" if first_baseline else f"{total_changes} change(s)"
@@ -599,12 +601,12 @@ def ingest(job, payload, cancelled=False):
         base += f" · {offline} host(s) offline"
     if errors:
         base += " · DEGRADED: " + "; ".join(errors[:2])
-    c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, changes=?, message=?
-                 WHERE id=?""",
-              (state, _iso(), len(recs), total_up, total_ports, total_vulns, total_changes, base[:2000], sid))
+    c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, vulns_found_all=?,
+                 changes=?, message=? WHERE id=?""",
+              (state, _iso(), len(recs), total_up, total_ports, total_vulns, vt_scan["all"], total_changes, base[:2000], sid))
     c.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (_iso(), sid, tid))
     c.commit()
-    return {"status": state, "hosts": total_up, "ports": total_ports, "vulns": total_vulns,
+    return {"status": state, "hosts": total_up, "ports": total_ports, "vulns": total_vulns, "vulns_all": vt_scan["all"],
             "changes": total_changes, "ingested": applied, "errors": errors[:10]}
 
 
@@ -661,7 +663,9 @@ def push(node, body):
     label = t.get("label") or value
     scope = label if not asset_ips else (", ".join(asset_ips[:3]) + (f" +{len(asset_ips) - 3} more" if len(asset_ips) > 3 else ""))
     pushed_profile = str(body.get("scan_profile") or "").strip().lower()
-    pushed_profile = pushed_profile if _policy_mod.is_profile(pushed_profile) else None   # the profile it ran there
+    # the profile it ran there: a built-in, or a profile saved on that console (recorded by key even when this console
+    # has no profile of that name)
+    pushed_profile = pushed_profile if _policy_mod.KEY_RX.match(pushed_profile) else None
     sid = c.execute("""INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
                                          scan_profile)
                        VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?, ?)""",

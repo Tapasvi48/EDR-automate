@@ -193,7 +193,7 @@ def _settings_for(row):
     if row.get("policy") or row.get("scan_profile"):
         from . import policy as _policy
         prof = row.get("scan_profile") or None
-        s = _policy.effective_settings(s, _policy.for_run(row.get("policy") or "ondemand", prof), prof)
+        s = _policy.run_settings(s, row.get("policy") or "ondemand", prof)
     return s
 
 

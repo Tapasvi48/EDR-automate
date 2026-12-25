@@ -564,7 +564,7 @@ def main(argv=None):
             if rnd.random() < .22:
                 vid, name, sev, cvss, kev = rnd.choice(VULNS)
                 c.execute("INSERT OR IGNORE INTO vulns(ip,port,vuln_id,name,severity,cvss,source,status,first_seen,last_seen,last_scan_id,category,kev,epss) "
-                          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (ip, port, vid, name, sev, cvss, rnd.choice(["nmap-vulners", "sslscan", "whatweb", "zap"]),
+                          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (ip, port, vid, name, sev, cvss, rnd.choice(["nuclei", "sslscan", "whatweb", "zap"]),
                                                                  rnd.choice(["open"] * 6 + ["fixed", "accepted"]), iso(first), iso(s2), 2, "network", kev, round(rnd.random() * .9, 3)))
                 nvulns += 1
         if rnd.random() < .08:

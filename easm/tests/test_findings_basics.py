@@ -350,7 +350,7 @@ class ApplyHostTests(unittest.TestCase):
         ip = "192.0.2.11"
         rec = {"ports": [{"port": 80, "proto": "tcp", "service": "http", "source": "nmap"}],
                "vulns": [{"port": 80, "vuln_id": "CVE-2021-41773", "name": "x", "severity": "high", "cvss": 7.5,
-                          "source": "cve-match", "kev": 0, "epss": 0}], "web": []}
+                          "source": "nuclei", "kev": 0, "epss": 0}], "web": []}
         scanner._apply_host(1, ip, rec, self.s, True, target_id=1)
         before = self.db.one("SELECT risk FROM hosts WHERE ip=?", (ip,))["risk"]
         with mock.patch.object(sources, "kev_epss", return_value={"CVE-2021-41773": {"kev": 1, "epss": 0.97}}):
@@ -363,33 +363,6 @@ class ApplyHostTests(unittest.TestCase):
 
 
 class KevEpssTests(unittest.TestCase):
-    def test_version_matched_cves_get_kev_and_epss(self):
-        from easm import cvematch
-        port = {"port": 80, "proto": "tcp", "product": "Apache httpd", "version": "2.4.49",
-                "cpe": ["cpe:/a:apache:http_server:2.4.49"]}
-        data = {"by": "vulners", "cves": [["CVE-2021-41773", 7.5], ["CVE-2021-0001", 5.0]]}
-        enr = {"CVE-2021-41773": {"kev": 1, "epss": 0.97}, "CVE-2021-0001": {"kev": 0, "epss": 0.02}}
-        with mock.patch.object(cvematch, "_lookup", return_value=(data, None)), \
-             mock.patch.object(cvematch.sources, "kev_epss", return_value=enr) as ke, \
-             mock.patch.dict(os.environ, {"EASM_OFFLINE": "0"}):
-            out = {f["vuln_id"]: f for f in cvematch.match_ports([port], {})}
-        ke.assert_called_once()
-        self.assertEqual((out["CVE-2021-41773"]["kev"], out["CVE-2021-41773"]["epss"]), (1, 0.97))
-        self.assertEqual(out["CVE-2021-0001"]["epss"], 0.02)
-        self.assertEqual(out["CVE-2021-0001"]["severity"], "medium")
-        with mock.patch.object(cvematch, "_lookup", return_value=(data, None)), \
-             mock.patch.object(cvematch.sources, "kev_epss") as ke, mock.patch.dict(os.environ, {"EASM_OFFLINE": "1"}):
-            cvematch.match_ports([port], {})
-        ke.assert_not_called()   # an offline console never reaches out
-
-    def test_kev_raises_a_low_score_to_high(self):
-        from easm import cvematch
-        f = [{"vuln_id": "CVE-2020-1", "severity": "medium", "kev": 0, "epss": 0, "info": {}}]
-        with mock.patch.object(cvematch.sources, "kev_epss", return_value={"CVE-2020-1": {"kev": 1, "epss": 0.5}}), \
-             mock.patch.dict(os.environ, {"EASM_OFFLINE": "0"}):
-            cvematch._kev_epss(f, {})
-        self.assertEqual(f[0]["severity"], "high")
-
     def test_kev_epss_batches_and_caches(self):
         from easm import sources
         with mock.patch.object(sources, "_kev_feed", return_value={"CVE-2021-44228"}), \

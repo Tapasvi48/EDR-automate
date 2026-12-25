@@ -166,7 +166,7 @@
       const clr = filtEl.querySelector("[data-cwclear]");
       if (clr) clr.onclick = () => { Object.assign(F, { bucket: "", issuer: "", grade: "", serial: "" }); CERT_FLAGS.forEach(([k]) => { F[k] = false; }); reload(); };
     };
-    const certFetch = async (st) => {
+    const certQ = (st) => {
       const q = new URLSearchParams({ page: st.page, size: st.size });
       if (st.q) q.set("q", st.q);
       if (scope) q.set("ips", scope.ips);
@@ -177,9 +177,13 @@
       if (F.grade) q.set("grade", F.grade);
       if (F.serial) q.set("serial", F.serial);
       CERT_FLAGS.forEach(([k]) => { if (F[k]) q.set(k, "1"); });
+      Object.entries(st.serverFilters || {}).forEach(([k, x]) => { if (k !== "issuer") q.set(k, x); });   // column funnels (cf_ / cq_)
       const s = st.sort || { i: 5, dir: 1 };
       q.set("sort", CERT_SORT[s.i] || "days"); q.set("dir", s.dir < 0 ? "desc" : "asc");
-      const d = await api(`/certificates?${q.toString()}`);
+      return q;
+    };
+    const certFetch = async (st) => {
+      const d = await api(`/certificates?${certQ(st).toString()}`);
       if (d.summary && v.isConnected) {
         const first = !lastSummary;
         lastSummary = d.summary;
@@ -188,6 +192,10 @@
       return d;
     };
     certFetch.colParams = { "Issuer": "issuer" };
+    // every column lists its values from the server (ui_filters: ?values=<col>, cf_<col> / cq_<col>)
+    certFetch.colKeys = { "Name": "name", "Common Name": "cn", "Issuer": "issuer", "ASN": "asn", "Expires": "expires", "Days Until Expiration": "days", "Key Size": "ksize",
+      "Signature Algorithm": "sig", "Protocol": "proto", "Testing Status": "status", "Severity": "severity", "First Discovered": "first_seen", "Last Discovered": "last_seen" };
+    certFetch.colValues = (col, search, st) => { const q = Object.fromEntries(certQ(st)); return EX.colValues("/certificates", col, q, search); };
     const title = scope && scope.domain ? `Certificates · ${scope.domain}` : "All Certificates";
     await qpage(tableEl, "qcerts", title, "CERTIFICATE",
       ["Name", "Common Name", "Issuer", "ASN", "Expires", "Days Until Expiration", "Key Size", "Signature Algorithm", "Protocol", "Testing Status", `Severity<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`, "First Discovered", "Last Discovered"], "Name",
@@ -288,6 +296,7 @@
       const q = new URLSearchParams({ page: st.page, size: st.size });
       F.q = st.q || "";
       WEB_KEYS.forEach((k) => { if (F[k]) q.set(k, F[k]); });
+      if (wxFetch.filters && wxFetch.filters.params) Object.entries(wxFetch.filters.params()).forEach(([k, x]) => q.set(k, x));   // column funnels
       const d = await api(`/web/exposure?${q}`);
       d.total_all = tot;
       return d;
@@ -307,6 +316,11 @@
       qs: () => new URLSearchParams(Object.entries(F).filter(([, x]) => x)).toString(),
       apply: (qs) => { const o = Object.fromEntries(new URLSearchParams(qs || "")); WEB_KEYS.forEach((k) => { F[k] = o[k] || ""; }); apply(); },
     };
+    // every column funnel lists that column's values from the server (ui_filters: cf_<col> / cq_<col>)
+    const WX_COLS = { "Service": "service", "Status": "status", "Title": "title", "Server": "server", "Technologies": "tech", "TLS": "grade", "Missing Headers": "header", "Last Seen": "last_seen" };
+    wxFetch.filters = AQ.columnFilters(wxFetch.filters, { path: "/web/exposure", heads: WX_COLS, apply: () => apply(),
+      base: () => Object.fromEntries(WEB_KEYS.filter((k) => F[k]).map((k) => [k, F[k]])) });
+    wxFetch.colKeys = Object.fromEntries(Object.entries(WX_COLS).map(([h, c]) => [h, "col:" + c]));
     wxFetch.views = [["All web services", ""], ["Login / admin panels", "panel=1"], ["Cleartext HTTP", "cleartext=1"], ["Missing CSP", "header=content-security-policy"], ["TLS grade F", "grade=F"], ["Server errors (5xx)", "status=5xx"]];
     const wxRow = (r) => { const sk = qreg("service", `${r.ip}:${r.port}/tcp`, { ip: r.ip, port: r.port, proto: "tcp" });
       return `<tr>

@@ -18,7 +18,7 @@ import math
 import re
 from datetime import timedelta
 
-from . import db, evidence
+from . import db, evidence, vulnview
 
 # ------------------------------------------------------------------ scoring constants (transparent, documented)
 # severity -> points contributed to a host's exploitability score
@@ -34,15 +34,14 @@ _DB_PORT_LIST = [3306, 5432, 6379, 27017, 9200, 1433, 1521, 11211]
 _RISKY_PORT_MIN = 75          # a port at/above this risk is "risky"
 _EXPOSED_RISK_MIN = 80        # the threshold used for "high-risk service facing the internet" cards
 
-# a finding is "open" unless explicitly closed/fixed/resolved (accepted stays open — it is still on the surface)
-_OPEN_VULN_ANY = "COALESCE(v.status,'open') NOT IN ('closed','fixed','resolved','gone','remediated')"
-# Open AND confirmed: only findings an active engine measured feed scores and counts. A passive InternetDB CVE claim
-# (a version-banner guess by a third party) is shown in the UI but must not rank an asset as the most exploitable —
-# the same definition the overview and Vulnerabilities page use (evidence.counted_sql).
-_OPEN_VULN = ("COALESCE(v.status,'open') NOT IN ('closed','fixed','resolved','gone','remediated') AND "
-              + evidence.counted_sql("v.source", with_likely=True))
-_OPEN_VULN_NOALIAS = ("COALESCE(status,'open') NOT IN ('closed','fixed','resolved','gone','remediated') AND "
-                      + evidence.counted_sql("source", with_likely=True))
+# every open finding (open / in-progress; not fixed, accepted, false positive or retired), passive claims included
+_OPEN_VULN_ANY = "COALESCE(v.status,'open') IN ('open','in-progress')"
+# Open AND active: only findings an active engine measured (or confirmed / likely) feed scores and counts. A passive
+# InternetDB CVE claim (a version-banner guess by a third party) is shown in the UI but must not rank an asset as the
+# most exploitable — the one definition every page uses (easm/vulnview.py).
+def _open_vuln_noalias():
+    """Built per call: the active predicate inlines the source strings measured by our engines (easm/vulnview.py)."""
+    return vulnview.sql("active", "")
 
 # RFC1918 / loopback / link-local / CGNAT — anything else is treated as internet-reachable
 _PRIVATE_RE = re.compile(
@@ -159,7 +158,7 @@ def asset_priority(limit=25):
     for r in db.rows(
         "SELECT ip, MAX(CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 "
         "WHEN 'low' THEN 2 ELSE 1 END) sevrank, MAX(COALESCE(cvss,0)) maxcvss, MAX(COALESCE(kev,0)) kev, "
-        "MAX(COALESCE(epss,0)) maxepss, COUNT(*) n FROM vulns WHERE " + _OPEN_VULN_NOALIAS + " GROUP BY ip"
+        "MAX(COALESCE(epss,0)) maxepss, COUNT(*) n FROM vulns WHERE " + _open_vuln_noalias() + " GROUP BY ip"
     ):
         vulns_by[r["ip"]] = r
 
@@ -263,7 +262,7 @@ def insights():
         })
 
     # c) known-exploited (KEV) findings
-    kev = db.one("SELECT COUNT(*) n, COUNT(DISTINCT ip) hosts FROM vulns WHERE kev=1 AND " + _OPEN_VULN_NOALIAS)
+    kev = db.one("SELECT COUNT(*) n, COUNT(DISTINCT ip) hosts FROM vulns WHERE kev=1 AND " + _open_vuln_noalias())
     kev_n = _int((kev or {}).get("n"))
     if kev_n:
         cards.append({
@@ -274,7 +273,7 @@ def insights():
         })
 
     # d) critical & high findings
-    hi = db.one("SELECT COUNT(*) n FROM vulns WHERE severity IN ('critical','high') AND " + _OPEN_VULN_NOALIAS)
+    hi = db.one("SELECT COUNT(*) n FROM vulns WHERE severity IN ('critical','high') AND " + _open_vuln_noalias())
     hi_n = _int((hi or {}).get("n"))
     if hi_n:
         cards.append({
@@ -299,7 +298,9 @@ def insights():
         })
 
     # f) telecom / signalling exposure (must never reach the internet)
-    tel = db.one("SELECT COUNT(*) n, COUNT(DISTINCT ip) hosts FROM vulns WHERE COALESCE(category,'')='Telecom exposure' AND " + _OPEN_VULN_NOALIAS)
+    # telecom exposure rows are inventory classifications (telco-exposure-*), which the finding definition leaves out
+    tel = db.one("SELECT COUNT(*) n, COUNT(DISTINCT ip) hosts FROM vulns WHERE COALESCE(category,'')='Telecom exposure' "
+                 "AND status IN ('open','in-progress') AND " + evidence.counted_sql("source", with_likely=True))
     tel_n = _int((tel or {}).get("n"))
     if tel_n:
         cards.append({
@@ -582,10 +583,10 @@ def summary():
     prio = asset_priority(limit=200)
     top5 = prio[:5]
 
-    open_v = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE " + _OPEN_VULN_NOALIAS).get("n"))
-    kev_count = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE kev=1 AND " + _OPEN_VULN_NOALIAS).get("n"))
-    crit = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE severity='critical' AND " + _OPEN_VULN_NOALIAS).get("n"))
-    high = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE severity='high' AND " + _OPEN_VULN_NOALIAS).get("n"))
+    open_v = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE " + _open_vuln_noalias()).get("n"))
+    kev_count = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE kev=1 AND " + _open_vuln_noalias()).get("n"))
+    crit = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE severity='critical' AND " + _open_vuln_noalias()).get("n"))
+    high = _int(db.one("SELECT COUNT(*) n FROM vulns WHERE severity='high' AND " + _open_vuln_noalias()).get("n"))
     risky_ports = _int(db.one(
         "SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip "
         "WHERE p.state='open' AND COALESCE(p.risk,0)>=80 AND h.up=1").get("n"))

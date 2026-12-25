@@ -160,9 +160,13 @@ class LogicApiTests(unittest.TestCase):
         self.host("10.0.0.1")
         self.port("10.0.0.1", 443)
         for vid, port in (("CVE-1", 443), ("CVE-2", 8080), ("CVE-3", 22)):   # 8080 / 22 have no port row
-            self.x("INSERT INTO vulns(ip,port,vuln_id,severity,status) VALUES ('10.0.0.1',?,?,'high','open')", (port, vid))
+            self.x("INSERT INTO vulns(ip,port,vuln_id,severity,status,source) VALUES ('10.0.0.1',?,?,'high','open','nuclei')", (port, vid))
+        self.x("INSERT INTO vulns(ip,port,vuln_id,severity,status,source) VALUES ('10.0.0.1',8443,'CVE-4','high','open','internetdb')")
         v = self.get("dashboards")["vuln"]
-        self.assertEqual((v["total_cves"], v["non_std"]), (3, 2))
+        self.assertEqual((v["total_cves"], v["non_std"]), (3, 2))          # active by default: the InternetDB claim is not
+        self.assertEqual((v["total_cves_active"], v["total_cves_all"]), (3, 4))
+        v = self.get("dashboards?evidence=all")["vuln"]
+        self.assertEqual((v["total_cves"], v["non_std"]), (4, 3))
 
     def test_dashboard_providers_leave_out_hosts_that_are_down(self):
         self.host("10.0.0.1")
@@ -214,14 +218,25 @@ class LogicApiTests(unittest.TestCase):
                 ("V4", "high", "fixed", 1, "zap"), ("V5", "high", "accepted", 0, "zap"), ("V6", "medium", "open", 1, "shodan")]
         for vid, sev, st, kev, src in rows:
             self.x("INSERT INTO vulns(ip,port,vuln_id,severity,status,kev,source) VALUES ('10.0.0.1',80,?,?,?,?,?)", (vid, sev, st, kev, src))
+        # active by default: V2 / V3 (zap); V1 is a version-only CVE and V6 a third-party claim; fixed / accepted are
+        # not open findings
         v = self.get("overview")["vulns"]
-        self.assertEqual(v["total"], 4)        # fixed / accepted are not open findings
+        self.assertEqual(v["total"], 2)
+        self.assertEqual((v["total_active"], v["total_all"]), (2, 4))
         self.assertEqual(sum(v[k] or 0 for k in ("critical", "high", "medium", "low", "info")), v["total"])
-        self.assertEqual(v["kev"], 2)
-        self.assertEqual(v["kev_confirmed"], 1)   # the shodan claim is a KEV but not measured by us
+        self.assertEqual((v["kev"], v["kev_confirmed"]), (0, 0))
         ex = self.get("exposure")["findings"]
         self.assertEqual((ex["total"], ex["info"], ex["kev"]), (v["total"], v["info"], v["kev"]))
         self.assertEqual(self.get("vulns?size=1")["total"], v["total"])
+        # every open finding (evidence=all): the same split, the same total on every page
+        v = self.get("overview?evidence=all")["vulns"]
+        self.assertEqual(v["total"], 4)
+        self.assertEqual(sum(v[k] or 0 for k in ("critical", "high", "medium", "low", "info")), v["total"])
+        self.assertEqual(v["kev"], 2)
+        self.assertEqual(v["kev_confirmed"], 0)   # neither KEV row was measured by us (version match / shodan claim)
+        ex = self.get("exposure?evidence=all")["findings"]
+        self.assertEqual((ex["total"], ex["info"], ex["kev"]), (v["total"], v["info"], v["kev"]))
+        self.assertEqual(self.get("vulns?size=1&evidence=all")["total"], v["total"])
 
     def test_closed_ports_count_both_change_names(self):
         for kind in ("closed_port", "port_closed", "new_port"):

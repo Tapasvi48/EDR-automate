@@ -157,36 +157,42 @@
     paintDefaults();
   }
 
-  /* ================================================================ Settings: Scan speed (packet rates) */
+  /* ================================================================ Settings: Scan speed (packet budget) */
+  /* scan_rate_pps (easm/ratebudget.py) is the one ceiling every scanner shares; the other rates are advanced. Read with
+     GET /scan-rate, saved with PUT /settings. */
   function scanSpeedCard(v, R) {
     const root = v.querySelector(".anim > .space-y-5") || v.querySelector(".anim");
     if (!root || !R || v.querySelector("#st-speed")) return;
     const admin = typeof AUTH === "undefined" || !AUTH.user || AUTH.user.role === "admin";
-    let rate = String(R.fast_rate || R.fast_rate_default || ""), nmapRate = String(R.rate_limit || R.rate_limit_default || "");
+    const saved = () => ({ scan_rate_pps: String(R.scan_rate_pps), ...Object.fromEntries((R.advanced || []).map((a) => [a.key, String(a.value || "")])) });
+    let val = saved(), adv = false;
     const host = document.createElement("section");
     host.id = "st-speed"; host.className = "card p-5 scroll-mt-24"; host.dataset.ssec = "1";
     const paint = () => {
-      const isPreset = (R.presets || []).some((x) => String(x.value) === rate), n = +rate || 0, floor = R.scanner_floor || 0;
-      const changed = rate !== String(R.fast_rate) || nmapRate !== String(R.rate_limit);
+      const rate = val.scan_rate_pps, n = +rate || 0, isPreset = (R.presets || []).some((x) => String(x.value) === rate);
+      const S0 = saved(), changed = Object.keys(val).some((k) => val[k] !== S0[k]), E = R.effective || {};
       host.innerHTML = `<div class="flex items-start gap-3 mb-3"><span class="size-9 rounded-xl grid place-items-center shrink-0 bg-accent/10 text-accent">${ph("gauge", "text-[18px]")}</span>
-          <div class="min-w-0"><div class="text-[15px] font-semibold text-fg">Scan speed</div><div class="text-[12px] text-muted mt-0.5 leading-snug">How hard the port sweep hits the network. Lower it if your laptop, Wi-Fi or router struggles during a scan. A saved profile on <a href="#policies" class="text-accent hover:underline">Scan Policies</a> can set its own rate.</div></div></div>
-        <div data-srow="fast_rate" data-stext="scan speed packet rate pps masscan fast_rate rate_limit nmap min-rate router wi-fi throttle slow" class="rounded-xl border border-border px-4 py-3 space-y-2.5">
-          <div class="flex flex-wrap items-center gap-1.5"><span class="text-[12.5px] font-medium text-fg2 w-[190px] shrink-0">Port discovery rate <span class="font-mono text-[10.5px] font-normal text-muted">fast_rate</span></span>
-            ${(R.presets || []).map((x) => `<button type="button" data-sp="${x.value}" ${admin ? "" : "disabled"} title="${esc(x.hint)}" class="h-8 px-2.5 rounded-md border text-[12.5px] tnum ${String(x.value) === rate ? "border-accent/40 bg-accent/10 text-accent font-semibold" : "border-border text-fg2 hover:border-borderStrong"}">${fmt(x.value)}<span class="hidden xl:inline text-[11px] font-normal ${String(x.value) === rate ? "" : "text-muted"}"> · ${esc(x.hint)}</span></button>`).join("")}
+          <div class="min-w-0"><div class="text-[15px] font-semibold text-fg">Scan speed</div><div class="text-[12px] text-muted mt-0.5 leading-snug">One packet budget for every scanner running at once (masscan, nmap verify, UDP). Lower it if your laptop, Wi-Fi or router struggles during a scan. A saved profile on <a href="#policies" class="text-accent hover:underline">Scan Policies</a> can sweep slower, never faster.</div></div></div>
+        <div data-srow="scan_rate_pps" data-stext="scan speed packet budget rate pps scan_rate_pps masscan fast_rate rate_limit nmap min-rate router wi-fi throttle slow" class="rounded-xl border border-border px-4 py-3 space-y-2.5">
+          <div class="flex flex-wrap items-center gap-1.5"><span class="text-[12.5px] font-medium text-fg2 w-[170px] shrink-0">Packet budget <span class="font-mono text-[10.5px] font-normal text-muted">scan_rate_pps</span></span>
+            ${(R.presets || []).map((x) => `<button type="button" data-sp="${x.value}" ${admin ? "" : "disabled"} title="${esc(x.hint)}" class="h-8 px-2.5 rounded-md border text-[12.5px] tnum whitespace-nowrap ${String(x.value) === rate ? "border-accent/40 bg-accent/10 text-accent font-semibold" : "border-border text-fg2 hover:border-borderStrong"}">${fmt(x.value)}<span class="hidden 2xl:inline text-[11px] font-normal ${String(x.value) === rate ? "" : "text-muted"}"> · ${esc(x.hint)}</span></button>`).join("")}
             <label class="inline-flex items-center gap-1 h-8 pl-2.5 pr-1.5 rounded-md border ${!isPreset ? "border-accent/40 bg-accent/10" : "border-border"}"><span class="text-[12px] text-muted">Custom</span><input data-spc type="number" min="${R.min}" max="${R.max}" step="10" value="${isPreset ? "" : esc(rate)}" ${admin ? "" : "disabled"} class="w-[74px] bg-transparent text-right text-[12.5px] tnum outline-none"/></label>
             <span class="text-[12px] text-muted">packets / sec</span></div>
-          <p class="text-[11.5px] text-muted leading-snug">${esc((R.notes || {}).fast_rate || "")} Default for new installs: ${fmt(+R.fast_rate_default)} pps.${n > 1000 ? ` <span class="text-warn font-medium">Above 1,000 pps can overload a home router or Wi-Fi.</span>` : ""}${floor && n && n < floor ? ` <span class="text-warn font-medium">This scanner build sends at least ${floor} pps; the lower value takes effect once the scanner allows it.</span>` : ""}</p>
-          <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-border/60"><span class="text-[12.5px] font-medium text-fg2 w-[190px] shrink-0">nmap minimum rate <span class="font-mono text-[10.5px] font-normal text-muted">rate_limit</span></span>
-            <input data-spn type="number" min="${R.min}" max="${R.max}" value="${esc(nmapRate)}" ${admin ? "" : "disabled"} class="w-[96px] h-8 rounded-md border border-border bg-surface px-2 text-right text-[12.5px] tnum outline-none focus:border-accent"/><span class="text-[12px] text-muted">packets / sec</span>
-            <span class="text-[11.5px] text-muted basis-full">${esc((R.notes || {}).rate_limit || "")}</span></div>
-          ${admin ? `<div class="flex items-center gap-2 pt-1"><button type="button" data-spsave ${changed ? "" : "disabled"} class="btn btn-accent h-8 px-3.5 text-[12.5px] disabled:opacity-50">Apply scan speed</button>${changed ? `<button type="button" data-sprevert class="btn btn-ghost h-8 px-3 text-[12.5px]">Revert</button>` : `<span class="text-[11.5px] text-muted">Saved: ${fmt(+R.fast_rate || 0)} pps discovery, ${fmt(+R.rate_limit || 0)} pps nmap</span>`}</div>` : ""}</div>`;
-      host.querySelectorAll("[data-sp]").forEach((b) => b.onclick = () => { rate = b.dataset.sp; paint(); });
-      const c = host.querySelector("[data-spc]"); if (c) c.onchange = () => { if (c.value) rate = String(parseInt(c.value, 10)); paint(); };
-      const nn = host.querySelector("[data-spn]"); if (nn) nn.onchange = () => { nmapRate = String(parseInt(nn.value, 10) || ""); paint(); };
-      const rv = host.querySelector("[data-sprevert]"); if (rv) rv.onclick = () => { rate = String(R.fast_rate); nmapRate = String(R.rate_limit); paint(); };
+          <p class="text-[11.5px] text-muted leading-snug">Home laptop behind a consumer router: 100–500 · office or VPN: 1,000 · data centre: 3,000+. Default ${fmt(+R.default)}, lowest ${fmt(R.min)}.
+            Saved now: sweeps at ${fmt(E.discovery || 0)} pps, each nmap run up to ${fmt(E.probe || 0)} pps, all together at most ${fmt(E.total || 0)} pps.${n > 1000 ? ` <span class="text-warn font-medium">Above 1,000 pps can overload a home router or Wi-Fi.</span>` : ""}</p>
+          <details data-spadv class="group/spa pt-1 border-t border-border/60" ${adv ? "open" : ""}><summary class="list-none cursor-pointer inline-flex items-center gap-1.5 pt-1.5 text-[12px] font-medium text-fg2">${ph("caret-right", "text-[11px] text-muted transition-transform group-open/spa:rotate-90")}Advanced rates</summary>
+            <div class="grid sm:grid-cols-2 gap-2 pt-2">${(R.advanced || []).map((a) => `<label class="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2"><span class="min-w-0"><span class="block text-[12.5px] text-fg2">${esc(a.label)} <span class="font-mono text-[10.5px] text-muted">${esc(a.key)}</span></span><span class="block text-[11px] text-muted leading-snug">${esc(a.what)} Default ${esc(a.default)}.</span></span>
+              <input data-spa="${esc(a.key)}" type="number" min="${a.min}" max="${a.max}" value="${esc(val[a.key])}" ${admin ? "" : "disabled"} class="w-[90px] h-8 shrink-0 rounded-md border border-border bg-surface px-2 text-right text-[12.5px] tnum outline-none focus:border-accent"/></label>`).join("")}</div></details>
+          ${admin ? `<div class="flex items-center gap-2 pt-1"><button type="button" data-spsave ${changed ? "" : "disabled"} class="btn btn-accent h-8 px-3.5 text-[12.5px] disabled:opacity-50">Apply scan speed</button>${changed ? `<button type="button" data-sprevert class="btn btn-ghost h-8 px-3 text-[12.5px]">Revert</button>` : `<span class="text-[11.5px] text-muted">Saved: ${fmt(+R.scan_rate_pps || 0)} pps budget</span>`}</div>` : ""}</div>`;
+      host.querySelectorAll("[data-sp]").forEach((b) => b.onclick = () => { val.scan_rate_pps = b.dataset.sp; paint(); });
+      const c = host.querySelector("[data-spc]"); if (c) c.onchange = () => { if (c.value) val.scan_rate_pps = String(parseInt(c.value, 10)); paint(); };
+      host.querySelectorAll("[data-spa]").forEach((i) => i.onchange = () => { val[i.dataset.spa] = i.value === "" ? "" : String(parseInt(i.value, 10)); paint(); });
+      const ad = host.querySelector("[data-spadv]"); if (ad) ad.ontoggle = () => { adv = ad.open; };
+      const rv = host.querySelector("[data-sprevert]"); if (rv) rv.onclick = () => { val = saved(); paint(); };
       const sv = host.querySelector("[data-spsave]"); if (sv) sv.onclick = async () => {
         sv.disabled = true;
-        try { R = await api("/scan-rate", { method: "PUT", body: { fast_rate: rate, rate_limit: nmapRate } }); rate = String(R.fast_rate); nmapRate = String(R.rate_limit); toast("Scan speed saved"); paint(); }
+        const S0 = saved(), body = Object.fromEntries(Object.entries(val).filter(([k, x]) => x !== S0[k] && x !== ""));
+        try { if (Object.keys(body).length) await api("/settings", { method: "PUT", body }); R = await api("/scan-rate"); val = saved(); toast("Scan speed saved"); paint(); }
         catch (e) { toast(e.message, true); sv.disabled = false; }
       };
     };

@@ -336,7 +336,7 @@ class RisksApiTests(unittest.TestCase):
                                    (ip, port, "https" if port == 443 else "http", f"x://{ip}", rnd.choice(["Login", "Portal"]),
                                     '["content-security-policy"]', _iso(-20), _iso(0)))
             for vid in rnd.sample(vids, 3):
-                self.c.execute("INSERT INTO vulns(ip, port, vuln_id, name, severity, status, first_seen, last_seen) VALUES(?,443,?,?,?,'open',?,?)",
+                self.c.execute("INSERT INTO vulns(ip, port, vuln_id, name, severity, status, first_seen, last_seen, source) VALUES(?,443,?,?,?,'open',?,?,'nuclei')",
                                (ip, vid, vid, rnd.choice(["critical", "high", "medium"]), _iso(-20), _iso(0)))
         self.c.commit()
         self.get("/api/easm/risks")   # warm

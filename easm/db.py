@@ -277,6 +277,7 @@ CREATE INDEX IF NOT EXISTS ix_remote_jobs_target ON remote_jobs(target_id, statu
 
 DEFAULT_SETTINGS = {
     # ---- prioritisation (easm/priority.py): weights and factors in percent ----
+    "vuln_priority_enabled": "0",   # finding priority scoring off: prioritisation lives in VulnManagement (owner, Dec 24)
     "prio_w_cvss": "55", "prio_w_threat": "30", "prio_w_exposure": "15",
     "prio_conf_confirmed": "100", "prio_conf_likely": "85", "prio_conf_possible": "50",
     "prio_crit_high": "125", "prio_crit_normal": "100", "prio_crit_low": "70",
@@ -302,10 +303,17 @@ DEFAULT_SETTINGS = {
     "deep_recheck_hours": "12",            # a host whose measured service set is unchanged gets its slow engines
                                            # (nuclei / web+TLS / crawl / screenshots) this often, not every scan; 0 = every scan
     "warm_top_ports": "1000",              # ports in the top-port sweep (nmap's frequency ranking) plus the major/telecom set
-    "fast_rate": "300",                    # discovery rate (packets/sec) for NEW installs: safe for a laptop behind a home
-                                           # router (3,000 pps over a /26 knocked a home router over). An office line
-                                           # takes 1,000, a datacenter scanner 3,000+ (10k lost ports on a 1-host test).
-                                           # Scan Policies → profile builder / Settings → Scan speed set it.
+    "scan_rate_pps": "1000",               # ONE ceiling (packets/sec) for every scanner running at once: masscan / naabu / nmap discovery,
+                                           # nmap verify, UDP and identification share it (easm/ratebudget.py). Home laptop + consumer
+                                           # router: 100-500 · office / VPN: 1000 · data centre: 3000+ · lowest 10. 3,000 pps of
+                                           # masscan plus 16 nmaps at --min-rate 1,000 filled a home router's NAT table (Dec 24)
+    "fast_rate": "1000",                   # discovery rate (packets/sec), never above scan_rate_pps: 10k lost ports on a 1-host test
+    "masscan_wait": "5",                   # masscan --wait: seconds after the last probe for late SYN-ACKs (was a fixed 10)
+    "full_sweep_one_stage_secs": "30",     # a one-pass 65,535-port sweep only when it fits this many seconds at the discovery rate
+                                           # (1 address at 1,000 pps = 66 s: two stages); otherwise top ports first, then all ports on
+                                           # the hosts that answered or are known, so a silent address costs seconds. 0 = by count only
+    "full_sweep_max_minutes": "60",        # time limit for one unit's all-port sweep of live hosts; hosts that do not fit wait for
+                                           # the next scan (noted, not stamped as swept). 0 = no limit
     "tcp_discovery_engine": "masscan",     # one engine by default (masscan: fastest raw SYN sweep); naabu or both are optional
     "discovery_shard_ips": "65536",        # split a single range seed larger than this into shards swept in parallel (0 = never shard)
     "udp_enabled": "1",                    # phase 3b: UDP service discovery + version via nmap -sU on the UDP port set
@@ -406,9 +414,8 @@ DEFAULT_SETTINGS = {
     "gau_enabled": "1",                    # gau: hostnames from Wayback/CommonCrawl/OTX/urlscan URL archives (slow, ~100 s)
     "osint_alienvault": "1",               # AlienVault OTX passive DNS — only runs when otx_key is set (anonymous calls get HTTP 429)
     "otx_key": "",                         # free AlienVault OTX API key; required for this source to return anything
-    "nmap_vuln_scripts": "1",              # nmap verify also runs vulners / ssl-heartbleed / smb-protocols (safe NSE)
+    "nmap_vuln_scripts": "1",              # nmap verify also runs ssl-heartbleed / smb-protocols / the safe vuln NSE checks
     "nmap_exposure_scripts": "1",          # nmap verify also asks redis / mongodb / memcached / vnc / ftp ... whether they need auth (safe NSE)
-    "vulners_min_cvss": "4.0",             # vulners lists CVEs at or above this CVSS for a detected version
     "vt_key": "",                          # optional free VirusTotal API v3 key; the on/off switch is passive_sources
     "securitytrails_key": "",              # optional free-tier SecurityTrails API key
     "chaos_key": "",                       # optional free ProjectDiscovery Chaos API key
@@ -430,7 +437,7 @@ DEFAULT_SETTINGS = {
     "nuclei_enabled": "1",                 # use nuclei for web vulns when it is installed
     "nmap_enabled": "1",                   # use nmap when it is installed (off or absent → the active phase is skipped, never simulated)
     "os_detect_enabled": "1",              # nmap -O OS / device fingerprint on the live-host set (needs raw sockets)
-    "rate_limit": "1000",                  # nmap --min-rate cap, packets/sec
+    "rate_limit": "1000",                  # nmap --min-rate floor, packets/sec (lowered to each nmap's share of scan_rate_pps)
     "host_timeout": "420",                  # nmap --host-timeout (sec): give up on a filtered host instead of hanging
     "nmap_version_intensity": "",          # nmap -sV probes: light (fast/standard default), full (thorough default) or 0-9
     "nmap_script_timeout": "",             # nmap --script-timeout per script (s); empty = by nmap mode (fast 30, standard 45, thorough 90)
@@ -439,12 +446,9 @@ DEFAULT_SETTINGS = {
     "ident_max_ports": "8",                # at most this many unidentified ports per host get the second pass
     "ident_host_timeout": "120",           # its nmap --host-timeout (s)
     "nmap_full_sweep_without_masscan": "0",  # 1 = run an nmap -p- sweep when masscan is missing (many minutes per host)
-    "outside_connect_timeout": "5",        # outside lookups (RDAP, InternetDB, CVEDB, KEV, EPSS, NVD, vulners, feeds): connect limit (s)
+    "outside_connect_timeout": "5",        # outside lookups (RDAP, InternetDB, CVEDB, KEV, EPSS, NVD, feeds): connect limit (s)
     "outside_backoff_seconds": "300",      # after a lookup service fails to connect / answer, skip it this long (doubling, max 30 min) for every scan
     "outside_tls_insecure": "1",           # 1 = outside lookups (RDAP, RIPEstat, InternetDB, crt.sh, feeds) skip certificate checks, for a network that re-signs HTTPS (Zscaler); 0 = verify (put the proxy root CA in easm/certs)
-    "cve_match_enabled": "1",              # match every open port's version to CVEs (vulners, then NVD), beside nmap's vulners script
-    "cve_match_budget": "120",             # seconds of CVE lookups per host at most
-    "cve_match_max_per_port": "25",        # CVE findings kept per port (highest CVSS first)
     "verify_workers": "16",                # nmap verification runs at once (one per live host)
     "identity_workers": "8",               # RDAP / whois owner lookups at once (they start as each host is verified)
     "identity_wait": "20",                 # at the end of a scan, wait at most this long (s) for owner lookups still running; the rest finish in the background
@@ -599,7 +603,9 @@ def init_db(recover=True):
     c.executescript(SCHEMA)
     # retire settings whose engine no longer exists, so an upgraded DB cannot carry (or the API leak) config nothing reads
     for dead in ("shodan_key", "censys_id", "censys_secret", "sn1per_enabled", "sn1per_path", "sn1per_mode",
-                 "reconng_enabled", "osint_urlscan", "osint_virustotal", "scan_profile", "hibp_key"):
+                 "reconng_enabled", "osint_urlscan", "osint_virustotal", "scan_profile", "hibp_key",
+                 # a CVE claimed from a product version is not a finding (easm/vulnview.py): the version matchers are gone
+                 "cve_match_enabled", "cve_match_budget", "cve_match_max_per_port", "vulners_min_cvss"):
         c.execute("DELETE FROM settings WHERE key=?", (dead,))
     # the campaign access key was never read by any engine, so a pasted credential sat in a plaintext column and came
     # back on every list call; the form no longer asks, and values saved before that are dropped
@@ -664,6 +670,8 @@ def init_db(recover=True):
         c.execute("ALTER TABLE scans ADD COLUMN target_ids TEXT")
     if "interrupted_at" not in scols:   # set when a restart found the scan still 'running' (it stays status 'error')
         c.execute("ALTER TABLE scans ADD COLUMN interrupted_at TEXT")
+    if "vulns_found_all" not in scols:   # every open finding a scan stored; vulns_found counts its active ones (vulnview.py)
+        c.execute("ALTER TABLE scans ADD COLUMN vulns_found_all INTEGER")
     if "last_attempt_at" not in tcols:   # when a scan that covers this seed last STARTED (batch scans included)
         c.execute("ALTER TABLE targets ADD COLUMN last_attempt_at TEXT")
     if "last_attempt_scan_id" not in tcols:
@@ -765,6 +773,10 @@ def init_db(recover=True):
             if fixed and fixed != val and len(fixed.split("+")) < len(parts):
                 c.execute(f"UPDATE {table} SET source=? WHERE rowid=?", (fixed, rid))
     backfill_os()
+    # a CVE claimed only from a product version (nmap vulners / the old CVE matcher) is not a finding: retire such
+    # rows (status 'retired' + a remark, history kept) and drop the version-only token from mixed rows (vulnview.py)
+    from . import vulnview   # lazy: vulnview reads the db at call time
+    vulnview.retire_version_only(commit=False)
     # findings stored before the confidence model (or by an older build): assess them once, so the default view and
     # the priority order are right before the next scan
     from . import confidence, priority   # lazy: both import db
@@ -989,13 +1001,54 @@ def parse_scope(value):
     return None, [], 0
 
 
+def seed_span(value):
+    """(first, last) integer IPv4 addresses a seed covers (single IP, CIDR or a-b range), else None (a name, IPv6)."""
+    kind, data, _ = parse_scope(value)
+    try:
+        if kind == "cidr" and data.version == 4:
+            return int(data.network_address), int(data.broadcast_address)
+        if kind == "range" and data[0].version == 4:
+            return int(data[0]), int(data[1])
+        if kind == "ip":
+            n = ip_to_num(data[0])
+            return (n, n) if n is not None else None
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+    return None
+
+
+def seed_match_sql(seeds, alias="h"):
+    """(SQL, params) true for a host row that belongs to any of these seeds: it was last scanned under the seed
+    (target_id), its address lies inside the seed's IP / CIDR / range, or its name is the seed's domain or under it.
+    `seeds` = [{"id", "value"}]. A host keeps one target_id (the last seed that scanned it), so a host found by a
+    batch, an overlapping seed or a larger range used to be missing from a subnet seed's list."""
+    parts, prm = [], []
+    for sd in seeds:
+        sub, sp = [f"{alias}.target_id=?"], [int(sd["id"])]
+        span = seed_span(sd.get("value"))
+        if span:
+            sub.append(f"{alias}.ip_num BETWEEN ? AND ?")
+            sp += [span[0], span[1]]
+        elif parse_scope(sd.get("value"))[0] == "host":
+            v = str(sd["value"]).strip().lower()
+            sub.append(f"(LOWER(COALESCE({alias}.hostname,''))=? OR LOWER(COALESCE({alias}.hostname,'')) LIKE ?)")
+            sp += [v, "%." + v]
+        parts.append("(" + " OR ".join(sub) + ")")
+        prm += sp
+    if not parts:
+        return "0", []
+    return "(" + " OR ".join(parts) + ")", prm
+
+
 def iter_scope(value, cap=4096):
-    """Yield up to `cap` IP strings for a target value (for the simulator and for feeding a scanner)."""
+    """Yield up to `cap` IP strings for a target value (for the simulator and for feeding a scanner). A CIDR seed
+    yields EVERY address in it, network and broadcast included: a seed like 1.2.3.0/26 is usually a slice of a
+    larger routed block, where .0 and .63 are ordinary hosts. (It used to skip them while the same seed, swept
+    unexpanded by masscan, covered them, so a small and a large seed disagreed on what "the range" is.)"""
     kind, data, _ = parse_scope(value)
     n = 0
     if kind == "cidr":
-        hosts = data.hosts() if data.num_addresses > 2 else iter(data)
-        for ip in hosts:
+        for ip in iter(data):
             yield str(ip)
             n += 1
             if n >= cap:
