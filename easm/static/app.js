@@ -365,7 +365,7 @@ const NAV = [
   ["dashboards", "Dashboards", "", "chart-pie-left", "External attack-surface insights — summary, vulnerabilities, risky services, applications."],
   ["dashboard", "Scan Console", "", "broadcast", "Every scan task — running, queued, scheduled, recurring, failed and completed."],
   ["artifacts", "Scan Artifacts", "", "scroll", "Every command a scan ran — exact arguments, exit code, duration and output tail."],
-  ["policies", "Scan Policies", "", "sliders-horizontal", "Which tools run in a Scan now and in the weekly scan — per stage, per tool."],
+  ["policies", "Scan Policies", "", "sliders-horizontal", "Build scan profiles step by step, save them, and choose which profile each scan and seed runs."],
   ["scans", "Scan Records", "Scanning", "clock-counter-clockwise", "Every scan that ran — coverage, issues by severity, targets, scanned URLs and scanner evidence."],
   ["logbook", "Activity Logbook", "Attack Surface", "notebook", "Every observation change on the surface, newest first — filter by type and expand to see what changed."],
   ["rules", "Rules & Alerts", "Configurations", "bell-ringing", "The console's alert rules, their last evaluation, and where notifications are sent."],
@@ -840,7 +840,7 @@ async function startScan(targetId) {
     const node = state.scanNode ? +state.scanNode : null;
     if (node && !targetId) { toast("Choose a seed to scan on a chosen scanner — an all-seed scan goes to the default scanner", true); return; }
     const body = { mode: "full", deep: !!state.deepScan };
-    if (state.scanProfile) body.profile = state.scanProfile;   // this run only; empty = the On-demand policy
+    if (state.scanProfile) body.profile = state.scanProfile;   // this run only; empty = the seed's own profile (the server reads it), else the On-demand policy
     if (targetId) body.target_id = targetId;
     if (node) body.node_id = node;
     const r = await api("/scan", { method: "POST", body });
