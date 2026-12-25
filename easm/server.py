@@ -504,7 +504,8 @@ def _scan_queue():
     rows = db.rows(f"""SELECT t.id, t.label, t.value, t.profile, t.enabled, t.schedule_minutes, t.last_scan_at, t.scanner_id,
                       t.scan_profile, t.last_attempt_at,
                       lr.id last_scan_id, lr.status last_scan_status, lr.started_at last_run_started_at,
-                      COALESCE(lr.finished_at, lr.started_at) last_run_at,
+                      COALESCE(lr.finished_at, lr.started_at) last_run_at, lr.scan_profile last_scan_profile,
+                      lr.profile_source last_scan_profile_source, lr.policy last_scan_policy,
                       (SELECT MAX(COALESCE(o.finished_at, o.started_at)) FROM scans o
                         WHERE (o.target_id=t.id OR o.id=t.last_scan_id OR o.id=t.last_attempt_scan_id) AND o.status='ok') last_ok_at
                       FROM targets t
@@ -525,7 +526,8 @@ def _scan_queue():
             st, phase = "idle", "manual"
         row = {**{k: t[k] for k in ("id", "label", "value", "profile", "enabled", "schedule_minutes",
                                     "last_scan_at", "last_scan_status", "last_scan_id", "scanner_id",
-                                    "last_run_at", "last_run_started_at", "last_ok_at", "scan_profile", "last_attempt_at")},
+                                    "last_run_at", "last_run_started_at", "last_ok_at", "scan_profile", "last_attempt_at",
+                                    "last_scan_profile", "last_scan_profile_source", "last_scan_policy")},
                "status": st, "phase": phase,
                "recurring": bool(t["schedule_minutes"] and t["enabled"])}
         if job:
@@ -535,6 +537,7 @@ def _scan_queue():
     policy.seed_schedule(out)
     for r in out:
         r.pop("last_attempt_at", None)
+    _last_scan_profile(out)
     counts = {"running": 0, "pending": 0, "scheduled": 0, "idle": 0, "blocked": 0}
     for r in out:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -716,7 +719,7 @@ def _overview_build(kind="active"):
         "top_risky": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports WHERE state='open' ORDER BY risk DESC, ip LIMIT 10"""),
         "recent_alerts": db.rows("SELECT * FROM alerts WHERE status='open' ORDER BY id DESC LIMIT 8"),
         "port_dist": db.rows("""SELECT port, service, COUNT(*) n FROM ports WHERE state='open' GROUP BY port ORDER BY n DESC LIMIT 12"""),
-        "scan_history": db.rows("SELECT id, started_at, ips_up, ports_found, vulns_found, vulns_found_all, changes, status FROM scans ORDER BY id DESC LIMIT 14"),
+        "scan_history": _with_profile_label(db.rows("SELECT id, started_at, ips_up, ports_found, vulns_found, vulns_found_all, changes, status, policy, scan_profile, profile_source FROM scans ORDER BY id DESC LIMIT 14")),
     }
     return o
 
@@ -812,8 +815,8 @@ _SEED_MATCH = """(h.target_id=t.id OR (sp.lo IS NOT NULL AND h.ip_num BETWEEN sp
                 OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))"""
 
 
-@app.get("/api/easm/targets")
-def targets():
+def _target_rows(where="", params=()):
+    """Seed rows as GET /api/easm/targets lists them (`where` narrows the targets t rows)."""
     # A domain seed and the IP seed that resolves to it must still report the same live hosts / ports, and a subnet
     # seed every host inside it whichever seed scanned it last.
     match = _SEED_MATCH
@@ -825,18 +828,44 @@ def targets():
                       (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'
                           AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {match}) vulns_open,
                       lr.status last_scan_status, lr.finished_at last_scan_finished,
-                      COALESCE(lr.finished_at, lr.started_at) last_run_at
+                      COALESCE(lr.finished_at, lr.started_at) last_run_at,
+                      lr.id last_run_scan_id, lr.kind last_scan_kind, lr.scan_profile last_scan_profile,
+                      lr.profile_source last_scan_profile_source, lr.policy last_scan_policy
                       FROM targets t
                       LEFT JOIN sp ON sp.tid=t.id
                       LEFT JOIN scans lr ON lr.id=(SELECT s.id FROM scans s
                            WHERE (s.target_id=t.id OR s.id=t.last_scan_id OR s.id=t.last_attempt_scan_id) AND {_ENDED_SCAN}
                            ORDER BY COALESCE(s.finished_at, s.started_at) DESC, s.id DESC LIMIT 1)
-                      ORDER BY t.id DESC""")
+                      {where}
+                      ORDER BY t.id DESC""", params)
     for r in rows:
         _, _, n = db.parse_scope(r["value"])
         r["scope_size"] = n
     policy.seed_schedule(rows)   # scan_profile(_name), ondemand_profile, scheduled_profile(_name), next_scan_at
-    return {"rows": rows}
+    _last_scan_profile(rows)
+    return rows
+
+
+def _last_scan_profile(rows):
+    """Add last_scan_profile_name (what the seed's latest ended run ran: a profile's name or "<cadence> policy")."""
+    names = {p["key"]: p["name"] for p in policy.list_profiles()}
+    for r in rows:
+        r["last_scan_profile_name"] = policy.scan_profile_label(
+            {"scan_profile": r.get("last_scan_profile"), "policy": r.get("last_scan_policy")}, names)
+
+
+@app.get("/api/easm/targets")
+def targets():
+    return {"rows": _target_rows()}
+
+
+@app.get("/api/easm/targets/{tid}")
+def target_one(tid: int):
+    """One seed, with the same fields as a row of GET /api/easm/targets."""
+    rows = _target_rows("WHERE t.id=?", (int(tid),))
+    if not rows:
+        raise HTTPException(404, "No such target")
+    return rows[0]
 
 
 def _seed_filter(tids, alias="h"):
@@ -1064,14 +1093,14 @@ def edit_target(tid: int, data: dict = Body(...)):
     fields = _target_fields(data, ("label", "owner", "tags", "lob", "enabled", "schedule_minutes", "max_ips", "profile", "note", "surface",
                                    "scanner_id", "criticality", "scan_profile"))
     if not fields:
-        return {"ok": True}
+        return {"ok": True, "seed": target_one(tid)}
     sets = ", ".join(f"{k}=?" for k in fields)
     db.get_conn().execute(f"UPDATE targets SET {sets} WHERE id=?", list(fields.values()) + [tid])
     if "criticality" in fields or "surface" in fields:   # both weight the priority of the seed's findings
         priority.refresh([r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE target_id=?", (tid,))], commit=False)
     db.get_conn().commit()
     _OV_CACHE["at"] = 0   # the Scan Console reads seeds from /overview: show the change on its next poll
-    return {"ok": True}
+    return {"ok": True, "seed": target_one(tid)}
 
 
 @app.post("/api/easm/targets/scan-profile")
@@ -1513,14 +1542,37 @@ def start_scan(request: Request, data: dict = Body(default={})):
     deep = bool(data.get("deep"))
     if deep and mode in ("passive", "fast"):
         mode = "full"   # a deep scan is always on top of the full scan
-    try:   # the profile for this run only (Scan now / Run now / re-run); none = the On-demand policy as saved
-        scan_profile = policy.check_profile(data.get("profile"))
+    # the profile for this run (Scan now / Run now / re-run): "seed" (default) = each seed's own profile, else the
+    # On-demand policy; "policy" / "default" = the On-demand policy as saved, ignoring the seeds' own profiles; a
+    # profile key = that profile for every seed of this run
+    try:
+        choice, chosen = policy.parse_run_choice(data.get("profile"))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    if scan_profile and mode != "full":
+    if chosen and mode != "full":
         raise HTTPException(400, "A scan profile applies to a full scan; leave profile out for a passive, fast or deep-only scan")
-    if not scan_profile and tid and mode == "full":   # the seed's own profile, when it names one
+    seed_profiles = choice == "seed"
+    scan_profile, profile_source = chosen, ("run" if chosen else None)
+    if not scan_profile and tid and mode == "full" and seed_profiles:   # the seed's own profile, when it names one
         scan_profile = policy.seed_profile(tid)
+        profile_source = "seed" if scan_profile else None
+    if mode == "full" and not profile_source:
+        profile_source = "cadence"
+    if mode != "full":
+        profile_source = None
+    # what each seed of this run runs with, for the response (the job rows and scans.profile_source say the same)
+    if groups:
+        plan_seeds = [r for r in _rows_by_ids("SELECT id, label, value, scan_profile, enabled FROM targets", sorted(groups))
+                      if r.get("enabled")]
+    elif tid:
+        plan_seeds = [t]
+    else:
+        plan_seeds = db.rows("SELECT id, label, value, scan_profile FROM targets WHERE enabled=1 ORDER BY id")
+    runs = policy.run_plan(plan_seeds, choice, chosen, mode)
+    plan = {"profile_choice": choice, "runs": runs[:500], "runs_total": len(runs)}
+    if tid and runs:
+        plan.update(profile_source=runs[0]["profile_source"], profile_name=runs[0]["profile_name"],
+                    effective_profile=runs[0]["profile"])
     node_id = data.get("node_id")
     if node_id not in (None, "", 0):
         if groups:
@@ -1529,13 +1581,13 @@ def start_scan(request: Request, data: dict = Body(default={})):
             raise HTTPException(400, "Choose a seed to scan on a remote scanner")
         try:
             rid, sid = remote.dispatch(int(node_id), t, mode=mode, deep=deep, asset_ips=asset_ips, policy="ondemand",
-                                       profile=scan_profile)
+                                       profile=scan_profile, profile_source=profile_source)
         except ValueError as exc:
             raise HTTPException(409, str(exc))
         node = db.one("SELECT name FROM scanner_nodes WHERE id=?", (int(node_id),)) or {}
         request.state.audit_target = f"remote scan {sid} on scanner {(node.get('name') or node_id)}"
-        return {"ok": True, "mode": mode, "profile": scan_profile, "job_id": -rid, "remote_job_id": rid, "scan_id": sid,
-                "node": node.get("name") or str(node_id),
+        return {"ok": True, "mode": mode, "profile": scan_profile, **plan, "job_id": -rid, "remote_job_id": rid,
+                "scan_id": sid, "node": node.get("name") or str(node_id),
                 "message": f"Scan queued on {node.get('name') or 'the remote scanner'}"}
     scan_settings = db.get_settings()
     if mode in ("nessus", "openvas"):
@@ -1552,30 +1604,47 @@ def start_scan(request: Request, data: dict = Body(default={})):
                 refused.append(f"{(t or {}).get('label') or g_tid}: seed is disabled")
                 continue
             jid = scanner.run_scan(g_tid, None, trigger="manual", mode=mode, asset_ips=sorted(g_ips) if g_ips else None, deep=deep,
-                                   policy="ondemand", scan_profile=scan_profile)
+                                   policy="ondemand", scan_profile=chosen, seed_profiles=seed_profiles)
             if jid is None:
                 refused.append(f"{t['label']}: {scanner.refusal_reason(g_tid)}")
             else:
                 jobs.append(jid)
-        return {"ok": bool(jobs), "mode": mode, "profile": scan_profile, "job_id": jobs[0] if jobs else None, "jobs": jobs,
-                "started": len(jobs),
+        return {"ok": bool(jobs), "mode": mode, "profile": chosen, **plan, "job_id": jobs[0] if jobs else None,
+                "jobs": jobs, "started": len(jobs),
                 "refused": refused, "message": "; ".join(refused) if refused else ""}
     job_id = scanner.run_scan(tid, None, trigger="manual", mode=mode, asset_ips=asset_ips or None, deep=deep, policy="ondemand",
-                              scan_profile=scan_profile)
+                              scan_profile=scan_profile, profile_source=profile_source, seed_profiles=seed_profiles)
     if job_id is None:
-        return {"ok": False, "message": scanner.refusal_reason(tid)}
+        return {"ok": False, "message": scanner.refusal_reason(tid), **plan}
     if job_id < 0:   # remote-only console: queued on a scanner
         node = db.one("SELECT n.name FROM remote_jobs j JOIN scanner_nodes n ON n.id=j.node_id WHERE j.id=?", (-job_id,)) or {}
-        return {"ok": True, "mode": mode, "profile": scan_profile, "job_id": job_id, "remote_job_id": -job_id,
+        return {"ok": True, "mode": mode, "profile": scan_profile, **plan, "job_id": job_id, "remote_job_id": -job_id,
                 "node": node.get("name"), "message": f"Scan queued on {node.get('name') or 'a remote scanner'}"}
-    return {"ok": True, "mode": mode, "profile": scan_profile, "job_id": job_id}
+    return {"ok": True, "mode": mode, "profile": scan_profile, **plan, "job_id": job_id}
+
+
+def _rows_by_ids(sql, ids):
+    """`sql` (a SELECT … FROM table) for these ids, 500 at a time."""
+    out = []
+    ids = [int(x) for x in ids]
+    for i in range(0, len(ids), 500):
+        ch = ids[i:i + 500]
+        out += db.rows(f"{sql} WHERE id IN ({','.join('?' * len(ch))}) ORDER BY id", ch)
+    return out
 
 
 @app.get("/api/easm/scan/profiles")
 def scan_profiles():
     """The profiles a Scan now / Run now / re-run can pick, fastest first, and the profile the On-demand policy matches
     (what a run without a profile does). Each scan row's scan_profile says which one a past run used."""
-    return {"profiles": policy.profiles_brief(), "ondemand_profile": policy.cadence_profile_key("ondemand")}
+    key = policy.cadence_profile_key("ondemand")
+    return {"profiles": policy.profiles_brief(), "ondemand_profile": key,
+            "ondemand_profile_name": policy.profile_name(key) or "On-demand policy (custom steps)",
+            # what POST /api/easm/scan's `profile` takes besides a profile key
+            "choices": [{"key": "seed", "label": "Seed's own profile", "default": True,
+                         "note": "Each seed runs its own scan profile; a seed without one runs the On-demand policy"},
+                        {"key": "policy", "label": "On-demand policy", "default": False,
+                         "note": "The On-demand policy as saved, for every seed, ignoring the seeds' own profiles"}]}
 
 
 # weighted pipeline phases → a monotonic overall progress and a real ETA (per scan job)
@@ -1685,10 +1754,12 @@ def scan_artifact_runs(limit: int = 100):
     rows = db.rows("""SELECT a.scan_id, MAX(a.job_id) job_id, COUNT(*) n, GROUP_CONCAT(DISTINCT a.tool) tools,
                              SUM(CASE WHEN a.timed_out=1 OR a.cancelled=1 OR (a.exit_code IS NOT NULL AND a.exit_code<>0) THEN 1 ELSE 0 END) errors,
                              MIN(a.created_at) first_at, MAX(a.created_at) last_at, SUM(a.duration_ms) ms,
-                             s.scope, s.status, s.policy, s.trigger, s.tool runner, s.started_at, s.finished_at
+                             s.scope, s.status, s.policy, s.trigger, s.tool runner, s.started_at, s.finished_at,
+                             s.scan_profile, s.profile_source
                       FROM scan_artifacts a LEFT JOIN scans s ON s.id = a.scan_id
                       WHERE a.scan_id IS NOT NULL GROUP BY a.scan_id ORDER BY MAX(a.id) DESC LIMIT ?""",
                    (max(1, min(int(limit or 100), 500)),))
+    _with_profile_label(rows)
     for r in rows:
         r["tools"] = sorted({t for t in (r.get("tools") or "").split(",") if t})
         # where the commands ran: "remote:<scanner>" for a scanner's (or a synced laptop console's) run, else here
@@ -1807,7 +1878,16 @@ def scan_status():
     return {"running": bool(running), "running_count": len(running), "jobs": views,
             "remote_jobs": remote_jobs,
             "max_concurrent": int(db.get_settings().get("max_concurrent_scans") or 3),
-            "runs": db.rows("SELECT * FROM scans ORDER BY id DESC LIMIT 20")}
+            "runs": _with_profile_label(db.rows("SELECT * FROM scans ORDER BY id DESC LIMIT 20"))}
+
+
+def _with_profile_label(rows):
+    """Scan rows plus scan_profile_name: which profile ran (scans.scan_profile, profile_source run | seed | cadence,
+    policy) as one label — a profile's name, or "<cadence> policy"."""
+    names = {p["key"]: p["name"] for p in policy.list_profiles()}
+    for r in rows:
+        r["scan_profile_name"] = policy.scan_profile_label(r, names)
+    return rows
 
 
 @app.post("/api/easm/scan/{job_id}/cancel")
