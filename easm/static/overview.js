@@ -99,8 +99,8 @@
         <div class="flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
           <div class="min-w-0 w-full md:w-auto md:min-w-[300px] flex-1 max-w-[680px]">
             <div class="flex items-end justify-between text-[24px] sm:text-[30px] font-bold tnum text-fg">
-              <a href="#qips" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts outside the cloud providers' address space">${ph("buildings", "text-[19px] font-normal text-fg2")}${fmt(inv.on_prem)}</a>
-              <a href="#assets" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is a cloud or hosting provider (see the Cloud provider column)">${ph("cloud", "text-[19px] font-normal text-fg2")}${fmt(inv.cloud)}</a></div>
+              <a href="#qips?cloud=0" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is not a cloud or hosting provider">${ph("buildings", "text-[19px] font-normal text-fg2")}${fmt(inv.on_prem)}</a>
+              <a href="#qips?cloud=1" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is a cloud or hosting provider">${ph("cloud", "text-[19px] font-normal text-fg2")}${fmt(inv.cloud)}</a></div>
             <div class="mt-3 h-[9px] sm:h-[10px] rounded-full overflow-hidden flex gap-[2px] bg-surface2">
               <div class="h-full rounded-l-full bg-accent" style="width:${pctOn}%"></div>
               <div class="h-full rounded-r-full bg-accent2/60" style="width:${100 - pctOn}%"></div></div>
@@ -155,7 +155,7 @@
             ${cnt(inv.hosts, "Live hosts", "Hosts", "#qips")}
             ${cnt(inv.services, "Services", "Services", "#qservices")}
             ${cnt(inv.subdomains, "External Discoveries", "Discoveries", "#domains")}
-            ${cnt(inv.cloud, "Cloud Assets", "Cloud", "#assets")}</div></div>
+            ${cnt(inv.cloud, "Cloud Assets", "Cloud", "#qips?cloud=1")}</div></div>
         <div class="grid grid-cols-3 gap-1.5 sm:gap-6">
           ${gauge(H, "hard-drives", sub(H.rest, "not verified", H.rest_href, "text-warn"))}
           ${gauge(C, "certificate", sub(C.expired, "expired", C.expired_href, "text-crit") + sub(C.self_signed, "self-signed", C.self_href, "text-warn"))}

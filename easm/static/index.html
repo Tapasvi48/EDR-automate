@@ -34,6 +34,9 @@
         brand: "rgb(var(--c-brand) / <alpha-value>)",
       },
       borderRadius: { xl: "12px", "2xl": "14px", "3xl": "18px" },
+      /* tints the views use (bg-good/12, ring-accent/8 ...) that Tailwind's default opacity scale does not have: without
+         these the class generates nothing and the pill loses its background */
+      opacity: { 8: "0.08", 12: "0.12" },
     } } };
   </script>
   <style>

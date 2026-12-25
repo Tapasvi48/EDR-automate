@@ -192,21 +192,25 @@ def _inventory(c, certs_total):
 
 
 def _seeds(c, kind="active"):
+    """Per-seed hosts / services / findings for the Overview's "By seed" card. A host belongs to a seed the same way
+    every list counts it (db.seed_match_sql: last scanned under it, inside its range, or a name under its domain), so
+    the number here equals the list it links to (#qips?target=, #qservices?target=, #vulns?target=). It used to count
+    target_id alone, so a domain seed showed 17 hosts while its list held 662."""
     seeds = [dict(r) for r in c.execute("""SELECT id, label, kind, value, enabled, last_scan_at, COALESCE(NULLIF(surface,''),'external') surface
                                            FROM targets ORDER BY id""")]
-    hc = dict(c.execute("SELECT target_id, COUNT(*) FROM hosts WHERE up=1 GROUP BY target_id").fetchall())
-    pc = dict(c.execute("SELECT h.target_id, COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' GROUP BY h.target_id").fetchall())
     vkv = vulnview.sql(kind, "v")
-    vc = {r[0]: r[1:] for r in c.execute(f"""SELECT h.target_id, SUM(CASE WHEN {vkv} THEN 1 ELSE 0 END),
-                                                    SUM(CASE WHEN {vkv} AND v.severity='critical' THEN 1 ELSE 0 END),
-                                                    SUM(CASE WHEN {vkv} AND v.severity='high' THEN 1 ELSE 0 END),
-                                                    SUM(CASE WHEN {vkv} AND v.kev=1 THEN 1 ELSE 0 END),
-                                                    {vulnview.count_cols('v', 'findings')}
-                                             FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.open_sql('v')}
-                                             GROUP BY h.target_id""")}
     for s in seeds:
-        tot, crit, high, kev, f_act, _f_pas, f_all = vc.get(s["id"], (0, 0, 0, 0, 0, 0, 0))
-        s.update(hosts=_int(hc.get(s["id"])), services=_int(pc.get(s["id"])), findings=_int(tot), critical=_int(crit),
+        ms, mp = db.seed_match_sql([s], "h")
+        hosts = _int(c.execute(f"SELECT COUNT(*) FROM hosts h WHERE h.up=1 AND {ms}", mp).fetchone()[0])
+        svc = _int(c.execute(f"SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {ms}", mp).fetchone()[0])
+        r = c.execute(f"""SELECT SUM(CASE WHEN {vkv} THEN 1 ELSE 0 END),
+                                 SUM(CASE WHEN {vkv} AND v.severity='critical' THEN 1 ELSE 0 END),
+                                 SUM(CASE WHEN {vkv} AND v.severity='high' THEN 1 ELSE 0 END),
+                                 SUM(CASE WHEN {vkv} AND v.kev=1 THEN 1 ELSE 0 END),
+                                 {vulnview.count_cols('v', 'findings')}
+                          FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.open_sql('v')} AND {ms}""", mp).fetchone()
+        tot, crit, high, kev, f_act, _f_pas, f_all = (tuple(r) if r else (0,) * 7)
+        s.update(hosts=hosts, services=svc, findings=_int(tot), critical=_int(crit),
                  high=_int(high), kev=_int(kev), findings_active=_int(f_act), findings_all=_int(f_all))
     seeds.sort(key=lambda s: (-s["critical"], -s["findings"], -s["hosts"], s["id"]))
     return seeds

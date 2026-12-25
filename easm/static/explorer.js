@@ -217,8 +217,8 @@
     const LABEL = { watched: "Watched", critical: "Critical exposure", new30: "New in 30 days", new7: "New in 7 days", vt: "VirusTotal", ips: "Addresses", domain: "Domain",
       cidr: "Range", state: "State", risky: "Risky (≥ 80)", new: "New since baseline", evidence: "Evidence", ip: "IP", new_ports: "New ports (7 days)", type: "Type",
       hostname: "Hostname", version: "IP version", org: "Owner", findings: "Findings", risk: "Risk", first_seen: "First seen", last_seen: "Last seen", name: "Name", kind: "Type",
-      sub: "Details", response: "Response", exploit: "Exploit", cvss: "CVSS", cve: "CVE", asset: "Asset", status: "Status" };
-    const VAL = { new30: () => "last 30 days", new7: () => "last 7 days", risky: () => "≥ 80", new: () => "yes", watched: () => "yes", critical: () => "yes", new_ports: () => "last 7 days", vt: (x) => x === "flagged" ? "flagged" : x };
+      sub: "Details", response: "Response", cloud: "Network owner", exploit: "Exploit", cvss: "CVSS", cve: "CVE", asset: "Asset", status: "Status" };
+    const VAL = { cloud: (x) => (x === "1" ? "cloud / hosting" : "on-premises"), new30: () => "last 30 days", new7: () => "last 7 days", risky: () => "≥ 80", new: () => "yes", watched: () => "yes", critical: () => "yes", new_ports: () => "last 7 days", vt: (x) => x === "flagged" ? "flagged" : x };
     const fdef = (k) => Object.assign({ label: LABEL[k] || cap(k), icon: COLICON[k] || "funnel-simple" }, EX.FACETS[k] || {}, colLabel[k] ? { label: colLabel[k] } : {}, TOGGLES[k] && !(EX.FACETS[k] || {}).toggle ? { toggle: TOGGLES[k] } : {});
     const fmtV = (k, x) => { if (x === "__empty__") return "(blank)"; const e = (facets[k] || []).find((y) => String(y.value) === String(x)) || (STATIC[k] || []).find((y) => y.value === x) || { value: x };
       if (k === "target" && !e.label && vlabels[x]) return vlabels[x];
