@@ -856,8 +856,18 @@ def recover_interrupted(c=None):
     console) and stamp interrupted_at, which lets the scheduler run its seeds again soon and lets the next run skip
     the slow engines on hosts the interrupted run had already finished. Returns the scan ids marked."""
     c = c or get_conn()
-    ids = [r[0] for r in c.execute("SELECT id FROM scans WHERE lower(status)='running'").fetchall()]
     t = iso()
+    # A scan a remote scanner runs (or a laptop push) is not process-local: the worker keeps scanning through a console
+    # restart and uploads its result when it finishes. Marking its row interrupted showed a live scan as failed and,
+    # with interrupted_at left on a scan that later finished, made the scheduler re-run the seed. Only an ingest
+    # is process-local: a job left 'ingesting' goes back to 'running', so the worker's retried upload (or the laptop's
+    # retried push) is ingested; it used to be answered "already closed" and the results were dropped.
+    c.execute("UPDATE remote_jobs SET status='running', heartbeat_at=?, "
+              "message='The console restarted while it stored this result; waiting for the upload again' "
+              "WHERE status='ingesting'", (t,))
+    ids = [r[0] for r in c.execute("""SELECT id FROM scans WHERE lower(status)='running' AND id NOT IN
+                                      (SELECT scan_id FROM remote_jobs WHERE scan_id IS NOT NULL
+                                       AND status IN ('queued','running'))""").fetchall()]
     for sid in ids:
         c.execute("""UPDATE scans SET status='error', finished_at=COALESCE(finished_at, ?), interrupted_at=?,
                      message=CASE WHEN COALESCE(message,'')='' THEN 'Interrupted when the scan service restarted'

@@ -637,6 +637,15 @@ def push(node, body):
         raise PushRefused(400, f"{value[:80]} is not a valid seed")
     done = db.one("SELECT scan_id, remote_job_id FROM sync_pushes WHERE node_id=? AND source_scan_id=?", (node["id"], src_id))
     if done:
+        rj = (db.one("SELECT status, target_id FROM remote_jobs WHERE id=?", (done["remote_job_id"],))
+              if done.get("remote_job_id") else None)
+        if rj and rj["status"] == "running":
+            # the console restarted while it ingested this push (db.recover_interrupted put the job back to running):
+            # the retried push is the result it never stored, not a duplicate
+            res = finish(node, done["remote_job_id"], {"ok": True, "cancelled": bool(body.get("cancelled")),
+                                                       "message": body.get("message") or "", "payload": payload})
+            if res is not None and not res.get("duplicate"):
+                return {"ok": True, "scan_id": done["scan_id"], "target_id": rj["target_id"], **res}
         return {"ok": True, "duplicate": True, "scan_id": done["scan_id"]}
     started = str(body.get("started_at") or "")
     newer = db.one("""SELECT MAX(source_started_at) t FROM sync_pushes WHERE node_id=? AND LOWER(target_value)=LOWER(?)""",

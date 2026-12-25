@@ -190,3 +190,66 @@ class SettingsThatBrokeScans(ApiBase):
         clean, errs = policy.validate_tuning({"nmap_version_intensity": 50})
         self.assertIsNone(clean)
         self.assertTrue(errs)
+
+
+class RestartWithRemoteScans(unittest.TestCase):
+    """A console restart marked every 'running' scan interrupted, the ones a remote scanner (or a laptop push) was still
+    running too, and left a job that was mid-ingest 'ingesting': the worker's retried upload was answered "already
+    closed" (409) and the laptop's retried push "duplicate", so the results were dropped."""
+
+    def setUp(self):
+        from easm import remote, scanner
+        self.remote = remote
+        _fresh_db()
+        self._notify = mock.patch.object(scanner.notify, "dispatch", return_value={})
+        self._notify.start()
+        c = db.get_conn()
+        self.tid = c.execute("INSERT INTO targets(label, kind, value, authorized, enabled, schedule_minutes, max_ips, created_at)"
+                             " VALUES ('seed','cidr','203.0.113.0/30',1,1,0,16,?)", (db.iso(),)).lastrowid
+        node, token = remote.create_node("laptop", "tester")
+        self.auth = remote.authenticate_node(node["id"], token)
+
+    def tearDown(self):
+        self._notify.stop()
+
+    def payload(self, ports=(22, 443)):
+        return {"scan": {"status": "ok"}, "hosts": [{"ip": "203.0.113.1"}],
+                "ports": [{"ip": "203.0.113.1", "port": p, "proto": "tcp", "service": "ssh", "source": "nmap"} for p in ports],
+                "vulns": [], "web": [], "ran_engines": ["nmap"], "close_vulns": True, "close_ports": True}
+
+    def test_remote_scan_survives_a_restart_and_a_local_one_does_not(self):
+        rid, sid = self.remote.dispatch(self.auth["id"], db.one("SELECT * FROM targets WHERE id=?", (self.tid,)))
+        self.remote.next_job(self.auth, {}, "127.0.0.1")
+        local = db.get_conn().execute("INSERT INTO scans(target_id, status, started_at) VALUES (?, 'running', ?)",
+                                      (self.tid, db.iso())).lastrowid
+        self.assertEqual(db.recover_interrupted(), [local])
+        row = db.one("SELECT status, interrupted_at FROM scans WHERE id=?", (sid,))
+        self.assertEqual((row["status"], row["interrupted_at"]), ("running", None))
+        res = self.remote.finish(self.auth, rid, {"ok": True, "payload": self.payload()})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(db.one("SELECT status FROM scans WHERE id=?", (sid,))["status"], "ok")
+
+    def test_an_upload_cut_off_by_a_restart_is_ingested_on_retry(self):
+        rid, sid = self.remote.dispatch(self.auth["id"], db.one("SELECT * FROM targets WHERE id=?", (self.tid,)))
+        self.remote.next_job(self.auth, {}, "127.0.0.1")
+        db.get_conn().execute("UPDATE remote_jobs SET status='ingesting' WHERE id=?", (rid,))   # restart mid-ingest
+        db.recover_interrupted()
+        res = self.remote.finish(self.auth, rid, {"ok": True, "payload": self.payload()})
+        self.assertIsNotNone(res)
+        self.assertEqual(db.one("SELECT status FROM remote_jobs WHERE id=?", (rid,))["status"], "done")
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE ip='203.0.113.1' AND state='open'")["n"], 2)
+
+    def test_a_laptop_push_cut_off_by_a_restart_is_ingested_on_retry(self):
+        body = {"source_scan_id": 7, "started_at": "2026-12-24T10:00:00Z", "mode": "full",
+                "target": {"value": "203.0.113.0/30"}, "payload": self.payload()}
+        with mock.patch.object(self.remote, "finish", return_value={"ok": True, "status": "ok"}):
+            first = self.remote.push(self.auth, body)   # the console stops before the ingest completes
+        rid = db.one("SELECT remote_job_id FROM sync_pushes WHERE source_scan_id=7")["remote_job_id"]
+        db.get_conn().execute("UPDATE remote_jobs SET status='ingesting' WHERE id=?", (rid,))
+        db.recover_interrupted()
+        again = self.remote.push(self.auth, body)
+        self.assertFalse(again.get("duplicate"))
+        self.assertEqual(again["scan_id"], first["scan_id"])
+        self.assertEqual(db.one("SELECT status FROM scans WHERE id=?", (first["scan_id"],))["status"], "ok")
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE ip='203.0.113.1' AND state='open'")["n"], 2)
+        self.assertTrue(self.remote.push(self.auth, body).get("duplicate"))   # once stored, a replay is a duplicate
