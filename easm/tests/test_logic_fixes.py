@@ -517,3 +517,30 @@ class ScanSeedBreakdown(ApiBase):
         self.assertEqual(sorted(rows), [net, other])
         self.assertEqual((rows[net]["hosts_up"], rows[net]["ports"], rows[net]["vulns"]), (2, 2, 1))
         self.assertEqual(rows[other]["hosts_up"], 0)
+
+
+class SeedFilterOnExposureAndRisks(ApiBase):
+    """The Exposure dashboard (?target_id=) and the Risks page (?target=) kept a seed's rows by hosts.target_id, the seed
+    that found a host first, while the seed list and its asset list count every host inside the seed's range: a /26
+    over hosts an earlier single-IP seed had found showed them on its asset list and nothing on these pages."""
+
+    def setUp(self):
+        super().setUp()
+        c = db.get_conn()
+        self.one = c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES ('one','ip','198.18.0.5',?)", (db.iso(),)).lastrowid
+        self.net = c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES ('net','cidr','198.18.0.0/26',?)", (db.iso(),)).lastrowid
+        _host("198.18.0.5", self.one)
+        c.execute("INSERT INTO ports(ip, port, proto, state, service, risk, source) VALUES ('198.18.0.5',3389,'tcp','open','ms-wbt-server',70,'nmap')")
+        _vuln("198.18.0.5", "CVE-2021-41773", "nuclei", severity="critical")
+        c.commit()
+
+    def test_exposure_for_the_subnet_seed(self):
+        d = self.get(f"/exposure?target_id={self.net}")
+        self.assertEqual((d["totals"]["hosts"], d["totals"]["open_ports"], d["findings"]["total"]), (1, 1, 1))
+        self.assertEqual([h["ip"] for h in d["risky_hosts"]], ["198.18.0.5"])
+
+    def test_risks_for_the_subnet_seed(self):
+        rows = {r["key"]: r for r in self.get(f"/risks?target={self.net}")["rows"]}
+        self.assertEqual(rows["f:CVE-2021-41773"]["affected"], 1)
+        assets = self.get(f"/risks/f:CVE-2021-41773/assets?target={self.net}")
+        self.assertEqual([r["ip"] for r in assets["rows"]], ["198.18.0.5"])

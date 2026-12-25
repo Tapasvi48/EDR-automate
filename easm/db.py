@@ -1030,6 +1030,13 @@ def seed_match_sql(seeds, alias="h"):
     return "(" + " OR ".join(parts) + ")", prm
 
 
+def seed_host_sql(tid, alias="h"):
+    """(SQL, params) true for a host row (aliased `alias`) of seed `tid`: one it found first, or one inside its range /
+    under its domain (seed_match_sql). An unknown seed id matches by target_id alone."""
+    t = one("SELECT id, value FROM targets WHERE id=?", (int(tid),))
+    return seed_match_sql([t], alias) if t else (f"{alias}.target_id=?", [int(tid)])
+
+
 def iter_scope(value, cap=4096):
     """Yield up to `cap` IP strings for a target value (for the simulator and for feeding a scanner). A CIDR seed
     yields EVERY address in it, network and broadcast included: a seed like 1.2.3.0/26 is usually a slice of a
