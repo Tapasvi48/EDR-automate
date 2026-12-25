@@ -31,12 +31,12 @@
     : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`;
   const r7nessusPill = (s) => { const v = typeof s === "object" ? s.status : s; const cfg = { pending: ["Pending", "#fff4d6", "#8a5b00"], running: ["Running", "#e9efff", "#3156b5"], ok: ["Complete", "#dcefe4", "#1e7f4f"], error: ["Failed", "#fde8e7", "#b42318"], not_configured: ["Not configured", "#eef0f3", "#6b7280"] }[String(v || "unknown").toLowerCase()] || [String(v || "Unknown"), "#eef0f3", "#6b7280"]; return `<span title="${esc(typeof s === "object" ? s.message || s.finished_at || "" : "")}" class="inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-medium" style="background:${cfg[1]};color:${cfg[2]}">${cfg[0]}</span>`; };
 
-  /* header cell with the funnel + sort glyphs (and ⓘ where the product shows one) */
+  /* header cell (with ⓘ where the product shows one); the shared column filters add the funnel */
   const r7info = `<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
   /* the inventory writes Severity ⓘ / Status ⓘ — qpage inserts head labels raw, so the glyph is carried in the label */
   const r7qi = (l) => `${l}<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
   /* the last column of these cards is the row-action column: no label, no funnel/sort glyphs */
-  const r7th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5 ${c[0] ? "" : "w-[1%]"}">${c[0]}${c[0] ? `<span class="ml-1.5 inline-flex gap-1 text-muted align-middle">${c[2] ? r7info : ""}${ph("funnel", "text-[12px]")}${ph("arrows-down-up", "text-[12px]")}</span>` : ""}</th>`;
+  const r7th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5 ${c[0] ? "" : "w-[1%]"}">${c[0]}${c[0] && c[2] ? r7info : ""}</th>`;   // the working funnel is added by the shared column filters (app.js)
 
   /* Search + Refresh + Export caret cluster (spec §2 / §4.3). ids are namespaced by qid so a page
      can hold more than one table card without duplicate ids. */
@@ -299,7 +299,7 @@
     // a row passes when it matches any selected value of each active column (ports are multi-valued: 22, 80, 443)
     const passesFacets = (r) => activeFacets().every(([k, vals]) => { const own = facetVals(r, k); return vals.some((v) => own.includes(v)); });
     const anyFilter = () => !!(st.q || st.watched || st.critical || st.newports || activeFacets().length);
-    const fh = (key, label, cls) => { const on = activeFacets().some(([k]) => k === key); return `<th class="${cls} py-3 font-semibold whitespace-nowrap"><span class="inline-flex items-center gap-1">${label}<button type="button" data-afilter="${key}" title="Filter by ${esc(label)}" class="inline-grid place-items-center size-5 rounded align-middle ${on ? "text-accent bg-accent/10" : "text-muted hover:text-accent hover:bg-surface2"}">${ph("funnel-simple", "text-[12px]")}</button></span></th>`; };
+    const fh = (key, label, cls) => { const on = activeFacets().some(([k]) => k === key); return `<th class="${cls} py-3 font-semibold whitespace-nowrap"><span class="inline-flex items-center gap-1">${label}<button type="button" data-afilter="${key}" title="Filter by ${esc(label)}" class="aq-fbtn align-middle ${on ? "on" : ""}">${ph(on ? "funnel-fill" : "funnel", "text-[13px]")}</button></span></th>`; };
 
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab on shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab shrink-0">Seeds</button></div>

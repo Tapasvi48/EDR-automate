@@ -246,10 +246,11 @@
     html body table th.ovf-thwrap, html body table th.ovf-thwrap * { white-space: normal; text-wrap: wrap; overflow-wrap: normal !important; word-break: normal !important; }
     html body table th.ovf-thwrap { line-height: 1.2; }
     html body table th.ovf-thwrap .aq-th { display: inline-flex; align-items: center; }
-    /* …and the sort / filter icons that only show on hover stop reserving room: they float over the label end */
-    th.ovf-thwrap .srt:not(.on), th.ovf-thwrap .aq-fbtn:not(.on), th.ovf-thwrap [data-col-filter]:not(.text-accent) { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); margin: 0; background: rgb(var(--c-thead, var(--c-surface2))); border-radius: 4px; }
-    th.ovf-thwrap .srt:not(.on) { right: 26px; display: none; }
-    html body table th.ovf-thwrap:has(> [data-col-filter]:not(.text-accent)) { padding-right: 26px; }
+    /* …and the column funnel sits at the right edge of the header instead of wrapping onto a line of its own under the
+       label (where it read as an underline); the sort arrow that only shows on hover floats beside it */
+    html body table th.ovf-thwrap:has(.aq-fbtn) { padding-right: 28px; }
+    th.ovf-thwrap .aq-fbtn { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); margin: 0; }
+    th.ovf-thwrap .srt:not(.on) { position: absolute; right: 27px; top: 50%; transform: translateY(-50%); margin: 0; display: none; background: rgb(var(--c-thead, var(--c-surface2))); border-radius: 4px; }
     th.ovf-thwrap:hover .srt:not(.on) { display: inline-flex; }
     .ovf-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); opacity: 0; transition: opacity .12s; z-index: 2; }
     tr:hover .ovf-more, .ovf-more:focus-visible, td:focus-within > .ovf-more { opacity: 1; }

@@ -2635,7 +2635,7 @@ function _cfApply(table) {
   // a detail row (one cell spanning the table, e.g. an expanded risk) follows the row above it
   let last = false;
   table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length > 1) { last = !_cfRowOk(tr, fs); tr.hidden = last; } else tr.hidden = Object.keys(fs).length ? last : false; });
-  table.querySelectorAll("[data-col-filter]").forEach((b) => { const on = !!fs[b.dataset.colFilter]; b.classList.toggle("text-accent", on); b.classList.toggle("bg-accent/10", on); b.classList.toggle("text-muted", !on); const ic = `<i class="${on ? "ph-fill" : "ph"} ph-funnel-simple text-[13px]"></i>`; if (b.dataset.ic !== ic) { b.innerHTML = ic; b.dataset.ic = ic; } });
+  table.querySelectorAll("[data-col-filter]").forEach((b) => { const on = !!fs[b.dataset.colFilter]; b.classList.toggle("on", on); const ic = `<i class="${on ? "ph-fill ph-funnel" : "ph ph-funnel"} text-[13px]"></i>`; if (b.dataset.ic !== ic) { b.innerHTML = ic; b.dataset.ic = ic; } });
   // the active filters as removable pills right above the table
   const wrap = table.closest(".overflow-x-auto") || table;
   let strip = wrap.previousElementSibling && wrap.previousElementSibling.matches("[data-cf-pills]") ? wrap.previousElementSibling : null;
@@ -2661,8 +2661,8 @@ function installTableColumnFilters(root = document) {
       const label = (c.textContent || "").replace(/\s+/g, " ").trim();   // a header with no visible name (expand, actions) gets none
       if (!label || th.querySelector("[data-col-filter]") || th.querySelector("input[type=checkbox]")) return;
       const b = document.createElement("button"); b.type = "button"; b.dataset.colFilter = String(i); b.title = `Filter ${label}`; b.setAttribute("aria-label", `Filter ${label}`);
-      b.className = "ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle text-muted hover:bg-surface2";
-      b.innerHTML = '<i class="ph ph-funnel-simple text-[13px]"></i>'; th.appendChild(b);
+      b.className = "aq-fbtn ml-1 align-middle";
+      b.innerHTML = '<i class="ph ph-funnel text-[13px]"></i>'; th.appendChild(b);
     });
     const fs = _tableColFilters.get(tableKey);
     if (fs && Object.keys(fs).length) _cfApply(table);
@@ -2705,8 +2705,10 @@ if (!window.__colResize) {
     #view table th::after{content:"";position:absolute;top:0;right:-4px;width:8px;height:100%;cursor:col-resize;z-index:3}
     #view table td,#view table th{overflow-wrap:anywhere;word-break:break-word}
     #view table th.whitespace-nowrap,#view table th .whitespace-nowrap{overflow-wrap:normal;word-break:normal}
-    #view table td>*{min-width:0}
-    #view table td .flex,#view table td .inline-flex{max-width:100%}
+    :where(#view table td)>*{min-width:0}
+    /* zero specificity: a chip's own max-w-[…] must win (with an id selector here it was reset to 100%, so a long
+       hostname chip grew its column and the Seeds table scrolled sideways) */
+    :where(#view table td) :where(.flex,.inline-flex){max-width:100%}
     body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:none!important}
   </style>`);
   document.head.append(css);
@@ -2812,7 +2814,7 @@ async function qpage(v, key, title, wfType, heads, sortCol, fetch_, rowHtml, emp
   const now = new Date();
   const stamp = `Today ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   let seq = 0, allBuilt = [], tableServerPaged = false; const selRids = new Set();
-  const qh = (label, i) => { const active = st.sort && st.sort.i === i; const g = active ? ph(st.sort.dir > 0 ? "caret-up" : "caret-down", "text-[13px]") : ph("arrows-down-up", "text-[12px]"); const filtered = !!(st.colFilters[i] && st.colFilters[i].length); return `<th data-sort="${i}" title="Sort by ${esc(plainHeads[i])}" class="qth group px-2 py-3 font-medium text-fg2 whitespace-nowrap first:pl-5 last:pr-5 cursor-pointer select-none">${label}<span class="ml-1.5 inline-flex align-middle ${active ? "text-accent" : "text-muted opacity-0 group-hover:opacity-70 transition-opacity"}">${g}</span><button type="button" data-qfilter="${i}" title="Filter ${esc(plainHeads[i])}" class="ml-1 inline-grid place-items-center size-5 rounded align-middle transition-opacity ${filtered ? "text-accent bg-accent/10" : "text-muted opacity-0 group-hover:opacity-70 hover:bg-surface2"}">${ph("funnel-simple", "text-[12px]")}</button></th>`; };
+  const qh = (label, i) => { const active = st.sort && st.sort.i === i; const g = active ? ph(st.sort.dir > 0 ? "caret-up" : "caret-down", "text-[13px]") : ph("arrows-down-up", "text-[12px]"); const filtered = !!(st.colFilters[i] && st.colFilters[i].length); return `<th data-sort="${i}" title="Sort by ${esc(plainHeads[i])}" class="qth group px-2 py-3 font-medium text-fg2 whitespace-nowrap first:pl-5 last:pr-5 cursor-pointer select-none">${label}<span class="ml-1.5 inline-flex align-middle ${active ? "text-accent" : "text-muted opacity-0 group-hover:opacity-70 transition-opacity"}">${g}</span><button type="button" data-qfilter="${i}" title="Filter ${esc(plainHeads[i])}" class="aq-fbtn ml-1 align-middle ${filtered ? "on" : ""}">${ph(filtered ? "funnel-fill" : "funnel", "text-[13px]")}</button></th>`; };
   const headRow = () => `<tr class="border-b border-border bg-white text-left"><th class="pl-4 pr-1 py-3 w-9"><input id="q-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th>${heads.map(qh).join("")}<th class="py-3 pr-4 whitespace-nowrap text-right"><button id="q-cols" class="inline-flex items-center gap-1.5 text-muted hover:text-fg cursor-pointer" title="Show / hide columns">${ph("columns", "text-[14px]")}Columns</button></th></tr>`;
   v.innerHTML = `<div class="anim"><div class="card overflow-visible">
     <div class="px-5 py-4 flex items-center gap-3 border-b border-border">
@@ -3703,7 +3705,7 @@ const VIEWS = {
     const DAYS = [["", "Any time"], ["1", "Last 24 hours"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"]];
     const DAYL = Object.fromEntries(DAYS);
     let facets = { sources: [], categories: [] };
-    const fbtn = (key, on) => `<button type="button" data-vf="${key}" title="Filter" aria-label="Filter this column" class="ml-1 inline-grid place-items-center size-5 rounded align-middle transition-colors ${on ? "text-accent bg-accent/10" : "text-muted/70 hover:text-fg hover:bg-surface2"}">${ph("funnel-simple", "text-[11.5px]")}</button>`;
+    const fbtn = (key, on) => `<button type="button" data-vf="${key}" title="${on ? "Filtered — change" : "Filter"}" aria-label="Filter this column" class="aq-fbtn ml-1 align-middle ${on ? "on" : ""}">${ph(on ? "funnel-fill" : "funnel", "text-[13px]")}</button>`;
     const th = (label, key, cls, style) => `<th ${style ? `style="${style}"` : ""} class="${cls} py-3 font-medium text-[12px] text-fg2 whitespace-nowrap">${label}${key ? `<span data-vfh="${key}"></span>` : ""}</th>`;
     v.innerHTML = `<div class="space-y-4 anim">${window.REMED ? `<div id="remed-vhead"></div>` : ""}
       <div id="v-counts" class="grid grid-cols-3 md:grid-cols-6 gap-2.5"></div>

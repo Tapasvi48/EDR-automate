@@ -76,7 +76,7 @@ def main(argv=None):
                        "Oracle-WebLogic-Server/12.2.1.4.0 (Linux; Demo Telco customised build) Apache-Coyote/1.1", json.dumps(LONG_TECH),
                        json.dumps(["strict-transport-security", "content-security-policy", "x-frame-options", "permissions-policy"]),
                        "C" if scheme == "https" else "", first, last))
-        for vid, name, sev, port, src in [("CVE-2017-5638", LONG_NAME, "critical", 8443, "nmap-vulners"),
+        for vid, name, sev, port, src in [("CVE-2017-5638", LONG_NAME, "critical", 8443, "zap"),
                                           ("http-missing-security-headers", LONG_NUCLEI, "low", 80, "nuclei"),
                                           ("weak-ciphers-" + "x" * 80, "Weak TLS cipher suites: " + ", ".join(["TLS_RSA_WITH_3DES_EDE_CBC_SHA", "TLS_RSA_WITH_RC4_128_SHA", "TLS_RSA_WITH_AES_128_CBC_SHA", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"]), "medium", 8443, "sslscan")]:
             c.execute("INSERT OR REPLACE INTO vulns(ip,port,vuln_id,name,severity,cvss,source,info,status,first_seen,last_seen,last_scan_id,category,kev,epss,remediation) "
@@ -88,7 +88,7 @@ def main(argv=None):
         c.execute("INSERT INTO changes(at,ip,port,kind,severity,detail,scan_id) VALUES(?,?,8443,'new_vuln','high',?,2)",
                   (last, ip, f"{LONG_NAME} on {hn or ip}:8443"))
         c.execute("INSERT INTO alerts(at,kind,severity,ip,port,title,detail,status) VALUES(?,'new_vuln','critical',?,8443,?,?,'open')",
-                  (last, ip, f"{LONG_NAME} found on {hn or ip}", "CVE-2017-5638 confirmed by nmap-vulners at " + LONG_URL))
+                  (last, ip, f"{LONG_NAME} found on {hn or ip}", "CVE-2017-5638 confirmed by OWASP ZAP at " + LONG_URL))
     c.execute("INSERT OR REPLACE INTO subdomains(target_id,host,ips,source,first_seen,last_seen) VALUES(90,?,?,?,?,?)",
               (LONG_HOST, json.dumps(IPS), "findomain+assetfinder+crt.sh+passive-dns-history", first, last))
     c.commit()

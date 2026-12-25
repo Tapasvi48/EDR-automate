@@ -79,10 +79,13 @@
       .aq-th { display: inline-flex; align-items: center; gap: 4px; }
       .aq-th .srt { color: rgb(var(--c-muted)); opacity: 0; transition: opacity .12s; }
       .aq-th:hover .srt { opacity: .7; } .aq-th .srt.on { opacity: 1; color: rgb(var(--c-accent)); }
-      .aq-fbtn { width: 20px; height: 20px; display: inline-grid; place-items: center; border-radius: 4px; color: rgb(var(--c-muted)); opacity: 0; transition: opacity .12s; }
-      th:hover .aq-fbtn, .aq-fbtn:focus-visible { opacity: .85; } .aq-fbtn:hover { background: rgb(var(--c-border)); color: rgb(var(--c-fg)); }
-      .aq-fbtn.on { opacity: 1; color: rgb(var(--c-accent)); }
-      @media (hover: none) { .aq-fbtn { opacity: .7; } }
+      /* the column funnel — one look on every table: a quiet outline funnel that shows on hover, a filled accent
+         funnel while the column is filtered (its pill sits above the table); never a box, border or underline */
+      .aq-fbtn { width: 20px; height: 20px; display: inline-grid; place-items: center; flex-shrink: 0; vertical-align: middle; border: 0; border-radius: 5px; background: transparent; color: rgb(var(--c-muted)); text-decoration: none; opacity: 0; transition: opacity .12s, background-color .12s, color .12s; }
+      .aq-fbtn i, .aq-fbtn .ph, .aq-fbtn .ph-fill { text-decoration: none; line-height: 1; }
+      th:hover .aq-fbtn, .aq-fbtn:focus-visible { opacity: 1; } .aq-fbtn:hover { background: rgb(var(--c-fg) / .07); color: rgb(var(--c-fg)); }
+      .aq-fbtn.on { opacity: 1; color: rgb(var(--c-accent)); } .aq-fbtn.on:hover { background: rgb(var(--c-accent) / .1); color: rgb(var(--c-accent)); }
+      @media (hover: none) { .aq-fbtn { opacity: .6; } }
       .aq-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; min-height: 48px; border-top: 1px solid rgb(var(--c-border)); font-size: 12.5px; color: rgb(var(--c-fg2)); }
       .aq-pg { width: 30px; height: 30px; display: inline-grid; place-items: center; border-radius: 6px; color: rgb(var(--c-fg2)); }
       .aq-pg:hover:not(:disabled) { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); } .aq-pg:disabled { opacity: .3; cursor: default; }
