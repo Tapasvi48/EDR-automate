@@ -407,3 +407,33 @@ class DeleteSeedKeepsHostsAnotherSeedCovers(ApiBase):
         self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE ip='198.18.0.5'")["n"], 1)
         self.assertEqual(db.one("SELECT COUNT(*) n FROM vulns WHERE ip='198.18.1.9'")["n"], 1)
         self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE ip='198.18.2.9'")["n"], 0)
+
+
+class FindingsExport(ApiBase):
+    """GET /api/easm/export/vulns listed risk-accepted and false-positive findings as open ones (only fixed and retired
+    were left out), and the CSV exports wrote scanned text that starts with = + - @ as is, which a spreadsheet runs as
+    a formula."""
+
+    def test_export_holds_the_open_findings_the_pages_count(self):
+        from easm import workflow
+        _host("198.18.0.5", None)
+        _vuln("198.18.0.5", "CVE-2021-41773", "nuclei")
+        _vuln("198.18.0.5", "CVE-2023-44487", "nuclei", status="in-progress")
+        fp = _vuln("198.18.0.5", "CVE-2024-6387", "nuclei")
+        _vuln("198.18.0.5", "CVE-2022-0778", "internetdb", port=0)
+        db.get_conn().commit()
+        workflow.update([fp], {"status": "false_positive"})
+        ids = sorted(r["vuln_id"] for r in self.get("/export/vulns?fmt=json")["rows"])
+        self.assertEqual(ids, ["CVE-2021-41773", "CVE-2023-44487"])
+        ids = sorted(r["vuln_id"] for r in self.get("/export/vulns?fmt=json&evidence=all")["rows"])
+        self.assertEqual(ids, ["CVE-2021-41773", "CVE-2022-0778", "CVE-2023-44487"])
+
+    def test_csv_cells_never_start_a_formula(self):
+        _host("198.18.0.6", None)
+        db.get_conn().execute("INSERT INTO web(ip, port, scheme, url, status, title, server, source) VALUES "
+                              "('198.18.0.6', 80, 'http', 'http://198.18.0.6:80', 200, '=HYPERLINK(\"http://x\")', '@evil', 'httpx')")
+        db.get_conn().commit()
+        r = self.client().get("/api/easm/export/web")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("'=HYPERLINK", r.text)
+        self.assertIn("'@evil", r.text)

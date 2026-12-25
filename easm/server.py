@@ -2762,8 +2762,10 @@ def findings(request: Request):
 
 # ------------------------------------------------------------------ export (CSV / JSON)
 _EXPORTS = {
-    # {vk}: the ?evidence= kind (active by default, easm/vulnview.py); retired version-only rows never export
-    "vulns": ("SELECT ip, port, vuln_id, name, severity, cvss, epss, kev, category, source, confidence, status, remediation, first_seen, last_seen FROM vulns v WHERE status NOT IN ('fixed','retired') AND vuln_id NOT LIKE 'telco-exposure-%' AND {vk} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC",
+    # {vk}: open findings of the ?evidence= kind (active by default, easm/vulnview.py), as every count shows them: a
+    # risk-accepted or false-positive finding (status 'accepted') is closed by a person and is not exported as open;
+    # retired version-only rows never export
+    "vulns": ("SELECT ip, port, vuln_id, name, severity, cvss, epss, kev, category, source, confidence, status, remediation, first_seen, last_seen FROM vulns v WHERE {vk} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC",
               ["ip", "port", "vuln_id", "name", "severity", "cvss", "epss", "kev", "category", "source", "evidence", "vuln_kind", "status", "remediation", "first_seen", "last_seen"]),
     "hosts": ("SELECT ip, hostname, os_guess, open_ports, risk, first_seen, last_seen FROM hosts WHERE up=1 ORDER BY risk DESC",
               ["ip", "hostname", "os_guess", "open_ports", "risk", "first_seen", "last_seen"]),
@@ -2782,7 +2784,7 @@ def export(kind: str, request: Request, fmt: str = "csv"):
         raise HTTPException(404, "Unknown export")
     sql, cols = _EXPORTS[kind]
     if kind == "vulns":
-        sql = sql.replace("{vk}", vulnview.evidence_sql(vulnview.kind(dict(request.query_params)), "v"))
+        sql = sql.replace("{vk}", vulnview.sql(vulnview.kind(dict(request.query_params)), "v"))
     rows = _annotate_evidence(db.rows(sql))
     if kind == "vulns":
         for r in rows:
@@ -2797,7 +2799,8 @@ def export(kind: str, request: Request, fmt: str = "csv"):
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     for r in rows:
-        w.writerow(r)
+        # page titles, banners and host names are text a scanned site controls: never a spreadsheet formula
+        w.writerow({k: _reports.safe_cell(v) for k, v in r.items()})
     return PlainTextResponse(buf.getvalue(), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="easm-{kind}-{stamp}.csv"'})
 
