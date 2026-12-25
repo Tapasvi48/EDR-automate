@@ -1174,16 +1174,16 @@ def hygiene():
     return {"rows": rows, "generated_at": db.iso()}
 
 
-def sla():
+def sla(kind="active"):
     """SLA compliance of open findings per severity (open = open + in progress; compliant = not past its due date),
     plus the finding ids with the most overdue occurrences."""
     from . import workflow
-    s = workflow.sla_summary()
+    s = workflow.sla_summary(kind=kind)
     sev = [{"severity": b["severity"], "sla_days": b["sla_days"], "open": b["open"], "overdue": b["overdue"],
             "compliant": b["open"] - b["overdue"], "due_7d": b["due_7d"],
             "compliant_pct": round(100 * (b["open"] - b["overdue"]) / b["open"], 1) if b["open"] else 100.0}
            for b in s["by_severity"]]
-    rows, _ = workflow.query({"status": "open|in-progress", "overdue": "1"})
+    rows, _ = workflow.query({"status": "open|in-progress", "overdue": "1", "evidence": kind})
     top = {}
     for r in rows:
         if r.get("overdue"):
@@ -1200,5 +1200,6 @@ def builtin_hygiene():
 
 
 @router.get("/api/easm/query/builtin/sla")
-def builtin_sla():
-    return sla()
+def builtin_sla(evidence: str = "active"):
+    from . import vulnview
+    return sla(vulnview.kind({"evidence": evidence}))

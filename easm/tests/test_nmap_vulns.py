@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from easm import confidence, cvematch, db, evidence, scanner
+from easm import confidence, db, evidence, scanner
 from easm.tests import test_scan_pipeline as _tsp
 
 setUpModule, tearDownModule = _tsp.setUpModule, _tsp.tearDownModule
@@ -62,12 +62,10 @@ class VerifyPassVulnTests(_tsp.DBTestCase):
     def test_recorded_xml_becomes_findings(self):
         rec = self.detail()[IP]
         got = {(v["port"], v["vuln_id"]): v for v in rec["vulns"]}
-        # vulners: CVE-typed entries only, the public exploit first
-        self.assertEqual(got[(22, "CVE-2023-38408")]["severity"], "critical")
-        self.assertTrue(got[(22, "CVE-2023-38408")]["info"]["exploit_public"])
-        self.assertIn((22, "CVE-2016-10009"), got)
-        self.assertFalse(any("PRION" in k[1] or "95499236" in k[1] for k in got))
-        self.assertEqual(got[(443, "CVE-2021-41773")]["source"], "nmap-vulners")
+        # vulners output (CVEs listed for a version) is no finding: a version does not prove a vulnerability
+        self.assertFalse(any(v["source"] == "nmap-vulners" for v in rec["vulns"]))
+        self.assertNotIn((22, "CVE-2023-38408"), got)
+        self.assertNotIn((22, "CVE-2016-10009"), got)
         # VULNERABLE blocks from the vulns library
         self.assertEqual(got[(443, "CVE-2014-3566")]["source"], "nmap-nse")
         self.assertEqual(got[(445, "CVE-2017-0143")]["severity"], "critical")
@@ -79,7 +77,8 @@ class VerifyPassVulnTests(_tsp.DBTestCase):
         self.apply(1, IP, rec["ports"], rec["vulns"], first=True)
         rows = db.rows("SELECT vuln_id, source, confidence, status FROM vulns WHERE source LIKE 'nmap%'")
         ids = {r["vuln_id"] for r in rows}
-        self.assertTrue({"CVE-2023-38408", "CVE-2021-41773", "CVE-2014-3566", "CVE-2017-0143"} <= ids, ids)
+        self.assertTrue({"CVE-2014-3566", "CVE-2017-0143"} <= ids, ids)
+        self.assertFalse({"CVE-2023-38408", "CVE-2016-10009"} & ids, ids)
         for r in rows:
             shown = r["confidence"] in confidence.SHOWN_BY_DEFAULT or evidence.classify(r["source"]) == "active"
             self.assertTrue(shown, r)
@@ -89,7 +88,7 @@ class VerifyPassVulnTests(_tsp.DBTestCase):
             s = dict(self.s, nmap_mode=mode, nmap_script_timeout="", os_detect_enabled="0")
             cmd = scanner._nmap_detail_cmd(IP, {22}, "standard", s)
             scripts = cmd[cmd.index("--script") + 1].split(",")
-            self.assertIn("vulners", scripts, mode)
+            self.assertNotIn("vulners", scripts, mode)
             self.assertTrue(set(scanner.NSE_VULN_SCRIPTS) <= set(scripts), mode)
             secs = int(cmd[cmd.index("--script-timeout") + 1].rstrip("s"))
             self.assertGreaterEqual(secs, 45 if mode != "fast" else 30, mode)
@@ -136,27 +135,19 @@ class IdentifyPassTests(unittest.TestCase):
         run.assert_not_called()
 
 
-class VulnersOutageTests(unittest.TestCase):
-    def test_status_says_vulners_failed(self):
-        ports = [{"port": 22, "service": "ssh", "product": "OpenSSH", "version": "7.4", "cpe": ["cpe:/a:openbsd:openssh:7.4"]}]
-        with mock.patch.object(cvematch, "_vulners", return_value=(None, "vulners: HTTP 401")), \
-                mock.patch.object(cvematch, "_nvd", return_value=({"by": "nvd", "cves": [["CVE-2016-10009", 7.8]]}, None)), \
-                mock.patch.object(cvematch.sources, "cached_call", side_effect=lambda ns, k, ttl, fn: fn()), \
-                mock.patch.object(cvematch, "_kev_epss", return_value=None):
-            st = {}
-            got = cvematch.match_ports(ports, {}, status=st)
-        self.assertTrue(st["vulners_failed"])
-        self.assertEqual([v["vuln_id"] for v in got], ["CVE-2016-10009"])
-        with mock.patch.object(cvematch, "_vulners", return_value=({"by": "vulners", "cves": []}, None)), \
-                mock.patch.object(cvematch.sources, "cached_call", side_effect=lambda ns, k, ttl, fn: fn()), \
-                mock.patch.object(cvematch, "_kev_epss", return_value=None):
-            st = {}
-            cvematch.match_ports(ports, {}, status=st)
-        self.assertFalse(st["vulners_failed"])
-
-    def test_failed_vulners_keeps_its_findings_open(self):
-        self.assertFalse(scanner._vuln_engines_ran("nmap-vulners", {"nmap", "nmap-vulners"}, failed={"nmap-vulners"}))
-        self.assertTrue(scanner._vuln_engines_ran("nmap-vulners", {"nmap", "nmap-vulners"}))
+class VersionOnlyCveTests(unittest.TestCase):
+    """A CVE listed for a product version is not a finding (owner, Dec 24): vulners does not run, and its output in an
+    older nmap XML is ignored."""
+    def test_vulners_is_not_run_and_its_output_is_ignored(self):
+        import xml.etree.ElementTree as ET
+        cmd = " ".join(scanner._nmap_detail_cmd(IP, [22], "standard", {}, 1))
+        self.assertNotIn("vulners", cmd)
+        self.assertIn("ssl-heartbleed", cmd)
+        self.assertNotIn("vulners", " ".join(scanner._nmap_ident_cmd(IP, [5060], {})))
+        scr = ET.fromstring('<script id="vulners" output="x"><table key="cpe:/a:openbsd:openssh:7.4"><table>'
+                            '<elem key="id">CVE-2016-10009</elem><elem key="type">cve</elem><elem key="cvss">7.8</elem>'
+                            '</table></table></script>')
+        self.assertEqual(scanner._nse_findings(scr, 22, {"product": "OpenSSH", "version": "7.4"}), [])
 
 
 if __name__ == "__main__":

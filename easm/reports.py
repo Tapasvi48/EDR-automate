@@ -24,7 +24,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 
-from . import db, evidence, notify, workflow
+from . import db, evidence, notify, vulnview, workflow
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ops_state (key TEXT PRIMARY KEY, value TEXT);
@@ -294,7 +294,9 @@ def _window(period=None, hours=None, since=None, seed_sql=None, seed_prm=()):
     return db.iso(db.now() - timedelta(hours=24)), "last 24 hours"
 
 
-def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit=500, s=None):
+def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit=500, s=None, kind="active"):
+    """The change digest. `kind` (active — the default — | passive | all, easm/vulnview.py) chooses which new findings
+    are listed and counted; summary.new_findings_active / new_findings_all are always given."""
     ensure()
     s = s or db.get_settings()
     sql, prm, target = _scope(seed)
@@ -335,7 +337,7 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
     vsql = f"""SELECT v.id, v.ip, v.port, v.vuln_id, v.name, v.severity, v.cvss, v.epss, v.kev, v.source, v.status,
                       v.category, v.first_seen, v.confidence, v.confidence_why, COALESCE(v.priority,0) priority, h.hostname
                FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip
-               WHERE v.vuln_id NOT LIKE 'telco-exposure-%' AND v.status<>'fixed'
+               WHERE v.vuln_id NOT LIKE 'telco-exposure-%' AND v.status NOT IN ('fixed','retired')
                  AND NOT EXISTS (SELECT 1 FROM finding_workflow w WHERE w.vid=v.id AND v.status='accepted'
                                  AND w.resolution='false_positive')
                  AND (v.first_seen>=? OR EXISTS (SELECT 1 FROM changes c WHERE c.ip=v.ip AND COALESCE(c.port,-1)=COALESCE(v.port,-1)
@@ -344,10 +346,12 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
                  {scoped('v.ip')}
                ORDER BY CASE lower(v.severity) WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC,
                         v.kev DESC, COALESCE(v.cvss,0) DESC"""
-    new_findings = db.rows(vsql, [since_iso, since_iso, *prm])
-    for f in new_findings:
+    all_new = db.rows(vsql, [since_iso, since_iso, *prm])
+    for f in all_new:
         f["evidence"] = evidence.classify(f.get("source"))
         f["confidence"] = f.get("confidence") or "possible"
+        f["vuln_kind"] = vulnview.row_kind(f)
+    new_findings = all_new if kind == "all" else [f for f in all_new if f["vuln_kind"] == kind]
     # highest priority first within the list (the order above is severity; priority adds KEV / EPSS / exposure /
     # confidence / criticality)
     new_findings.sort(key=lambda f: -(f.get("priority") or 0))
@@ -361,11 +365,11 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
     certs = [r for r in cert_rows(seed, s) if r["days_left"] is not None and r["days_left"] <= cert_days]
     # a batch scan has no target_id: it is listed under its scope label, and for a seed when it lists that seed
     scans = db.rows(f"""SELECT s.id, s.target_id, COALESCE(t.label, s.scope) label, t.value, s.status, s.started_at,
-                               s.finished_at, s.ips_up, s.ports_found, s.vulns_found FROM scans s LEFT JOIN targets t ON t.id=s.target_id
+                               s.finished_at, s.ips_up, s.ports_found, s.vulns_found, s.vulns_found_all FROM scans s LEFT JOIN targets t ON t.id=s.target_id
                         WHERE s.started_at>=? {('AND ' + db.SCAN_COVERS_SEED) if target else ''} ORDER BY s.id DESC""",
                      [since_iso] + ([target["id"], target["id"]] if target else []))
-    # counted = measured by our engines, or confirmed / likely by the confidence model (easm/confidence.py)
-    confirmed = [f for f in new_findings if f["evidence"] == "active" or f["confidence"] in ("confirmed", "likely")]
+    # counted = active: measured by our engines, or confirmed / likely by the confidence model (easm/vulnview.py)
+    confirmed = [f for f in all_new if f["vuln_kind"] == "active"]
     sev_counts = {k: 0 for k in SEV_ORDER[:5]}
     for f in confirmed:
         k = (f.get("severity") or "info").lower()
@@ -375,6 +379,7 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
         "new_ports": len(new_ports), "closed_ports": len(closed_ports), "service_changes": len(service_changes),
         "cert_changes": len(cert_changes), "new_tech": len(new_tech), "attribution_changes": len(attribution_changes),
         "new_findings": len(new_findings), "new_findings_confirmed": len(confirmed), "new_by_severity": sev_counts,
+        "new_findings_active": len(confirmed), "new_findings_all": len(all_new), "evidence_kind": kind,
         "fixed_findings": len(fixed) + len(fixed_manual), "reopened_findings": len(reopened),
         "new_cves": len(new_cves), "new_kev": len(new_kev),
         "certs_expired": sum(1 for r in certs if r["days_left"] < 0),
@@ -568,34 +573,36 @@ def digest_html(d):
 
 
 # ------------------------------------------------------------------ executive summary
-def executive(seed=None, days=30, s=None):
+def executive(seed=None, days=30, s=None, kind="active"):
+    """Executive summary. Finding numbers count `kind` (active — the default — | passive | all, easm/vulnview.py);
+    kpi.open_findings_active / open_findings_all are always given."""
     ensure()
     s = s or db.get_settings()
     sql, prm, target = _scope(seed)
     days = _int(days, 30, 1, 365)
     since = db.iso(db.now() - timedelta(days=days))
     sc = (lambda col: (" AND " + _apply(sql, col)) if sql else "")
-    conf = evidence.counted_sql("v.source", with_likely=True)
+    vk = vulnview.sql(kind, "v")      # open findings of the kind
     one = lambda q, p=(): (db.get_conn().execute(q, p).fetchone() or [0])[0] or 0  # noqa: E731
-    sev = {r["sev"]: r["n"] for r in db.rows(f"""SELECT lower(v.severity) sev, COUNT(*) n FROM vulns v WHERE v.status IN ('open','in-progress')
-                                                AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {conf}{sc('v.ip')} GROUP BY 1""", prm)}
+    sev = {r["sev"]: r["n"] for r in db.rows(f"""SELECT lower(v.severity) sev, COUNT(*) n FROM vulns v WHERE {vk}{sc('v.ip')} GROUP BY 1""", prm)}
+    vt = vulnview.totals("1=1" + sc("v.ip"), prm)
     kpi = {
         "seeds": 1 if target else one("SELECT COUNT(*) FROM targets WHERE enabled=1"),
         "hosts_up": one(f"SELECT COUNT(*) FROM hosts WHERE up=1{sc('ip')}", prm),
         "open_ports": one(f"SELECT COUNT(*) FROM ports p WHERE p.state='open'{sc('p.ip')}", prm),
         "web_services": one(f"SELECT COUNT(*) FROM web w WHERE 1=1{sc('w.ip')}", prm),
         "open_findings": sum(sev.values()), "by_severity": {k: sev.get(k, 0) for k in SEV_ORDER[:5]},
-        "kev_open": one(f"""SELECT COUNT(*) FROM vulns v WHERE v.status IN ('open','in-progress') AND v.kev=1
-                            AND v.vuln_id NOT LIKE 'telco-exposure-%'{sc('v.ip')}""", prm),
+        "open_findings_active": vt["active"], "open_findings_all": vt["all"], "evidence_kind": kind,
+        "kev_open": one(f"""SELECT COUNT(*) FROM vulns v WHERE {vk} AND v.kev=1{sc('v.ip')}""", prm),
         "risky_services": one(f"SELECT COUNT(*) FROM ports p WHERE p.state='open' AND p.risk>=75{sc('p.ip')}", prm),
         "new_findings": one(f"""SELECT COUNT(*) FROM vulns v WHERE v.first_seen>=? AND v.vuln_id NOT LIKE 'telco-exposure-%'
-                                AND {conf}{sc('v.ip')}""", [since, *prm]),
+                                AND v.status<>'{vulnview.RETIRED}' AND {vulnview.evidence_sql(kind, 'v')}{sc('v.ip')}""", [since, *prm]),
         "fixed_findings": one(f"SELECT COUNT(*) FROM changes c WHERE c.kind='vuln_fixed' AND c.at>=?{sc('c.ip')}", [since, *prm]),
     }
     raw = kpi["by_severity"]["critical"] * 8 + kpi["by_severity"]["high"] * 3 + kpi["kev_open"] * 6 + kpi["risky_services"] * 1.5
     kpi["risk_score"] = int(round(100 * (1 - math.exp(-raw / 160)))) if raw else 0
     kpi["grade"] = "A" if kpi["risk_score"] < 15 else "B" if kpi["risk_score"] < 35 else "C" if kpi["risk_score"] < 55 else "D" if kpi["risk_score"] < 75 else "F"
-    sla = workflow.sla_summary(sql, prm)
+    sla = workflow.sla_summary(sql, prm, kind=kind)
     certs = cert_rows(seed, s)
     alert_days = _int(s.get("alert_cert_days"), 30, 0, 3650)
     kpi.update({"certs_total": len(certs), "certs_expired": sum(1 for c in certs if c["status"] == "expired"),
@@ -605,21 +612,21 @@ def executive(seed=None, days=30, s=None):
                                       MAX(v.kev) kev, MAX(COALESCE(v.epss,0)) epss, COUNT(DISTINCT v.ip) hosts,
                                       MAX(COALESCE(v.remediation,'')) remediation,
                                       MAX(CASE lower(v.severity) WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END) rank
-                               FROM vulns v WHERE v.status IN ('open','in-progress') AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {conf}{sc('v.ip')}
+                               FROM vulns v WHERE {vk}{sc('v.ip')}
                                GROUP BY v.vuln_id ORDER BY rank DESC, kev DESC, cvss DESC, hosts DESC LIMIT 15""", prm)
     names = {5: "critical", 4: "high", 3: "medium", 2: "low", 1: "info"}
     for f in top_findings:
         f["severity"] = names.get(f.pop("rank"), "info")
         f.pop("severity_any", None)
     top_hosts = db.rows(f"""SELECT h.ip, h.hostname, h.risk, h.open_ports, h.owner, h.asn_holder,
-                                   (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status IN ('open','in-progress') AND {conf}) findings
+                                   (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vk}) findings
                             FROM hosts h WHERE h.up=1{sc('h.ip')} ORDER BY h.risk DESC, findings DESC LIMIT 10""", prm)
     services = db.rows(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.risk FROM ports p
                            WHERE p.state='open' AND p.risk>=75{sc('p.ip')} ORDER BY p.risk DESC, p.ip LIMIT 15""", prm)
     changes = {r["kind"]: r["n"] for r in db.rows(f"""SELECT kind, COUNT(*) n FROM changes c WHERE c.at>=?{sc('c.ip')}
                                                     GROUP BY kind ORDER BY n DESC""", [since, *prm])}
     expiring = [c for c in certs if c["days_left"] is not None and c["days_left"] <= alert_days][:15]
-    return {"generated": db.iso(), "seed": target, "days": days, "since": since, "kpi": kpi, "sla": sla,
+    return {"generated": db.iso(), "seed": target, "days": days, "since": since, "kpi": kpi, "sla": sla, "evidence_kind": kind,
             "top_findings": top_findings, "top_hosts": top_hosts, "risky_services": services, "changes": changes,
             "certificates": expiring, "cert_alert_days": alert_days}
 

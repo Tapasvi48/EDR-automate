@@ -14,12 +14,14 @@ ACTIVE = {
     "curl", "openssl", "hakrawler",
     # vulnerability-scanner exports imported on the Import page: someone ran that scanner against the asset
     "qualys", "import",
-    # Nmap's vulners NSE script reads the service banner we just collected and matches it against the CVE
-    # database. It is our own probe (not a third-party API), so its version match is active evidence — but it
-    # still is a version inference, not an exploit attempt, and the modal says so.
-    "nmap-vulners",
     "bbot_active", "bbot_portscan",   # BBOT's own active probes (see bbot_token below)
 }
+
+# Engines that claimed a CVE only because a product version is in its affected range: nmap's vulners NSE script and
+# the console's CPE -> CVE matcher. A version does not prove a vulnerability (the owner's rule, Dec 24), so these are
+# not evidence of anything: they no longer run, their old rows are retired at start-up (easm/vulnview.py), and their
+# tokens are never read as "nmap" (classify) or kept in a merged source (merge).
+VERSION_ONLY = frozenset({"nmap-vulners", "cve-match", "vulners"})
 
 # Port-discovery engines: they see a SYN-ACK and nothing more. On its own that is a lead, not a confirmed service —
 # the scanner stores such ports as state 'unverified' until a service-level engine (nmap et al.) confirms them, so the
@@ -96,7 +98,7 @@ def merge(*sources):
     Every scan that touches a port appends its engine to that port's source. Appending raw turns one port into
     `internetdb+internetdb+masscan+naabu+internetdb+masscan+naabu+nmap…` — unbounded growth for a row that is read
     on every page load, and the SQL-level `instr` guard cannot see it because it compares whole strings, not tokens."""
-    return "+".join(_union(*sources))
+    return "+".join(t for t in _union(*sources) if t not in VERSION_ONLY)
 
 
 def _union(*sources):
@@ -114,7 +116,7 @@ def classify(source):
     A token can carry the transport it was found with ("nmap-udp"); the engine is the part before the dash, so a UDP
     port we scanned ourselves is not filed as unverified evidence."""
     known = ACTIVE | PASSIVE
-    ts = [(t.split("-", 1)[0] if t.split("-", 1)[0] in known else t) for t in tokens(source)]
+    ts = [(t.split("-", 1)[0] if t.split("-", 1)[0] in known and t not in VERSION_ONLY else t) for t in tokens(source)]
     confirmers = ACTIVE - DISCOVERY
     if any(t in confirmers for t in ts):
         return "active"
@@ -174,10 +176,10 @@ def summary(rows):
 
 def counted_sql(col="source", with_likely=False):
     """SQL predicate for findings we count: at least one active engine measured them, or (with_likely=True)
-    the confidence model rates them confirmed / likely — a CVE matched on an exact version by the console's own CVE
-    matcher is a work item even though no packet engine is on its source (easm/confidence.py). Callers that read the
-    vulns table pass with_likely=True; the default (measured only) also serves the ports and web tables. Passive-only claims
-    (InternetDB, OSINT) and possible version matches are shown but kept out of severity counts. Engine names are the
+    the confidence model rates them confirmed / likely (a scanner report, an NSE check that answered LIKELY
+    VULNERABLE). This is the evidence half of an "active" finding (easm/vulnview.py, which adds the open status).
+    Callers that read the vulns table pass with_likely=True; the default (measured only) also serves the ports and web
+    tables. Passive-only claims (InternetDB, OSINT) are shown but kept out of active counts. Engine names are the
     module's own constants, never user input, so they are inlined as SQL literals. `col` names a vulns.source column
     (optionally table-qualified); the confidence column is read from the same table."""
     e = _expr(col)

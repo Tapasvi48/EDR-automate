@@ -98,7 +98,7 @@ class DashboardApiTests(unittest.TestCase):
                           VALUES(?,?,?,?,?,?,'open',?,?,?,?,?)""",
                        (ip, port, proto, service, product, version, json.dumps(tls) if tls else None, risk, _iso(first), _iso(0), baselined))
 
-    def vuln(self, ip, port, vid, sev, status="open", kev=0, epss=None, first=-10, source="nmap-vulners", name=""):
+    def vuln(self, ip, port, vid, sev, status="open", kev=0, epss=None, first=-10, source="nuclei", name=""):
         self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, kev, epss, first_seen, last_seen, category)
                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'network')""",
                        (ip, port, vid, name or vid, sev, 9.0, source, status, kev, epss, _iso(first), _iso(0)))
@@ -255,7 +255,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(ages["older"], 1)
         self.assertEqual(sum(ages.values()), k["open"])
         src = {x["source"]: x["n"] for x in d["by_source"]}
-        self.assertEqual(src, {"nmap-vulners": 2, "zap": 1, "whatweb": 1})
+        self.assertEqual(src, {"nuclei": 2, "zap": 1, "whatweb": 1})
         for name, n in src.items():
             self.assertEqual(n, self.total(f"/api/easm/explore/findings?source={name}&facets=0"))
         self.assertEqual(d["top_checks"][0]["id"], "TELNET-OPEN")
