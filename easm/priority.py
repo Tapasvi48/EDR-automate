@@ -64,7 +64,7 @@ def _info(v):
 
 
 def exploit_available(v):
-    """A public exploit is known (vulners `is_exploit`, an imported scanner's exploit flag) or none is needed."""
+    """A public exploit is known (an imported scanner's exploit flag) or none is needed."""
     info = _info(v)
     if info.get("exploit_public") or info.get("exploit") or info.get("exploit_available") or info.get("metasploit"):
         return True
@@ -88,7 +88,13 @@ def criticality_of(host_crit, seed_crit):
 def score(v, exposure=None, criticality="normal", surface="external", s=None, explain=False):
     """0-100 priority for one finding (see the module docstring). `v` needs severity, cvss, kev, epss, confidence and
     optionally info / vuln_id / category / port. `exposure`: the port's weight (0-100); None = 50 (unknown).
-    explain=True returns (score, parts) where parts lists every input and factor."""
+    explain=True returns (score, parts) where parts lists every input and factor.
+    A CVE claimed only from a product version (nmap vulners / the CVE matcher, retired: easm/vulnview.py) scores 0:
+    a version alone is not a finding, so it never outranks something we measured."""
+    from .evidence import VERSION_ONLY, tokens
+    toks = tokens(v.get("source"))
+    if toks and all(t in VERSION_ONLY for t in toks):
+        return (0, {"version_only": True, "confidence": "possible"}) if explain else 0
     sev = str(v.get("severity") or "unknown").lower()
     cvss = _f(v.get("cvss"))
     severity = min(100.0, cvss * 10) if cvss > 0 else float(_SEV_PTS.get(sev, 20))
@@ -156,10 +162,21 @@ def _context(ips=None):
     return out
 
 
+def enabled(s=None):
+    """Finding priority scoring is OFF unless the setting vuln_priority_enabled is 1. The owner (Dec 24) keeps
+    vulnerability prioritisation in their VulnManagement product; this scorer stays for a later link."""
+    if s is None:
+        from . import db
+        s = db.get_settings()
+    return str(s.get("vuln_priority_enabled") or "0") == "1"
+
+
 def refresh(ips=None, commit=True, s=None):
     """Recompute and store vulns.priority for the findings of `ips` (or every host). -> rows changed."""
     from . import db
     s = s or db.get_settings()
+    if not enabled(s):
+        return 0          # off by default (owner, Dec 24): prioritisation lives in VulnManagement, not here
     ctx = _context(ips)
     c = db.get_conn()
     n = 0
@@ -181,13 +198,11 @@ def refresh(ips=None, commit=True, s=None):
     return n
 
 
-_OPEN = "status IN ('open','in-progress') AND vuln_id NOT LIKE 'telco-exposure-%'"
-
-
 def host_rollups(ips=None, include_possible=False):
-    """{ip: rollup} over each host's open findings."""
-    from . import db
-    w = _OPEN + ("" if include_possible else " AND COALESCE(confidence,'') IN ('confirmed','likely')")
+    """{ip: rollup} over each host's open findings: the active ones (easm/vulnview.py), or every open one with
+    include_possible=True."""
+    from . import db, vulnview
+    w = vulnview.sql("all" if include_possible else "active", alias="")
     by = {}
     for r in db.rows(f"SELECT ip, priority FROM vulns WHERE {w}"):
         if ips is None or r["ip"] in ips:
@@ -197,9 +212,8 @@ def host_rollups(ips=None, include_possible=False):
 
 def seed_rollups(include_possible=False):
     """[{target_id, label, value, criticality, hosts, ...rollup}] best-first, one per seed (by the hosts it owns)."""
-    from . import db
-    w = _OPEN.replace("status", "v.status").replace("vuln_id", "v.vuln_id") + \
-        ("" if include_possible else " AND COALESCE(v.confidence,'') IN ('confirmed','likely')")
+    from . import db, vulnview
+    w = vulnview.sql("all" if include_possible else "active", alias="v")
     by, hosts = {}, {}
     for r in db.rows(f"SELECT h.target_id tid, v.ip, v.priority FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {w}"):
         by.setdefault(r["tid"], []).append(r["priority"] or 0)

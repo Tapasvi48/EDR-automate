@@ -41,6 +41,16 @@ from .cache import cached_call
 # ContextVar (not a module global) because the engines run in a thread pool per host, and two hosts are enriched
 # at once — the set object is shared into the pool's threads, so each host collects only its own failures.
 _engine_sink = contextvars.ContextVar("easm_engine_sink", default=None)
+# Set alongside it: a list of {"engine", "text"} scan notes a probe leaves for the operator ("testssl stopped in
+# vulnerabilities after 90 s, 61 checks kept", "ZAP spider could not reach ..."). enrich_host returns them as
+# `tool_notes` and the scanner folds them into one short note per engine.
+_note_sink = contextvars.ContextVar("easm_note_sink", default=None)
+
+
+def _note(engine, text):
+    sink = _note_sink.get()
+    if sink is not None:
+        sink.append({"engine": engine, "text": str(text)[:200]})
 
 SEC_HEADERS = [  # httpx key (snake_case), display name, finding id, https only
     ("strict_transport_security", "Strict-Transport-Security", "http-missing-hsts", True),
@@ -616,7 +626,7 @@ def httpx_probe(ip, targets, hostname=None, s=None):
         web.append({"port": port, "scheme": scheme, "status": status, "title": title[:120],
                     "server": server if server is not None else h.get("server", ""),
                     "tech": tech, "headers": hdr, "missing_headers": missing, "tls_grade": None,
-                    "cdn": cdn, "waf": waf, "source": engine})
+                    "cdn": cdn, "waf": waf, "source": engine, "_final": final or url})
     # a plain-HTTP site that serves its page instead of redirecting, while the same host does answer over HTTPS
     if any(sch == "https" for sch, _st, _f, _e in finals.values()):
         for port, (sch, st, fin, eng) in finals.items():
@@ -863,24 +873,76 @@ def sslscan_probe(ip, port):
 
 
 TESTSSL_TIMEOUT = 90
-# testssl.sh sections: protocols, cipher categories, forward secrecy, server defaults (certificate) and every
-# vulnerability check. Not client simulation (-c), server cipher order (-P), HTTP headers (-h, the curl probe reads
-# them) or the rating: those took more than half of a run (60-70 s on one port, measured) and no finding reads them.
-# --fast is gone: testssl.sh itself warns it "can have some undesired side effects". --nodns min: no rDNS / MX
-# lookups that wait out a resolver on a network without outside DNS. The flat --jsonfile is one row per check
-# (id / severity / finding), the shape testssl_items reads.
-TESTSSL_ARGS = ["--quiet", "--warnings", "off", "--nodns", "min", "--connect-timeout", "5", "--openssl-timeout", "5",
-                "-p", "-s", "-f", "-S", "-U", "--overwrite"]
+# testssl.sh sections, chosen for what the findings read: protocols (-p), cipher categories (-s), server defaults /
+# certificate (-S) and the vulnerability checks one by one instead of -U. Measured on the lab TLS server behind a
+# 250 ms-per-connection delay (a slow WAN host), the old `-p -s -f -S -U` took 99 s, past the 90 s limit, and was
+# killed in the vulnerability checks; this set takes ~62 s there. Left out:
+#   -f        forward secrecy: 46 of the 99 s (30 s of it enumerating TLS 1.2 / 1.3 signature algorithms, which no
+#             finding reads). sslscan (or the openssl probe) already reports forward secrecy and the key-exchange groups.
+#   --BB      ROBOT: dozens of malformed RSA key exchanges, each waiting out its socket timeout on a server that
+#             answers slowly or not at all; the check the owner's laptop runs were killed in. No finding maps it.
+#   --WS      Winshock (experimental, one Windows-only 2014 bug), -c client simulation, -P server cipher order,
+#             -h HTTP headers (the curl probe reads them), the rating: read by nothing here.
+# --fast is not used: testssl.sh itself warns it "can have some undesired side effects". --nodns none: the target is an
+# address (or a name pinned to it with --ip), so no rDNS / MX / CAA lookup waits out a resolver on a network without
+# outside DNS. --sneaky: a plain user agent and no referer. --connect-timeout / --openssl-timeout: each connect and each
+# openssl call gives up after 5 s instead of waiting forever. The flat --jsonfile is one row per check
+# (id / severity / finding), the shape testssl_items reads, and testssl.sh appends each row as the check finishes and
+# closes the array when it is stopped (SIGTERM writes a "scanTime: Scan interrupted" row), so a run cut short by the
+# time limit still leaves every check it finished.
+TESTSSL_VULN_FLAGS = ["-H", "-I", "-T", "-R", "-C", "-B", "-O", "-Z", "-W", "-F", "-D", "-J", "-A", "-L", "-4"]
+TESTSSL_ARGS = ["--quiet", "--warnings", "off", "--nodns", "none", "--sneaky", "--connect-timeout", "5",
+                "--openssl-timeout", "5", "-p", "-s", "-S", *TESTSSL_VULN_FLAGS, "--overwrite"]
+# where a row id comes in a run, to say where a run that was cut short stopped
+_TESTSSL_STAGES = (
+    ("protocols", re.compile(r"(?i)^(service|pre_128cipher|sslv2|sslv3|tls1(_\d)?|npn|alpn)$")),
+    ("cipher categories", re.compile(r"(?i)^cipherlist_")),
+    ("forward secrecy", re.compile(r"(?i)^(fs|fs_.*|dh_groups)$")),
+    ("server defaults / certificate", re.compile(
+        r"(?i)^(tls_extensions|tls_session_ticket|ssl_sessionid_support|sessionresumption_.*|tls_timestamp|"
+        r"certificate_compression|clientauth|cert.*|ocsp_.*|dns_caarecord|intermediate_.*|.*_cert_.*)$")),
+)
 
 
-def testssl_probe(ip, port, timeout=None):
-    """Run testssl.sh's fast checks for one TLS endpoint and retain actionable results.
+def _testssl_stage(test_id):
+    for name, rx in _TESTSSL_STAGES:
+        if rx.match(test_id or ""):
+            return name
+    return "vulnerability checks"
 
-    testssl.sh runs one `openssl s_client` after another and, by default, lets each one wait for an answer forever.
-    Through a proxy that accepts the connection and then says nothing (Zscaler on a laptop), every one of those waited,
-    the step hit its limit with nothing to show, and the old 45 s limit was shorter than a normal fast run anyway, so the
-    engine ended as "no answer" on nearly every host. Now each connect and each openssl call has its own 5 s limit,
-    the run as a whole gets `testssl_timeout` (90 s), and the process group is ended when it runs out."""
+
+def read_partial_json_array(text):
+    """The rows of a JSON array that may have been cut off mid-write (a tool killed while it appended to its report):
+    every complete object up to the cut. -> (rows, complete)."""
+    text = (text or "").strip()
+    if not text:
+        return [], False
+    try:
+        data = json.loads(text)
+        return (data if isinstance(data, list) else [data]), True
+    except ValueError:
+        pass
+    end = len(text)
+    for _ in range(200):   # back off one closing brace at a time until the prefix parses
+        end = text.rfind("}", 0, end)
+        if end < 0:
+            break
+        try:
+            data = json.loads(text[:end + 1].rstrip().rstrip(",") + "]")
+            return (data if isinstance(data, list) else [data]), False
+        except ValueError:
+            continue
+    return [], False
+
+
+def testssl_probe(ip, port, timeout=None, sni=None):
+    """Run testssl.sh's finding-bearing checks for one TLS endpoint and retain actionable results.
+
+    testssl.sh runs one `openssl s_client` after another; each connect and each openssl call has its own 5 s limit, and
+    the run as a whole gets `testssl_timeout` (90 s), after which its process group is ended. The JSON rows written up
+    to then are still read (a cut run keeps every check it finished) and a scan note says where it stopped; the engine
+    is still recorded as not having answered, so last scan's testssl findings are not closed by checks that never ran.
+    `sni`: a name the scan was given for this host, sent as SNI with the connection pinned to `ip` (--ip)."""
     exe = sources.tool_exe("testssl")
     if not exe:
         return []
@@ -888,21 +950,40 @@ def testssl_probe(ip, port, timeout=None):
         timeout = TESTSSL_TIMEOUT
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
+    name = sni if (sni and re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", sni) and sni != ip) else None
+    target = f"{name}:{port}" if name else (f"[{ip}]:{port}" if ":" in str(ip) else f"{ip}:{port}")
+    started = time.time()
     try:
         # through `_run` rather than a bare subprocess.run: a testssl that timed out must be named as an engine that
         # did not answer, or its silence reads as a completed measurement and last scan's finding on this port is closed
-        _run([exe, *TESTSSL_ARGS, "--jsonfile", path, f"{ip}:{port}"], timeout=timeout, engine="testssl")
+        _run([exe, *TESTSSL_ARGS, *(["--ip", str(ip)] if name else []), "--jsonfile", path, target],
+             timeout=timeout, engine="testssl")
         try:
-            with open(path) as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            return []
+            with open(path, errors="replace") as fh:
+                rows, closed = read_partial_json_array(fh.read())
+        except OSError:
+            rows, closed = [], False
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
-    return testssl_items(data, ip, port)
+    checks = [r for r in rows if isinstance(r, dict) and str(r.get("id") or "").lower() not in ("scantime", "scanproblem")]
+    interrupted = (not closed and bool(rows)) or any(
+        isinstance(r, dict) and str(r.get("id") or "").lower() == "scantime"
+        and re.search(r"interrupt", str(r.get("finding") or ""), re.I) for r in rows)
+    if interrupted:
+        last = str((checks[-1] if checks else {}).get("id") or "")
+        sink = _engine_sink.get()
+        if sink is not None:   # a run cut short proves nothing about the checks it never reached
+            sink.add("testssl")
+        _note("testssl", f"testssl stopped on {ip}:{port} after {int(time.time() - started)} s in "
+                         f"{_testssl_stage(last) if last else 'its start'}"
+                         + (f" (last finished check: {last})" if last else "")
+                         + f" · {len(checks)} check(s) kept")
+    elif not rows and time.time() - started >= timeout - 1:
+        _note("testssl", f"testssl gave no result on {ip}:{port} within its {int(timeout)} s limit")
+    return testssl_items(checks, ip, port)
 
 
 def testssl_rows(data):
@@ -966,7 +1047,8 @@ def testssl_items(data, ip, port):
         # grades that mean "this is worth looking at, possibly not" are FPR and WARN. So: the engine's own failure
         # and its meta rows never become a finding, a graded row keeps the grade the tool gave it, and an FPR/WARN
         # is stored as informational under the tool's own words instead of inventing a severity for it.
-        if not test_id or not finding or severity in ("fatal", "error", "ok", "info", "none", "na", "n/a"):
+        if not test_id or not finding or severity in ("fatal", "error", "ok", "info", "none", "na", "n/a") \
+                or test_id.lower() in ("scantime", "scanproblem"):   # the run's own bookkeeping ("Scan interrupted")
             continue
         if severity not in ("low", "medium", "high", "critical"):
             if severity not in ("fpr", "warn"):
@@ -1183,7 +1265,7 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, 
         if sink is not None:
             sink.update({"openssl", "tlsx", "sslscan", "testssl"})
         return {"intercepted": proxy, "grade": "", "issuer": _issuer_text(t, ss)[:200], "subject": "", "protocols": []}, []
-    testssl_vulns = testssl_probe(ip, port, timeout=testssl_timeout) if include_testssl else []
+    testssl_vulns = testssl_probe(ip, port, timeout=testssl_timeout, sni=verify_name) if include_testssl else []
     if not t and not ss and not testssl_vulns:
         return None, []
     legacy = legacy_tls_probe(ip, port, hostname=hostname) if (legacy_probe and t and not ss) else None
@@ -1245,28 +1327,87 @@ def nikto_items(data):
     return out
 
 
+NIKTO_REQUEST_TIMEOUT = 5
+# A finding line on nikto's stdout: "+ [000287] /: Retrieved x-powered-by header: PHP/7.4.3." (its JSON report is
+# written only when the run ends; stdout is flushed line by line, so a run the time limit ended is read from it)
+_NIKTO_LINE = re.compile(r"^\+ \[(\d+)\] (\S*?): (.+)$")
+
+
+def nikto_stdout_items(text):
+    """Nikto's finding lines from its stdout, shaped like its JSON entries ({id, url, msg, references})."""
+    out = []
+    for line in (text or "").splitlines():
+        m = _NIKTO_LINE.match(line.strip())
+        if not m:
+            continue
+        msg, refs = m.group(3).strip(), ""
+        if " See: " in msg:   # stdout appends the reference the JSON keeps apart
+            msg, _, refs = msg.partition(" See: ")
+            refs = refs.strip().rstrip(":").strip()
+        out.append({"id": m.group(1), "url": m.group(2), "msg": msg.strip(), "references": refs})
+    return [{"vulnerabilities": out}]
+
+
+def nikto_command(exe, ip, port, scheme, maxtime, report_path):
+    """Nikto, bounded: -maxtime ends the host's tests (checked before every request), -timeout bounds each request,
+    -ssl / -nossl names the scheme the web probe got an answer with (without it nikto tries plain HTTP and then HTTPS
+    on the port, and its HTTPS handshake has no time limit of its own, which is where a port that holds connections hung
+    it past every limit), -nocheck skips the update check (a call out to the internet), -nolookup any DNS lookup.
+    Tuning 1 interesting files, 2 misconfiguration, 3 info disclosure, b software id, d web-service, e admin console.
+    Left out on purpose: 4 injection, 5 remote retrieval, 6 DoS, 7 retrieval, 8 command exec, 9 SQLi, 0 upload,
+    a auth bypass, c source inclusion."""
+    host = f"[{ip}]" if ":" in str(ip) else str(ip)
+    return [exe, "-h", f"{scheme}://{host}:{port}", "-ssl" if scheme == "https" else "-nossl",
+            "-maxtime", f"{int(maxtime)}s", "-timeout", str(NIKTO_REQUEST_TIMEOUT), "-Tuning", "123bde",
+            "-nointeractive", "-ask", "no", "-nocheck", "-nolookup", "-Format", "json", "-o", report_path]
+
+
 def nikto_probe(ip, port, scheme, maxtime=None):
+    """Nikto's bounded checks on one web service -> finding records. The run gets -maxtime `nikto_timeout` (40 s) and
+    is ended 25 s after that if it is still in a request. A run that was ended leaves no JSON report; what it found
+    up to then is read from its stdout, kept, and the engine is recorded as not having answered (the tests it never
+    reached prove nothing). A run that used up its -maxtime is a bounded measurement and says so in a scan note."""
     maxtime = maxtime or _tset("nikto_timeout", 40)
     exe = sources.tool_exe("nikto")
     if not exe:
         return []
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
+    started = time.time()
     try:
-        # Tuning 1 interesting files, 2 misconfiguration, 3 info disclosure, b software id, d web-service, e admin console.
-        # Left out on purpose: 4 injection, 5 remote retrieval, 6 DoS, 7 retrieval, 8 command exec, 9 SQLi, a auth bypass, c source inclusion.
-        _run([exe, "-h", f"{scheme}://{ip}:{port}", "-maxtime", f"{maxtime}s", "-Tuning", "123bde", "-nointeractive", "-ask", "no",
-              "-Format", "json", "-o", path], timeout=maxtime + 20)   # -maxtime overruns by seconds, not by 45
+        stdout = _run(nikto_command(exe, ip, port, scheme, maxtime, path), timeout=maxtime + 25, engine="nikto",
+                      partial=True)
         try:
             with open(path) as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
-            return []
+            data = None
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
+    took = int(time.time() - started)
+    if data is None:
+        data = nikto_stdout_items(stdout)
+        kept = len(nikto_items(data))
+        err = re.search(r"(?m)^[-+] ERROR: (?!Host maximum execution time)(.+)$", stdout or "")
+        if kept or took >= maxtime or err:
+            sink = _engine_sink.get()
+            if sink is not None:
+                sink.add("nikto")
+            _note("nikto", f"nikto failed on {scheme}://{ip}:{port}: {err.group(1).strip()[:120]}" if err and not kept else
+                           f"nikto was ended on {scheme}://{ip}:{port} after {took} s · {kept} item(s) kept from its output")
+    elif any(str(v.get("id") or "").upper() == "FAIL" for h in (data if isinstance(data, list) else [data])
+             for v in ((h or {}).get("vulnerabilities") or []) if isinstance(v, dict)):
+        # {"id": "FAIL", "msg": "Unable to connect to 1.2.3.4:80."}: nikto never got an answer, so it measured nothing
+        sink = _engine_sink.get()
+        if sink is not None:
+            sink.add("nikto")
+        _note("nikto", f"nikto could not connect to {scheme}://{ip}:{port} within its {NIKTO_REQUEST_TIMEOUT} s request limit")
+    elif re.search(r"(?m)^\+ Scan terminated:|maximum execution time of \d+ seconds reached", stdout or ""):
+        _note("nikto", f"nikto used its full {int(maxtime)} s on {scheme}://{ip}:{port} (Connectors: nikto time limit) "
+                       f"· {len(nikto_items(data))} item(s)")
     out, seen = [], set()
     for v in nikto_items(data):
         msg = (v.get("msg") or "").strip()
@@ -1313,7 +1454,14 @@ ZAP_CONFIG = (
     "start.reportReleases=false", "start.reportAddons=false", "start.reportScanRules=false",
     "callhome.tel.enabled=false",
     "database.recoverylog=false", "database.compact=false",
+    # each connection / read gives up after 10 s instead of ZAP's 20 s default (network add-on key; the core's
+    # legacy key is set too for a ZAP without that add-on)
+    "network.connection.timeoutInSecs=10", "connection.timeoutInSecs=10",
 )
+# ZAP 2.16 prints "This ZAP installation is over a year old - its probably very out of date" on stderr when its release
+# date is more than a year back (ExtensionAutoUpdate, command-line mode). It is a warning only, no option turns it off,
+# and with every update check off it changes nothing: the fix is a newer ZAP in the image (Dockerfile ZAP_VERSIONS).
+_ZAP_SPIDER_FAIL = re.compile(r"Job spider failed to access URL (\S+) : (.+)")
 _ZAP_SEM = {"sem": None}
 _ZAP_SEM_LOCK = threading.Lock()
 
@@ -1477,8 +1625,9 @@ def zap_command(exe, plan_path, home_dir, port=None):
 
 def zap_probe(ip, port, scheme, timeout=None, include_info=None):
     """OWASP ZAP passive baseline of one web service -> finding records. Bounded by `zap_timeout` (default 180 s):
-    a run that runs out, or never reached the site (no report, or the spider found no URL), marks the engine as not
-    having answered, so last scan's ZAP findings on this host are not closed by its silence."""
+    a run that runs out, or never reached the site (no report, the spider found no URL, or the spider could not
+    fetch its start URL), marks the engine as not having answered, so last scan's ZAP findings on this host are not
+    closed by its silence. A spider that could not reach the site is a scan note, not a failed step."""
     exe = sources.tool_exe("zap")
     if not exe:
         return []
@@ -1505,11 +1654,16 @@ def zap_probe(ip, port, scheme, timeout=None, include_info=None):
                 sink.add("zap")
             return []
         found = [int(n) for n in re.findall(r"(?i)job spider found (\d+) urls", out or "")]
-        if found and max(found) == 0:   # the site never answered: an empty report proves nothing
+        failed = _ZAP_SPIDER_FAIL.search(out or "")
+        if failed:
+            # "Job spider failed to access URL http://h:80 : Connect to https://h:443 [/h] failed: Connect timed out"
+            # — the start URL (or the page it redirected to) never answered ZAP: nothing was spidered
+            _note("zap", f"ZAP spider could not reach {url}: {failed.group(2).strip()[:120]}")
+        if (found and max(found) == 0) or failed:   # the site never answered: an empty report proves nothing
             sink = _engine_sink.get()
             if sink is not None:
                 sink.add("zap")
-            return []
+            return [] if not failed else zap_items(report, port, include_info=include_info)
         return zap_items(report, port, include_info=include_info)
     finally:
         import shutil as _sh
@@ -1519,9 +1673,40 @@ def zap_probe(ip, port, scheme, timeout=None, include_info=None):
 def _zap_host(ip, web_t, include_info=False):
     """ZAP on a host's first two web services, one after another (one JVM per host at a time)."""
     out = []
-    for port, scheme in web_t[:2]:
+    for port, scheme, *_ in web_t[:2]:
         out += zap_probe(ip, port, scheme, include_info=include_info)
     return out
+
+
+def _origin(url):
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(str(url or ""))
+        sch = (u.scheme or "").lower()
+        return sch, (u.hostname or "").lower(), u.port or {"https": 443, "http": 80}.get(sch)
+    except ValueError:
+        return None
+
+
+def deep_web_targets(ip, web_rows, web_t, probed):
+    """[(port, scheme, moved_to)] for nikto and ZAP: the web services the web probe got an HTTP answer from, with the
+    scheme that answered (not the one guessed from the port), services whose landing page stays on the same origin
+    first. `moved_to` is the final URL of a landing page that redirects to another origin (http://h:80 -> https://h:443),
+    else None. Without a web probe (`probed` False) the guessed list is all there is."""
+    if not probed:
+        return [(p, sch, None) for p, sch in web_t]
+    stay, moved = [], []
+    for w in web_rows:
+        port, sch = w.get("port"), w.get("scheme") or "http"
+        if not port or not w.get("status"):
+            continue
+        start = _origin(f"{sch}://{ip}:{port}/")
+        fin = _origin(w.get("_final"))
+        if fin and start and fin[0] and fin != start:
+            moved.append((port, sch, str(w.get("_final"))))
+        else:
+            stay.append((port, sch, None))
+    return stay + moved
 
 
 # ------------------------------------------------------------------ per-host entry point
@@ -1535,8 +1720,11 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
     silent_ports(ip)   # start clean for this host
     bad = set()
     _engine_sink.set(bad)
+    tool_notes = []
+    _note_sink.set(tool_notes)
     name = rec.get("hostname") or ""
-    if web_t and s.get("httpx_enabled", "1") == "1":
+    probed = bool(web_t and s.get("httpx_enabled", "1") == "1")
+    if probed:
         phase(f"web probe ({'httpx' if sources.tool_exe('httpx') else 'curl + whatweb'}) {ip}")
         out["web"], hv = httpx_probe(ip, web_t, hostname=name, s=s)
         out["vulns"] += hv
@@ -1580,6 +1768,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         # failure accounting per host even though pool threads are reused across hosts.
         def _task():
             _engine_sink.set(bad)
+            _note_sink.set(tool_notes)
             return fn(*args)
         return ex.submit(_task)
 
@@ -1587,12 +1776,34 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         if tls_on:
             phase(f"tls {ip} · {len(tl[:6])} port(s)")
             jobs += [("tls", _submit(ex, _one_tls, i, p)) for i, p in enumerate(tl[:6])]
-        if s.get("nikto_enabled", "1") == "1" and web_t:
+        # nikto and ZAP go to what answered HTTP, with the scheme it answered with: a guessed http://ip:443, or a port
+        # that accepts connections and then says nothing, only ran them into their time limits (nikto's HTTPS
+        # handshake has no limit of its own; ZAP's spider waited out a redirect to an https port that never answered).
+        deep_t = deep_web_targets(ip, out["web"], web_t, probed)
+        if probed and len(deep_t) < len(web_t):
+            # a web port the probe got nothing from: nikto / ZAP were not run there, so they prove nothing about it
+            bad.update(e for e, on in (("nikto", s.get("nikto_enabled", "1") == "1"),
+                                       ("zap", s.get("zap_enabled", "0") == "1" and sources.tool_exe("zap"))) if on)
+        if s.get("nikto_enabled", "1") == "1" and deep_t:
             phase(f"nikto {ip}")
-            jobs += [("nikto", _submit(ex, nikto_probe, ip, port, scheme)) for port, scheme in web_t[:2]]
-        if s.get("zap_enabled", "0") == "1" and web_t and sources.tool_exe("zap"):
-            phase(f"zap {ip}")
-            jobs.append(("zap", _submit(ex, _zap_host, ip, web_t, s.get("zap_include_info") == "1")))
+            jobs += [("nikto", _submit(ex, nikto_probe, ip, port, scheme)) for port, scheme, _m in deep_t[:2]]
+        if s.get("zap_enabled", "0") == "1" and deep_t and sources.tool_exe("zap"):
+            answered = {p_ for p_, _s, _m in deep_t}
+            zap_t = []
+            for port, scheme, moved in deep_t:
+                if not moved:
+                    zap_t.append((port, scheme))
+                    continue
+                # a landing page that only redirects: its target is spidered on its own when it is one of this host's
+                # answering services; anywhere else (another host, or a port that did not answer) ZAP would only
+                # wait on it, so it is skipped and said so
+                fin = _origin(moved)
+                if not (fin and fin[1] == str(ip).lower() and fin[2] in answered):
+                    tool_notes.append({"engine": "zap", "text": f"ZAP skipped {scheme}://{ip}:{port}: it only redirects to "
+                                                                f"{moved[:120]}, which the web probe did not reach on this host"})
+            if zap_t:
+                phase(f"zap {ip}")
+                jobs.append(("zap", _submit(ex, _zap_host, ip, zap_t, s.get("zap_include_info") == "1")))
         if out["web"]:
             # works on the httpx rows in place (waf / tech fields only); the TLS merge below touches other fields
             jobs.append(("fp", _submit(ex, _augment_web_fingerprint, ip, out["web"], s, phase)))
@@ -1621,8 +1832,12 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                             w["tls"] = tls
             elif kind in ("nikto", "zap"):
                 out["vulns"] += res or []
+    for w in out["web"]:
+        w.pop("_final", None)   # only for picking nikto / ZAP targets above; not stored
     out["failed"] = bad
     out["silent"] = silent_ports(ip)
+    if tool_notes:
+        out["tool_notes"] = tool_notes
     return out
 
 

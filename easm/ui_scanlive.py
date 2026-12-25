@@ -157,7 +157,7 @@ def scan_timeline(sid: int, q: str = "", sort: str = "time", limit: int = 50, of
     (time | commands | errors | timeouts | max | span | ip), `limit` (1-500) / `offset` page it."""
     sid = int(sid)
     run = db.one("SELECT id, target_id, scope, kind, profile, status, started_at, finished_at, ips_total, ips_up,"
-                 " ports_found, vulns_found, changes, tool, trigger, message FROM scans WHERE id=?", (sid,))
+                 " ports_found, vulns_found, vulns_found_all, changes, tool, trigger, message FROM scans WHERE id=?", (sid,))
     c = db.get_conn()
     total = c.execute("SELECT COUNT(*) FROM scan_artifacts WHERE scan_id=?", (sid,)).fetchone()[0]
     if not run and not total:

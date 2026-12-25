@@ -388,8 +388,8 @@ class StreamingTests(Base):
         self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"], 2)
 
     def test_full_sweep_groups_stream_to_nmap_and_stamp_once(self):
-        db.set_settings({"discovery_stream_hosts": "4"})
-        tid = self.add("45.33.32.0/28")   # 16 addresses, one-stage full sweep due
+        db.set_settings({"discovery_stream_hosts": "4", "full_sweep_one_stage_secs": "0"})
+        tid = self.add("45.33.32.0/28")   # 16 addresses, one-stage full sweep due (address-count rule only)
         live = {"45.33.32.1": [80], "45.33.32.14": [22]}
         self.scan(target_id=tid, live=live, disc_delay=0.4)
         fulls = [e for e in self.events("disc_start") if e[1][1]]
@@ -417,7 +417,7 @@ class DiscoverySlotTests(unittest.TestCase):
             with lock:
                 active[0] -= 1
             return {}, "masscan"
-        s = {"discovery_parallel": "2", "fast_rate": "3000"}
+        s = {"discovery_parallel": "2", "fast_rate": "3000", "scan_rate_pps": "3000"}
         with mock.patch.object(scanner, "_fast_discover_run", side_effect=run):
             ts = [threading.Thread(target=scanner._fast_discover, args=("10.0.0.1", "standard", s, lambda m: None))
                   for _ in range(6)]
@@ -427,6 +427,18 @@ class DiscoverySlotTests(unittest.TestCase):
                 t.join()
         self.assertEqual(peak[0], 2)
         self.assertEqual(set(rates), {"1500"})
+
+    def test_the_rate_ceiling_caps_fast_rate(self):
+        """fast_rate above scan_rate_pps is cut to the ceiling before it is split over the slots."""
+        rates = []
+
+        def run(value, profile, s, *a, **k):
+            rates.append(s["fast_rate"])
+            return {}, "masscan"
+        s = {"discovery_parallel": "2", "fast_rate": "3000"}   # scan_rate_pps: its default, 1,000
+        with mock.patch.object(scanner, "_fast_discover_run", side_effect=run):
+            scanner._fast_discover("10.0.0.1", "standard", s, lambda m: None)
+        self.assertEqual(rates, ["500"])
 
     def test_waiting_for_a_slot_is_cancellable(self):
         s = {"discovery_parallel": "1"}

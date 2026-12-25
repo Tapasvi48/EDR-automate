@@ -323,8 +323,13 @@ class FindingTests(unittest.TestCase):
                                  sorted(r["id"] for r in old["rows"]) if old["total"] <= 25 else len(old["rows"]))
 
     def test_host_facets_and_tokens(self):
-        g = lambda **p: self.c.get("/api/easm/explore/findings", params=p).json()   # noqa: E731
+        # these checks are about the host facets: every finding kind (evidence=all), compared with raw SQL
+        g = lambda **p: self.c.get("/api/easm/explore/findings", params={"evidence": "all", **p}).json()   # noqa: E731
         n_asn = db.one("SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open' AND h.asn='AS64500'")["n"]
+        # the default (active) leaves the passive-only claim out, and says so beside the total
+        act = self.c.get("/api/easm/explore/findings", params={"asn": "AS64500", "facets": 0}).json()
+        self.assertEqual((act["evidence_kind"], act["total"]), ("active", n_asn - 1))
+        self.assertEqual(act["evidence"]["all"], n_asn)
         self.assertEqual(g(asn="AS64500", facets=0)["total"], n_asn)
         self.assertEqual(g(port="443|22", facets=0)["total"], db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND port IN (443,22)")["n"])
         self.assertEqual(g(q="443", facets=0)["total"], db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND port=443")["n"])

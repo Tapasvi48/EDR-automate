@@ -7,7 +7,7 @@ import json
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from . import db, reports, seedimport, workflow
+from . import db, reports, seedimport, vulnview, workflow
 
 router = APIRouter()
 
@@ -57,10 +57,11 @@ def _run(fn, *a, **kw):
 @router.get("/api/easm/reports/digest")
 def digest(request: Request):
     """What changed: ?period=daily|weekly|last-scan or ?hours=N or ?since=ISO, ?seed=<id>, ?cert_days=N, ?limit=N,
-    ?format=json|csv|html (html/csv download with ?download=1)."""
+    ?format=json|csv|html (html/csv download with ?download=1), ?evidence=active (default) | passive | all for the
+    new findings listed (easm/vulnview.py)."""
     p = _params(request)
     d = _run(reports.digest, period=p.get("period"), hours=p.get("hours"), since=p.get("since"), seed=_seed(p),
-             cert_days=p.get("cert_days"), limit=p.get("limit") or 500)
+             cert_days=p.get("cert_days"), limit=p.get("limit") or 500, kind=vulnview.kind(p))
     fmt = str(p.get("format") or "json").lower()
     tag = f"seed{d['seed']['id']}-" if d.get("seed") else ""
     if fmt == "csv":
@@ -95,9 +96,10 @@ def reports_status():
 # ------------------------------------------------------------------ executive summary
 @router.get("/api/easm/reports/executive")
 def executive(request: Request):
-    """One-page summary for ?seed=<id> or everything; ?days=N for the change window; ?format=html|json."""
+    """One-page summary for ?seed=<id> or everything; ?days=N for the change window; ?format=html|json;
+    ?evidence=active (default) | passive | all for the finding numbers (easm/vulnview.py)."""
     p = _params(request)
-    x = _run(reports.executive, seed=_seed(p), days=p.get("days") or 30)
+    x = _run(reports.executive, seed=_seed(p), days=p.get("days") or 30, kind=vulnview.kind(p))
     fmt = str(p.get("format") or "html").lower()
     if fmt == "json":
         return x
@@ -155,8 +157,8 @@ def certificates_check():
 @router.get("/api/easm/workflow/findings")
 def wf_findings(request: Request):
     """Findings with status / assignee / due date: ?status=open|in-progress|accepted_risk|false_positive|fixed|all,
-    ?severity, ?assignee (- = unassigned), ?overdue=1, ?kev=1, ?cve=only, ?min_cvss, ?evidence, ?ip, ?q, ?seed,
-    ?since_days, ?page, ?size."""
+    ?severity, ?assignee (- = unassigned), ?overdue=1, ?kev=1, ?cve=only, ?min_cvss, ?evidence (active — the default —
+    | passive | all | unverified), ?ip, ?q, ?seed, ?since_days, ?page, ?size."""
     p = _params(request)
     seed = _seed(p)
     sql, prm = (None, [])
@@ -166,7 +168,8 @@ def wf_findings(request: Request):
     page = reports._int(p.get("page"), 1, 1, 10**6)
     rows, total = _run(workflow.query, p, sql, prm, limit=page * size)
     return {"rows": rows[(page - 1) * size: page * size], "total": total, "page": page, "size": size,
-            "statuses": list(workflow.STATUSES)}
+            "statuses": list(workflow.STATUSES), "evidence_kind": str(p.get("evidence") or "").lower()
+            if str(p.get("evidence") or "").lower() == "unverified" else vulnview.kind(p)}
 
 
 @router.put("/api/easm/workflow/findings/{vid}")
@@ -200,7 +203,7 @@ def wf_sla(request: Request):
     sql, prm = (None, [])
     if seed:
         sql, prm, _ = _run(reports.seed_filter, seed)
-    return workflow.sla_summary(sql, prm)
+    return workflow.sla_summary(sql, prm, kind=vulnview.kind(p))
 
 
 # ------------------------------------------------------------------ seeds: bulk import + budget
