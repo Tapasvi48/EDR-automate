@@ -8,7 +8,7 @@
 
   /* ---------------------------------------------------------------- tokens + tiny helpers ---------------------------------------------------------------- */
   const r7ORANGE = "#2f6bed", r7INK = "#17181c", r7HAIR = "#e4e6eb", r7HAIR2 = "#edeff2";
-  const r7INDIGO = "#3b4cc0", r7BLUE = "#2b4bf2", r7GRAY = "#6b7280", r7INK2 = "#3c4048";
+  const r7BLUE = "#2b4bf2", r7GRAY = "#6b7280", r7INK2 = "#3c4048";
   const r7PERI = "#5a67d8";
 
   /* dform is a top-level helper in app.js — use it when present, otherwise a local equivalent. */
@@ -16,7 +16,6 @@
     : (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))));
   const r7dates = (s) => (!s ? "—" : (isNaN(tsDate(s)) ? "—" : tsDate(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
   /* "Started 19 May 2025, 8:38" — the Import Feeds sub-line shape (spec §5). */
-  const r7stamp = (s) => { const d = tsDate(s); if (!s || isNaN(d)) return "Never run"; const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]; return `${d.getDate()} ${mo} ${d.getFullYear()}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
   /* /overview.last_scan is a scan RECORD object, not a timestamp — normalise to a valid ISO string.
      null when no scan has completed, so callers show a dash instead of presenting "today" as a scan date. */
   const r7scan = (ov) => { const ls = ov && ov.last_scan; const s = typeof ls === "string" ? ls : (ls && (ls.finished_at || ls.started_at)) || null; const d = s ? tsDate(s) : null; return d && !isNaN(d.getTime()) ? d.toISOString() : null; };
@@ -24,18 +23,13 @@
   const r7link = (txt, attrs) => `<a href="#" ${attrs || ""} class="r7link hover:underline block max-w-[340px] truncate" title="${esc(txt)}">${esc(txt)}</a>`;
   const r7unspec = `<span class="inline-flex items-center gap-1.5 text-[#3c4048]">${ph("prohibit", "text-[13px] text-muted")}Unspecified</span>`;
   const r7notRev = `<span class="pill-amber">Not Reviewed</span>`;
-  const r7unknown = `<span class="pill-grey">Unknown</span>`;
-  const r7status = `<span class="r7pill-nr">Not Reviewed</span>`;
-  const r7boolPill = (on) => on
-    ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>`
-    : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`;
-  const r7nessusPill = (s) => { const v = typeof s === "object" ? s.status : s; const cfg = { pending: ["Pending", "#fff4d6", "#8a5b00"], running: ["Running", "#e9efff", "#3156b5"], ok: ["Complete", "#dcefe4", "#1e7f4f"], error: ["Failed", "#fde8e7", "#b42318"], not_configured: ["Not configured", "#eef0f3", "#6b7280"] }[String(v || "unknown").toLowerCase()] || [String(v || "Unknown"), "#eef0f3", "#6b7280"]; return `<span title="${esc(typeof s === "object" ? s.message || s.finished_at || "" : "")}" class="inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-medium" style="background:${cfg[1]};color:${cfg[2]}">${cfg[0]}</span>`; };
-
-  /* header cell with the funnel + sort glyphs (and ⓘ where the product shows one) */
-  const r7info = `<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
   /* the inventory writes Severity ⓘ / Status ⓘ — qpage inserts head labels raw, so the glyph is carried in the label */
   const r7qi = (l) => `${l}<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
   /* the last column of these cards is the row-action column: no label, no funnel/sort glyphs */
+  const r7status = `<span class="r7pill-nr">Not Reviewed</span>`;
+
+  /* header cell with the funnel + sort glyphs (and ⓘ where the product shows one) */
+  const r7info = `<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
   const r7th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5 ${c[0] ? "" : "w-[1%]"}">${c[0]}${c[0] ? `<span class="ml-1.5 inline-flex gap-1 text-muted align-middle">${c[2] ? r7info : ""}${ph("funnel", "text-[12px]")}${ph("arrows-down-up", "text-[12px]")}</span>` : ""}</th>`;
 
   /* Search + Refresh + Export caret cluster (spec §2 / §4.3). ids are namespaced by qid so a page
@@ -58,7 +52,6 @@
       <span class="inline-flex items-center gap-2"><button id="${qid}-prev" class="r7btn h-8 !px-3 text-[13px]">Previous</button><span class="tnum text-[13px]">Page ${fmt(page || 1)} of ${fmt(pages || 1)}</span><button id="${qid}-next" class="r7btn h-8 !px-3 text-[13px]">Next</button></span>`;
 
   const r7tr = (cells) => `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">${cells}</tr>`;
-  const r7td = (html, cls) => `<td class="px-2 py-3.5 ${cls || "text-[#3c4048]"}">${html}</td>`;
 
   /* Search / Refresh / Export / pager + row-slide-over + kebab workflow menu for one table card. */
   function r7wire(root, o) {
@@ -104,39 +97,8 @@
     const f = panel.querySelector("input:not([readonly]),select,textarea"); if (f && !o.readonly) setTimeout(() => f.focus(), 30);
     return { panel, close };
   }
-  /* deterministic sample values for a reference-list type */
-  const R7_RL_SAMPLES = {
-    ASN: ["AS16509 Amazon", "AS15169 Google", "AS8075 Microsoft", "AS13335 Cloudflare", "AS45102 Alibaba", "AS24940 Hetzner", "AS14061 DigitalOcean", "AS31898 Oracle"],
-    CIDR: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "203.0.113.0/24"],
-    Country: ["US", "GB", "DE", "IN", "SG", "NL", "JP", "AU", "CA", "BR"],
-    Organization: ["Finance", "Engineering", "Marketing", "Sales", "IT Operations", "Security", "HR", "Legal", "Support", "Research"],
-    "Cloud Account": ["aws-prod-112233445566", "gcp-analytics-2024", "azure-core-net", "aws-staging-9988776655", "gcp-ml-shared"],
-  };
-  const r7rlSamples = (type, n) => { const base = R7_RL_SAMPLES[type] || ["item-1", "item-2", "item-3", "item-4"]; const out = []; for (let i = 0; i < n; i++) out.push(base[i % base.length] + (i >= base.length ? " #" + (i + 1) : "")); return out; };
 
 
-  /* ---------------------------------------------------------------- 2.3 Assets ---------------------------------------------------------------- */
-  /* OS family for the Rapid7-style grouping. Only names we actually hold (a fingerprint, a banner the host served,
-     or the OS of a correlated internal record) are grouped here — a web server string is not an operating system. */
-  const r7osGuess = (r) => {
-    const a = r.asset || {};
-    const cand = [r.os_guess, a.os];
-    const winTest = /win|windows|microsoft/i;
-    for (const c of cand) { if (c && winTest.test(c)) return "Windows Server"; }
-    for (const c of cand) { if (c && /cisco|junos|eos|nx-os|bigip|palo|pan-os|fortios|netgear/i.test(c)) return "Network OS"; }
-    for (const c of cand) { if (c && /linux|ubuntu|centos|debian|red hat|coreos|alpine/i.test(c)) return "Linux"; }
-    return "Other";
-  };
-
-  const r7assetRow = (r) => {
-    const ip = r.ip || "";
-    const ports = (r.ports || []);
-    const os = r.os_guess || (r.asset && r.asset.os) || "—";
-    const pub = isPublicIp(ip);
-    const org = r.org || r.asn_holder || "—";
-    const name = r.hostname || ip;
-    return { ip, name, os, org, network: r.netname || "—", version: ip.includes(":") ? "IPv6" : "IPv4", pub, cloud: cloudOf(org) || "—", ports, last: r.last_seen, risk: r.risk || 0, vulns: r.vulns || 0 };
-  };
 
   /* Assets: the list is explorer.js (exAssets) and the seeds are seeds.js (#seeds); the old r7assets view that
      drew both was retired in the round-6 bug sweep (nothing routed to it any more). */
@@ -172,31 +134,6 @@
   }
 
   /* ---------------------------------------------------------------- 2.6 Certificates ---------------------------------------------------------------- */
-  function r7certList(raw, ip, port, first, last) {
-    const t = jparse(raw, null); if (!t || typeof t !== "object") return null;
-    if (!Object.keys(t).length) return null;
-    const subj = String(t.subject || "");
-    const cn = subj.includes("=") ? subj.split("=").slice(1).join("=") : subj;
-    const exp = t.expires || (t.not_valid_after || null);
-    // days left from the expiry date against today (floor, like the Certificates page); the scan-time days_left only
-    // when no date is stored — reading it first froze the countdown at the day of the scan
-    const expMs = exp ? tsDate(exp).getTime() : NaN;
-    const dl = !isNaN(expMs) ? Math.floor((expMs - Date.now()) / 864e5) : (t.days_left != null ? t.days_left : null);
-    const key = ip + ":" + port;
-    return {
-      key, ip, port,
-      name: `${ip}-tcp-${port}`,
-      cn: cn || `CN=${ip}`,
-      issuer: t.self_signed ? "Self-signed" : (t.issuer || "Unknown issuer"),
-      expires: exp, days: dl,
-      serial: t.serial || "—",
-      ksize: t.key || "—",
-      sig: t.sig_algo ? String(t.sig_algo).toUpperCase().replace(/-with-/i, " with ") : "—",
-      proto: (t.protocols || [])[0] || (t.tls_version ? String(t.tls_version).toUpperCase() : "—"),
-      wild: String(cn).startsWith("*"),
-      first, last, grade: t.grade || "",
-    };
-  }
 
   /* Certificates: certweb.js (VIEWS.certificates) */
 
@@ -452,384 +389,8 @@
     });
   }
 
-  /* ---------------------------------------------------------------- 2.10 Workspace — query console ---------------------------------------------------------------- */
-  const R7_QUERIES = [
-    { k: "ipaddress", label: "IP Addresses", q: "MATCH (m:IpAddress) return m.value, m.ip_version, m.network, m.public, m.first_seen order by m.last_seen desc" },
-    { k: "networkservice", label: "Network Services", q: "MATCH (m:NetworkService) return m.ip, m.port, m.protocol, m.service, m.application_protocol, m.risk order by m.risk desc" },
-    { k: "domain", label: "Domains", q: "MATCH (m:Domain) return m.value, m.registrar, m.active, m.first_seen order by m.last_seen desc" },
-    { k: "certificate", label: "Certificates", q: "MATCH (m:Certificate) return m.subject_common_name, m.issuer, m.not_valid_after, m.days_until_expiration order by m.days_until_expiration asc" },
-    { k: "machine", label: "Assets", q: "MATCH (m:Machine) return m.name, m.os_family, m.class, m.asset_type, m.last_seen order by m.last_seen desc" },
-    { k: "identity", label: "Identities", q: "MATCH (m:Identity) return m.name, m.type, m.source, m.target, m.first_seen, m.last_seen order by m.last_seen desc" },
-    { k: "user", label: "Users", q: "MATCH (m:Identity) return m.name, m.type, m.source, m.target order by m.name asc" },
-  ];
-
-  /* Query engine. MATCH (m:Label) loads that label's rows from the stored model, then the query's own
-     RETURN / WHERE / ORDER BY / LIMIT are applied to them. A filter on a property the label does not carry
-     is an error, not a silent no-op — the console never returns rows the query did not ask for. */
-  const R7_WS_LAB = { IpAddress: "ipaddress", NetworkService: "networkservice", Domain: "domain", Certificate: "certificate", Machine: "machine", Identity: "identity", User: "identity" };
-
-  async function r7wsVulnIndex() {
-    const d = await api("/vulns?status=open&size=2000").catch(() => ({ rows: [] }));
-    const byIp = {}, bySvc = {};
-    const add = (m, k, v) => { const s = m[k] || (m[k] = { count: 0, max_cvss: 0, kev: false }); s.count++; s.max_cvss = Math.max(s.max_cvss, Number(v.cvss) || 0); s.kev = s.kev || !!v.kev; };
-    (d.rows || []).forEach((v) => { if (!v.ip) return; add(byIp, v.ip, v); if (v.port != null) add(bySvc, v.ip + ":" + v.port, v); });
-    return { byIp, bySvc };
-  }
-  const ageDays = (iso) => (!iso ? null : Math.max(0, Math.round((Date.now() - tsDate(iso).getTime()) / 864e5)));
-
-  async function r7wsRows(key) {
-    if (key === "identity") {
-      const ids = await r7identityRows();
-      return { total: ids.length, rows: ids.map((x) => ({ name: x.name, type: x.type, source: x.src, target: x.scope || "",
-        privileged: !!x.adm, first_seen: x.first, last_seen: x.last, _r: x })) };
-    }
-    if (key === "machine") {
-      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
-      const rows = (d.rows || []).map((r) => { const a = r7assetRow(r), s = vi.byIp[a.ip] || { count: 0, max_cvss: 0, kev: false };
-        return { name: a.name, ip: a.ip, os_family: r7osGuess(r), class: "Machine", asset_type: a.pub ? "Internet-facing host" : "Private-range host",
-          network: a.network, public: a.pub, organization: a.org, risk: a.risk, open_ports: (r.ports || []).length || r.open_ports || 0,
-          first_seen: r.first_seen, last_seen: a.last, seen_days: ageDays(r.first_seen), idle_days: ageDays(a.last),
-          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
-      return { total: d.total ?? rows.length, rows };
-    }
-    if (key === "ipaddress") {
-      const [d, vi] = await Promise.all([api("/hosts?size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
-      const rows = (d.rows || []).map((r) => { const s = vi.byIp[r.ip] || { count: 0, max_cvss: 0, kev: false };
-        return { value: r.ip, ip_version: String(r.ip).includes(":") ? "V6" : "V4", network: r.netname || "—", public: isPublicIp(r.ip),
-          hostname: r.hostname || "", organization: r.org || r.asn_holder || "—", country: r.country || "", risk: r.risk || 0,
-          first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
-          vuln_count: s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
-      return { total: d.total ?? rows.length, rows };
-    }
-    if (key === "networkservice") {
-      const [d, vi] = await Promise.all([api("/ports?state=open&size=500").catch(() => ({ rows: [], total: 0 })), r7wsVulnIndex()]);
-      const rows = (d.rows || []).map((r) => { const s = vi.bySvc[r.ip + ":" + r.port] || { count: 0, max_cvss: 0, kev: false };
-        return { ip: r.ip, port: r.port, protocol: r.proto || "tcp", service: r.service || "", application_protocol: r.http || "",
-          product: [r.product, r.version].filter(Boolean).join(" ") || "", tls: !!r.tls, risk: r.risk || 0, evidence: r.evidence || "",
-          first_seen: r.first_seen, last_seen: r.last_seen, seen_days: ageDays(r.first_seen), idle_days: ageDays(r.last_seen),
-          vuln_count: r.findings || s.count, max_cvss: s.max_cvss, kev: s.kev, _r: r }; });
-      return { total: d.total ?? rows.length, rows };
-    }
-    if (key === "domain") {
-      const [dm, sd, hs] = await Promise.all([api("/domains").catch(() => ({ rows: [] })), api("/subdomains").catch(() => ({ rows: [] })), api("/hosts?size=500").catch(() => ({ rows: [] }))]);
-      const rows = [...(dm.rows || []).map((r) => ({ value: r.value, type: r7domType(r.value), registrar: r.registrar || "", active: (r.hosts || 0) > 0,
-          subdomains: r.subdomains || 0, expiry: r.expiry || "", first_seen: r.created_at, last_seen: r.last_scan_at || "", _r: r })),
-        ...(sd.rows || []).map((r) => ({ value: r.host, type: r7domType(r.host), registrar: "", active: (jparse(r.ips, []) || []).length > 0,
-          subdomains: 0, expiry: "", first_seen: r.first_seen, last_seen: r.last_seen, _r: r }))];
-      // hostnames seen on assets are listed on the Domains page, so :Domain must expose the same set of names
-      (hs.rows || []).forEach((h) => {
-        if (!h.hostname || rows.some((x) => x.value === h.hostname)) return;
-        rows.push({ value: h.hostname, type: r7domType(h.hostname), registrar: "", active: !!h.up, subdomains: 0, expiry: "", first_seen: h.first_seen, last_seen: h.last_seen, _r: h });
-      });
-      return { total: rows.length, rows };
-    }
-    const [wb, pr] = await Promise.all([api("/web?size=500").catch(() => ({ rows: [] })), api("/ports?state=open&size=500").catch(() => ({ rows: [] }))]);
-    const seen = {}, rows = [];
-    [...(wb.rows || []), ...(pr.rows || [])].forEach((r) => {
-      const c = r7certList(r.tls, r.ip, r.port, r.first_seen, r.last_seen);
-      if (!c || seen[c.key]) return; seen[c.key] = 1;
-      rows.push({ name: c.name, ip: c.ip, port: c.port, subject_common_name: c.cn, issuer: c.issuer,
-        not_valid_after: c.expires || "", days_until_expiration: c.days == null ? null : c.days,
-        key_size: c.ksize, signature_algorithm: c.sig, protocol: c.proto, wildcard: c.wild,
-        first_seen: c.first, last_seen: c.last, _r: c });
-    });
-    return { total: rows.length, rows };
-  }
-
-  const r7wsLit = (raw) => { const s = String(raw || "").trim().replace(/[();]+$/, "");
-    if (/^'[^']*'$/.test(s) || /^"[^"]*"$/.test(s)) return s.slice(1, -1);
-    if (/^(true|false)$/i.test(s)) return s.toLowerCase() === "true";
-    if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
-    return s.replace(/^`+/, ""); };
-  const r7wsNum = (v) => (v === true ? 1 : v === false ? 0 : v == null || v === "" ? NaN : Number(v));
-  const r7wsStr = (v) => (v == null ? "" : String(v).toLowerCase());
-  function r7wsTest(val, op, lit) {
-    if (op === "contains") return r7wsStr(val).includes(r7wsStr(lit));
-    if (op === "starts with") return r7wsStr(val).startsWith(r7wsStr(lit));
-    if (op === "ends with") return r7wsStr(val).endsWith(r7wsStr(lit));
-    const bothNum = !Number.isNaN(r7wsNum(val)) && !Number.isNaN(r7wsNum(lit));
-    const eq = bothNum ? r7wsNum(val) === r7wsNum(lit) : typeof lit === "boolean" ? !!val === lit : r7wsStr(val) === r7wsStr(lit);
-    if (op === "=" || op === "==") return eq;
-    if (op === "!=" || op === "<>") return !eq;
-    const cmp = bothNum ? (r7wsNum(val) < r7wsNum(lit) ? -1 : r7wsNum(val) > r7wsNum(lit) ? 1 : 0)
-      : r7wsStr(val).localeCompare(r7wsStr(lit));
-    return op === "<" ? cmp < 0 : op === ">" ? cmp > 0 : op === "<=" ? cmp <= 0 : cmp >= 0;
-  }
-
-  const r7wsField = (t) => { const x = String(t || "").trim().replace(/\s+as\s+\w+$/i, ""); return x.includes(".") ? x.replace(/^[^.]+\./, "") : ""; };
-  const r7wsFieldsOf = (q) => { const m = / return (.*?)(?: order | limit |$)/i.exec(" " + String(q || "").replace(/\s+/g, " ").trim() + " ");
-    return m ? [...new Set(m[1].split(",").map(r7wsField).filter(Boolean))] : []; };
-
-  function r7wsParse(q) {
-    const s = " " + String(q || "").replace(/\s+/g, " ").trim() + " ";
-    if (/match[\s\S]*?\)\s*-|->|<-/i.test(s)) throw new Error("Relationship patterns are not evaluated by this console — query one object type at a time, e.g. MATCH (m:Machine) RETURN m.name.");
-    if ((s.match(/\bmatch\b/gi) || []).length > 1) throw new Error("One MATCH clause per query — this console reads a single object type at a time.");
-    const lab = (/match\s*\(\s*\w+\s*:\s*(\w+)/i.exec(s) || [])[1] || "";
-    const key = R7_WS_LAB[lab.replace(/^./, (c) => c.toUpperCase())] || R7_WS_LAB[lab] || "";
-    if (!key) throw new Error("Expected a single node pattern, e.g. MATCH (m:IpAddress).");
-    const wm = / where (.*?)(?: return | order | limit |$)/i.exec(s);
-    const rm = / return (.*?)(?: order | limit |$)/i.exec(s);
-    if (rm && /\(/.test(rm[1])) throw new Error("Aggregations such as count() or collect() are not evaluated by this console — return properties instead.");
-    const om = / order (?:by )?(.*?)(?: limit |$)/i.exec(s);
-    const lm = / limit (\d+)/i.exec(s);
-    return { key, lab, fields: r7wsFieldsOf(s), distinct: /\bdistinct\b/i.test(s), where: wm ? wm[1].trim() : "", order: om ? om[1].trim() : "", limit: lm ? +lm[1] : 0 };
-  }
-
-  function r7wsConds(where) {
-    if (!where) return [];
-    if (/\bor\b/i.test(where)) throw new Error("This console filters with AND only — OR expressions are not evaluated.");
-    return where.split(/\band\b/i).map((c) => {
-      const m = /^([\w.]+)\s*(>=|<=|<>|!=|starts with|ends with|contains|=|<|>)\s*(.+)$/i.exec(c.trim());
-      if (!m) throw new Error(`Could not parse the filter “${c.trim()}”.`);
-      return { field: r7wsField(m[1]) || m[1].trim(), op: m[2].toLowerCase(), lit: r7wsLit(m[3]) };
-    });
-  }
-
-  function r7wsApply(rows, p) {
-    const props = rows.length ? Object.keys(rows[0]).filter((k) => k !== "_r") : [];
-    const check = (label, fields) => {
-      if (!rows.length || !fields.length) return;
-      const missing = fields.filter((f) => !(f in rows[0]));
-      if (missing.length) throw new Error(`:${p.lab} has no property ${missing.map((f) => "m." + f).join(", ")} (${label}). Properties on this type: ${props.join(", ")}.`);
-    };
-    const conds = r7wsConds(p.where);
-    check("used in WHERE", conds.map((c) => c.field));
-    check("used in RETURN", p.fields);
-    let out = conds.length ? rows.filter((r) => conds.every((c) => r7wsTest(r[c.field], c.op, c.lit))) : rows.slice();
-    const total = out.length;
-    if (p.order) {
-      const terms = p.order.split(",").map((t) => { const m = /^([\w.]+)(?:\s+(asc|desc))?$/i.exec(t.trim()); return m ? { field: r7wsField(m[1]) || m[1], dir: (m[2] || "asc").toLowerCase() } : null; }).filter(Boolean);
-      check("used in ORDER BY", terms.map((t) => t.field));
-      const known = terms.filter((t) => t.field in (out[0] || rows[0] || {}));
-      if (known.length) out.sort((a, b) => known.reduce((d, t) => {
-        const num = !Number.isNaN(r7wsNum(a[t.field])) && !Number.isNaN(r7wsNum(b[t.field]));
-        const c = num ? r7wsNum(a[t.field]) - r7wsNum(b[t.field]) : r7wsStr(a[t.field]).localeCompare(r7wsStr(b[t.field]));
-        return d || (t.dir === "desc" ? -c : c);
-      }, 0));
-    }
-    if (p.limit) out = out.slice(0, p.limit);
-    return { rows: out, matched: total };
-  }
-
-  const R7_WS_BOOL = { public: 1, active: 1, privileged: 1, kev: 1, tls: 1, wildcard: 1 };
-  const R7_WS_NUM = { port: 1, risk: 1, vuln_count: 1, max_cvss: 1, open_ports: 1, subdomains: 1, seen_days: 1, idle_days: 1, days_until_expiration: 1 };
-  const R7_WS_DATE = { first_seen: 1, last_seen: 1, not_valid_after: 1, expiry: 1 };
-  const R7_WS_IP = { value: 1, ip: 1 };
-  function r7wsCell(field, v) {
-    if (v == null || v === "") return `<span class="text-[#6b7280]">—</span>`;
-    if (R7_WS_DATE[field]) return `<span class="tnum">${r7date(v)}</span>`;
-    if (field === "kev") return r7boolPill(!!v);
-    if (R7_WS_BOOL[field]) return r7boolPill(!!v);
-    if (field === "risk") return riskPill(Number(v) || 0);
-    if (R7_WS_NUM[field]) return `<span class="tnum ${field === "days_until_expiration" && Number(v) < 0 ? "text-crit" : ""}">${esc(typeof v === "number" ? String(v) : fmt(v))}</span>`;
-    if (R7_WS_IP[field] && /^[0-9a-f:.]{4,}$/i.test(String(v))) return `<span class="r7link font-mono text-[12.5px]">${esc(v)}</span>`;
-    return esc(v);
-  }
-
-  /* visual query builder — composes an openCypher MATCH from object type + one filter + order + limit */
-  function openQueryBuilder(st, v) {
-    const labelOf = (q) => { const m = /:\s*(\w+)/.exec(q || ""); return m ? m[1] : "Machine"; };
-    const fieldsOf = (q) => { const seg = /return\s+([\s\S]+?)(?:\s+order\b|$)/i.exec(q || ""); if (!seg) return []; return seg[1].split(",").map((s) => s.trim().replace(/\s+as\s+\w+$/i, "")).filter((s) => /^m\./.test(s)); };
-    let pick = st.sel || "ipaddress";
-    const props = state.r7wsProps = state.r7wsProps || {};   // per type, read once from the rows the engine actually loads
-    let fs = [];
-    const opts = R7_QUERIES.map((x) => `<option value="${x.k}" ${x.k === pick ? "selected" : ""}>${esc(x.label)}</option>`).join("");
-    const render = () => {
-      const fldOpts = (sel) => fs.map((f) => `<option value="${esc(f)}" ${f === sel ? "selected" : ""}>${esc(f.replace("m.", ""))}</option>`).join("") || '<option value="m.name">name</option>';
-      m.panel.querySelector("[data-fields]").innerHTML = `
-        <label class="block"><span class="text-[12px] text-[#3c4048]">Filter field</span><select data-f1 class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
-        <div class="grid grid-cols-2 gap-2"><label class="block"><span class="text-[12px] text-[#3c4048]">Operator</span><select data-op class="${r7inp} mt-1.5 cursor-pointer">${["=", "!=", "CONTAINS", ">", "<"].map((o) => `<option>${o}</option>`).join("")}</select></label>
-        <label class="block"><span class="text-[12px] text-[#3c4048]">Value</span><input data-val class="${r7inp} mt-1.5" placeholder="value"/></label></div>
-        <div class="grid grid-cols-2 gap-2"><label class="block"><span class="text-[12px] text-[#3c4048]">Order by</span><select data-ord class="${r7inp} mt-1.5 cursor-pointer">${fldOpts(fs[0])}</select></label>
-        <label class="block"><span class="text-[12px] text-[#3c4048]">Direction</span><select data-dirn class="${r7inp} mt-1.5 cursor-pointer"><option value="desc">desc</option><option value="asc">asc</option></select></label></div>
-        <label class="block"><span class="text-[12px] text-[#3c4048]">Limit</span><input data-lim type="number" value="50" class="${r7inp} mt-1.5"/></label>`;
-    };
-    const build = async () => {
-      const cur = R7_QUERIES.find((x) => x.k === pick) || R7_QUERIES[0];
-      m.panel.dataset.label = labelOf(cur.q);
-      if (!props[pick]) {
-        m.panel.querySelector("[data-fields]").innerHTML = `<div class="text-[12.5px] text-[#6b7280]">${ph("circle-notch", "text-[13px] spin")} Reading ${esc(m.panel.dataset.label)} properties from stored rows…</div>`;
-        const loaded = await r7wsRows(pick).catch(() => ({ rows: [] }));
-        props[pick] = Object.keys(loaded.rows[0] || {}).filter((k) => k !== "_r").map((k) => "m." + k);
-      }
-      fs = props[pick].length ? props[pick] : fieldsOf(cur.q);
-      render();
-    };
-    const m = r7modal({ title: "Query Builder", icon: "stack", submitLabel: "Build query", wide: true,
-      body: `<div class="text-[12.5px] text-[#6b7280]">Compose a query across the unified model. The fields listed are the properties this deployment has on ${esc((R7_QUERIES.find((x) => x.k === pick) || {}).label || "objects")} rows. The generated openCypher loads into the editor.</div>
-        <label class="block"><span class="text-[12px] text-[#3c4048]">Object type</span><select data-type class="${r7inp} mt-1.5 cursor-pointer">${opts}</select></label>
-        <div data-fields class="space-y-3"></div>`,
-      onSubmit: (panel, close) => {
-        const lab = panel.dataset.label || "Machine";
-        const f1 = panel.querySelector("[data-f1]").value, op = panel.querySelector("[data-op]").value, val = panel.querySelector("[data-val]").value.trim();
-        const ord = panel.querySelector("[data-ord]").value, dirn = panel.querySelector("[data-dirn]").value, lim = +panel.querySelector("[data-lim]").value || 50;
-        const ret = (fs.length ? fs : ["m"]).join(", ");
-        const lit = /^[\d.]+$/.test(val) ? val : `'${val}'`;
-        const where = (f1 && val) ? ` WHERE ${f1} ${op === "CONTAINS" ? `CONTAINS '${val}'` : `${op} ${lit}`}` : "";
-        const order = ord ? ` ORDER BY ${ord} ${dirn.toUpperCase()}` : "";
-        const q = `MATCH (m:${lab})${where} RETURN ${ret}${order} LIMIT ${lim}`;
-        st.sel = pick; st.q = q; st.ran = false;
-        const ta = $("#ws-q", v); if (ta) ta.value = q; close(); $("#ws-run", v)?.click();
-      } });
-    m.panel.querySelector("[data-type]").onchange = (e) => { pick = e.target.value; build(); };
-    build();
-  }
-
-  async function r7workspace(v) {
-    const st = state.r7ws = Object.assign({ sel: "identity", q: "", ran: false }, state.r7ws || {});
-    const cur = () => R7_QUERIES.find((x) => x.k === st.sel) || R7_QUERIES[5];
-    if (!st.q) st.q = cur().q;
-    const chip = (x) => `<button data-wsq="${x.k}" class="r7chip transition-colors" style="${x.k === st.sel ? "background:#17181c;color:#fff" : ""}">${esc(x.label)}</button>`;
-    v.innerHTML = `<div class="space-y-4 anim">
-      <div class="flex flex-wrap items-center gap-2">
-        ${R7_QUERIES.map(chip).join("")}
-        <span class="ml-auto flex flex-wrap items-center gap-2">
-          <button id="ws-builder" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("stack", "text-[14px]")}Query Builder</button>
-          <button id="ws-types" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("eye", "text-[14px]")}Show all types</button>
-          <button id="ws-model" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("graph", "text-[14px]")}Unified asset model</button></span></div>
-      <div class="r7card overflow-hidden">
-        <div class="px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b border-[#e4e6eb]">
-          <div class="flex items-center gap-2.5">${ph("terminal-window", "text-[17px] text-[#3c4048]")}
-            <div class="text-[18px] font-semibold text-[#17181c]">Workspace</div>
-            <span class="r7pill-nr">Advanced query</span></div>
-          <div class="text-[13px] text-[#6b7280] break-all hidden md:block" id="ws-kind">${esc((R7_QUERIES.find((x) => x.k === st.sel) || R7_QUERIES[0]).label)} · openCypher</div></div>
-        <div style="background:#1c1f24" class="px-4 py-4">
-          <textarea id="ws-q" spellcheck="false" rows="8" class="w-full rounded-lg p-4 outline-none tnum-none" style="background:#12141a;color:#e8edf5;border:1px solid #2a2f38;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:13.5px;line-height:1.6;min-height:170px;resize:vertical">${esc(st.q)}</textarea>
-          <div class="flex flex-wrap items-center gap-2 mt-3">
-            <button id="ws-run" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("play-circle", "text-[15px]")}Run query</button>
-            <button id="ws-save" class="h-9 px-4 rounded-md text-[14px] inline-flex items-center gap-2" style="background:#262b33;color:#cdd6e2;border:1px solid #3a404b">${ph("bookmark-simple", "text-[14px]")}Save</button>
-            <span id="ws-meta" class="ml-auto text-[12.5px] tnum" style="color:#8b94a3">No results yet</span></div></div>
-        <div id="ws-out" class="border-t border-[#e4e6eb]"></div></div></div>`;
-    const out = $("#ws-out", v), meta = $("#ws-meta", v);
-    const fail = (msg) => { out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]">${esc(msg)}</div>`; };
-    const table = (cols, rows, note) => {
-      out.innerHTML = `<div class="overflow-x-auto"><table class="text-[14px] w-full min-w-[720px]"><thead><tr class="border-b border-[#e4e6eb] text-left">${cols.map((c) => `<th class="px-3 py-2.5 text-[13px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5">${esc(c)}</th>`).join("")}</tr></thead>
-        <tbody>${rows.length ? rows.map((r) => r7tr(r.map((c, i) => `<td class="px-3 py-2.5 ${i ? "text-[#3c4048]" : ""} ${i ? "" : "font-medium text-[#17181c]"}">${c}</td>`).join(""))).join("")
-          : `<tr><td colspan="${cols.length}" class="px-5 py-10 text-center text-[13px] text-[#6b7280]">No records match this query.</td></tr>`}</tbody></table></div>
-        ${note ? `<div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280]">${esc(note)}</div>` : ""}`;
-    };
-    const run = async () => {
-      meta.textContent = "Executing query…";
-      out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]"><span class="animate-pulse">Executing…</span></div>`;
-      const t0 = Date.now();
-      try {
-        const p = r7wsParse(st.q);
-        const loaded = await r7wsRows(p.key);
-        if (viewStale(v)) return;
-        const res = r7wsApply(loaded.rows, p);
-        const allCols = p.fields.length ? p.fields : r7wsFieldsOf((R7_QUERIES.find((x) => x.k === p.key) || {}).q);
-        const cols = allCols.slice(0, 10);
-        const shown = p.distinct ? [...new Map(res.rows.map((r) => [cols.map((c) => String(r[c] ?? "")).join("\u0001"), r])).values()] : res.rows;
-        st.sel = p.key;
-        const kindEl = $("#ws-kind", v); if (kindEl) kindEl.textContent = `${(R7_QUERIES.find((x) => x.k === p.key) || {}).label || p.lab} · openCypher`;
-        v.querySelectorAll("[data-wsq]").forEach((x) => { const on = x.dataset.wsq === p.key; x.style.background = on ? "#17181c" : "#e8ebf0"; x.style.color = on ? "#fff" : "#17181c"; });
-        table(cols, shown.map((r) => cols.map((c) => r7wsCell(c, r[c]))),
-          `${fmt(shown.length)} of ${fmt(loaded.total)} :${p.lab} ${shown.length === res.matched ? "returned" : `returned · ${fmt(res.matched)} matched`}`
-          + `${p.distinct ? " · DISTINCT" : ""}${p.where ? ` · WHERE ${p.where}` : ""}${p.limit ? ` · LIMIT ${fmt(p.limit)}` : ""}`
-          + (allCols.length > cols.length ? ` · table shows the first ${cols.length} of ${allCols.length} returned properties` : "")
-          + (p.key === "identity" ? " · identities come from reconnaissance and imported breach data; there is no directory source, so MFA state is not known" : "")
-          + (["machine", "ipaddress", "networkservice"].includes(p.key) ? " · every property shown is measured by this deployment's scans" : ""));
-        st.ran = true;
-        meta.textContent = `${fmt(shown.length)} result${shown.length === 1 ? "" : "s"} · ${Date.now() - t0} ms`;
-      } catch (e) { fail("Query failed: " + (e && e.message ? e.message : "unreachable")); meta.textContent = "Error"; }
-    };
-    v.querySelectorAll("[data-wsq]").forEach((b) => b.onclick = () => {
-      st.sel = b.dataset.wsq; st.q = cur().q;
-      v.querySelectorAll("[data-wsq]").forEach((x) => { x.style.background = x === b ? "#17181c" : "#e8ebf0"; x.style.color = x === b ? "#fff" : "#17181c"; });
-      $("#ws-q", v).value = st.q;
-      run();
-    });
-    $("#ws-q", v).oninput = (e) => { st.q = e.target.value; };
-    $("#ws-run", v).onclick = run;
-    $("#ws-save", v).onclick = async () => {
-      const label = (R7_QUERIES.find((x) => x.k === st.sel) || {}).label || "Assets";
-      const name = await askText({ title: "Save this query", label: "Query name", value: `${label} query`, verb: "Save query", icon: "bookmark-simple", hint: "Saved queries are kept in this browser and listed under Saved Queries." }); if (!name) return;
-      const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name, type: label, q: st.q, by: "aether.admin", vis: "Private", last: new Date().toISOString() }); store.set(SQ_KEY, c.slice(0, 100));
-      toast(`Saved “${name}” to Saved Queries`);
-    };
-    $("#ws-builder", v).onclick = () => openQueryBuilder(st, v);
-    $("#ws-types", v).onclick = () => {
-      const body = `<div class="text-[12.5px] text-[#6b7280]">Every object type in the unified asset model. Pick one to load its list query.</div>
-        <div class="grid sm:grid-cols-2 gap-2 mt-1">${R7_QUERIES.map((x) => `<button data-wtype="${x.k}" class="text-left rounded-lg border border-[#e4e6eb] p-3 hover:border-[#2b4bf2] hover:bg-[#f7f9ff] transition-colors">
-          <div class="text-[14px] font-semibold text-[#17181c]">${esc(x.label)}</div>
-          <div class="text-[12px] text-[#6b7280] font-mono mt-1 break-all">${esc(x.q.slice(0, 64))}…</div></button>`).join("")}</div>`;
-      const m = r7modal({ title: "Unified asset model types", icon: "graph", readonly: true, cancelLabel: "Close", body });
-      m.panel.querySelectorAll("[data-wtype]").forEach((b) => b.onclick = () => { const k = b.dataset.wtype; st.sel = k; st.q = (R7_QUERIES.find((x) => x.k === k) || {}).q || st.q; $("#ws-q", v).value = st.q; m.close(); render(); });
-    };
-    $("#ws-model", v).onclick = () => { location.hash = "assetgraph"; };
-    out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]">Press <span class="text-[#17181c] font-medium">Run query</span> to execute against the unified model.</div>`;
-    meta.textContent = "No results yet";
-    if (state.r7wsRun) { state.r7wsRun = false; run(); }
-  }
-
-  /* ---------------------------------------------------------------- 2.11 Saved Queries ---------------------------------------------------------------- */
-  /* Shipped queries are real: each one is a query this console's engine can execute against stored data,
-     so a saved query's name describes what its WHERE clause actually selects. */
-  const sqDefault = (type) => { const w = R7_QUERIES.find((q) => q.k === SQ_TYPE_WS[type]); return w ? w.q : "MATCH (m:Machine) RETURN m.name, m.ip, m.asset_type, m.risk, m.last_seen ORDER BY m.risk DESC"; };
-  const R7_SHIPPED = [
-    ["Assets with no vulnerability findings", "Assets", "MATCH (m:Machine) WHERE m.vuln_count = 0 RETURN m.name, m.ip, m.asset_type, m.open_ports, m.last_seen ORDER BY m.last_seen DESC LIMIT 50"],
-    ["Assets with a CVSS 9 or higher finding", "Assets", "MATCH (m:Machine) WHERE m.max_cvss >= 9 RETURN m.name, m.ip, m.vuln_count, m.max_cvss, m.risk ORDER BY m.max_cvss DESC LIMIT 50"],
-    ["Internet-facing assets with a high-risk service", "Assets", "MATCH (m:Machine) WHERE m.public = true AND m.risk >= 80 RETURN m.name, m.ip, m.risk, m.open_ports, m.last_seen ORDER BY m.risk DESC LIMIT 50"],
-    ["Discovered in the last 30 days", "IP Addresses", "MATCH (m:IpAddress) WHERE m.seen_days <= 30 RETURN m.value, m.hostname, m.network, m.public, m.first_seen ORDER BY m.first_seen DESC LIMIT 50"],
-    ["sys.ipaddress-list-query", "IP Addresses", ""],
-    ["sys.networkservice-list-query", "Network Services", ""],
-    ["sys.certificate-list-query", "Certificates", ""],
-    ["sys.domain-list-query", "Domains", ""],
-    ["sys.machine-list-query", "Assets", ""],
-    ["sys.user-list-query", "Identities", ""],
-    ["Privileged identities", "Identities", "MATCH (m:Identity) WHERE m.privileged = true RETURN m.name, m.type, m.source, m.target ORDER BY m.name ASC LIMIT 50"],
-    ["Expired or expiring certificates", "Certificates", "MATCH (m:Certificate) WHERE m.days_until_expiration <= 30 RETURN m.subject_common_name, m.issuer, m.not_valid_after, m.days_until_expiration ORDER BY m.days_until_expiration ASC LIMIT 50"],
-    ["Services with a CISA KEV finding", "Network Services", "MATCH (m:NetworkService) WHERE m.kev = true RETURN m.ip, m.port, m.service, m.vuln_count, m.max_cvss ORDER BY m.max_cvss DESC LIMIT 50"],
-  ];
-  const SQ_KEY = "aether.savedqueries.v1";   // user-created / workspace-saved queries
-  const SQ_DEL = "aether.savedqueries.del";  // names of shipped queries the user removed
-  const SQ_TYPE_WS = { "IP Addresses": "ipaddress", "Network Services": "networkservice", "Assets": "machine", "Identities": "identity", "Certificates": "certificate", "Domains": "domain", "Users": "user" };
-  async function r7savedqueries(v) {
-    const [ov, tg] = await Promise.all([api("/overview").catch(() => ({})), api("/targets").catch(() => ({ rows: [] }))]);
-    const custom = store.get(SQ_KEY, []);
-    const del = store.get(SQ_DEL, []);
-    const rows = R7_SHIPPED.map(([name, type, q], i) => ({
-      id: "sys:" + name, name, type, lock: true, q: q || sqDefault(type), by: "Aether Attack Surface Management",
-      last: null, vis: "Organization",
-      _s: name + " " + type,
-    })).filter((r) => !del.includes(r.name));
-    (tg.rows || []).forEach((t) => rows.push({
-      id: "tgt:" + t.id, name: `${t.label || t.value} — shadow discovery`, type: "IP Addresses", lock: false, q: sqDefault("IP Addresses"), by: t.owner || "aether.admin",
-      last: t.last_scan_at, vis: "Private", _s: (t.label || "") + " " + (t.value || "") + " IP Addresses",
-    }));
-    custom.forEach((c) => rows.unshift({ id: c.id, name: c.name, type: c.type || "Assets", lock: false, q: c.q, by: c.by || "aether.admin", last: c.last || null, vis: c.vis || "Private", _s: c.name + " " + (c.type || "") }));
-    if (viewStale(v)) return;
-    v.innerHTML = `<div class="space-y-4 anim"><div id="sq-body"></div></div>`;
-    r7cardTable($("#sq-body", v), {
-      key: "r7sq", qid: "sq-q", ph: "Search queries…",
-      cols: [["Name", 1], ["Type", 1], ["Last Run", 1], ["Created By", 1], ["Visibility", 1], ["", 0]],
-      rows: () => rows, title: (n) => `${fmt(n)} Saved Queries`,
-      empty: "No saved queries yet — build one in Workspace and press Save.",
-      ctrl: `<a href="#workspace" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}Query</a>`,
-      row: (r) => r7tr(`
-        <td class="pl-5 pr-2 py-3.5"><span class="inline-flex items-center gap-2">${r.lock ? `<span class="text-[#6b7280] shrink-0">${ph("lock", "text-[13px]")}</span>` : ""}${r7link(r.name, `data-sqgo="${esc(r.type)}"`)}</span></td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r.last ? r7date(r.last) : r7unspec}</td>
-        <td class="px-2 py-3.5 text-[#17181c] whitespace-nowrap">${esc(r.by)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.vis)}</td>
-        <td class="px-2 py-3.5 text-right whitespace-nowrap">
-          <button data-sq-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
-          <button data-sq-act="Execute" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Execute</button>
-          <button data-sq-act="Copy" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Copy</button>
-          <button data-sq-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
-      after: (host) => {
-        const find = (id) => rows.find((x) => x.id === id);
-        host.querySelectorAll("[data-sqgo]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); location.hash = ({ "IP Addresses": "qips", "Network Services": "qservices", "Assets": "assets", "Identities": "identities", "Certificates": "certificates", "Domains": "domains" })[a.dataset.sqgo] || "workspace"; });
-        host.querySelectorAll("[data-sq-act]").forEach((b) => b.onclick = (e) => {
-          e.preventDefault(); e.stopPropagation();
-          const r = find(b.dataset.id); if (!r) return; const act = b.dataset.sqAct;
-          if (act === "Execute" || act === "Edit") { state.r7ws = { sel: SQ_TYPE_WS[r.type] || "machine", q: r.q, ran: false }; state.r7wsRun = act === "Execute"; location.hash = "workspace"; }
-          else if (act === "Copy") { const c = store.get(SQ_KEY, []); c.unshift({ id: "usr" + Date.now(), name: r.name + " (copy)", type: r.type, q: r.q, by: "aether.admin", vis: "Private" }); store.set(SQ_KEY, c.slice(0, 100)); toast("Query copied — edit it in Saved Queries"); render(); }
-          else if (act === "Delete") { if (r.lock) return; if (r.id.startsWith("sys:")) { const d = store.get(SQ_DEL, []); d.push(r.name); store.set(SQ_DEL, d); } else { store.set(SQ_KEY, store.get(SQ_KEY, []).filter((x) => x.id !== r.id)); } toast("Saved query removed"); render(); }
-        });
-      },
-    });
-  }
+  /* Workspace (Query Builder), Saved Queries and Widgets: query.js. The old client-side query console that sampled
+     500 rows per type was retired in the round-6 bug sweep (query.js replaced it; nothing routed to it). */
 
   /* ---------------------------------------------------------------- 2.12 Reference Lists ---------------------------------------------------------------- */
   const RL_KEY = "aether.referencelists.v1";
@@ -1732,20 +1293,6 @@
 
   /* ---------------------------------------------------------------- 2.15 Import Feeds — spec §5 ---------------------------------------------------------------- */
 
-  function openFeedSchedule(f) {
-    const inp = "h-10 w-full rounded-lg border border-[#e4e6eb] bg-white px-3 text-[14px] outline-none focus:border-[#b9bfcc]";
-    const back = el(`<div class="easm-drawer fixed inset-0 z-[80]" style="background:rgba(23,24,28,.42)"></div>`);
-    const panel = el(`<div class="easm-drawer fixed z-[85] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(440px,94vw)] r7card p-0">
-      <div class="px-5 py-4 border-b border-[#e4e6eb] flex items-center gap-2.5">${ph("clock", "text-[18px]")}<div class="text-[15px] font-semibold text-[#17181c]">Schedule · ${esc(f.name)}</div><button data-x class="ml-auto size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7] text-[#6b7280]">${ph("x", "text-[16px]")}</button></div>
-      <form data-form class="p-5 space-y-3">
-        <div class="text-[12.5px] text-[#6b7280]">Set how often this feed re-imports scan data for <span class="font-mono text-[#17181c]">${esc(f.prof.split("· ")[1] || "")}</span>.</div>
-        <label class="block"><span class="text-[12px] text-[#3c4048]">Repeat every</span><select data-mins class="${inp} mt-1.5 cursor-pointer">${[[0, "Off (manual only)"], [60, "Hourly"], [360, "Every 6 hours"], [1440, "Daily"], [10080, "Weekly"]].map(([v, l]) => `<option value="${v}" ${(+f.mins === v) ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-        <div class="flex justify-end gap-2 pt-1"><button type="button" data-x2 class="r7btn h-10 px-4">Cancel</button><button type="submit" class="h-10 px-5 rounded-md text-white text-[14px] font-medium" style="background:#2b4bf2">Save schedule</button></div></form></div>`);
-    document.body.append(back, panel);
-    const close = () => { back.remove(); panel.remove(); };
-    back.onclick = close; panel.querySelectorAll("[data-x],[data-x2]").forEach((b) => b.onclick = close); escClose(panel, close);
-    panel.querySelector("[data-form]").onsubmit = async (e) => { e.preventDefault(); const m = +panel.querySelector("[data-mins]").value; try { await api("/targets/" + f.tid, { method: "PUT", body: { schedule_minutes: m, enabled: 1 } }); toast(m ? `Scheduled — ${f.name} now runs ${m >= 1440 ? "daily" : m >= 60 ? "hourly" : "every " + m + " min"}` : `${f.name} set to manual only`); close(); render(); } catch (err) { toast(err.message, true); } };
-  }
 
   async function r7importfeeds(v) {
     const tg = await api("/targets").catch(() => ({ rows: [] }));
@@ -1800,10 +1347,10 @@
   }
 
   /* ---------------------------------------------------------------- register the views ---------------------------------------------------------------- */
-  const R7_ROUTES = ["identities", "domains", "vector", "workspace", "savedqueries", "referencelists", "workflows", "connectors", "importfeeds"];
+  const R7_ROUTES = ["identities", "domains", "vector", "referencelists", "workflows", "connectors", "importfeeds"];
   Object.assign(VIEWS, {
     identities: r7identities, domains: r7domains,
-    vector: r7vector, workspace: r7workspace, savedqueries: r7savedqueries, referencelists: r7referencelists,
+    vector: r7vector, referencelists: r7referencelists,
     workflows: r7workflows, connectors: r7connectors, importfeeds: r7importfeeds,
   });
 
