@@ -22,7 +22,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Request
 
 from . import db, evidence, vulnview
-from .ui_explorer import (NOT_TELCO, PAGE_MAX, Where, _int, _multi, host_source_sql, host_sources, source_tokens)
+from .ui_explorer import (PAGE_MAX, Where, _int, _multi, host_source_sql, host_sources, source_tokens)
 
 router = APIRouter()
 
@@ -123,8 +123,8 @@ def _row_details(rows, kind=vulnview.DEFAULT_KIND):
     ips = sorted({r["ip"] for r in rows if r.get("ip")})
     if ips:
         qs = ",".join("?" * len(ips))
-        for r in db.rows(f"""SELECT v.ip, v.port, COUNT(*) n FROM vulns v WHERE v.ip IN ({qs}) AND v.status='open'
-                             AND {NOT_TELCO} AND {vulnview.evidence_sql(kind, 'v')} GROUP BY v.ip, v.port""", ips):
+        for r in db.rows(f"""SELECT v.ip, v.port, COUNT(*) n FROM vulns v WHERE v.ip IN ({qs}) AND {vulnview.open_sql('v')}
+                             AND {vulnview.evidence_sql(kind, 'v')} GROUP BY v.ip, v.port""", ips):
             fnd[(r["ip"], r["port"])] = r["n"]
             fnd[(r["ip"], None)] = fnd.get((r["ip"], None), 0) + r["n"]
     wsrc, psrc = {}, {}

@@ -706,9 +706,9 @@ function shell() {
   applySidebar();
   pollStatus();
 }
-const FOLDED = { findings: ["Findings & report", "An assessment you can hand to the owners."], changes: ["Changes", "Everything that moved since the baseline."], map: ["Attack map", "How the perimeter looks from the outside in."], ports: ["Ports & services", "Open ports with service, version and TLS state."], web: ["Web apps", "Fingerprinted HTTP(S) services, headers and TLS grade."], telecom: ["Telecom exposure", "Signalling, core and OAM services reachable from the internet."], attacksurface: ["External Attack Surface", "Seeds, discoveries, services and certificates — the tabbed overview."], hosts: ["Live hosts", "Every host the engines proved is up right now."], assetgraph: ["Relationship graph", "How a discovered asset connects to networks, ASNs and services."], pentest: ["AI Pentest", "Evidence review — attack paths built from proven scan results. Sends no traffic to targets."], alerts: ["Alerts", "Deviation alerts raised by scans — acknowledge, close with a remark, or reopen."], nlquery: ["Ask the surface", "Plain-language questions turned into a structured findings query."], surface: ["Surface inventory", "Per-seed domains, sub-domains, addresses, ports, web apps, DNS and leaks."] };
+const FOLDED = { findings: ["Findings & report", "An assessment you can hand to the owners."], changes: ["Changes", "Everything that moved since the baseline."], map: ["Attack map", "How the perimeter looks from the outside in."], ports: ["Ports & services", "Open ports with service, version and TLS state."], web: ["Web apps", "Fingerprinted HTTP(S) services, headers and TLS grade."], telecom: ["Telecom exposure", "Signalling, core and OAM services reachable from the internet."], attacksurface: ["External Attack Surface", "Seeds, discoveries, services and certificates — the tabbed overview."], hosts: ["Live hosts", "Every host the engines proved is up right now."], assetgraph: ["Relationship graph", "How a discovered asset connects to networks, ASNs and services."], pentest: ["AI Pentest", "Evidence review — attack paths built from proven scan results. Sends no traffic to targets."], alerts: ["Alerts", "Deviation alerts raised by scans — acknowledge, close with a remark, or reopen."], nlquery: ["Ask the surface", "Plain-language questions turned into a structured findings query."] };
 /* pages kept out of the rail light up the rail item they belong to, so the reader always knows where they are */
-const NAV_PARENT = { alerts: "events", changes: "events", hosts: "assets", ports: "qservices", web: "screenshots", findings: "vulns", map: "assetgraph", telecom: "qservices", pentest: "vector", assetgraph: "workspace", nlquery: "ai", surface: "domains" };
+const NAV_PARENT = { alerts: "events", changes: "events", hosts: "assets", ports: "qservices", web: "screenshots", findings: "vulns", map: "assetgraph", telecom: "qservices", pentest: "vector", assetgraph: "workspace", nlquery: "ai" };
 function setActive() {
   const areas = shellAreas(), navRoute = navRouteOf(state.route, areas);
   // the rail follows the page: keep the chosen area while it lists this page, else the first area that does
@@ -1622,8 +1622,8 @@ function openVuln(r) {
   const meta = (k, val) => val || val === 0 ? `<div><div class="text-[11px] text-muted">${k}</div><div class="text-[13px] mt-0.5">${val}</div></div>` : "";
   const nvd = NVD(r.vuln_id);
   // Detection provenance: which check found this on which asset, and which engine(s) reported it. Nessus calls
-  // the check a plugin (187315 = "OpenSSH Terrapin Attack - Detection"); nmap-vulners matches the CVE from the
-  // service version. Both are shown here instead of being buried in the Finding-details table.
+  // the check a plugin (187315 = "OpenSSH Terrapin Attack - Detection"). Shown here instead of being buried in the
+  // Finding-details table. (Version-only CVE matches — nmap vulners, the old CPE matcher — are retired, not findings.)
   const cveIds = [...new Set([...(info.cves || []), /^CVE-/i.test(r.vuln_id || "") ? r.vuln_id : ""].filter(Boolean))];
   const detChips = [
     ...cveIds.map((c) => `<a href="${NVD(c)}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 h-6 font-mono text-[11.5px] text-accent hover:underline">${esc(c)}</a>`),
@@ -1634,7 +1634,7 @@ function openVuln(r) {
       <div class="text-[13.5px] font-medium text-fg">${esc(r.name)}</div>
       <div class="flex flex-wrap items-center gap-1.5 mt-2">${detChips || `<span class="text-[12px] text-muted">No detection id recorded</span>`}</div>
       <div class="mt-2.5">${engChips(r)}</div>
-      <div class="text-[11.5px] text-muted mt-2 leading-snug">The engine(s) above reported this check on ${esc(r.ip || "the asset")}${r.port ? " port " + esc(r.port) : ""}. A version-based match (nmap-vulners) is inferred from the service banner; a plugin result (Nessus/Nuclei) is a direct check.</div></div></div>`;
+      <div class="text-[11.5px] text-muted mt-2 leading-snug">The engine(s) above reported this check on ${esc(r.ip || "the asset")}${r.port ? " port " + esc(r.port) : ""}. Each is a direct check of the service; a CVE listed only for a product version is not counted as a finding.</div></div></div>`;
   // FireCompass-style "Evidences" — each finding renders numbered Figure blocks
   // (Burp-style Request/Response panels + dark console captures) from info.evidence.
   const codeBlock = (title, text, tone) => {
@@ -3155,7 +3155,7 @@ const VIEWS = {
           .map((m) => `${m[2]}${m[3] ? " " + m[3] : ""}${m[4] ? " (" + m[4] + (m[5] ? " " + m[5] : "") + ")" : ""}`);
         const cves = new Set((out.match(/CVE-\d{4}-\d{4,7}/g) || []));
         const os = (/<osmatch name="([^"]+)"/.exec(out) || [])[1];
-        return { text: ports.length ? `${plural(ports.length, "service")} confirmed: ${ports.slice(0, 5).join(", ")}${ports.length > 5 ? " …" : ""}${os ? ` · OS ${os}` : ""}${cves.size ? ` · ${plural(cves.size, "CVE")} (vulners)` : ""}` : "nothing open on the probed ports", n: ports.length };
+        return { text: ports.length ? `${plural(ports.length, "service")} confirmed: ${ports.slice(0, 5).join(", ")}${ports.length > 5 ? " …" : ""}${os ? ` · OS ${os}` : ""}${cves.size ? ` · ${plural(cves.size, "CVE")} named by a check` : ""}` : "nothing open on the probed ports", n: ports.length };
       }
       const lines = out.split("\n").filter((l) => l.trim());
       if (t === "nuclei") { const sev = {}; lines.forEach((l) => { const m = /"severity":"(\w+)"/.exec(l); if (m) sev[m[1]] = (sev[m[1]] || 0) + 1; });
@@ -3939,10 +3939,14 @@ const VIEWS = {
     if (/^[a-z_|-]+$/.test(_cq.kind || "")) cx.kind = _cq.kind;
     if (/^[\d|]+$/.test(_cq.scan || "")) cx.scan = _cq.scan;
     if (/^\d+$/.test(_cq.days || "")) cx.days = _cq.days;
-    const cxOn = !!(cx.kind || cx.scan || cx.days);
+    if (/^\d+$/.test(_cq.target || "")) cx.target = _cq.target;   // #changes?target=N — one seed's changes (Exposure tiles)
+    const cxOn = !!(cx.kind || cx.scan || cx.days || cx.target);
     if (cxOn && state.tbl_changes) state.tbl_changes.page = 1;
+    const seedLbl = cx.target ? await api("/targets/" + cx.target).then((t) => t.label || t.value || "Seed #" + cx.target).catch(() => "Seed #" + cx.target) : "";
+    if (viewStale(v)) return;
+    const noSeed = "#changes" + (() => { const o = { ...cx }; delete o.target; const q = new URLSearchParams(o).toString(); return q ? "?" + q : ""; })();
     const cxChip = (vv) => { if (vv.querySelector("[data-chfilter]")) return; const what = cx.kind ? devStyle(cx.kind.split("|")[0]).tag : "All changes";
-      vv.firstElementChild.insertAdjacentHTML("afterbegin", `<div data-chfilter class="card px-4 py-2.5 flex flex-wrap items-center gap-2 text-[12.5px]"><span class="text-muted">Showing</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(what)}</span>${cx.scan ? `<span class="text-muted">from scan ${cx.scan.split("|").map((x) => "#" + esc(x)).join(", ")}</span>` : ""}${cx.days ? `<span class="text-muted">in the last ${plural(+cx.days, "day")}</span>` : ""}<a href="#changes" class="ml-auto text-accent font-medium hover:underline">Show all changes</a></div>`); };
+      vv.firstElementChild.insertAdjacentHTML("afterbegin", `<div data-chfilter class="card px-4 py-2.5 flex flex-wrap items-center gap-2 text-[12.5px]"><span class="text-muted">Showing</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(what)}</span>${cx.target ? `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-surface2 pl-2 pr-1 py-0.5 text-fg2">${ph("crosshair", "text-[12px] text-muted")}Seed: <b class="font-medium text-fg max-w-[220px] truncate" title="${esc(seedLbl)}">${esc(seedLbl)}</b><a href="${esc(noSeed)}" class="grid place-items-center size-4 rounded-full text-muted hover:text-crit" aria-label="Remove the seed filter">${ph("x", "text-[11px]")}</a></span>` : ""}${cx.scan ? `<span class="text-muted">from scan ${cx.scan.split("|").map((x) => "#" + esc(x)).join(", ")}</span>` : ""}${cx.days ? `<span class="text-muted">in the last ${plural(+cx.days, "day")}</span>` : ""}<a href="#changes" class="ml-auto text-accent font-medium hover:underline">Show all changes</a></div>`); };
     await tableView(v, "changes", "/changes", [
     ["at", "When", (r) => `<span class="text-fg2 whitespace-nowrap">${rel(r.at)}</span>`],
     ["kind", "Change", (r) => { const m = devStyle(r.kind); return `<span class="inline-block rounded-md px-2 py-1 text-[11.5px] font-medium leading-tight ${m.cls}">${esc(m.tag)}</span>`; }],
@@ -4183,8 +4187,13 @@ const VIEWS = {
     if (F.triaged !== undefined) delete F.triaged;
     if (F.ppage == null) F.ppage = 1;
     const SEVS = ["critical", "high", "medium", "low", "info"];
+    // #events?target=N — one seed's events (its changes by the rule the Exposure tiles count by, and their alerts)
+    const evTarget = /^\d+$/.test((state.routeQuery || {}).target || "") ? state.routeQuery.target : "";
+    const evSeedLbl = evTarget ? await api("/targets/" + evTarget).then((t) => t.label || t.value || "Seed #" + evTarget).catch(() => "Seed #" + evTarget) : "";
+    if (viewStale(v)) return;
     const qsFor = (evidence, page, size) => {
       const qs = new URLSearchParams({ page, size, evidence });
+      if (evTarget) qs.set("target", evTarget);
       if (F.sev.length) qs.set("severity", F.sev.join("|"));
       if (F.status) qs.set("status", F.status);
       if (F.q) qs.set("q", F.q);
@@ -4241,6 +4250,7 @@ const VIEWS = {
       <section class="card">
         <div class="flex flex-wrap items-center gap-2 px-4 py-2.5">
           <span class="text-[11px] uppercase tracking-wide font-semibold text-muted mr-1">Filters</span>
+          ${evTarget ? `<span class="inline-flex items-center gap-1 h-7 rounded-full border border-border bg-surface2 pl-2 pr-1 text-[12px] text-fg2">${ph("crosshair", "text-[12px] text-muted")}Seed: <b class="font-medium text-fg max-w-[200px] truncate" title="${esc(evSeedLbl)}">${esc(evSeedLbl)}</b><a href="#events" class="grid place-items-center size-4 rounded-full text-muted hover:text-crit" aria-label="Remove the seed filter">${ph("x", "text-[11px]")}</a></span><span class="h-5 w-px bg-border mx-1"></span>` : ""}
           ${SEVS.map((s) => `<button data-sev="${s}" class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors border-transparent hover:bg-[#f3f4f6]">
             <span class="size-2 rounded-full" style="background:${SEVC[s]}"></span><span class="capitalize text-[#3c4048]">${s}</span><b data-sevn="${s}" class="tnum text-[#b0b6bf]">0</b></button>`).join("")}
           <span class="h-5 w-px bg-[#e4e6eb] mx-1"></span>
@@ -4762,7 +4772,7 @@ function gauge(id, color, pct) {
 }
 
 // old route ids that no longer have a page of their own — redirected, never "Page not found"
-const ROUTE_ALIASES = { console: "dashboard", modules: "settings" };   // #scans = Scan Records (ops.js), #remediation = Remediation Hub (remed.js)
+const ROUTE_ALIASES = { console: "dashboard", modules: "settings", surface: "assets" };   // #surface: the retired sampled Surface inventory   // #scans = Scan Records (ops.js), #remediation = Remediation Hub (remed.js)
 
 /* modules this deployment turns off (production edition: EASM_EDITION / EASM_HIDE_MODULES on the server). Their code
    stays; they leave the rail and their links land on the overview. */

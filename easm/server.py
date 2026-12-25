@@ -3631,6 +3631,10 @@ def changes(request: Request):
         if sids:
             w.append(f"c.scan_id IN ({','.join('?' * len(sids))})")
             prm += sids
+    if str(p.get("target") or "").isdigit():   # #changes?target=N — one seed's changes (its scans' or on its hosts)
+        sq, sp = db.seed_change_sql(int(p["target"]), "c")
+        w.append(sq)
+        prm += sp
     if str(p.get("days") or "").isdigit() and 0 < int(p["days"]) <= 3650:   # #changes?days=7 — the last N days
         w.append("c.at>=?")
         prm.append(db.iso(db.now() - timedelta(days=int(p["days"]))))
@@ -4931,6 +4935,15 @@ def events(request: Request):
     rows = _event_rows(p.get("status") or "any")
     if p.get("ip"):
         rows = [r for r in rows if r["ip"] == p["ip"]]
+    if str(p.get("target") or "").isdigit():
+        # one seed's events: its changes by the same rule as #changes?target=N (db.seed_change_sql), and the alerts
+        # raised from those changes or on its hosts
+        sq, sp = db.seed_change_sql(int(p["target"]), "c")
+        cids = {r["id"] for r in db.rows(f"SELECT c.id FROM changes c WHERE {sq}", sp)}
+        hsql, hprm = db.seed_host_sql(int(p["target"]), "h")
+        ips = {r["ip"] for r in db.rows(f"SELECT h.ip FROM hosts h WHERE {hsql}", hprm)}
+        rows = [r for r in rows if (r["src"] == "change" and int(str(r["id"])[1:]) in cids)
+                or (r["src"] == "alert" and (r.get("change_id") in cids or r.get("ip") in ips))]
     q = (p.get("q") or "").lower()
     if q:
         rows = [r for r in rows if q in (str(r["title"]) + str(r["detail"]) + str(r["ip"]) + str(r["kind"])).lower()]

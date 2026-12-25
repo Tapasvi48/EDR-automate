@@ -124,9 +124,11 @@ def build(target_id=None, kind="active"):
         qm = ",".join("?" * len(scan_ids))
         cw, cp = f"c.scan_id IN ({qm})", list(scan_ids)
         if tid is not None:
-            # a scan row may cover several seeds: keep the changes on this seed's hosts (or made by its own scan)
-            cw += " AND (s.target_id=?" + hs.replace(" AND ip IN", " OR c.ip IN") + ")"
-            cp += [tid, *hp]
+            # a scan row may cover several seeds: keep the changes on this seed's hosts (or made by its own scan) —
+            # db.seed_change_sql, the same rule #changes?target=N filters by, so each tile equals its list's total
+            sq, sp = db.seed_change_sql(tid, "c")
+            cw += " AND " + sq
+            cp += sp
         known = {k: g for g, ks in _CHANGE_GROUPS.items() for k in ks}
         for kind, n in c.execute(f"SELECT c.kind, COUNT(*) FROM changes c LEFT JOIN scans s ON s.id=c.scan_id WHERE {cw} GROUP BY c.kind", cp):
             since[known.get(kind, "other")] += n

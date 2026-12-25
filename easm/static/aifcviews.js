@@ -13,12 +13,6 @@
   const aiHref = (h) => String(h || "").replace(/^#/, "");
   const scoreColor = (s) => (s >= 80 ? "#b3261e" : s >= 55 ? "#ea580c" : s >= 30 ? "#c77700" : "#1e7f4f");
 
-  /* a small FireCompass-style tab strip: buttons that swap a panel without a page reload */
-  function fcTabs(host, tabs, active, onpick) {
-    host.innerHTML = tabs.map(([k, l, n]) => `<button data-fct="${k}" class="fc-tab ${k === active ? "active" : ""}">${l}${n != null ? ` <span class="fc-tabn">${fmt(n)}</span>` : ""}</button>`).join("");
-    host.querySelectorAll("[data-fct]").forEach((b) => b.onclick = () => onpick(b.dataset.fct));
-  }
-
   /* a plain, dense table used inside the tab panels (FireCompass data-grid look) */
   function fcTable(cols, rows, emptyMsg) {
     if (!rows.length) return `<div class="px-5 py-12 text-center text-[13px] text-[#6b7280]">${esc(emptyMsg || "Nothing recorded for this tab yet.")}</div>`;
@@ -199,142 +193,13 @@
     v.querySelectorAll("[data-ahost]").forEach((b) => b.onclick = () => asIpPanel(b.dataset.ahost));
   }
 
-  /* ---------------------------------------------------------------- Surface Inventory — FireCompass rich per-target tabs ---------------------------------------------------------------- */
-  const SUF_TABS = [["dom", "Domains"], ["sub", "SubDomains"], ["ips", "Active IPs"], ["net", "NetBlocks"], ["ports", "Ports"], ["apps", "Web Apps"], ["dns", "DNS"], ["leak", "Leaked"], ["api", "APIs"]];
-
-  async function surface(v) {
-    const [tg, hs] = await Promise.all([
-      api("/domains").catch(() => ({ rows: [] })),
-      api("/hosts?size=600").catch(() => ({ rows: [] })),
-    ]);
-    const targets = tg.rows || [];
-    const ipsByTarget = {}; (hs.rows || []).forEach((h) => { const k = h.target_id; (ipsByTarget[k] = ipsByTarget[k] || []).push(h.ip); });
-    // the bare value (strip CIDR) is the domain / ip we filter everything else by
-    const baseOf = (t) => String(t.value || "").replace(/\/.*$/, "");
-    const isNet = (t) => /\/\d/.test(String(t.value || "")) || /^[0-9.]+$/.test(baseOf(t));
-    const q = state.routeQuery || {};   // deep-link: #surface?target=<id|value>&tab=<key>
-    const qT = q.target != null ? targets.find((t) => String(t.id) === String(q.target) || t.value === q.target) : null;
-    if (qT) state.sufSel = qT.id;
-    else state.sufSel = targets.some((t) => t.id === state.sufSel) ? state.sufSel : (targets[0] || {}).id;
-    v.innerHTML = `<div class="grid lg:grid-cols-[300px_minmax(0,1fr)] gap-4 items-start anim">
-      <div class="r7card overflow-hidden flex flex-col" style="max-height:min(80dvh,760px)">
-        <div class="px-4 py-3.5 text-[14px] font-semibold flex items-center gap-2" style="color:${INK};border-bottom:1px solid ${HAIR}">${ph("stack", "text-[16px]" )}Surfaces<span class="ml-auto text-[12px] font-normal" style="color:${GRAY}">${fmt(targets.length)}</span></div>
-        <div id="suf-list" class="flex-1 overflow-y-auto divide-y" style="border-color:${HAIR2}"></div></div>
-      <div class="r7card overflow-hidden min-w-0" id="suf-panel"><div class="px-5 py-16 text-center text-[13px]" style="color:${GRAY}">Select a surface to inspect its inventory.</div></div></div>`;
-    const listEl = $("#suf-list", v);
-    listEl.innerHTML = targets.length ? targets.map((t) => { const sel = t.id === state.sufSel;
-      return `<button data-suf="${t.id}" class="w-full text-left px-4 py-3 hover:bg-surface2/50 transition-colors ${sel ? "bg-surface2" : ""}">
-        <div class="flex items-center gap-2"><span class="text-[13px] font-medium truncate" style="color:${INK}">${esc(t.label || t.value)}</span>
-          <span class="ml-auto text-[10.5px] uppercase tracking-wide px-1.5 py-0.5 rounded" style="background:${isNet(t) ? "#eef0f3" : "#fdece0"};color:${isNet(t) ? INK2 : RUST}">${esc(t.kind || (isNet(t) ? "net" : "domain"))}</span></div>
-        <div class="text-[11.5px] mt-1 flex items-center gap-3" style="color:${GRAY}"><span class="font-mono">${esc(t.value)}</span><span>${fmt(t.hosts || 0)} hosts</span>${t.subdomains ? `<span>${fmt(t.subdomains)} subs</span>` : ""}</div></button>`; }).join("")
-      : `<div class="px-4 py-12 text-center text-[12.5px]" style="color:${GRAY}">No surfaces. Add a domain or IP target to build the inventory.</div>`;
-    listEl.querySelectorAll("[data-suf]").forEach((b) => b.onclick = () => { state.sufSel = +b.dataset.suf; render(); });
-
-    const t = targets.find((x) => x.id === state.sufSel);
-    const panel = $("#suf-panel", v);
-    if (!t) return;
-    const base = baseOf(t), ips = ipsByTarget[t.id] || [];
-    state.sufTab = (q.tab && SUF_TABS.some(([k]) => k === q.tab)) ? q.tab : (state.sufTab || "dom");
-    const tabHost = `<div class="px-4 pt-4"><div class="flex items-center gap-2.5 flex-wrap mb-3"><span style="color:${ORANGE}">${ph("compass", "text-[18px]")}</span>
-      <span class="text-[16px] font-semibold" style="color:${INK}">${esc(t.label || t.value)}</span>
-      <span class="font-mono text-[12px] px-2 py-0.5 rounded-md" style="background:${HAIR2};color:${INK2}">${esc(t.value)}</span>
-      <button id="suf-new" class="ml-2 inline-flex items-center gap-1.5 text-[12px] px-2.5 py-1 rounded-md border transition-colors" style="${state.sufNew ? `border-color:${ORANGE};color:${ORANGE};background:#fdece0` : `border-color:${HAIR};color:${INK2};background:#fff`}">${ph("funnel", "text-[13px]")}Newly added domains</button>
-      <span class="ml-auto text-[12.5px]" style="color:${GRAY}">last scan ${t.last_scan_at ? rel(t.last_scan_at) : "never"}</span></div>
-      <div id="suf-tabs" class="flex flex-wrap gap-1 border-b" style="border-color:${HAIR}"></div></div>
-      <div id="suf-body"><div class="px-5 py-12 text-center text-[13px]" style="color:${GRAY}"><span class="inline-flex items-center gap-2">${ph("circle-notch", "text-[16px] spin")}Loading…</span></div></div>`;
-    panel.innerHTML = tabHost;
-    $("#suf-new", v).onclick = () => { state.sufNew = !state.sufNew; load(); };
-
-    const drawTabs = (counts) => fcTabs($("#suf-tabs", v), SUF_TABS.map(([k, l]) => [k, l, counts[k]]), state.sufTab, (k) => { state.sufTab = k; load(); });
-    const load = async () => {
-      const [sd, dns, nb, pr, wb, lk] = await Promise.all([
-        api("/subdomains?target_id=" + t.id).catch(() => ({ rows: [] })),
-        api("/dns?q=" + encodeURIComponent(base) + "&size=300").catch(() => ({ rows: [] })),
-        api("/netblocks").catch(() => ({ rows: [] })),
-        api("/ports?state=open&size=800").catch(() => ({ rows: [] })),
-        api("/web?size=400").catch(() => ({ rows: [] })),
-        api("/leaked?q=" + encodeURIComponent(base.split(".").slice(-2).join(".")) + "&size=200").catch(() => ({ rows: [] })),
-      ]);
-      const ipset = new Set(ips);
-      const ports = (pr.rows || []).filter((r) => ipset.has(r.ip) || r.ip === base);
-      const webs = (wb.rows || []).filter((r) => ipset.has(r.ip) || r.ip === base);
-      const apis = webs.filter((r) => /api|graphql|rest|\/v\d/i.test((r.url || "") + " " + (r.tech || "")));
-      const prefixes = new Set(ips.map((ip) => ip.split(".").slice(0, 3).join(".")).filter(Boolean));
-      const netb = (nb.rows || []).filter((r) => prefixes.has(r.netblock.split(".").slice(0, 3).join(".")));
-      const domAll = targets.filter((x) => !isNet(x));
-      const domRows = state.sufNew ? domAll.filter((x) => x.created_at && Date.now() - tsDate(x.created_at) < 30 * 864e5) : domAll;
-      const counts = { dom: domAll.length, sub: (sd.rows || []).length, ips: ips.length, net: netb.length, ports: ports.length, apps: webs.length, dns: (dns.rows || []).length, leak: (lk.rows || []).length, api: apis.length };
-      drawTabs(counts);
-      const body = $("#suf-body", v);
-      const mono = (s) => `<span class="font-mono text-[12.5px]" style="color:${INK}">${esc(s)}</span>`;
-      // breached account names are masked by default; the reveal toggle shows them in full.
-      const mask = (s, keep = 2) => { s = String(s || ""); if (!s) return "—"; if (s.length <= keep + 1) return "*".repeat(s.length); return s.slice(0, keep) + "*".repeat(Math.max(3, s.length - keep - 1)) + s.slice(-1); };
-      const maskUser = (a) => { a = String(a || ""); const at = a.indexOf("@"); if (at < 0) return mask(a); const loc = a.slice(0, at), dom = a.slice(at); return (loc.length <= 2 ? mask(loc) : loc.slice(0, 2) + "*".repeat(Math.max(3, loc.length - 3)) + loc.slice(-1)) + dom; };
-      if (state.sufTab === "dom") {
-        const certNote = (d) => d == null ? "" : d < 0
-          ? `<div class="text-[11.5px] mt-1 inline-flex items-center gap-1" style="color:#b3261e">${ph("warning-circle", "text-[12px]")}Cert expired ~${fmt(Math.max(1, Math.round(-d / 30)))} mo ago</div>`
-          : d <= 30 ? `<div class="text-[11.5px] mt-1 inline-flex items-center gap-1" style="color:#ea580c">${ph("warning-circle", "text-[12px]")}Cert expires in ${fmt(d)} days</div>` : "";
-        const tagsCell = (a) => { a = a || []; const s = a.slice(0, 2).map((x) => `<span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-medium mr-1" style="background:${HAIR2};color:${INK2}">${esc(x)}</span>`).join(""); return (s || `<span style="color:${GRAY}">—</span>`) + (a.length > 2 ? `<span class="text-[10.5px]" style="color:${GRAY}">+${a.length - 2}</span>` : ""); };
-        body.innerHTML = fcTable(["Domain", "Tags", "Sub Domain", "Domain Expiry", "Registrant Details"], domRows.map((x, i) => [
-          `<button data-sufgo="${x.id}" class="font-mono text-[13px] hover:underline text-left" style="color:${INK}">${esc(x.value)}</button><div class="text-[11.5px] mt-0.5 font-medium" style="color:${INDIGO}">Obs: ${fmt(x.hosts || 0)}&ensp;Ins: ${fmt(x.subdomains || 0)}</div>${certNote(x.cert_days)}`,
-          tagsCell(x.tags),
-          `<button data-sufsub="${x.id}" class="hover:underline tnum" style="color:${INDIGO}">${fmt(x.subdomains || 0)}</button>`,
-          `<span id="wx-${i}" class="text-[12.5px]" style="color:${GRAY}">${ph("circle-notch", "text-[12px] spin")} looking up…</span>`,
-          `<span id="wr-${i}" class="text-[12.5px]" style="color:${GRAY}">—</span>`,
-        ]), state.sufNew ? "No domains added in the last 30 days." : "No registered-domain surfaces yet — add a domain seed to build the tree.");
-        body.querySelectorAll("[data-sufgo]").forEach((b) => b.onclick = () => { state.sufSel = +b.dataset.sufgo; render(); });
-        body.querySelectorAll("[data-sufsub]").forEach((b) => b.onclick = () => { state.sufSel = +b.dataset.sufsub; state.sufTab = "sub"; render(); });
-        domRows.forEach(async (x, i) => {
-          try {
-            const w = await api("/whois?domain=" + encodeURIComponent(baseOf(x)));
-            const d = (w && w.whois) || {};
-            const e = $("#wx-" + i, v), r = $("#wr-" + i, v);
-            if (e) e.innerHTML = d.expiry ? `<span style="color:${INK2}">${esc(d.expiry)}</span>` : `<span style="color:${GRAY}">—</span>`;
-            if (r) r.innerHTML = d.registrar ? `<span style="color:${INK2}">${esc(d.registrar)}</span>` : `<span style="color:${GRAY}">—</span>`;
-          } catch { /* offline — leave the dash */ }
-        });
-      } else if (state.sufTab === "sub") body.innerHTML = fcTable(["Sub-domain", "Resolved IPs", "Source", "First seen", "Last seen"],
-        (sd.rows || []).map((r) => [mono(r.host), esc(((jparse(r.ips, []) || []).join(", ")) || "—"), `<span style="color:${INK2}">${esc(r.source || "—")}</span>`, `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`, `<span style="color:${GRAY}">${dshort(r.last_seen)}</span>`]),
-        "No sub-domains found. Passive recon runs when you add a registered-domain target.");
-      else if (state.sufTab === "ips") body.innerHTML = fcTable(["IP address", "Hosts up", "Open ports", "Risk", "Owner", "Last seen"],
-        (hs.rows || []).filter((h) => ipset.has(h.ip) || h.ip === base).map((h) => [mono(h.ip), `<span style="color:${INK2}">${h.up ? "Up" : "Down"}</span>`, `<span class="tnum" style="color:${INK2}">${fmt(h.open_ports || 0)}</span>`, riskPill(h.risk || 0), `<span style="color:${INK2}">${esc(h.org || h.asn_holder || "—")}</span>`, `<span style="color:${GRAY}">${rel(h.last_seen)}</span>`]),
-        "No live addresses resolved for this surface yet.");
-      else if (state.sufTab === "net") body.innerHTML = fcTable(["NetBlock", "Hosts", "Open ports", "Top risk", "ASN", "Holder", "Country"],
-        netb.map((r) => [mono(r.netblock), `<span class="tnum" style="color:${INK2}">${r.hosts}</span>`, `<span class="tnum" style="color:${INK2}">${r.ports}</span>`, riskPill(r.top_risk || 0), esc(r.asn || "—"), esc(r.asn_holder || r.org || "—"), esc(r.country || "—")]),
-        "No net-blocks spanned by this surface.");
-      else if (state.sufTab === "ports") body.innerHTML = fcTable(["IP", "Port", "Proto", "Service", "Product / version", "TLS", "Risk"],
-        ports.map((r) => [mono(r.ip), `<span class="tnum" style="color:${INK}">${r.port}</span>`, esc(r.proto || "tcp"), esc(r.service || "—"), esc([r.product, r.version].filter(Boolean).join(" ") || "—"), r.tls ? `<span class="pill-amber">TLS</span>` : `<span style="color:${GRAY}">—</span>`, riskPill(r.risk || 0)]),
-        "No open ports recorded on this surface.");
-      else if (state.sufTab === "apps") body.innerHTML = fcTable(["URL", "Status", "Title", "Server", "Tech", "WAF / CDN", "TLS grade"],
-        webs.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, esc(r.title || "—"), (r.server ? techChip(r.server) : "—"), techLine(jparse(r.tech, []) || [], 3), esc([r.waf, r.cdn].filter(Boolean).join(" / ") || "—"), r.tls_grade ? `<span class="flow-pill">${esc(r.tls_grade)}</span>` : "—"]),
-        "No fingerprinted web applications on this surface.");
-      else if (state.sufTab === "dns") body.innerHTML = fcTable(["Host", "Type", "Value", "First seen", "Last seen"],
-        (dns.rows || []).map((r) => [mono(r.host), `<span class="flow-pill">${esc(r.type)}</span>`, `<span class="break-all" style="color:${INK2}">${esc(r.value)}</span>`, `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`, `<span style="color:${GRAY}">${dshort(r.last_seen)}</span>`]),
-        "No DNS records resolved for this surface.");
-      else if (state.sufTab === "leak") {
-        const rv = !!state.sufLeakReveal, rows = lk.rows || [];
-        const bar = `<div class="flex items-center gap-2 px-5 py-3 flex-wrap" style="border-bottom:1px solid ${HAIR}">
-          <span class="text-[15px] font-semibold" style="color:${INK}">Leaked Credentials <span style="color:${GRAY};font-weight:400">(${fmt(rows.length)})</span></span>
-          <button id="leak-reveal" class="ml-auto inline-flex items-center gap-1.5 text-[12.5px] px-3 py-1.5 rounded-md border transition-colors" style="${rv ? `border-color:${ORANGE};color:${ORANGE};background:#fdece0` : `border-color:${HAIR};color:${INK2};background:#fff`}" aria-pressed="${rv}">${ph(rv ? "eye-slash" : "eye", "text-[14px]")}Show account names</button></div>`;
-        // Aether stores which account leaked where, never a password: the import path discards that column.
-        body.innerHTML = bar + fcTable(["Account", "Source", "Created At", "Last Breach Date"], rows.map((r) => [
-          `<span class="font-mono text-[12.5px]" style="color:${INK}">${esc(rv ? r.account : maskUser(r.account))}</span>`,
-          `<span style="color:${INK2}">${esc(r.source || "—")}</span>`,
-          `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`,
-          `<span style="color:${INK2}">${esc(r.breach_date || "—")}</span>`,
-        ]), "No leaked credentials matched to this surface.");
-        $("#leak-reveal", body).onclick = () => { state.sufLeakReveal = !rv; load(); };
-      }
-      else body.innerHTML = fcTable(["Endpoint", "Method hint", "Owning app", "Status", "Tech"],
-        apis.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="flow-pill">GET</span>`, esc(r.title || r.server || r.ip), `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, techLine(jparse(r.tech, []) || [], 2)]),
-        "No API endpoints fingerprinted on this surface.");
-    };
-    await load();
-  }
+  /* The old per-seed "Surface inventory" (#surface) is retired: it counted from the first 600 hosts, 800 ports and 400 web
+     rows, so its tabs undercounted any real surface, and no page linked to it. #surface now redirects to #assets
+     (ROUTE_ALIASES in app.js), whose lists count on the server. */
 
   /* ---------------------------------------------------------------- register the views + re-deep-link guard ---------------------------------------------------------------- */
-  const AI_ROUTES = ["ai", "nlquery", "anomaly", "surface"];
-  Object.assign(VIEWS, { ai: aiCenter, nlquery, anomaly, surface });
+  const AI_ROUTES = ["ai", "nlquery", "anomaly"];
+  Object.assign(VIEWS, { ai: aiCenter, nlquery, anomaly });
 
   try {
     const vw = document.getElementById("view");

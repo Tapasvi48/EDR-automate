@@ -542,7 +542,7 @@ def discoveries_all(kind=vulnview.DEFAULT_KIND):
     seed_names = {str(t["value"]).strip().lower() for t in seeds if db.parse_scope(t["value"])[0] == "host"}
     sev_ip = {r["ip"]: r["r"] for r in db.rows(f"""SELECT v.ip, MAX(CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
                      WHEN 'medium' THEN 3 WHEN 'low' THEN 2 WHEN 'info' THEN 1 ELSE 0 END) r FROM vulns v
-                     WHERE v.status='open' AND {NOT_TELCO} AND {vulnview.evidence_sql(kind, 'v')} GROUP BY v.ip""")}
+                     WHERE {vulnview.open_sql('v')} AND {vulnview.evidence_sql(kind, 'v')} GROUP BY v.ip""")}
     review = {(r["kind"], r["value"]): r for r in db.rows("SELECT * FROM asset_review")}
     out = {}
 

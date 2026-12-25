@@ -237,10 +237,10 @@ def emergent(c, kind=vulnview.DEFAULT_KIND):
                    CASE MIN(CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END)
                         WHEN 0 THEN 'critical' WHEN 1 THEN 'high' WHEN 2 THEN 'medium' WHEN 3 THEN 'low' ELSE 'info' END severity, COUNT(*) n, COUNT(DISTINCT ip) hosts,
                    MIN(first_seen) first_seen, MAX(epss) epss
-            FROM vulns WHERE status='open' AND kev=1 AND first_seen>=? AND {_fk(kind)}
+            FROM vulns WHERE {vulnview.open_sql('')} AND kev=1 AND first_seen>=? AND {_fk(kind)}
             GROUP BY vuln_id ORDER BY hosts DESC, n DESC, vuln_id LIMIT 50""", (cut,))]
     tot = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip), COUNT(DISTINCT vuln_id) FROM vulns
-                        WHERE status='open' AND kev=1 AND first_seen>=? AND {_fk(kind)}""", (cut,)).fetchone()
+                        WHERE {vulnview.open_sql('')} AND kev=1 AND first_seen>=? AND {_fk(kind)}""", (cut,)).fetchone()
     try:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(cut).replace("Z", "+00:00"))).total_seconds()
     except ValueError:

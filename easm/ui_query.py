@@ -1204,7 +1204,7 @@ def hygiene():
     add("Domains", True, f"""SELECT COALESCE(NULLIF(s.source,''),'—') src, COUNT(*) total, COUNT(DISTINCT LOWER(s.host)) uniq,
                              {tail.format(x='s.last_seen')} FROM subdomains s GROUP BY 1 ORDER BY total DESC""")
     add("Findings", True, f"""SELECT COALESCE(NULLIF(v.source,''),'—') src, COUNT(*) total, COUNT(DISTINCT v.ip || ':' || v.port || ':' || v.vuln_id) uniq,
-                             {tail.format(x='v.last_seen')} FROM vulns v WHERE v.status='open' AND v.vuln_id NOT LIKE 'telco-exposure-%'
+                             {tail.format(x='v.last_seen')} FROM vulns v WHERE {vulnview.open_sql('v')}
                              GROUP BY 1 ORDER BY total DESC""")
     return {"rows": rows, "generated_at": db.iso()}
 

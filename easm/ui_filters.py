@@ -18,7 +18,7 @@ SQL lists (hosts, services, findings, inventory) apply the filters in SQL throug
 Python lists (certificates, web exposure) filter the row dicts they already build. Read-only."""
 import re
 
-from . import db
+from . import db, vulnview
 
 VALUES_DEFAULT = 200
 VALUES_MAX = 1000
@@ -85,7 +85,7 @@ SQL_LISTS = {
             "country": C("h.country", param="country"),
             "os": C("h.os_guess"),
             "netname": C("h.netname"),
-            "findings": C(f"(SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND {NOT_TELCO})", num=True, order="value_desc"),
+            "findings": C(f"(SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vulnview.open_sql('v')})", num=True, order="value_desc"),
             "risk": C("COALESCE(h.risk,0)", num=True, order="value_desc"),
             "first_seen": _date("h.first_seen"), "last_seen": _date("h.last_seen"),
             "attribution": C("LOWER(COALESCE(NULLIF(h.attribution,''),'unverified'))", param="attribution"),
@@ -146,7 +146,7 @@ SQL_LISTS = {
             "ip": C("a.ip", order="MIN(COALESCE(a.sk,0))"),
             "risk": C("a.risk", num=True, order="value_desc"),
             "findings": C(f"(CASE WHEN a.kind='domain' THEN 0 ELSE (SELECT COUNT(*) FROM vulns v WHERE v.ip=a.ip AND "
-                          f"(a.port IS NULL OR v.port=a.port) AND v.status='open' AND {NOT_TELCO}) END)", num=True, order="value_desc"),
+                          f"(a.port IS NULL OR v.port=a.port) AND {vulnview.open_sql('v')}) END)", num=True, order="value_desc"),
             "first_seen": _date("a.fs"), "last_seen": _date("a.ls"),
             "target": C("a.tid", param="target", special="seed", num=True),
             "source": C(param="source", special="source"),
