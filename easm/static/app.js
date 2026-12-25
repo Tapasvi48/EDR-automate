@@ -2956,7 +2956,7 @@ const VIEWS = {
         <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">
           <button data-sc-run="${r.id}" class="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("play", "text-[12px]")}Run now</button>
           ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="ml-1.5 inline-flex items-center h-8 px-2.5 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">Cancel</button>` : ""}
-          <a href="#assets?target=${r.id}" class="inline-flex items-center h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5">Assets</a>
+          <a href="#assets?target=${r.id}" class="inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-fg2 hover:text-accent hover:border-borderStrong transition-colors ml-1.5" title="This seed's assets" aria-label="Assets of ${esc(r.label || r.value)}">${ph("monitor", "text-[14px]")}</a>
           ${isAdmin_ ? `<button data-sc-del="${r.id}" class="ml-1.5 inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-muted hover:text-crit hover:border-crit/40 transition-colors" title="Delete this seed and its scan configuration">${ph("trash", "text-[14px]")}</button>` : ""}
           ${r.job ? `<a href="#artifacts?job=${r.job.job_id}" class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5" title="Commands this scan ran">${ph("scroll", "text-[12px]")}Artifacts</a>` : ""}</td></tr>`;
     };
@@ -2980,7 +2980,7 @@ const VIEWS = {
             <select id="sc-profile" title="Scan profile for Run now / Scan all seeds (this run only). On-demand policy = the steps saved on Scan Policies." class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <select id="sc-node" title="Run the selected scan on this server or on a remote scanner" class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
-        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1080px] w-full"><thead><tr class="border-b border-border text-left text-muted">
+        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1000px] w-full"><thead><tr class="border-b border-border text-left text-muted">
           <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="px-2 py-2.5 font-medium">Scanner</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
           <tbody id="sc-rows"></tbody></table></div></div>
       <div class="card p-5"><div class="text-[13.5px] font-medium mb-1">Recent runs</div><div class="text-[11.5px] text-muted mb-3">The last scans across every seed — pick a task above to drill into its assets.</div>
@@ -4111,7 +4111,7 @@ const VIEWS = {
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[220px]" title="${esc(own)}">${esc(own)}${r.country && r.country !== "—" ? ` <span class="text-muted">· ${esc(r.country)}</span>` : ""}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: r.asset && r.asset.os })}</span></td>
         <td class="px-2 py-3.5">${vtPill(r.vt)}</td>
-        <td class="px-2 py-3.5">${pub ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>` : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`}</td>
+        <td class="px-2 py-3.5">${pub ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium bg-good/12 text-good">${ph("check-circle", "text-[13px]")}True</span>` : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium bg-surface2 text-fg2">${ph("prohibit", "text-[13px]")}False</span>`}</td>
         <td class="px-2 py-3.5 text-fg2">${cp || "—"}</td>
         <td class="px-2 py-3.5">${attrSelect(r.ip, attr, cp)}</td>
         <td class="px-2 py-3.5">${tagsCell(r.ip, r.tags)}</td>

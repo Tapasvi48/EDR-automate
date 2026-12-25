@@ -86,7 +86,8 @@
   /* ---------------------------------------------------------------- hero: Your Attack Surface */
   function hero(inv, since) {
     const tot = Math.max(1, inv.hosts || 1);
-    const pctOn = inv.hosts ? Math.max(3, Math.min(97, Math.round((inv.on_prem / tot) * 100))) : 50;
+    // a side with no hosts gets no bar at all (it used to keep a 3 % sliver, so "0 cloud assets" still drew cloud)
+    const pctOn = !inv.hosts ? 50 : !n0(inv.cloud) ? 100 : !n0(inv.on_prem) ? 0 : Math.max(3, Math.min(97, Math.round((inv.on_prem / tot) * 100)));
     return `<div class="r7card relative overflow-hidden">
       <div class="absolute inset-0 pointer-events-none bg-gradient-to-br from-surface via-surface to-accent/[.09]"></div>
       <div class="absolute -right-24 -bottom-28 size-[320px] rounded-full bg-accent/[.07] blur-3xl pointer-events-none"></div>
@@ -102,8 +103,8 @@
               <a href="#qips?cloud=0" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is not a cloud or hosting provider">${ph("buildings", "text-[19px] font-normal text-fg2")}${fmt(inv.on_prem)}</a>
               <a href="#qips?cloud=1" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is a cloud or hosting provider">${ph("cloud", "text-[19px] font-normal text-fg2")}${fmt(inv.cloud)}</a></div>
             <div class="mt-3 h-[9px] sm:h-[10px] rounded-full overflow-hidden flex gap-[2px] bg-surface2">
-              <div class="h-full rounded-l-full bg-accent" style="width:${pctOn}%"></div>
-              <div class="h-full rounded-r-full bg-accent2/60" style="width:${100 - pctOn}%"></div></div>
+              ${pctOn ? `<div class="h-full ${pctOn === 100 ? "rounded-full" : "rounded-l-full"} bg-accent" style="width:${pctOn}%"></div>` : ""}
+              ${pctOn < 100 ? `<div class="h-full ${pctOn ? "rounded-r-full" : "rounded-full"} bg-accent2/60" style="width:${100 - pctOn}%"></div>` : ""}</div>
             <div class="mt-2 flex justify-between text-[13px] text-fg2"><span>On-Premises Assets</span><span>Cloud Assets</span></div></div>
           <div class="ov-stats grid grid-cols-3 gap-x-3 sm:gap-x-9 gap-y-4 w-full sm:w-auto">
             ${statLink(inv.hosts, "Total Assets", "Assets", "#qips", "proved live by scans")}
@@ -337,7 +338,7 @@
         `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">${covSummary(cov)}${cov.categories.map(covTile).join("")}</div>` : ""}
       ${secHead("External Attack Surface", "#attacksurface", "View All")}
       <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5">
-        ${actionCard("globe-hemisphere-west", n0(inv.domains) + n0(inv.subdomains), "Domains", `Externally accessible domains and sub-domains${n0(inv.domains) ? ` · ${plural(n0(inv.domains), "seed")}` : ""}`, "#domains")}
+        ${actionCard("globe-hemisphere-west", inv.dns_names != null ? n0(inv.dns_names) : n0(inv.domains) + n0(inv.subdomains), "Domains", `Externally accessible domains and sub-domains${n0(inv.domains) ? ` · ${plural(n0(inv.domains), "seed")}` : ""}`, "#domains")}
         ${actionCard("wifi-high", n0(inv.hosts), "IP Addresses", "Externally accessible hosts proved live", "#qips")}
         ${actionCard("certificate", n0(inv.certificates), "Certificates", "SSL / TLS certificates on external hosts", "#certificates")}
         ${actionCard("plugs-connected", n0(inv.services), "Services", "Running services exposed on external hosts", "#qservices")}

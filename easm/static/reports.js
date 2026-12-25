@@ -7,7 +7,8 @@
     ["seeds", "Seeds & budget", "list-plus"]];
   const inp = "bg-white border border-border rounded-lg px-2.5 h-8 text-[12.5px] focus:border-[#2f6bed] focus:outline-none";
   const SEV = { critical: "#b3261e", high: "#d1702a", medium: "#c99a1e", low: "#2f6fb0", info: "#5a6273", unknown: "#5a6273" };
-  const sevPill = (s) => `<span class="inline-flex rounded px-1.5 py-px text-[11px] font-semibold text-white" style="background:${SEV[(s || "unknown").toLowerCase()] || SEV.unknown}">${esc(s || "unknown")}</span>`;
+  // the console's shared severity pill (token colours, readable in both themes); white on orange failed contrast in dark mode
+  const sevPill = (s) => (typeof badge === "function" ? badge(String(s || "unknown").toLowerCase()) : `<span class="inline-flex rounded px-1.5 py-px text-[11px] font-semibold text-white" style="background:${SEV[(s || "unknown").toLowerCase()] || SEV.unknown}">${esc(s || "unknown")}</span>`);
   const tile = (label, value, tone = "") => `<div class="rounded-lg bg-surface2 px-4 py-3 min-w-[130px]"><div class="text-[11.5px] text-muted">${esc(label)}</div><div class="text-[17px] font-semibold tnum ${tone}">${esc(value)}</div></div>`;
   const table = (cols, rows, empty) => rows.length ? `<div class="overflow-x-auto"><table class="w-full text-[12.5px]"><thead><tr class="text-left text-muted border-b border-border">${cols.map((c) => `<th class="px-2 py-2 font-medium">${esc(c[0])}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr class="border-b border-border/40">${cols.map((c) => `<td class="px-2 py-1.5 align-top">${c[1](r)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` : `<div class="text-[12.5px] text-muted py-4">${esc(empty || "Nothing to show.")}</div>`;
   const qs = (o) => Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");

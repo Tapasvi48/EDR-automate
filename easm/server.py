@@ -717,7 +717,8 @@ def _overview_build(kind="active"):
         "surfaces": _surface_split(kind),
         "edr": _edr_summary(),
         "scan_queue": _scan_queue(),
-        "last_scan": db.one("SELECT * FROM scans ORDER BY id DESC LIMIT 1"),
+        # the newest run by start time (a scan synced in from a laptop console gets a later id than a newer local run)
+        "last_scan": db.one("SELECT * FROM scans ORDER BY COALESCE(started_at,'') DESC, id DESC LIMIT 1"),
         "scanning": scanner.any_running() or bool(db.one("SELECT 1 FROM remote_jobs WHERE status IN ('queued','running') LIMIT 1")),
         "tools": _tool_flags(),
         "top_risky": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports WHERE state='open' ORDER BY risk DESC, ip LIMIT 10"""),

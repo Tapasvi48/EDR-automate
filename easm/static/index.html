@@ -417,7 +417,7 @@
       #view .card:has(> table), #view .r7card:has(> table) { max-width: 100%; }
       /* drawers and dialogs fill the phone instead of overflowing it */
       .easm-drawer.fixed { max-width: 100vw; }
-      [role="dialog"].fixed:not(.inset-0) { max-width: calc(100vw - 16px); }
+      [role="dialog"].fixed:not(.inset-0):not(.easm-drawer) { max-width: calc(100vw - 16px); }   /* side panels (.easm-drawer) take the full width */
       .r7tab { margin-right: 22px; font-size: 14.5px; }
       /* the fixed copyright bar costs 40 px of a phone screen */
       body > #app > footer.fixed { display: none; }

@@ -186,9 +186,18 @@ def _inventory(c, certs_total):
         "certificates": certs_total,
         "domains": one("SELECT COUNT(DISTINCT value) FROM targets WHERE kind IN ('domain','host')"),
         "subdomains": one("SELECT COUNT(*) FROM subdomains"),
+        # every DNS name the Domains list holds (sub-domains, live hosts' names, domain seeds, merged by name) — the
+        # number on the Overview's Domains card; domains + subdomains above missed the hosts' own names (62 vs 702)
+        "dns_names": _dns_names(c),
         "identities": len(names), "privileged_identities": priv,
         "seeds": one("SELECT COUNT(*) FROM targets WHERE enabled=1"),
     }
+
+
+def _dns_names(c):
+    from .ui_tables import _union   # the Domains list's own row source, so the two numbers cannot drift apart
+    u, prm = _union(["domain"], [], False)
+    return _int(c.execute(f"SELECT COUNT(*) FROM {u} a", prm).fetchone()[0])
 
 
 def _seeds(c, kind="active"):

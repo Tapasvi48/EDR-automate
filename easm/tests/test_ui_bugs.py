@@ -112,6 +112,25 @@ class BugSweepTests(unittest.TestCase):
         self.assertEqual([r["ip"] for r in self.get("/explore/hosts?cloud=1")["rows"]], ["10.0.0.3"])
         self.assertEqual(self.get("/explore/hosts?size=1")["total"], 3)   # any other value: no filter
 
+    def test_overview_last_scan_is_the_newest_run_not_the_highest_id(self):
+        """The header's "Last scan 5d ago" read the scan with the highest id; a run synced in later (or imported)
+        with an older start time made the console look idle for days."""
+        c = db.get_conn()
+        c.execute("INSERT INTO scans(id,target_id,status,started_at,finished_at) VALUES (1,1,'ok',?,?)",
+                  ("2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z"))
+        c.execute("INSERT INTO scans(id,target_id,status,started_at,finished_at) VALUES (2,1,'ok',?,?)",
+                  ("2026-12-19T10:00:00Z", "2026-12-19T10:30:00Z"))
+        c.commit()
+        self.assertEqual(self.get("/overview")["last_scan"]["id"], 1)
+
+    def test_overview_domains_card_counts_the_domains_list(self):
+        """The Domains card added seeds + sub-domains (62 on the demo) while the Domains list it opens also lists the
+        live hosts' own names (702)."""
+        inv = self.get("/overview/insights")["inventory"]
+        tabs = self.get("/explore/inventory?size=1")["tabs"]
+        self.assertEqual(inv["dns_names"], tabs["domain"])
+        self.assertEqual(inv["dns_names"], 3)   # demo.example (seed + host name, merged), a.demo.example, other.test
+
 
 if __name__ == "__main__":
     unittest.main()
