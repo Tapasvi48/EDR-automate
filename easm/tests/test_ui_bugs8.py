@@ -91,3 +91,47 @@ class Bugs8Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Bugs8StaticTests(unittest.TestCase):
+    """Front-end fixes of the round-8 sweep that have no server side: checked on the shipped source, so a merge that
+    drops one of them fails here (the browser checks were made with headless Chromium on the demo and an empty DB)."""
+
+    @staticmethod
+    def src(name):
+        with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "static", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_downloads_carry_the_active_passive_all_choice(self):
+        self.assertIn('fmodePath(path)', self.src("explorer.js"))
+
+    def test_late_answers_do_not_rewrite_another_pages_address(self):
+        ex = self.src("explorer.js")
+        self.assertIn("if (state.route !== route) return;", ex[ex.index("EX.setUrl = "):][:400])
+        self.assertIn("!v.isConnected) return;", self.src("tables.js"))
+        ops = self.src("ops.js")
+        deb = ops[ops.index("const debounce = "):][:400]
+        self.assertIn("state.route !== r", deb)
+
+    def test_server_paged_export_walks_every_page(self):
+        t = self.src("tables.js")
+        body = t[t.index("const exportAll = async"):][:900]
+        self.assertIn("size: 200", body)
+        self.assertIn("tableServerPaged", body)
+
+    def test_column_filters_live_in_the_address(self):
+        t = self.src("tables.js")
+        self.assertIn('u.set("cf_" + urlCol(+i)', t)
+        self.assertIn("state.routeQuery || {}).forEach(([k, x]) => { if (/^c[fq]_/.test(k)", t)
+        self.assertIn("sdSyncUrl", self.src("seeds.js"))
+
+    def test_viewer_cannot_change_write_dropdowns(self):
+        a = self.src("auth.js")
+        for sel in ("select[data-attr-ip]", "select[data-vuln]", "select[data-sc-cad]", "select[data-sc-node]", "select[data-sdprof]"):
+            self.assertIn(sel, a)
+
+    def test_tab_stays_inside_the_open_drawer(self):
+        self.assertIn('if (e.key !== "Tab") return;', self.src("app.js"))
+
+    def test_seed_asset_export_uses_the_seed_rule(self):
+        self.assertIn("new URLSearchParams({ target: t.id, format: \"csv\" })", self.src("seeds.js"))
