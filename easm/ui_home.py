@@ -41,8 +41,9 @@ CATEGORIES = [
      [("httpx", "httpx"), ("curl", "curl"), ("whatweb", "WhatWeb"), ("wafw00f", "wafw00f"), ("tlsx", "tlsx"),
       ("openssl", "OpenSSL"), ("sslscan", "sslscan"), ("testssl", "testssl.sh"), ("katana", "katana"),
       ("hakrawler", "hakrawler"), ("gospider", "gospider"), ("xnlinkfinder", "xnLinkFinder")]),
-    ("vulns", "Vulnerability checks", "shield-warning", "Template, web-server and version-to-CVE checks",
-     [("nuclei", "nuclei"), ("nikto", "nikto"), ("zap", "OWASP ZAP baseline"), ("cve_match", "CVE match (versions)")]),
+    # the version-to-CVE matcher is retired (a version is not a finding, easm/vulnview.py): it is no tool to count here
+    ("vulns", "Vulnerability checks", "shield-warning", "Template, web-server and web-app checks",
+     [("nuclei", "nuclei"), ("nikto", "nikto"), ("zap", "OWASP ZAP baseline")]),
     ("passive", "Passive intel", "binoculars", "What internet databases already know about your addresses",
      [("internetdb", "InternetDB"), ("crtsh", "crt.sh"), ("rdap", "RDAP / WHOIS"), ("takeover", "Takeover check"),
       ("virustotal", "VirusTotal"), ("alienvault", "AlienVault OTX"), ("abuseipdb", "AbuseIPDB"), ("leakix", "LeakIX"),
@@ -159,11 +160,6 @@ def coverage():
         else:
             items = []
             for tkey, label in tools:
-                if tkey == "cve_match":
-                    on = str(s.get("cve_match_enabled", "1")) != "0"
-                    items.append(_item(tkey, label, "ready" if on else "off", "" if on else "switched off in Settings",
-                                       "#policies"))
-                    continue
                 status, note = _status(tkey, ts.get(tkey), s)
                 if status:
                     items.append(_item(tkey, label, status, note, "#connectors"))
@@ -232,6 +228,13 @@ def emergent(c, kind=vulnview.DEFAULT_KIND):
     if not cut or not c.execute(f"SELECT 1 FROM scans WHERE {ui_exposure._ENDED} AND id NOT IN ({qm}) LIMIT 1",
                                 ids).fetchone():
         return out
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(cut).replace("Z", "+00:00"))).total_seconds()
+    except ValueError:
+        age = 86400
+    days = max(1, math.ceil(age / 86400))
+    # the list links filter on whole days (?first_days=N, the newest N days, which take in the whole scan window): each CVE
+    # row opens its own new KEV findings, not every KEV finding of that CVE (it used to open 53 rows for a "6 hosts" row)
     rows = [dict(r) for r in c.execute(
         f"""SELECT vuln_id, MAX(name) name,
                    CASE MIN(CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END)
@@ -241,15 +244,10 @@ def emergent(c, kind=vulnview.DEFAULT_KIND):
             GROUP BY vuln_id ORDER BY hosts DESC, n DESC, vuln_id LIMIT 50""", (cut,))]
     tot = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip), COUNT(DISTINCT vuln_id) FROM vulns
                         WHERE {vulnview.open_sql('')} AND kev=1 AND first_seen>=? AND {_fk(kind)}""", (cut,)).fetchone()
-    try:
-        age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(cut).replace("Z", "+00:00"))).total_seconds()
-    except ValueError:
-        age = 86400
-    days = max(1, math.ceil(age / 86400))
     for r in rows:
-        r["href"] = _q("vulns", cve_id=r["vuln_id"], kev=1, evidence=kind) if str(r["vuln_id"]).upper().startswith("CVE-") \
-            else _q("vulns", q=r["vuln_id"], kev=1, evidence=kind)
-    out.update(n=_int(tot[2]), findings=_int(tot[0]), hosts=_int(tot[1]), items=rows[:6], since=cut,
+        r["href"] = _q("vulns", cve_id=r["vuln_id"], kev=1, evidence=kind, first_days=days) if str(r["vuln_id"]).upper().startswith("CVE-") \
+            else _q("vulns", q=r["vuln_id"], kev=1, evidence=kind, first_days=days)
+    out.update(n=_int(tot[2]), findings=_int(tot[0]), hosts=_int(tot[1]), items=rows[:6], since=cut, days=days,
                href=_q("vulns", kev=1, evidence=kind, first_days=days))
     return out
 
