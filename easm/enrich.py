@@ -1460,7 +1460,7 @@ ZAP_VERSION_ONLY_PLUGINS = {"20020"}
 # Options set on every run. Unknown keys are ignored by ZAP; the add-on removal in the image does not depend on them.
 # ZAP's own call-outs, all off (the egress DNS filter also blocks zaproxy.org): -silent (no unsolicited request at all,
 # ZAP_SILENT=1 in the environment too), -notel + callhome.tel.enabled=false (the call-home add-on's telemetry; the add-on
-# itself is mandatory in ZAP 2.16, deleting it stops ZAP from starting), and the update / news checks of the core
+# itself is mandatory in ZAP 2.16 and 2.17, deleting it stops ZAP from starting), and the update / news checks of the core
 # (start.*, names from ZAP's OptionsParamCheckForUpdates).
 ZAP_CONFIG = (
     "start.checkForUpdates=false", "start.checkAddonUpdates=false", "start.installAddonUpdates=false",

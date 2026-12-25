@@ -16,7 +16,7 @@
 # (subfinder), hakrawler (katana). Port engines: masscan + nmap (no naabu, no RustScan).
 # Optional (best effort): findomain (passive sub-domains), gospider (crawler), xnLinkFinder (endpoints).
 # OWASP ZAP (passive baseline only): its OAST add-on and active-scan rules deleted; the call-home add-on is mandatory in
-# ZAP 2.16 (deleting it stops ZAP from starting), so it stays with every call off (-silent, -notel, telemetry and update
+# ZAP 2.16 and 2.17 (deleting it stops ZAP from starting), so it stays with every call off (-silent, -notel, telemetry and update
 # checks configured off, its hosts blocked by the DNS filter).
 
 # ---- 1. Go build stage: the ProjectDiscovery tools (pinned), assetfinder, hakrawler + gospider and gau ----
@@ -198,11 +198,14 @@ RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
 # cross-platform release tarball from GitHub. Best-effort download: when the JRE or the download fails the build goes on
 # and the scan skips ZAP. After the install the OAST add-on (interactsh / BOAST callbacks) and the active-scan rule
 # add-ons (attack payloads; the plan never runs an active scan, this makes sure) are deleted. The call-home add-on is
-# KEPT: ZAP 2.16 refuses to start without it ("The mandatory add-on was not found: callhome"); its calls are off
-# instead (-silent, -notel, callhome.tel.enabled=false, start.checkForUpdates=false ..., ZAP_SILENT=1, and zaproxy.org
-# blocked by the DNS filter). ZAP must then start (-cmd -version), or the build fails. The mkdir works around the JRE's
-# postinst on slim images.
-ARG ZAP_VERSIONS="2.16.1 2.16.0"
+# KEPT: ZAP 2.16 and 2.17 refuse to start without it ("The mandatory add-on was not found: callhome"); its calls are
+# off instead (-silent, -notel, callhome.tel.enabled=false, start.checkForUpdates=false ..., ZAP_SILENT=1, and
+# zaproxy.org blocked by the DNS filter). ZAP must then start (-cmd -version), or the build fails. The mkdir works
+# around the JRE's postinst on slim images.
+# Versions are tried in order: 2.17.1 is the newest stable release (zaproxy.org/download, checked 2026-12-25; a ZAP
+# over a year past its release date prints "installation is over a year old"), 2.16.1 the fallback. The installed
+# version is written to /opt/zap/VERSION for the CI smoke test.
+ARG ZAP_VERSIONS="2.17.1 2.16.1"
 RUN mkdir -p /usr/share/man/man1 \
     && apt-get update \
     && { apt-get install -y --no-install-recommends \
@@ -217,7 +220,7 @@ RUN mkdir -p /usr/share/man/man1 \
         && curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 -o /tmp/zap.tgz \
              "https://github.com/zaproxy/zaproxy/releases/download/v${v}/ZAP_${v}_Linux.tar.gz" \
         && tar -xzf /tmp/zap.tgz -C /opt/zap --strip-components=1 \
-        && [ -f /opt/zap/zap.sh ] && break \
+        && [ -f /opt/zap/zap.sh ] && echo "$v" > /opt/zap/VERSION && break \
         || echo "WARN: ZAP ${v} download or unpack failed"; \
       done; \
       rm -f /tmp/zap.tgz; \
@@ -229,7 +232,9 @@ RUN mkdir -p /usr/share/man/man1 \
       chmod +x /opt/zap/zap.sh && ln -sf /opt/zap/zap.sh /usr/local/bin/zap.sh \
       && ZAP_SILENT=1 java -Xmx512m -jar "$(ls /opt/zap/zap-*.jar | tail -1)" -installdir /opt/zap -dir /tmp/zap-check \
            -cmd -silent -notel -config callhome.tel.enabled=false -config start.checkForUpdates=false -version \
-      && rm -rf /tmp/zap-check \
+           | tee /tmp/zap-version.txt \
+      && grep -qx "$(cat /opt/zap/VERSION)" /tmp/zap-version.txt \
+      && rm -rf /tmp/zap-check /tmp/zap-version.txt \
       && echo "ZAP installed and starts: $(ls /opt/zap/zap-*.jar)" \
       || { echo "ZAP is installed but does not start"; exit 1; }; \
     else \
