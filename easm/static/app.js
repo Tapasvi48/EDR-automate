@@ -3939,10 +3939,14 @@ const VIEWS = {
     if (/^[a-z_|-]+$/.test(_cq.kind || "")) cx.kind = _cq.kind;
     if (/^[\d|]+$/.test(_cq.scan || "")) cx.scan = _cq.scan;
     if (/^\d+$/.test(_cq.days || "")) cx.days = _cq.days;
-    const cxOn = !!(cx.kind || cx.scan || cx.days);
+    if (/^\d+$/.test(_cq.target || "")) cx.target = _cq.target;   // #changes?target=N — one seed's changes (Exposure tiles)
+    const cxOn = !!(cx.kind || cx.scan || cx.days || cx.target);
     if (cxOn && state.tbl_changes) state.tbl_changes.page = 1;
+    const seedLbl = cx.target ? await api("/targets/" + cx.target).then((t) => t.label || t.value || "Seed #" + cx.target).catch(() => "Seed #" + cx.target) : "";
+    if (viewStale(v)) return;
+    const noSeed = "#changes" + (() => { const o = { ...cx }; delete o.target; const q = new URLSearchParams(o).toString(); return q ? "?" + q : ""; })();
     const cxChip = (vv) => { if (vv.querySelector("[data-chfilter]")) return; const what = cx.kind ? devStyle(cx.kind.split("|")[0]).tag : "All changes";
-      vv.firstElementChild.insertAdjacentHTML("afterbegin", `<div data-chfilter class="card px-4 py-2.5 flex flex-wrap items-center gap-2 text-[12.5px]"><span class="text-muted">Showing</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(what)}</span>${cx.scan ? `<span class="text-muted">from scan ${cx.scan.split("|").map((x) => "#" + esc(x)).join(", ")}</span>` : ""}${cx.days ? `<span class="text-muted">in the last ${plural(+cx.days, "day")}</span>` : ""}<a href="#changes" class="ml-auto text-accent font-medium hover:underline">Show all changes</a></div>`); };
+      vv.firstElementChild.insertAdjacentHTML("afterbegin", `<div data-chfilter class="card px-4 py-2.5 flex flex-wrap items-center gap-2 text-[12.5px]"><span class="text-muted">Showing</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(what)}</span>${cx.target ? `<span class="inline-flex items-center gap-1 rounded-full border border-border bg-surface2 pl-2 pr-1 py-0.5 text-fg2">${ph("crosshair", "text-[12px] text-muted")}Seed: <b class="font-medium text-fg max-w-[220px] truncate" title="${esc(seedLbl)}">${esc(seedLbl)}</b><a href="${esc(noSeed)}" class="grid place-items-center size-4 rounded-full text-muted hover:text-crit" aria-label="Remove the seed filter">${ph("x", "text-[11px]")}</a></span>` : ""}${cx.scan ? `<span class="text-muted">from scan ${cx.scan.split("|").map((x) => "#" + esc(x)).join(", ")}</span>` : ""}${cx.days ? `<span class="text-muted">in the last ${plural(+cx.days, "day")}</span>` : ""}<a href="#changes" class="ml-auto text-accent font-medium hover:underline">Show all changes</a></div>`); };
     await tableView(v, "changes", "/changes", [
     ["at", "When", (r) => `<span class="text-fg2 whitespace-nowrap">${rel(r.at)}</span>`],
     ["kind", "Change", (r) => { const m = devStyle(r.kind); return `<span class="inline-block rounded-md px-2 py-1 text-[11.5px] font-medium leading-tight ${m.cls}">${esc(m.tag)}</span>`; }],
@@ -4183,8 +4187,13 @@ const VIEWS = {
     if (F.triaged !== undefined) delete F.triaged;
     if (F.ppage == null) F.ppage = 1;
     const SEVS = ["critical", "high", "medium", "low", "info"];
+    // #events?target=N — one seed's events (its changes by the rule the Exposure tiles count by, and their alerts)
+    const evTarget = /^\d+$/.test((state.routeQuery || {}).target || "") ? state.routeQuery.target : "";
+    const evSeedLbl = evTarget ? await api("/targets/" + evTarget).then((t) => t.label || t.value || "Seed #" + evTarget).catch(() => "Seed #" + evTarget) : "";
+    if (viewStale(v)) return;
     const qsFor = (evidence, page, size) => {
       const qs = new URLSearchParams({ page, size, evidence });
+      if (evTarget) qs.set("target", evTarget);
       if (F.sev.length) qs.set("severity", F.sev.join("|"));
       if (F.status) qs.set("status", F.status);
       if (F.q) qs.set("q", F.q);
@@ -4241,6 +4250,7 @@ const VIEWS = {
       <section class="card">
         <div class="flex flex-wrap items-center gap-2 px-4 py-2.5">
           <span class="text-[11px] uppercase tracking-wide font-semibold text-muted mr-1">Filters</span>
+          ${evTarget ? `<span class="inline-flex items-center gap-1 h-7 rounded-full border border-border bg-surface2 pl-2 pr-1 text-[12px] text-fg2">${ph("crosshair", "text-[12px] text-muted")}Seed: <b class="font-medium text-fg max-w-[200px] truncate" title="${esc(evSeedLbl)}">${esc(evSeedLbl)}</b><a href="#events" class="grid place-items-center size-4 rounded-full text-muted hover:text-crit" aria-label="Remove the seed filter">${ph("x", "text-[11px]")}</a></span><span class="h-5 w-px bg-border mx-1"></span>` : ""}
           ${SEVS.map((s) => `<button data-sev="${s}" class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors border-transparent hover:bg-[#f3f4f6]">
             <span class="size-2 rounded-full" style="background:${SEVC[s]}"></span><span class="capitalize text-[#3c4048]">${s}</span><b data-sevn="${s}" class="tnum text-[#b0b6bf]">0</b></button>`).join("")}
           <span class="h-5 w-px bg-[#e4e6eb] mx-1"></span>

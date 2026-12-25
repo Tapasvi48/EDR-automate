@@ -1061,6 +1061,15 @@ def seed_host_sql(tid, alias="h"):
     return seed_match_sql([t], alias) if t else (f"{alias}.target_id=?", [int(tid)])
 
 
+def seed_change_sql(tid, alias="c"):
+    """(SQL, params) true for a change row (aliased `alias`) that belongs to seed `tid`: written by one of its own scans,
+    or on one of its hosts (seed_host_sql). The Exposure page's "Since last scan" tiles and the change lists they open
+    (#changes / #events / #logbook ?target=N) all use this one rule, so a tile's number equals its list's total."""
+    msql, mprm = seed_host_sql(tid, "sh")
+    return (f"({alias}.scan_id IN (SELECT ss.id FROM scans ss WHERE ss.target_id=?)"
+            f" OR {alias}.ip IN (SELECT sh.ip FROM hosts sh WHERE {msql}))", [int(tid), *mprm])
+
+
 def iter_scope(value, cap=4096):
     """Yield up to `cap` IP strings for a target value (for the simulator and for feeding a scanner). A CIDR seed
     yields EVERY address in it, network and broadcast included: a seed like 1.2.3.0/26 is usually a slice of a

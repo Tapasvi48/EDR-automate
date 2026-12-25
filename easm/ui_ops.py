@@ -666,6 +666,23 @@ def _log_filter(p, with_type=True):
     if p.get("ip"):
         w.append("subject=:ip")
         prm["ip"] = str(p["ip"])[:255]
+    if str(p.get("target") or "").isdigit():
+        # one seed's activity: rows on its hosts (db.seed_host_sql), names under its domain, and the changes its own
+        # scans wrote (db.seed_change_sql) — the rule the Exposure page's "Since last scan" tiles count by
+        tid = int(p["target"])
+        hsql, hprm = db.seed_host_sql(tid, "sh")
+        csql, cprm = db.seed_change_sql(tid, "c")
+        parts = [f"subject IN (SELECT sh.ip FROM hosts sh WHERE {hsql})", f"rid IN (SELECT 'chg:' || c.id FROM changes c WHERE {csql})"]
+        t = db.one("SELECT value FROM targets WHERE id=?", (tid,)) or {}
+        if db.parse_scope(t.get("value"))[0] == "host":
+            parts.append("(LOWER(subject)=:sgd OR LOWER(subject) LIKE :sgdl)")
+            v = str(t["value"]).strip().lower()
+            prm.update(sgd=v, sgdl=f"%.{v}")
+        sql, vals = "(" + " OR ".join(parts) + ")", list(hprm) + list(cprm)
+        for i, val in enumerate(vals):   # the seed helpers bind by position; this query binds by name
+            sql = sql.replace("?", f":sg{i}", 1)
+            prm[f"sg{i}"] = val
+        w.append(sql)
     if p.get("domain"):
         d = str(p["domain"]).strip().lower().strip(".")[:255]
         w.append("(LOWER(subject)=:d OR LOWER(subject) LIKE :dl)")

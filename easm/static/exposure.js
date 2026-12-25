@@ -135,7 +135,7 @@
       ["cert_changes", "Certificate changes", "certificate", "text-serious"], ["service_changes", "Service changes", "swap", "text-info"],
     ];
     // each tile opens exactly the changes it counts (the scans it summed and its change kinds); it opened every change
-    const chHref = (kinds) => { const q = []; if ((S.scan_ids || []).length) q.push("scan=" + S.scan_ids.map(n0).join("|")); if (kinds && kinds.length) q.push("kind=" + kinds.map((x) => String(x).replace(/[^a-z_]/g, "")).join("|")); return "#changes" + (q.length ? "?" + q.join("&") : ""); };
+    const chHref = (kinds) => { const q = []; if (seedSel) q.push("target=" + n0(seedSel.id)); if ((S.scan_ids || []).length) q.push("scan=" + S.scan_ids.map(n0).join("|")); if (kinds && kinds.length) q.push("kind=" + kinds.map((x) => String(x).replace(/[^a-z_]/g, "")).join("|")); return "#changes" + (q.length ? "?" + q.join("&") : ""); };
     const stats = ST.map(([k, label, icon, tone]) => { const n = n0(S[k]); return `<a href="${chHref((S.kinds || {})[k])}" class="rounded-xl border border-border px-3 py-2.5 flex items-center gap-2.5 hover:border-borderStrong hover:bg-surface2/60 transition-colors min-w-0">
         <span class="${n ? tone : "text-muted"}">${ph(icon, "text-[18px]")}</span>
         <span class="min-w-0"><span class="block text-[18px] font-semibold leading-tight tnum ${n ? "text-fg" : "text-muted"}">${n ? "+" : ""}${fmt(n)}</span><span class="block text-[11.5px] text-muted truncate">${label}</span></span></a>`; }).join("");

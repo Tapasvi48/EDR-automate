@@ -402,7 +402,10 @@
   async function logbookView(v) {
     const q = Q();
     if (q.domain) return domainView(v, q.domain);
-    const f = { types: q.types || "", actions: q.actions || "", q: q.q || "", ip: q.ip || "" };
+    const f = { types: q.types || "", actions: q.actions || "", q: q.q || "", ip: q.ip || "", target: /^\d+$/.test(q.target || "") ? q.target : "" };
+    // #logbook?target=N — one seed's activity; the pill names the seed
+    const seedLbl = f.target ? await api("/targets/" + f.target).then((t) => t.label || t.value || "Seed #" + f.target).catch(() => "Seed #" + f.target) : "";
+    if (typeof viewStale === "function" && viewStale(v)) return;
     const open = new Set((q.open || "").split(",").filter(Boolean));
     let offset = 0, rows = [], total = 0, types = [];
     const exp = new Set();
@@ -419,13 +422,14 @@
             <label class="relative ml-auto"><span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">${ph("magnifying-glass", "text-[14px]")}</span>
               <input id="lb-q" value="${esc(f.q)}" placeholder="Address, name, CVE or text" class="${inp} pl-8 w-[260px]"/></label></div>
           <div id="lb-list" class="px-3 sm:px-5 py-3">${loading()}</div></div></div></div>`;
-    const url = () => { const o = { types: f.types, actions: f.actions, q: f.q, ip: f.ip }; history.replaceState(null, "", "#logbook" + (qs(o) ? "?" + qs(o) : "")); state.routeQuery = Object.fromEntries(new URLSearchParams(qs(o))); };
+    const url = () => { const o = { types: f.types, actions: f.actions, q: f.q, ip: f.ip, target: f.target }; history.replaceState(null, "", "#logbook" + (qs(o) ? "?" + qs(o) : "")); state.routeQuery = Object.fromEntries(new URLSearchParams(qs(o))); };
     const sel = () => new Set(f.types.split(",").filter(Boolean));
     const acts = () => new Set(f.actions.split(",").filter(Boolean));
     const paintActive = () => {
       const chips = [];
       if (f.types) chips.push(["types", `Included log types: <b>${f.types.split(",").map((t) => esc((types.find((x) => x.key === t) || {}).label || t)).join(", ")}</b>`]);
       if (f.actions) chips.push(["actions", `Change types: <b>${f.actions.split(",").map((a) => esc((ACT[a] || [a])[0])).join(", ")}</b>`]);
+      if (f.target) chips.push(["target", `Seed: <b>${esc(seedLbl)}</b>`]);
       if (f.ip) chips.push(["ip", `Asset: <b class="font-mono">${esc(f.ip)}</b>`]);
       if (f.q) chips.push(["q", `Text: <b>${esc(f.q)}</b>`]);
       $("#lb-active", v).innerHTML = chips.length ? chips.map(([k, h]) => `<span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1 text-[12px] text-fg2">${h}<button data-lb-x="${k}" class="text-muted hover:text-crit" aria-label="Remove filter">${ph("x", "text-[12px]")}</button></span>`).join("")
