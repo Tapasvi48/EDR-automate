@@ -63,7 +63,7 @@
       const tos = s ? s.timeouts || 0 : 0, errs = s ? Math.max(0, (s.errors || 0) - tos) : 0;   // errors counts time-outs too
       const tone = errs ? "bg-crit/80" : tos ? "bg-warn/80" : "bg-accent";
       const tip = `${m.label}: ${clock(a)} → ${open ? "running" : clock(b)} · wall ${dur(b - a)}${s ? ` · ${plural(s.n, "command")} · ${dur(s.tool_s)} tool time${s.parallel ? ` · ~${s.parallel}× parallel` : ""}${errs ? ` · ${errs} failed` : ""}${tos ? ` · ${tos} timed out` : ""}` : ""}`;
-      const bar = `<div class="relative h-6 rounded-md bg-surface2/70">
+      const bar = `<div class="relative h-6 rounded-md bg-surface2/70 overflow-hidden">
           <div class="absolute top-1 bottom-1 rounded ${tone} ${open ? "animate-pulse" : ""}" style="left:${l}%;width:${w}%" title="${esc(tip)}"></div>
           ${w > 9 ? `<span class="absolute top-0 h-6 flex items-center text-[10.5px] font-medium text-white tnum pointer-events-none" style="left:calc(${l}% + 6px)">${dur(b - a)}</span>`
                   : `<span class="absolute top-0 h-6 flex items-center text-[10.5px] text-muted tnum pointer-events-none" style="left:calc(${Math.min(l + w, 88)}% + 6px)">${dur(b - a)}</span>`}</div>`;
