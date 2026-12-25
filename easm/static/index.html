@@ -462,6 +462,8 @@
     .np-link.on { background: rgb(var(--c-accent) / .12); color: rgb(var(--c-accent)); font-weight: 600; }
     .np-foot { padding: 10px 18px 12px; font-size: 11px; color: rgb(var(--c-muted)); border-top: 1px solid rgb(var(--c-border)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; min-height: 36px; }
+    /* a phone wraps the title row (Active / Passive / All, last scan, actions) instead of pushing the page 50 px wide */
+    @media (max-width: 640px) { .page-head { flex-wrap: wrap; } .page-head > div:last-child { flex-wrap: wrap; flex-shrink: 1; max-width: 100%; row-gap: 8px; } }
     html.dark .rail-item.on, html.dark .np-link.on { background: rgb(var(--c-accent) / .16); }
     @media (max-width: 1023px) { #topbar .tb-md { display: none; } }
     @media (max-width: 640px) { #topbar .tb-wide { display: none; } }

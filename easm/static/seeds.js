@@ -54,7 +54,9 @@
   }
   const bindProf = (root, list) => root.querySelectorAll("[data-sdprof]").forEach((x) => x.onchange = async () => {
     const t = list.find((s) => s.id === +x.dataset.sdprof); if (!t) return;
-    if (await setSeedProfile(t, x.value, x)) { x.classList.toggle("text-accent", !!x.value); x.classList.toggle("font-medium", !!x.value); x.classList.toggle("border-accent/40", !!x.value); }
+    // every picker of this seed follows (the side panel's and the table row's: the row kept the old profile)
+    if (await setSeedProfile(t, x.value, x)) document.querySelectorAll(`[data-sdprof="${t.id}"]`).forEach((y) => { y.value = x.value;
+      y.classList.toggle("text-accent", !!x.value); y.classList.toggle("font-medium", !!x.value); y.classList.toggle("border-accent/40", !!x.value); y.classList.toggle("text-fg2", !x.value); y.classList.toggle("border-border", !x.value); });
   });
 
   /* ------------------------------------------------------------------ page shell */
@@ -88,7 +90,32 @@
     profile: [profName(profOf(t), true)], status: [t.status === "allowed" ? "Allowed" : "Blocked"] })[k].map((x) => String(x == null ? "" : x));
   const sdColOk = (t, cols, skip) => Object.entries(cols).every(([k, f]) => k === skip || !f || ((!(f.vals || []).length || sdVal(t, k).some((x) => f.vals.includes(x === "" ? "__empty__" : x)))
     && (!f.text || sdVal(t, k).some((x) => x.toLowerCase().includes(f.text.toLowerCase())))));
+  /* the seeds table's view, search, filters and column funnels live in the address (#seeds?view=…&q=…&f_type=…&cf_tags=a|b):
+     a reload, a shared link and Back / Forward land on the same list (they used to live only in memory) */
+  const sdReadUrl = () => {
+    const rq = state.routeQuery || {};
+    S.view = VIEWS_.some(([k]) => k === rq.view) ? rq.view : "all";
+    S.q = String(rq.q || "");
+    S.filters = Object.entries(rq).filter(([k, x]) => k.startsWith("f_") && x).map(([k, x]) => ({ key: k.slice(2), value: String(x) }));
+    S.cols = {};
+    Object.entries(rq).forEach(([k, x]) => { const m = /^c([fq])_(\w+)$/.exec(k); if (!m || !x || !SD_COLS.some((c) => c[0] === m[2])) return;
+      const f = (S.cols[m[2]] = S.cols[m[2]] || { vals: [], text: "" }); if (m[1] === "f") f.vals = String(x).split("|").filter(Boolean); else f.text = String(x); });
+  };
+  let sdSig = null;
+  const sdSyncUrl = () => {
+    if (state.route !== "seeds" || (state.routeQuery || {}).tab) return;
+    const u = new URLSearchParams();
+    if (S.view !== "all") u.set("view", S.view);
+    S.filters.forEach((f) => u.set("f_" + f.key, f.value));
+    Object.entries(S.cols || {}).forEach(([k, f]) => { if (f && (f.vals || []).length) u.set("cf_" + k, f.vals.join("|")); if (f && f.text) u.set("cq_" + k, f.text); });
+    const sig = u.toString();
+    if (S.q) u.set("q", S.q);
+    const qs = u.toString(), h = "#seeds" + (qs ? "?" + qs : "");
+    if (h !== location.hash) { history[sdSig !== null && sig !== sdSig ? "pushState" : "replaceState"](null, "", h); state.routeQuery = Object.fromEntries(u); }
+    sdSig = sig;
+  };
   async function seedsTab(b) {
+    sdReadUrl(); sdSig = null;
     b.innerHTML = `<div id="sd-summary" class="grid md:grid-cols-2 gap-4"><div class="skel h-[214px]"></div><div class="skel h-[214px]"></div></div>
       <div class="card overflow-hidden mt-4">
         <div class="flex flex-wrap items-center gap-2 px-4 pt-3 pb-2">
@@ -129,6 +156,7 @@
       });
     };
     const draw = () => {
+      sdSyncUrl();
       const rows = filtered(), total = rows.length, pages = Math.max(1, Math.ceil(total / S.seedSize));
       if (S.seedPage > pages) S.seedPage = pages;
       const from = total ? (S.seedPage - 1) * S.seedSize : 0, page = rows.slice(from, from + S.seedSize);
@@ -346,8 +374,9 @@
     let tm; $("#sa-q", B).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { st.q = e.target.value.trim(); st.page = 1; load(); }, 250); };
     $("#sa-sort", B).onchange = (e) => { st.sort = e.target.value; st.page = 1; load(); };
     B.querySelectorAll("[data-sa]").forEach((x) => x.onclick = () => { const a = x.dataset.sa; if (a === "scan") { p.close(); runDiscovery(t); } else if (a === "edit") { p.close(); editSeed(t); } else if (a === "csv") {
-      const qs = { cidr: t.type === "CIDR" ? t.value : "", domain: /Domain/.test(t.type) ? t.value : "", ips: t.type === "IP Address" ? t.value : "", target: /Range/.test(t.type) ? t.id : "" };
-      download(`/explore/hosts?${new URLSearchParams({ ...Object.fromEntries(Object.entries(qs).filter(([, val]) => val)), format: "csv" })}`, `assets in ${t.value}`); } });
+      // the same hosts the panel lists (?target = the seed rule); the old cidr / domain / ips choice missed a domain's
+      // resolved addresses and exported every host for a seed of any other type
+      download(`/explore/hosts?${new URLSearchParams({ target: t.id, format: "csv" })}`, `assets in ${t.value}`); } });
     load();
   }
 
@@ -464,7 +493,7 @@
         <td class="px-2 py-2.5 text-center"><button data-dqdl="${esc(r.key)}" class="size-8 inline-grid place-items-center rounded-md text-fg2 hover:bg-surface2 hover:text-accent" aria-label="Download ${esc(r.name)}">${ph("download-simple", "text-[17px]")}</button></td>
         <td class="pl-2 pr-4 py-2.5 text-right"><button data-dqmenu="${esc(r.key)}" class="size-8 inline-grid place-items-center rounded-md text-fg2 hover:bg-surface2" aria-label="Actions">${ph("dots-three-vertical", "text-[18px]")}</button></td></tr>`).join("")
         : `<tr><td colspan="8" class="px-4 py-10 text-center text-muted">No seed queries match these filters.</td></tr>`;
-      $("#dq-foot", b).textContent = `1 – ${fmt(rows.length)} of ${fmt(rows.length)}`;
+      $("#dq-foot", b).textContent = rows.length ? `1 – ${fmt(rows.length)} of ${fmt(rows.length)}` : "0 of 0";
       const byKey = (k2) => all.find((x) => x.key === k2);
       $("#dq-rows", b).querySelectorAll("[data-dqdl]").forEach((x) => x.onclick = () => download(`/discovery/queries/${x.dataset.dqdl}/download`, byKey(x.dataset.dqdl).name));
       $("#dq-rows", b).querySelectorAll("[data-dqview]").forEach((x) => x.onclick = () => openQueryValues(byKey(x.dataset.dqview)));

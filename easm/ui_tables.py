@@ -218,6 +218,22 @@ def _inventory_values(p, kinds, names, mode_not, w):
     return ui_filters.values(p, "inventory", w, frm=f"FROM {u} a", frm_prm=uprm)
 
 
+_KIND_LABEL = {"host": "Host", "web": "Web entity", "domain": "Domain", "cert": "Certificate"}
+CSV_MAX = 200_000
+
+
+def _inventory_csv(u, uprm, s, prm, col, d, kind):
+    from .ui_explorer import _csv
+    rows = db.rows(f"""SELECT a.kind, a.id, a.name, a.sub, a.ip, a.port, a.risk, a.fs first_seen, a.ls last_seen, a.tid target_id
+                       FROM {u} a WHERE {s} ORDER BY {col} {d}, a.kind, LOWER(a.name) LIMIT ?""", uprm + prm + [CSV_MAX])
+    for i in range(0, len(rows), 400):          # sources / findings a chunk at a time (bounded IN lists)
+        _row_details(rows[i:i + 400], kind)
+    header = [("Asset", "name"), ("Type", lambda r: _KIND_LABEL.get(r["kind"], r["kind"])), ("Sources", "sources"),
+              ("Details", "sub"), ("IP Address", "ip"), ("Port", "port"), ("Risk", "risk"), ("Findings", "findings"),
+              ("First Seen", "first_seen"), ("Last Seen", "last_seen")]
+    return _csv("assets", header, rows)
+
+
 @router.get("/api/easm/explore/inventory")
 def explore_inventory(request: Request):
     t0 = time.perf_counter()
@@ -244,6 +260,10 @@ def explore_inventory(request: Request):
     u, uprm = _union(kinds, names, mode_not)
     col = _SORTS.get(str(p.get("sort") or ""), "a.risk")
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
+    if p.get("format") == "csv":
+        # Export CSV: every matching asset of the tab with the same filters and sort (it used to answer the JSON page,
+        # which the browser saved as a .csv file)
+        return _inventory_csv(u, uprm, s, prm, col, d, vulnview.kind(p))
     size = _int(p.get("size"), 25, 1, PAGE_MAX)
     page = _int(p.get("page"), 1, 1, 10_000_000)
     rows = db.rows(f"""SELECT a.kind, a.id, a.name, a.sub, a.ip, a.port, a.risk, a.fs first_seen, a.ls last_seen, a.tid target_id

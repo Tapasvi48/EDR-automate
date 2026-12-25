@@ -240,6 +240,8 @@
      whose params() are the column parameters to send with every fetch. */
   AQ.columnFilters = (inner, o) => {
     const G = {}, pre = "col:";
+    // a deep link / reload brings the column filters back from the address (cf_<col>, cq_<col>)
+    Object.entries(state.routeQuery || {}).forEach(([k, x]) => { if (/^c[fq]_/.test(k) && x) G[k] = String(x); });
     const isC = (k) => String(k).startsWith(pre), cn = (k) => String(k).slice(pre.length);
     const label = (c) => Object.keys(o.heads).find((h) => o.heads[h] === c) || c;
     const setG = (p, val) => { if (val) G[p] = val; else delete G[p]; o.apply(); };
@@ -304,6 +306,27 @@
     const colFiltered = (i) => { const k = colKey(i); if (F && k) return F.colOn ? F.colOn(k) : F.get(k).length > 0;
       return !!((st.colFilters[i] && st.colFilters[i].length) || st.colContains[i]); };
     const srvParam = (i) => (fetch_.colParams || {})[plainHeads[i]] || "cf_" + colKey(i);   // the IN parameter of a non-explorer server table
+    /* a table without a server filter object (Certificates, Domains, Identities) keeps its column filters in the
+       address too (cf_<column>=a|b, cq_<column>=text), like the explorer tables: a reload, a shared link and Back /
+       Forward land on the same slice (they used to live only in memory and vanished on reload) */
+    const urlCol = (i) => colKey(i) || "c" + i;
+    const ownsUrl = !F && route === state.route && !!v.closest("#view") && !v.closest(".easm-drawer,.evdrawer,[role=dialog]");
+    if (ownsUrl) {
+      const rq = state.routeQuery || {};
+      st.colFilters = {}; st.colContains = {};
+      plainHeads.forEach((_, i) => { const a = rq["cf_" + urlCol(i)], b = rq["cq_" + urlCol(i)];
+        if (a) st.colFilters[i] = String(a).split("|").filter(Boolean); if (b) st.colContains[i] = String(b); });
+    }
+    const syncUrl = () => {
+      if (!ownsUrl || state.route !== route) return;
+      const [r, qs0] = location.hash.slice(1).split("?"); if (r !== route) return;
+      const u = new URLSearchParams(qs0 || "");
+      [...new Set(u.keys())].filter((k) => /^c[fq]_/.test(k)).forEach((k) => u.delete(k));
+      Object.entries(st.colFilters || {}).forEach(([i, vals]) => { if (vals && vals.length) u.set("cf_" + urlCol(+i), vals.join("|")); });
+      Object.entries(st.colContains || {}).forEach(([i, t]) => { if (t) u.set("cq_" + urlCol(+i), t); });
+      const q = u.toString(), h = "#" + route + (q ? "?" + q : "");
+      if (h !== location.hash) { history.pushState(null, "", h); state.routeQuery = Object.fromEntries(u); }
+    };
     const qh = (label, i) => { const active = st.sort && st.sort.i === i;
       return `<th data-sort="${i}" class="qth select-none cursor-pointer" title="Sort by ${esc(plainHeads[i])}"><span class="aq-th">${label}<span class="srt ${active ? "on" : ""}">${ph(active ? (st.sort.dir > 0 ? "arrow-up" : "arrow-down") : "arrow-up", "text-[12px]")}</span>${canFilter(i) ? `<button type="button" data-qfilter="${i}" class="aq-fbtn ${colFiltered(i) ? "on" : ""}" title="Filter ${esc(plainHeads[i])}" aria-label="Filter ${esc(plainHeads[i])}">${ph(colFiltered(i) ? "funnel-fill" : "funnel", "text-[13px]")}</button>` : ""}</span></th>`; };
     const headRow = () => `<tr><th class="aq-chk" style="width:36px"><input id="q-all" type="checkbox" class="size-4 accent-[#2f6bed] align-middle" aria-label="Select all rows on this page"/></th>${heads.map(qh).join("")}<th class="aq-colmgr"><button id="q-cols" type="button" class="aq-ico" style="width:26px;height:26px" title="Manage columns" aria-label="Manage columns">${ph("columns", "text-[15px]")}</button></th></tr>`;
@@ -510,7 +533,8 @@
       });
     };
     const load = async () => {
-      const bodyEl = $("#q-body", v); if (!bodyEl) return;
+      const bodyEl = $("#q-body", v); if (!bodyEl || !v.isConnected) return;   // a search typed just before leaving the page
+      syncUrl();
       const my = ++seq;
       if (allBuilt.length) bodyEl.style.opacity = ".55";
       else bodyEl.innerHTML = Array.from({ length: 10 }).map(() => `<tr class="aq-empty">${Array.from({ length: heads.length + 2 }).map((_, i) => `<td><span class="inline-block h-2.5 ${i === 1 ? "w-28" : i ? "w-14" : "w-3.5"} rounded bg-surface2 animate-pulse"></span></td>`).join("")}</tr>`).join("");
@@ -566,7 +590,23 @@
     paintHead(); paintPills(); paintQuick();
     $("#q-ref", v).onclick = () => { if (fetch_.refresh) fetch_.refresh(); load(); };
     $("#q-clear", v).onclick = clearQ;
-    const exportAll = () => (fetch_.csv ? fetch_.csv(st) : exportCsv(allBuilt));
+    /* Export CSV = every matching row, never just the page on screen: a server-paged table without a CSV endpoint of
+       its own (Certificates, Web exposure) is walked page by page (it used to export the 25 rows shown) */
+    const exportAll = async () => {
+      if (fetch_.csv) return fetch_.csv(st);
+      if (!tableServerPaged) return exportCsv(allBuilt);
+      toast("Preparing the export…");
+      try {
+        const out = []; let total = Infinity;
+        for (let pg = 1; out.length < total && pg <= 1000; pg++) {
+          const d = await fetch_({ ...st, page: pg, size: 200 }); const rows = (d && d.rows) || [];
+          total = d && d.total != null ? +d.total : out.length + rows.length;
+          rows.forEach((r) => { const html = rowHtml(r); out.push({ cells: qsCells(html) }); });
+          if (!rows.length || (d && d.page != null && +d.page < pg)) break;
+        }
+        exportCsv(out);
+      } catch (e) { toast(`Export failed: ${e.message}`, true); }
+    };
     $("#q-export", v).onclick = exportAll;
     $("#q-save", v).onclick = () => { const cur = getSv().find((s) => s.name === viewName); saveAs(cur || null); };
     $("#q-builder", v).onclick = (e) => { e.stopPropagation(); openViews(e.currentTarget); };
