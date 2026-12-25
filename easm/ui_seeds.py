@@ -242,8 +242,9 @@ def seed_assets(tid: int, request: Request):
                 s["ips"] = json.loads(s["ips"] or "[]")
             except (TypeError, ValueError):
                 s["ips"] = []
-    link = (f"#assets?cidr={t['value']}" if kind == "cidr" else f"#assets?domain={t['value']}" if kind == "host"
-            else f"#assets?ips={t['value']}" if kind == "ip" else f"#assets?target={t['id']}")
+    # the Hosts list filtered by this seed (?target = db.seed_match_sql, the rule this panel counts with): ?domain= missed
+    # the addresses its sub-domains resolve to (689 assets here, 662 in the list it opened)
+    link = f"#assets?tab=hosts&target={t['id']}"
     return {"seed": {**t, "type": type_label(t), "scope_size": size_scope, "span": sp}, "total": agg["n"], "ports": agg["ports"],
             "page": page, "size": size, "rows": rows, "subdomains": subs, "assets_link": link,
             "took_ms": round((time.perf_counter() - t0) * 1000, 1)}

@@ -254,6 +254,28 @@ window.addEventListener("keydown", (e) => {
   // nothing registered: fold away any open row menu instead
   document.querySelectorAll("[data-qmpop]:not(.hidden),#asd-menu-pop:not(.hidden)").forEach((p) => p.classList.add("hidden"));
 }, true);
+/* Tab stays inside the drawer or dialog on top (the newest one registered with escClose that is modal): it used to walk
+   on into the page behind the backdrop. A menu or value list opened from the drawer keeps its own focus. */
+const _FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const a = document.activeElement;
+  if (a && a.closest && a.closest(".aq-pop,.qs-menu-pop")) return;
+  for (let i = _escStack.length - 1; i >= 0; i--) {
+    const n = _escStack[i].node;
+    if (!n.isConnected) continue;
+    const modal = n.getAttribute("aria-modal") === "true" || n.getAttribute("role") === "dialog" || n.matches(".easm-drawer,.evdrawer,.aq-full")
+      || (getComputedStyle(n).position === "fixed" && n.offsetHeight > window.innerHeight * 0.6);
+    if (!modal) return;
+    const f = [...n.querySelectorAll(_FOCUSABLE)].filter((x) => x.getClientRects().length && getComputedStyle(x).visibility !== "hidden");
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (!n.contains(a)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+    else if (e.shiftKey && a === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && a === last) { e.preventDefault(); first.focus(); }
+    return;
+  }
+}, true);
 
 /* In-app replacements for confirm() / prompt(): same chrome as the owner & LOB form, keyboard-first
    (Enter confirms, Escape cancels), focus returns to where it was. Both resolve, never reject. */

@@ -346,8 +346,9 @@
     let tm; $("#sa-q", B).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { st.q = e.target.value.trim(); st.page = 1; load(); }, 250); };
     $("#sa-sort", B).onchange = (e) => { st.sort = e.target.value; st.page = 1; load(); };
     B.querySelectorAll("[data-sa]").forEach((x) => x.onclick = () => { const a = x.dataset.sa; if (a === "scan") { p.close(); runDiscovery(t); } else if (a === "edit") { p.close(); editSeed(t); } else if (a === "csv") {
-      const qs = { cidr: t.type === "CIDR" ? t.value : "", domain: /Domain/.test(t.type) ? t.value : "", ips: t.type === "IP Address" ? t.value : "", target: /Range/.test(t.type) ? t.id : "" };
-      download(`/explore/hosts?${new URLSearchParams({ ...Object.fromEntries(Object.entries(qs).filter(([, val]) => val)), format: "csv" })}`, `assets in ${t.value}`); } });
+      // the same hosts the panel lists (?target = the seed rule); the old cidr / domain / ips choice missed a domain's
+      // resolved addresses and exported every host for a seed of any other type
+      download(`/explore/hosts?${new URLSearchParams({ target: t.id, format: "csv" })}`, `assets in ${t.value}`); } });
     load();
   }
 

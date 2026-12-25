@@ -28,8 +28,13 @@
       <div class="flex items-center justify-between gap-3 text-[12.5px]"><span class="truncate text-fg2 group-hover:text-fg">${label}</span><span class="tnum text-fg shrink-0">${fmt(n)}${right ? ` <span class="text-muted">${right}</span>` : ""}</span></div>
       <div class="mt-1 h-1.5 rounded-full bg-surface2 overflow-hidden"><div class="h-full rounded-full ${color}" style="width:${Math.max(n ? 2 : 0, pct(n, total))}%"></div></div></button>`;
   const fchip = (label, key) => `<span class="inline-flex items-center gap-1 rounded-full bg-accent/10 text-accent px-2.5 py-1 text-[12px] font-medium">${esc(label)}<button type="button" data-cwx="${esc(key)}" class="hover:opacity-70 grid place-items-center" aria-label="Remove filter ${esc(label)}">${ph("x", "text-[11px]")}</button></span>`;
-  const setHash = (route, params) => {
-    const qs = new URLSearchParams(Object.entries(params).filter(([, x]) => x !== "" && x != null && x !== false)).toString();
+  // the table's column filters (cf_ / cq_, written by tables.js or given in `cols`) stay in the address beside the page's own
+  const setHash = (route, params, cols) => {
+    const u = new URLSearchParams(Object.entries(params).filter(([, x]) => x !== "" && x != null && x !== false));
+    const cur = new URLSearchParams(location.hash.split("?")[1] || "");
+    if (cols) Object.entries(cols).forEach(([k, x]) => { if (x) u.set(k, x); });
+    else cur.forEach((x, k) => { if (/^c[fq]_/.test(k)) u.set(k, x); });
+    const qs = u.toString();
     history.replaceState(null, "", `#${route}${qs ? "?" + qs : ""}`);
   };
 
@@ -277,7 +282,7 @@
       <section class="card overflow-hidden" id="wx-list"></section></div>`;
     const listEl = $("#wx-list", v);
     listEl.className = "";   // the table card (tables.js) brings its own frame
-    const syncHash = () => setHash("webexposure", F);
+    const syncHash = () => setHash("webexposure", F, (wxFetch.filters && wxFetch.filters.params) ? wxFetch.filters.params() : {});
     // the inventory table design (tables.js): the panels above and the pills / + Filter / column funnels drive the
     // same filters (F), and every list row opens the service's side panel
     const WX_HEADS = ["Service", "Status", "Title", "Server", "Technologies", "TLS", "Missing Headers", "Last Seen"];
