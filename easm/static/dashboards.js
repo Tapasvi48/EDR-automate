@@ -80,7 +80,8 @@
     }).join("")}</div>`;
   };
   const th = (t, cls) => `<th class="py-2 px-2 first:pl-0 last:pr-0 text-[11px] font-semibold uppercase tracking-wide text-muted whitespace-nowrap ${cls || "text-left"}">${t}</th>`;
-  const table = (heads, rows) => `<div class="overflow-x-auto -mx-1 px-1"><table data-native-filters="1" class="dw-table w-full text-[12.5px]"><thead><tr class="border-b border-border">${heads.join("")}</tr></thead>
+  // on a phone a wide widget table scrolls inside its card instead of cutting every address to "198.1…"
+  const table = (heads, rows) => `<div class="overflow-x-auto -mx-1 px-1"><table data-native-filters="1" class="dw-table w-full text-[12.5px] ${heads.length >= 5 ? "max-sm:min-w-[600px]" : ""}"><thead><tr class="border-b border-border">${heads.join("")}</tr></thead>
       <tbody class="divide-y divide-border/70">${rows.join("")}</tbody></table></div>`;
   const td = (h, cls) => `<td class="py-2 px-2 first:pl-0 last:pr-0 ${cls || ""}">${h}</td>`;
   const sevDot = (s) => `<span class="inline-block size-2 rounded-full ${SEVT[s] || "bg-borderStrong"}"></span>`;

@@ -30,7 +30,7 @@
   // onto a line of its own and push its description out of line with the other two)
   const actionCard = (i, num, label, desc, go, tone) => `<a href="${go}" class="r7card h-full grid grid-cols-[22px_minmax(0,1fr)] gap-x-3 p-5 sm:p-6 hover:shadow-md hover:border-borderStrong transition group">
       <span class="pt-1">${icon(i)}</span>
-      <span class="flex items-start gap-2.5 min-w-0"><span class="text-[28px] leading-[30px] font-bold tnum shrink-0 ${tone || "text-fg"}">${typeof num === "number" ? fmt(num) : num}</span><span class="text-[14px] leading-[18px] text-muted pt-[7px] min-w-0 group-hover:text-fg2">${label}</span></span>
+      <span class="flex flex-wrap items-start gap-x-2.5 min-w-0"><span class="text-[28px] leading-[30px] font-bold tnum shrink-0 ${tone || "text-fg"}">${typeof num === "number" ? fmt(num) : num}</span><span class="text-[14px] leading-[18px] text-muted pt-[7px] basis-[6.5rem] grow min-w-0 group-hover:text-fg2">${label}</span></span>
       <span class="col-start-2 text-[13.5px] text-fg2 mt-2.5 leading-snug">${desc}</span></a>`;
   const secHead = (title, go, btn, sub, id) => `<div class="flex flex-wrap items-end justify-between gap-2 pt-5"${id ? ` id="${id}"` : ""}><div><h2 class="text-[19px] font-semibold text-fg">${title}</h2>${sub ? `<div class="text-[12.5px] text-muted mt-0.5">${sub}</div>` : ""}</div>${go ? `<a href="${go}" class="r7btn">${btn}</a>` : ""}</div>`;
 
@@ -157,7 +157,7 @@
     const sub = (n, label, go, tone) => n0(n) ? `<a href="${safeHref(go)}" class="${tone} hover:underline tnum">${fmt(n)} ${label}</a>` : "";
     return `<div class="r7card relative overflow-hidden">
       <div class="absolute inset-0 pointer-events-none bg-gradient-to-r from-accent/[.05] via-surface to-surface"></div>
-      <div class="relative p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-[minmax(220px,1fr)_3fr] gap-6 lg:gap-8 items-center">
+      <div class="relative p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-[minmax(250px,1fr)_3fr] gap-6 lg:gap-8 items-center">
         <div><a href="#assets" class="inline-flex items-center gap-2.5 text-[17px] text-fg hover:text-accent">${icon("hexagon", "text-[20px]")}Attack Surface ›</a>
           <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-x-4 sm:gap-x-6 gap-y-3 lg:pl-8">
             ${cnt(inv.hosts, "Live hosts", "Hosts", "#qips")}
@@ -222,7 +222,7 @@
           ${none.length ? `Get at least one tool ready in every category. Nothing is ready yet for <span class="font-medium text-fg">${plural(none.length, "category", "categories")}</span>.`
             : `Every category has at least one tool ready.`}
           <div class="mt-1 text-muted tnum">${fmt(n0(C.tools_ready))} of ${fmt(n0(C.tools_total))} tools and sources ready</div></div></div>
-      <div class="flex-1 min-w-0 grid sm:grid-cols-2 gap-x-6 sm:border-l sm:border-border/70 sm:pl-5">${cats.map(mini).join("")}</div></div>`;
+      <div class="flex-1 min-w-0 grid min-[1380px]:grid-cols-2 gap-x-6 sm:border-l sm:border-border/70 sm:pl-5">${cats.map(mini).join("")}</div></div>`;
   }
 
   /* ---------------------------------------------------------------- insights below the fold */
@@ -257,7 +257,7 @@
     return `<div class="r7card overflow-hidden flex flex-col">
       <div class="px-5 pt-4 pb-3 border-b border-border/70 flex items-center gap-2">${icon("crosshair", "text-[18px]")}<span class="text-[15px] font-semibold text-fg">By seed</span>
         <a href="#seeds" class="ml-auto text-[12px] text-accent font-medium hover:underline">Seeds</a></div>
-      ${rows.length ? `<div class="overflow-x-auto"><table class="w-full table-fixed text-[12.5px]" data-native-filters="1" data-colkey="ov-seeds" data-ovf="off"><colgroup><col><col class="w-[52px]"><col class="w-[66px]"><col class="w-[118px]"></colgroup><thead><tr class="text-left text-muted border-b border-border/70"><th class="pl-5 pr-2 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium text-right">Hosts</th><th class="px-2 py-2 font-medium text-right">Services</th><th class="pl-2 pr-5 py-2 font-medium text-right">Findings</th></tr></thead>
+      ${rows.length ? `<div class="overflow-x-auto"><table class="w-full text-[12.5px]" style="table-layout:fixed" data-native-filters="1" data-colkey="ov-seeds" data-ovf="off"><colgroup><col><col class="w-[52px]"><col class="w-[66px]"><col class="w-[118px]"></colgroup><thead><tr class="text-left text-muted border-b border-border/70"><th class="pl-5 pr-2 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium text-right">Hosts</th><th class="px-2 py-2 font-medium text-right">Services</th><th class="pl-2 pr-5 py-2 font-medium text-right">Findings</th></tr></thead>
         <tbody>${rows.map(tr).join("")}</tbody></table></div>`
         : `<div class="px-5 py-10 text-center text-[13px] text-muted">No seeds yet. <a href="#seeds" class="text-accent font-medium hover:underline">Add one</a></div>`}</div>`;
   }
