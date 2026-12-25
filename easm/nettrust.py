@@ -19,7 +19,6 @@ from __future__ import annotations
 import base64
 import binascii
 import glob
-import ipaddress
 import os
 import re
 import socket
@@ -334,12 +333,6 @@ def check_interception(tls_host=None, tcp_probes=None, timeout=4.0, leaf=_leaf_d
         h, _, p = item.rpartition(":")
         if not h or not p.isdigit():
             continue
-        try:   # a probe of an internal address says nothing about the internet path; skip it
-            ipaddress.ip_address(h.strip("[]"))
-            if not outside.is_global_address(h):
-                continue
-        except ValueError:
-            pass
         res["tcp"].append({"probe": item, "open": bool(tcp_open(h, int(p), timeout))})
     if res["tcp"] and all(t["open"] for t in res["tcp"]):
         res["phantom_open"] = True

@@ -2091,8 +2091,11 @@ def vulns(request: Request):
         w.append("v.ip=?")
         prm.append(p["ip"])
     if p.get("port"):
+        try:
+            prm.append(int(p["port"]))
+        except ValueError:
+            raise HTTPException(400, "port must be a number")
         w.append("v.port=?")
-        prm.append(int(p["port"]))
     if p.get("new") == "1":
         w.append("v.baselined=0")
     if p.get("source"):
@@ -5228,6 +5231,13 @@ def _own_404_detail(request: Request, exc):
     if _UNSAFE_DETAIL.search(detail):
         return None
     return detail[:300]
+
+
+@app.exception_handler(OverflowError)
+def number_out_of_range(request: Request, exc):
+    """An id or a day count past what SQLite / datetime can hold (/targets/99999999999999999999, ?first_days=1e11) was a
+    500 with a traceback in the log on ~20 endpoints; it is the caller's bad input."""
+    return JSONResponse({"detail": "A number in the request is out of range"}, status_code=400)
 
 
 @app.exception_handler(404)

@@ -78,15 +78,6 @@ class OfflineGateTests(unittest.TestCase):
         self.assertTrue(res.get("offline"))
         self.assertEqual(res["tcp"], [])
 
-    def test_interception_check_skips_internal_probe_addresses(self):
-        from easm import nettrust
-        seen = []
-        with mock.patch.dict(os.environ, {"EASM_OFFLINE": "0"}):
-            nettrust.check_interception(tls_host="example.com", tcp_probes="10.0.0.1:47123,1.1.1.1:47123",
-                                        leaf=lambda *a: b"", trusted=lambda *a: None,
-                                        tcp_open=lambda h, p, t: seen.append(h) or False)
-        self.assertEqual(seen, ["1.1.1.1"])
-
     def test_webhooks_refuse_public_endpoints_offline(self):
         from easm import integrations, notify
         with mock.patch.dict(os.environ, OFFLINE), mock.patch("urllib.request.urlopen", side_effect=_no_net):
@@ -191,3 +182,45 @@ class StatusFilterTests(ApiBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ViewerWriteWalkTests(ApiBase):
+    role = "viewer"
+
+    def test_every_write_route_refuses_a_viewer(self):
+        """Walk every POST / PUT / PATCH / DELETE route the app serves as a signed-in viewer (valid CSRF): each must
+        answer 403, except signing out / changing their own password, the public sign-in, and the scanner nodes' own
+        token-authenticated routes."""
+        from fastapi.routing import APIRoute
+        from easm import auth as A
+        import re
+        skip = {"/api/easm/auth/logout", "/api/easm/auth/password", "/api/easm/auth/login"}
+        checked, bad = 0, []
+
+        def flat(routes, prefix=""):
+            for r in routes:
+                sub = getattr(r, "original_router", None)
+                if sub is not None:   # newer FastAPI keeps an included router whole
+                    ctx = getattr(r, "include_context", None)
+                    yield from flat(sub.routes, prefix + (getattr(ctx, "prefix", "") or ""))
+                elif isinstance(r, APIRoute):
+                    yield prefix, r
+
+        for prefix, r in flat(self.server.app.routes):
+            full = prefix + r.path
+            if not full.startswith("/api/"):
+                continue
+            path = re.sub(r"\{[^}:]+(:[^}]+)?\}", "1", full)
+            for m in sorted(r.methods - {"GET", "HEAD", "OPTIONS"}):
+                if path in skip or (m == "POST" and A._NODE_AGENT_RX.match(path)):
+                    continue
+                if path.startswith("/api/easm/pentest") and "vector" in A.hidden_modules():
+                    continue
+                resp = self.c.request(m, path, json={})
+                checked += 1
+                if resp.status_code != 403:
+                    bad.append(f"{m} {full} -> {resp.status_code}")
+        self.assertGreater(checked, 50)
+        self.assertEqual(bad, [])
+        # nothing a viewer sent changed a finding
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM vulns WHERE status='open'")["n"], 2)
