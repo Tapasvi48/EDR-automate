@@ -2524,7 +2524,8 @@ function qsCellText(node) {
   };
   walk(node);
   const txt = out.replace(/\s+/g, " ").trim().replace(/(?:\s*·\s*)+/g, " · ");
-  return txt.replace(/^·\s*|\s*·$/g, "").trim();
+  // trim first: the collapse above pads a leading / trailing separator with spaces (" · Certificate · ")
+  return txt.trim().replace(/^·\s*|\s*·$/g, "").trim();
 }
 function qsCells(trHtml) { const tpl = document.createElement("template"); tpl.innerHTML = String(trHtml).trim(); const tr = tpl.content.firstElementChild; if (!tr) return []; return [...tr.querySelectorAll("td,th")].map(qsCellText); }
 /* Facet values: a cell may carry data-fv="…" to expose one clean, delimited value for column filters

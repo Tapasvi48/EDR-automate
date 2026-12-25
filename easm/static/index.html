@@ -251,8 +251,15 @@
     html body table th.ovf-thwrap .aq-th { display: inline-flex; align-items: center; }
     /* …and the column funnel sits at the right edge of the header instead of wrapping onto a line of its own under the
        label (where it read as an underline); the sort arrow that only shows on hover floats beside it */
-    html body table th.ovf-thwrap:has(.aq-fbtn) { padding-right: 28px; }
+    html body table th.ovf-thwrap:has(.aq-fbtn):not(:has(.aq-th)) { padding-right: 28px; }
     th.ovf-thwrap .aq-fbtn { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); margin: 0; }
+    /* inventory headers (.aq-th is a flex row, so the funnel never drops under the label): an active funnel stays in
+       the row, the hover-only one floats over the label end and reserves no room in a crowded table */
+    th.ovf-thwrap .aq-th .aq-fbtn.on { position: static; transform: none; }
+    th.ovf-thwrap .aq-th .aq-fbtn:not(.on) { background: rgb(var(--c-thead, var(--c-surface2))); }
+    /* touch screens show every funnel, so there it keeps its own room instead of covering the label */
+    @media (hover: none) { th.ovf-thwrap .aq-th .aq-fbtn { position: static; transform: none; } }
+    th.ovf-thwrap .aq-th .aq-fbtn:not(.on):hover { background: color-mix(in srgb, rgb(var(--c-fg)) 7%, rgb(var(--c-thead, var(--c-surface2)))); }
     th.ovf-thwrap .srt:not(.on) { position: absolute; right: 27px; top: 50%; transform: translateY(-50%); margin: 0; display: none; background: rgb(var(--c-thead, var(--c-surface2))); border-radius: 4px; }
     th.ovf-thwrap:hover .srt:not(.on) { display: inline-flex; }
     .ovf-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); box-shadow: -6px 0 6px -2px rgb(var(--c-surface)); opacity: 0; transition: opacity .12s; z-index: 2; }

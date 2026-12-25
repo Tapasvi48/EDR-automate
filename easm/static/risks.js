@@ -168,7 +168,7 @@
       ["open", "Open", "px-2 w-[74px] text-right hidden md:table-cell"], ["accepted", "Accepted", "px-2 w-[96px] text-right hidden xl:table-cell"],
       ["fixed", "Fixed", "px-2 w-[70px] text-right hidden xl:table-cell"], ["epss", "EPSS", "px-2 w-[72px] text-right hidden lg:table-cell"],
       ["first_seen", "First seen", "px-2 w-[110px] hidden 2xl:table-cell"], ["last_seen", "Last seen", "px-2 w-[96px] hidden md:table-cell"],
-      ["sla", "SLA", "pl-2 pr-4 w-[104px] hidden lg:table-cell"],
+      ["sla", "SLA", "pl-2 pr-4 w-[112px] hidden lg:table-cell"],
     ];
     // a colspan wider than the columns on screen would add phantom columns to the fixed layout (hidden ones count)
     const visCols = () => { const ths = v.querySelectorAll("#rk-head th"); const n = [...ths].filter((th) => getComputedStyle(th).display !== "none").length; return n || COLS.length; };
@@ -210,7 +210,7 @@
         <td class="px-2 py-3 text-right hidden lg:table-cell tnum ${n0(r.epss) >= 0.5 ? "text-serious font-medium" : "text-fg2"}">${epssTxt(r.epss)}</td>
         <td class="px-2 py-3 text-fg2 whitespace-nowrap hidden 2xl:table-cell">${dform(r.first_seen)}</td>
         <td class="px-2 py-3 text-fg2 whitespace-nowrap hidden md:table-cell">${rel(r.last_seen)}</td>
-        <td class="pl-2 pr-5 py-3 whitespace-nowrap hidden lg:table-cell">${slaCell(r)}</td></tr>
+        <td class="pl-2 pr-4 py-3 whitespace-nowrap hidden lg:table-cell">${slaCell(r)}</td></tr>
         ${ex ? `<tr data-rkexp="${esc(r.key)}" class="border-b border-border bg-surface2/30"><td colspan="${visCols()}" class="p-0 whitespace-normal"><div data-rkpanel="${esc(r.key)}" class="px-4 sm:px-5 py-4">${panelHtml(r)}</div></td></tr>` : ""}`;
     };
     const paintTable = () => {
