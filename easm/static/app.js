@@ -1652,12 +1652,12 @@ function openVuln(r) {
       : `<div class="grid md:grid-cols-2 gap-3">${codeBlock("Request", f.request)}${codeBlock("Response", f.response)}</div>`;
     return `<div class="card p-4">${head}${body}</div>`;
   }).join("")}</div></div>` : "";
-  panel.innerHTML = `<div class="sticky top-0 z-10 bg-surface border-b border-border px-6 py-4 flex items-start gap-3">
+  panel.innerHTML = `<div class="sticky top-0 z-10 bg-surface border-b border-border px-4 sm:px-6 py-4 flex items-start gap-3">
       <div class="pt-0.5">${badge(r.severity)}</div>
       <div class="min-w-0"><div class="text-[16px] font-semibold leading-tight text-fg break-words">${r.kev ? kev() : ""}${esc(r.name)}</div>
         <div class="text-[11.5px] text-muted font-mono mt-1">${esc(r.vuln_id)}</div></div>
       <button id="dc" class="ml-auto btn btn-ghost size-9 grid place-items-center shrink-0" aria-label="Close finding">${ph("x", "text-[16px]")}</button></div>
-    <div class="p-6 space-y-5">
+    <div class="p-4 sm:p-6 space-y-5">
       <div class="card p-4 grid grid-cols-2 md:grid-cols-4 gap-4">${meta("CVSS", r.cvss ? `<span class="tnum font-semibold">${r.cvss}</span>` : "—")}${meta("EPSS", r.epss ? `<span class="tnum">${Math.round(r.epss * 100)}%</span>` : "—")}${meta("Category", esc(r.category || "—"))}${meta("Source", `${srcCell(r, "max-w-[320px]")}`)}${meta("Exploited", r.kev ? `<span class="text-crit font-medium">CISA KEV</span>` : "not in KEV")}${meta("Status", `<span class="capitalize">${esc(r.status)}</span>`)}${meta("First seen", dshort(r.first_seen))}${meta("Last seen", dshort(r.last_seen))}</div>
       <div><div class="text-[13px] font-semibold mb-2">Affected asset</div><div class="card p-3.5 flex items-center justify-between"><div>${ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")}<div class="text-[11.5px] text-muted mt-0.5">${esc(r.hostname || "")}</div></div><button id="v-host" class="btn btn-ghost h-8 px-3 text-[12px]">Open host</button></div></div>
       ${detectedBy}
