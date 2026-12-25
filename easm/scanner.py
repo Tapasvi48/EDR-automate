@@ -2371,7 +2371,10 @@ def _raise_scan_alerts(scan_id, ip, settings, failed=()):
                 continue
             if not _min_sev_ok(sev, settings.get("alert_min_vuln_severity", "medium")):
                 continue
-            vid = detail.split(":", 1)[0].strip()
+            # the change detail starts with the finding id: "<id>: name" (new) or "<id> is back after being fixed: ..."
+            # (reopened). Splitting at the colon alone read "<id> is back after being fixed" as the id, found no
+            # finding, and so never delivered a "came back" alert
+            vid = re.split(r"[:\s]", detail.strip(), maxsplit=1)[0]
             row = db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=? ORDER BY last_seen DESC LIMIT 1",
                          (ip, port, vid)) or {}
             if evidence.classify(row.get("source")) != "active":

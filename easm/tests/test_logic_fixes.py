@@ -544,3 +544,36 @@ class SeedFilterOnExposureAndRisks(ApiBase):
         self.assertEqual(rows["f:CVE-2021-41773"]["affected"], 1)
         assets = self.get(f"/risks/f:CVE-2021-41773/assets?target={self.net}")
         self.assertEqual([r["ip"] for r in assets["rows"]], ["198.18.0.5"])
+
+
+class ReopenedFindingAlerts(unittest.TestCase):
+    """A finding that comes back after being fixed raises a vuln_reopened change, which is one of the three changes
+    that alert. The alert step read the finding id from the change text up to the first colon, which for this change
+    is "<id> is back after being fixed", so it never found the finding and never alerted."""
+
+    def setUp(self):
+        from easm import scanner
+        self.scanner = scanner
+        _fresh_db()
+        self.s = {**db.get_settings(), "alert_new_vuln": "1", "alert_min_vuln_severity": "low", "port_close_misses": "1"}
+        self._n = mock.patch.object(scanner.notify, "dispatch", return_value={})
+        self._n.start()
+
+    def tearDown(self):
+        self._n.stop()
+
+    def apply(self, sid, vulns):
+        rec = {"ports": [{"port": 443, "proto": "tcp", "service": "https", "source": "nmap"}],
+               "vulns": [dict(v) for v in vulns], "web": [], "hostname": ""}
+        self.scanner._apply_host(sid, "10.1.2.3", rec, self.s, sid == 1, target_id=1, ran_engines={"nmap", "nuclei"})
+
+    def test_came_back_alert(self):
+        v = {"port": 443, "vuln_id": "CVE-2021-41773", "name": "Apache path traversal", "severity": "critical", "source": "nuclei"}
+        self.apply(1, [v])        # baseline
+        self.apply(2, [])         # not seen: fixed (one miss closes it here)
+        self.assertEqual(db.one("SELECT status FROM vulns")["status"], "fixed")
+        self.apply(3, [v])        # back
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM changes WHERE kind='vuln_reopened'")["n"], 1)
+        a = db.one("SELECT kind, title FROM alerts WHERE kind='vuln_reopened'")
+        self.assertIsNotNone(a)
+        self.assertIn("CVE-2021-41773 came back", a["title"])
