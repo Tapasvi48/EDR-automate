@@ -640,10 +640,11 @@ def tab_changes(sc):
         except (TypeError, ValueError):
             s["duration_s"] = None
     latest = next((s for s in scans if s["status"] in ("ok", "done", "finished", "completed") and s.get("finished_at")), None)
-    totals = {}
+    totals, seen = {}, {}
     for r in db.rows(f"SELECT c.kind, COUNT(*) n FROM changes c WHERE {cs} GROUP BY c.kind", cp):
         f = change_family(r["kind"])
         totals[f] = totals.get(f, 0) + r["n"]
+        seen.setdefault(f, set()).add(str(r["kind"] or ""))
     days = 30
     base = db.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
     daily = {k: [0] * days for k, _l, _x in _CHANGE_FAMILIES}
@@ -660,7 +661,8 @@ def tab_changes(sc):
     top_hosts = db.rows(f"""SELECT c.ip, MAX(h.hostname) hostname, COUNT(*) n FROM changes c LEFT JOIN hosts h ON h.ip=c.ip
                             WHERE {cs} AND c.at>=? GROUP BY c.ip ORDER BY n DESC, c.ip LIMIT 8""", cp + [db.iso(base)])
     return {
-        "families": [{"key": k, "label": lab} for k, lab, _ in _CHANGE_FAMILIES],
+        # the change kinds behind each family, so a family's number opens #changes?kind=… holding exactly those rows
+        "families": [{"key": k, "label": lab, "kinds": sorted(set(kinds) | seen.get(k, set()))} for k, lab, kinds in _CHANGE_FAMILIES],
         "latest": {"scan": latest["id"], "started_at": latest["started_at"], "finished_at": latest["finished_at"],
                    "changes": latest["changes"], "total": latest["total_changes"]} if latest else None,
         "kpis": {"total": sum(totals.values()), "open": open_n, **{k: totals.get(k, 0) for k in fam_labels}},

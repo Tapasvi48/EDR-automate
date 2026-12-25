@@ -193,6 +193,16 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(opts["Demo domain"], 5)
         self.assertEqual(opts["Shop"], 0)                                 # the picker still lists an empty seed
 
+    def test_change_tiles_open_their_own_kinds(self):
+        """Each change family carries its kinds; #changes?kind=<those> holds exactly the family's count."""
+        self.build()
+        d = self.tab("changes")
+        fams = {f["key"]: f["kinds"] for f in d["families"]}
+        self.assertIn("cert_expiring", fams["certs"])
+        for key, n in d["kpis"].items():
+            if key in fams and n:
+                self.assertEqual(n, self.total("/api/easm/changes?page=1&size=5&kind=" + "|".join(fams[key])), key)
+
     def test_summary_matches_the_lists(self):
         self.build()
         d = self.tab("summary")
