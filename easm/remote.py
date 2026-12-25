@@ -144,11 +144,19 @@ def pick_node():
     return db.one("SELECT * FROM scanner_nodes WHERE id=?", (rows[0]["id"],))
 
 
-def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual", profile=None):
+def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual", profile=None,
+             profile_source=None):
     """Queue one scan for a node. Returns (remote_job_id, scan_id). `profile` (a built-in or saved profile key) runs
     that profile's steps instead of the policy's for this scan only; the scanner receives them in the job's settings
-    (resolved here when it claims the job, so a saved profile never has to exist on the scanner)."""
+    (resolved here when it claims the job, so a saved profile never has to exist on the scanner).
+    `profile_source` (run | seed | cadence) is recorded on the scan row: why the run uses those steps."""
     profile = str(profile).strip().lower() if profile and _policy_mod.is_profile(profile) else None
+    if mode != "full":
+        profile, profile_source = None, None
+    elif profile_source not in ("run", "seed", "cadence") or (profile_source == "cadence" and profile):
+        profile_source = "run" if profile else "cadence"
+    elif not profile:
+        profile_source = "cadence"
     node = db.one("SELECT * FROM scanner_nodes WHERE id=?", (int(node_id),))
     if not node:
         raise ValueError("No such scanner")
@@ -164,10 +172,11 @@ def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="o
     c = db.get_conn()
     sid = c.execute(
         """INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
-                             scan_profile)
-           VALUES (?,?,?, 'standard', 'running', ?, ?, ?, ?, ?, ?)""",
+                             scan_profile, policy, profile_source)
+           VALUES (?,?,?, 'standard', 'running', ?, ?, ?, ?, ?, ?, ?, ?)""",
         (tid, scope, mode, _iso(), f"remote:{node['name']}", str(trigger or "manual"), json.dumps(asset_ips),
-         f"Queued on {node['name']}", profile)).lastrowid
+         f"Queued on {node['name']}", profile, (policy or "ondemand") if mode == "full" else None,
+         profile_source)).lastrowid
     rid = c.execute(
         """INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at, message,
                                    profile)
@@ -666,11 +675,15 @@ def push(node, body):
     # the profile it ran there: a built-in, or a profile saved on that console (recorded by key even when this console
     # has no profile of that name)
     pushed_profile = pushed_profile if _policy_mod.KEY_RX.match(pushed_profile) else None
+    pushed_source = str(body.get("profile_source") or "").strip().lower()
+    pushed_source = pushed_source if pushed_source in ("run", "seed", "cadence") and mode == "full" else None
+    pushed_policy = str(body.get("policy") or "").strip().lower()
+    pushed_policy = pushed_policy if pushed_policy in _policy_mod.CADENCES and mode == "full" else None
     sid = c.execute("""INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
-                                         scan_profile)
-                       VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?, ?)""",
+                                         scan_profile, profile_source, policy)
+                       VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?, ?, ?, ?)""",
                     (tid, scope, mode, started or _iso(), f"remote:{node['name']}", json.dumps(asset_ips),
-                     f"Synced from {node['name']}", pushed_profile)).lastrowid
+                     f"Synced from {node['name']}", pushed_profile, pushed_source, pushed_policy)).lastrowid
     rid = c.execute("""INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at,
                                                started_at, heartbeat_at, message)
                        VALUES (?,?,?,?,0,?,?, 'running', ?, ?, ?, ?)""",

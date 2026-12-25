@@ -204,6 +204,14 @@ class PushTests(_Console):
         return {"source_scan_id": src_id, "started_at": started, "mode": "full", "policy": "ondemand",
                 "target": {"value": value, "label": "laptop seed"}, "payload": self.payload(list(ports))}
 
+    def test_a_push_records_why_its_profile_ran(self):
+        body = {**self._body(31, "2026-12-23T10:00:00Z"), "scan_profile": "fast", "profile_source": "seed"}
+        res = remote.push(self.auth, body)
+        row = db.one("SELECT scan_profile, profile_source, policy FROM scans WHERE id=?", (res["scan_id"],))
+        self.assertEqual((row["scan_profile"], row["profile_source"], row["policy"]), ("fast", "seed", "ondemand"))
+        res = remote.push(self.auth, {**self._body(32, "2026-12-23T11:00:00Z"), "profile_source": "bogus"})
+        self.assertIsNone(db.one("SELECT profile_source FROM scans WHERE id=?", (res["scan_id"],))["profile_source"])
+
     def test_a_push_is_ingested_once_and_in_order(self):
         res = remote.push(self.auth, self._body(11, "2026-12-23T10:00:00Z"))
         self.assertTrue(res["ok"])

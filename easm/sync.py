@@ -126,7 +126,7 @@ def pending(include_old=False, limit=50):
     one row per seed: `id` is that seed's push id, `local_scan_id` the scan."""
     since = "" if include_old else (db.get_settings().get("sync_since") or "")
     rows = db.rows("""SELECT s.id, s.target_id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
-                             s.scan_profile, t.value, t.label, t.max_ips, COALESCE(st.attempts, 0) attempts
+                             s.scan_profile, s.profile_source, t.value, t.label, t.max_ips, COALESCE(st.attempts, 0) attempts
                       FROM scans s JOIN targets t ON t.id = s.target_id
                       LEFT JOIN sync_state st ON st.scan_id = s.id
                       WHERE s.status IN ('ok', 'cancelled') AND s.finished_at IS NOT NULL
@@ -141,7 +141,7 @@ def pending(include_old=False, limit=50):
     batch_rows, after = [], 0
     while len(batch_rows) < int(limit):
         page = db.rows("""SELECT s.id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
-                                 s.target_ids, s.scan_profile
+                                 s.target_ids, s.scan_profile, s.profile_source
                           FROM scans s LEFT JOIN sync_state bd ON bd.scan_id = s.id
                           WHERE s.target_id IS NULL AND COALESCE(s.target_ids, '') NOT IN ('', '[]')
                             AND s.status IN ('ok', 'cancelled') AND s.finished_at IS NOT NULL
@@ -176,7 +176,7 @@ def _batch_seed_rows(batches):
                 continue   # the seed was deleted since
             open_seeds += 1
             rows.append({**{k: b[k] for k in ("kind", "status", "started_at", "finished_at", "message", "policy",
-                                              "asset_ips", "scan_profile")},
+                                              "asset_ips", "scan_profile", "profile_source")},
                          **t, "id": pid, "local_scan_id": b["id"], "target_id": tid,
                          "attempts": int(st.get("attempts") or 0)})
         if not open_seeds:
@@ -227,7 +227,7 @@ def build(row):
     })
     meta = agent._meta()
     return {"source_scan_id": int(row["id"]), "started_at": row.get("started_at") or "", "mode": mode, "policy": row.get("policy") or "",
-            "scan_profile": row.get("scan_profile") or "",
+            "scan_profile": row.get("scan_profile") or "", "profile_source": row.get("profile_source") or "",
             "cancelled": row.get("status") == "cancelled", "message": row.get("message") or "",
             "target": {"value": row["value"], "label": row.get("label") or row["value"], "max_ips": row.get("max_ips") or 1024},
             "payload": payload, "version": meta.get("version"), "hostname": socket.gethostname(), "tools": meta.get("tools")}

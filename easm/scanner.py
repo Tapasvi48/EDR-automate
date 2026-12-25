@@ -272,7 +272,8 @@ def _bound_node(target_id):
     return db.one("SELECT n.* FROM targets t JOIN scanner_nodes n ON n.id=t.scanner_id WHERE t.id=?", (target_id,))
 
 
-def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=None):
+def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=None, profile_source=None,
+                seed_profiles=True):
     """run_scan on a remote-only console: queue the seed (or every enabled seed) on a scanner. Returns the negative
     remote job id the status view understands, or None (the reason is kept for refusal_reason)."""
     from . import remote   # lazy: remote imports this module
@@ -285,9 +286,16 @@ def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=
             return None
         t = db.one("SELECT * FROM targets WHERE id=?", (tid,))
         try:
-            prof = scan_profile or (_policy_mod().seed_profile(t) if mode == "full" else None)   # the seed's own
+            prof, src = scan_profile, profile_source
+            if not prof and mode == "full" and seed_profiles:   # the seed's own
+                prof = _policy_mod().seed_profile(t)
+                src = "seed" if prof else src
+            if mode == "full":
+                src = src or ("run" if prof else "cadence")
+            else:
+                prof, src = None, None
             rid, _sid = remote.dispatch(node["id"], t, mode=mode, deep=deep, asset_ips=asset_ips,
-                                        policy=policy or "ondemand", trigger=trigger, profile=prof)
+                                        policy=policy or "ondemand", trigger=trigger, profile=prof, profile_source=src)
         except ValueError as exc:
             _REMOTE_REFUSED[target_id] = str(exc)
             continue
@@ -3426,7 +3434,7 @@ def parse_cdncheck(text):
 
 
 def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False, policy=None,
-             target_ids=None, scan_profile=None):
+             target_ids=None, scan_profile=None, profile_source=None, seed_profiles=True):
     """Start a scan in its own background thread. Several scans can run at once (up to `max_concurrent_scans`).
     mode: full (passive → fast ports → active), fast (passive → fast ports), passive (internet databases only).
     `policy` (an easm/policy.py name: "ondemand" for a scan started by hand or a new seed, "weekly" for the
@@ -3440,37 +3448,47 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
     recorded on the scan row (scans.scan_profile). It applies to a full scan, like `policy`.
     Without a chosen `scan_profile`, a full scan of a seed that names its own profile (targets.scan_profile) runs
     that profile; seeds of a batch or of "all seeds" that name different profiles are scanned as one job per
-    profile."""
+    profile. `seed_profiles=False` ignores the seeds' own profiles (Scan now with profile "policy": the cadence
+    policy as saved). `profile_source` (run | seed | cadence) is recorded on the scan row (scans.profile_source);
+    left out it is "run" for a chosen `scan_profile`, else "seed" when a seed's own profile applies, else "cadence"."""
     target_ids = sorted({int(x) for x in (target_ids or [])}) if not target_id else []
     if len(target_ids) == 1:
         target_id, target_ids = target_ids[0], []
-    if mode == "full" and not scan_profile and trigger != "remote" and (target_id or target_ids):
+    if scan_profile and not profile_source:
+        profile_source = "run"
+    pass_on = {"profile_source": profile_source, "seed_profiles": seed_profiles}
+    if mode == "full" and not scan_profile and seed_profiles and trigger != "remote" and (target_id or target_ids):
         groups = _policy_mod().profiles_of_seeds(target_ids or [int(target_id)])
         if len(groups) > 1:   # a batch whose seeds name different profiles: one job per profile
-            started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids, scan_profile=key or None)
+            started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids, scan_profile=key or None,
+                                profile_source="seed" if key else profile_source, seed_profiles=False)
                        for key, ids in groups.items()]
             return next((j for j in started if j is not None), None)
         scan_profile = next(iter(groups), "") or None
+        if scan_profile:
+            profile_source = pass_on["profile_source"] = "seed"
     if target_ids and trigger != "remote" and (remote_only() or any(_bound_node(t) for t in target_ids)):
         # a batch is a local optimisation; a remote-only console (or a pinned seed) scans seed by seed remotely
-        started = [run_scan(t, profile, trigger, mode, None, deep, policy, scan_profile=scan_profile) for t in target_ids]
+        started = [run_scan(t, profile, trigger, mode, None, deep, policy, scan_profile=scan_profile, **pass_on)
+                   for t in target_ids]
         return next((j for j in started if j is not None), None)
     if trigger != "remote" and not target_ids:
         tid_ = int(target_id) if target_id else None
         if remote_only() or (tid_ and _bound_node(tid_)):
-            return _run_remote(tid_, trigger, mode, asset_ips, deep, policy, scan_profile)
+            return _run_remote(tid_, trigger, mode, asset_ips, deep, policy, scan_profile, **pass_on)
         if tid_ is None and db.one("SELECT 1 FROM targets WHERE enabled=1 AND scanner_id IS NOT NULL"):
             # "scan all seeds" with some seeds pinned to scanners: one scan per seed, each where it belongs
-            started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy, scan_profile=scan_profile)
+            started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy, scan_profile=scan_profile, **pass_on)
                        for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")]
             return next((j for j in started if j is not None), None)
-        if tid_ is None and mode == "full" and not scan_profile and \
+        if tid_ is None and mode == "full" and not scan_profile and seed_profiles and \
                 db.one("SELECT 1 FROM targets WHERE enabled=1 AND COALESCE(scan_profile,'')<>''"):
             # "scan all seeds" with some seeds on their own profile: one job per profile
             groups = _policy_mod().profiles_of_seeds([t["id"] for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")])
             if len(groups) > 1 or "" not in groups:
                 started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids,
-                                    scan_profile=key or None) for key, ids in groups.items()]
+                                    scan_profile=key or None, profile_source="seed" if key else profile_source,
+                                    seed_profiles=False) for key, ids in groups.items()]
                 return next((j for j in started if j is not None), None)
     cap = int(db.get_settings().get("max_concurrent_scans") or 3)
     target_id = int(target_id) if target_id else None
@@ -3490,6 +3508,10 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
         job["asset_ips"] = list(asset_ips or [])
         job["policy"] = policy if (policy and mode == "full") else None
         job["scan_profile"] = scan_profile if (scan_profile and mode == "full") else None
+        # why these steps: run / seed / cadence (None for a passive / fast run, or a full run without a policy)
+        job["profile_source"] = ((profile_source if profile_source in ("run", "seed", "cadence") else None)
+                                 or ("run" if job["scan_profile"] else ("cadence" if job["policy"] else None))
+                                 if mode == "full" else None)
     th = threading.Thread(target=_worker_guarded, args=(job, target_id, profile, trigger, mode, list(asset_ips or []), bool(deep), job["policy"]), daemon=True, name=f"easm-scan-{job['job_id']}")
     try:
         th.start()
@@ -3645,7 +3667,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     sid = c.execute("INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips) VALUES (?,?,?,?, 'running', ?, ?, ?, ?)",
                     (target_id, scope_label, mode, profile, db.iso(), "nmap" if use_nmap else "passive-only", trigger, json.dumps(asset_ips or []))).lastrowid
     if policy or scan_profile:
-        c.execute("UPDATE scans SET policy=?, scan_profile=? WHERE id=?", (policy or "ondemand", scan_profile, sid))
+        c.execute("UPDATE scans SET policy=?, scan_profile=?, profile_source=? WHERE id=?",
+                  (policy or "ondemand", scan_profile, job.get("profile_source"), sid))
     tids_all = [t["id"] for t in targets]
     # read before this scan stamps itself as the seeds' latest attempt: did an interrupted scan just stop on them?
     resume_since = None if (asset_ips or mode != "full") else _resume_since(tids_all, s)
@@ -5666,10 +5689,13 @@ def scheduler_tick(now=None):
             break
         # every recurring run gets the weekly policy, or the seed's own profile
         pol = policy.cadence_for(item[0], s, now)
+        src = "seed" if prof else "cadence"   # already grouped by profile: run_scan need not look the seeds up again
         if len(item) == 1:
-            jid = run_scan(item[0]["id"], trigger="scheduled", policy=pol, scan_profile=prof)
+            jid = run_scan(item[0]["id"], trigger="scheduled", policy=pol, scan_profile=prof, profile_source=src,
+                           seed_profiles=False)
         else:
-            jid = run_scan(None, trigger="scheduled", policy=pol, target_ids=[t["id"] for t in item], scan_profile=prof)
+            jid = run_scan(None, trigger="scheduled", policy=pol, target_ids=[t["id"] for t in item], scan_profile=prof,
+                           profile_source=src, seed_profiles=False)
         if jid is not None:
             started.append(jid)
             sent += sum(_seed_size(t) for t in item)
