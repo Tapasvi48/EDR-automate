@@ -69,7 +69,10 @@ def build(target_id=None, kind="active"):
     # host scope: every figure joins to the seed's hosts through one indexed sub-select
     hs, hp = ("", ())
     if tid is not None:
-        hs, hp = " AND ip IN (SELECT ip FROM hosts WHERE target_id=?)", (tid,)
+        # the seed's hosts: those it found first and every host in its range / under its domain (db.seed_host_sql), as
+        # the seed list and its asset list count them; target_id alone left a /26's hosts another seed found first out
+        msql, mprm = db.seed_host_sql(tid, "sh")
+        hs, hp = f" AND ip IN (SELECT sh.ip FROM hosts sh WHERE {msql})", tuple(mprm)
 
     hosts = c.execute(f"SELECT COUNT(*) FROM hosts WHERE up=1{hs}", hp).fetchone()[0]
     p = c.execute(f"""SELECT COUNT(*) n, COUNT(DISTINCT NULLIF(service,'')) svc, SUM(risk>=80) risky
@@ -87,7 +90,7 @@ def build(target_id=None, kind="active"):
     # Same population and rounding as the Certificates page (ui_certweb): open TLS ports plus web rows that carry TLS
     # for a port without it, and days compared as a real number — CAST(... AS INTEGER) truncated -0.4 days to 0 and
     # kept a certificate that expired this morning in "< 7 days".
-    hs_w = " AND w.ip IN (SELECT ip FROM hosts WHERE target_id=?)" if tid is not None else ""
+    hs_w = hs.replace(" AND ip IN", " AND w.ip IN") if tid is not None else ""
     tls_ok = "tls IS NOT NULL AND tls NOT IN ('', '{}', 'null') AND json_valid(tls)"
     cert = c.execute(f"""WITH src AS (
             SELECT tls FROM ports WHERE state='open' AND {tls_ok}{hs}
@@ -119,8 +122,8 @@ def build(target_id=None, kind="active"):
         cw, cp = f"c.scan_id IN ({qm})", list(scan_ids)
         if tid is not None:
             # a scan row may cover several seeds: keep the changes on this seed's hosts (or made by its own scan)
-            cw += " AND (s.target_id=? OR c.ip IN (SELECT ip FROM hosts WHERE target_id=?))"
-            cp += [tid, tid]
+            cw += " AND (s.target_id=?" + hs.replace(" AND ip IN", " OR c.ip IN") + ")"
+            cp += [tid, *hp]
         known = {k: g for g, ks in _CHANGE_GROUPS.items() for k in ks}
         for kind, n in c.execute(f"SELECT c.kind, COUNT(*) FROM changes c LEFT JOIN scans s ON s.id=c.scan_id WHERE {cw} GROUP BY c.kind", cp):
             since[known.get(kind, "other")] += n
@@ -153,7 +156,7 @@ def build(target_id=None, kind="active"):
                    ORDER BY CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC,
                             v.kev DESC, COALESCE(v.cvss,0) DESC LIMIT 1) worst
             FROM hosts h LEFT JOIN targets t ON t.id=h.target_id
-            WHERE h.up=1{' AND h.target_id=?' if tid is not None else ''}
+            WHERE h.up=1{hs.replace(' AND ip IN', ' AND h.ip IN')}
             ORDER BY h.risk DESC, h.open_ports DESC, h.ip_num LIMIT 10""", hp)]
     for h in risky_hosts:
         w = h.pop("worst")

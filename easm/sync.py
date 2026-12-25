@@ -204,7 +204,11 @@ def build(row):
     if row.get("local_scan_id"):
         # one seed of a batch scan: only its own hosts go up under it
         payload = agent._collect(tid, sid, with_media=False)
-        mine = {r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE target_id=?", (tid,))}
+        # the seed's hosts: those it found first (target_id) and every host inside its range or under its domain. A
+        # host keeps the seed that found it first, so a host another seed had found was left out of this seed's push,
+        # and the central console counted it as a miss and took it offline after a few batches.
+        msql, mprm = db.seed_match_sql([{"id": tid, "value": row.get("value")}], "h")
+        mine = {r["ip"] for r in db.rows(f"SELECT h.ip FROM hosts h WHERE {msql}", mprm)}
         for key, val in list(payload.items()):
             if isinstance(val, list) and val and isinstance(val[0], dict) and "ip" in val[0]:
                 payload[key] = [r for r in val if r.get("ip") in mine]

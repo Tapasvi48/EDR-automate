@@ -815,18 +815,22 @@ _SEED_MATCH = """(h.target_id=t.id OR (sp.lo IS NOT NULL AND h.ip_num BETWEEN sp
                 OR LOWER(COALESCE(h.hostname,'')) LIKE '%.'||LOWER(t.value))"""
 
 
-def _target_rows(where="", params=()):
+def _target_rows(where="", params=(), request=None):
     """Seed rows as GET /api/easm/targets lists them (`where` narrows the targets t rows)."""
     # A domain seed and the IP seed that resolves to it must still report the same live hosts / ports, and a subnet
     # seed every host inside it whichever seed scanned it last.
     match = _SEED_MATCH
+    # open findings of the kind asked for (?evidence= active — the default, as on every other page — | passive | all):
+    # this counted every status='open' row, passive claims included and in-progress left out, so a seed's number
+    # disagreed with its own Vulnerabilities page
+    vk = vulnview.kind(dict(request.query_params) if request is not None else {})
     rows = db.rows(f"""{_seed_spans_cte()}
                       SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
                       (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE {match}) assets,
                       (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.asn IS NOT NULL AND h.asn!='' AND {match}) asns,
                       (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {match}) open_ports,
-                      (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'
-                          AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {match}) vulns_open,
+                      (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.sql(vk, 'v')} AND {match}) vulns_open,
+                      (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.sql('all', 'v')} AND {match}) vulns_open_all,
                       lr.status last_scan_status, lr.finished_at last_scan_finished,
                       COALESCE(lr.finished_at, lr.started_at) last_run_at,
                       lr.id last_run_scan_id, lr.kind last_scan_kind, lr.scan_profile last_scan_profile,
@@ -855,8 +859,8 @@ def _last_scan_profile(rows):
 
 
 @app.get("/api/easm/targets")
-def targets():
-    return {"rows": _target_rows()}
+def targets(request: Request = None):
+    return {"rows": _target_rows(request=request)}
 
 
 @app.get("/api/easm/targets/{tid}")
@@ -900,6 +904,8 @@ def target_assets(tid: int, request: Request):
     if not t:
         raise HTTPException(404, "Unknown seed")
     p = dict(request.query_params)
+    vk = vulnview.kind(p, key="vuln_evidence")   # finding counts: active by default, like every other page
+    vo = vulnview.sql(vk, "v")
     sql, prm = db.seed_match_sql([t], "h")
     w = [sql]
     if str(p.get("up") or "1") != "all":
@@ -916,12 +922,9 @@ def target_assets(tid: int, request: Request):
     out = _paged(f"""SELECT h.ip, h.hostname, h.up, h.risk, h.os_guess, h.asn, h.asn_holder, h.org, h.country,
                             h.first_seen, h.last_seen, h.target_id seed_id, st.label seed_label,
                             (SELECT COUNT(*) FROM ports pp WHERE pp.ip=h.ip AND pp.state='open') open_ports,
-                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_open,
-                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_critical,
-                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='high'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_high
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vo}) vulns_open,
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vo} AND v.severity='critical') vulns_critical,
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vo} AND v.severity='high') vulns_high
                      FROM hosts h LEFT JOIN targets st ON st.id=h.target_id WHERE {where}""",
                  prm, p, order, count=f"SELECT COUNT(*) FROM hosts h WHERE {where}", count_params=prm)
     span = db.seed_span(t["value"])
@@ -933,14 +936,15 @@ def target_assets(tid: int, request: Request):
                              "ORDER BY proto, port", (r["ip"],))
     tot = db.one(f"""SELECT COUNT(*) assets, SUM(h.up=1) live,
                             (SELECT COUNT(*) FROM ports pp JOIN hosts h ON h.ip=pp.ip WHERE pp.state='open' AND {sql}) open_ports,
-                            (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {sql}) vulns_open
-                     FROM hosts h WHERE {sql}""", db.seed_match_sql([t], "h")[1] * 3) or {}
+                            (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vo} AND {sql}) vulns_open,
+                            (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.sql('all', 'v')} AND {sql}) vulns_open_all
+                     FROM hosts h WHERE {sql}""", db.seed_match_sql([t], "h")[1] * 4) or {}
     kind, _d, size = db.parse_scope(t["value"])
     out["seed"] = {**t, "scope_kind": kind, "scope_size": size,
                    "first": str(ipaddress.ip_address(span[0])) if span else None,
                    "last": str(ipaddress.ip_address(span[1])) if span else None}
-    out["totals"] = {k: int(tot.get(k) or 0) for k in ("assets", "live", "open_ports", "vulns_open")}
+    out["totals"] = {k: int(tot.get(k) or 0) for k in ("assets", "live", "open_ports", "vulns_open", "vulns_open_all")}
+    out["evidence_kind"] = vk
     return out
 
 
@@ -1151,6 +1155,16 @@ def del_target(tid: int):
             c.execute(f"DELETE FROM {t} WHERE seed_id=?", (tid,))
         except sqlite3.OperationalError:
             pass
+    # A host belongs to the seed that found it first (hosts.target_id), but another seed may still cover it: a /26 seed
+    # over a single-IP seed, a domain seed over the host's name. Such a host moves to that seed with its ports,
+    # findings and history; deleting it wiped the /26's view of it and the next /26 scan re-raised it as a new host
+    # with new ports.
+    others = [o for o in db.rows("SELECT id, value FROM targets WHERE id<>?", (tid,))]
+    for ip in ips:
+        h = db.one("SELECT ip_num, hostname FROM hosts WHERE ip=?", (ip,)) or {}
+        keep = next((o["id"] for o in others if _seed_covers(o["value"], h.get("ip_num"), h.get("hostname"))), None)
+        if keep is not None:
+            c.execute("UPDATE hosts SET target_id=? WHERE ip=?", (keep, ip))
     c.execute("DELETE FROM hosts WHERE target_id=?", (tid,))
     # now drop IP-keyed rows for IPs this seed owned that are no longer any host (not shared with another seed)
     for ip in ips:
@@ -1165,6 +1179,17 @@ def del_target(tid: int):
     c.commit()
     _OV_CACHE["at"] = 0
     return {"ok": True, "deleted_hosts": len(ips), "stopped_scans": stopped}
+
+
+def _seed_covers(value, ip_num, hostname):
+    """True when a seed (IP / CIDR / range, or a domain) covers a host with this address number and name."""
+    span = db.seed_span(value)
+    if span:
+        return ip_num is not None and span[0] <= int(ip_num) <= span[1]
+    if db.parse_scope(value)[0] == "host":
+        v, n = str(value).strip().lower(), str(hostname or "").strip().lower()
+        return bool(n) and (n == v or n.endswith("." + v))
+    return False
 
 
 def _stop_seed_scans(tid, wait_seconds=20):
@@ -1912,14 +1937,26 @@ def scan_targets_breakdown(sid: int, request: Request):
     run = db.one("SELECT * FROM scans WHERE id=?", (sid,))
     if not run:
         raise HTTPException(404, "No such scan")
-    tgts = db.rows("SELECT id, label, value, kind FROM targets WHERE last_scan_id=?", (sid,))
-    if not tgts and run["target_id"]:
-        tgts = db.rows("SELECT id, label, value, kind FROM targets WHERE id=?", (run["target_id"],))
+    # the seeds this run covered: its own seed, a batch's target_ids, and for an all-seeds run the seeds it stamped.
+    # (Reading only targets.last_scan_id lost a batch's seeds as soon as they were scanned again: an empty breakdown.)
+    try:
+        ids = {int(x) for x in json.loads(run.get("target_ids") or "[]")}
+    except (TypeError, ValueError):
+        ids = set()
+    if run["target_id"]:
+        ids.add(int(run["target_id"]))
+    ids |= {r["id"] for r in db.rows("SELECT id FROM targets WHERE last_scan_id=?", (sid,))}
+    tgts = db.rows(f"SELECT id, label, value, kind FROM targets WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id",
+                   sorted(ids)) if ids else []
     out = []
     for t in tgts:
-        up = db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND target_id=? AND up=1", (sid, t["id"]))["n"]
-        ports = db.one("SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.last_scan_id=? AND h.target_id=? AND p.state='open'", (sid, t["id"]))["n"]
-        vt = vulnview.totals("v.last_scan_id=? AND v.ip IN (SELECT ip FROM hosts WHERE target_id=?)", (sid, t["id"]))
+        # a seed's hosts: those it found first and every host inside its range / under its domain (db.seed_match_sql);
+        # by hosts.target_id alone a /26 over hosts another seed had found read 0 hosts
+        msql, mprm = db.seed_match_sql([t], "h")
+        up = db.one(f"SELECT COUNT(*) n FROM hosts h WHERE h.last_scan_id=? AND h.up=1 AND {msql}", [sid, *mprm])["n"]
+        ports = db.one(f"SELECT COUNT(*) n FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.last_scan_id=? AND {msql} AND p.state='open'",
+                       [sid, *mprm])["n"]
+        vt = vulnview.totals(f"v.last_scan_id=? AND v.ip IN (SELECT h.ip FROM hosts h WHERE {msql})", [sid, *mprm])
         fails = db.one("SELECT COUNT(*) n FROM scan_engine_failures WHERE scan_id=? AND target_id=? AND status='failed'", (sid, t["id"]))["n"]
         status = "error" if (run["status"] or "").lower() == "error" else ("partial" if fails else "ok")
         out.append({"id": t["id"], "label": t["label"], "value": t["value"], "kind": t["kind"],
@@ -2817,8 +2854,10 @@ def findings(request: Request):
 
 # ------------------------------------------------------------------ export (CSV / JSON)
 _EXPORTS = {
-    # {vk}: the ?evidence= kind (active by default, easm/vulnview.py); retired version-only rows never export
-    "vulns": ("SELECT ip, port, vuln_id, name, severity, cvss, epss, kev, category, source, confidence, status, remediation, first_seen, last_seen FROM vulns v WHERE status NOT IN ('fixed','retired') AND vuln_id NOT LIKE 'telco-exposure-%' AND {vk} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC",
+    # {vk}: open findings of the ?evidence= kind (active by default, easm/vulnview.py), as every count shows them: a
+    # risk-accepted or false-positive finding (status 'accepted') is closed by a person and is not exported as open;
+    # retired version-only rows never export
+    "vulns": ("SELECT ip, port, vuln_id, name, severity, cvss, epss, kev, category, source, confidence, status, remediation, first_seen, last_seen FROM vulns v WHERE {vk} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC",
               ["ip", "port", "vuln_id", "name", "severity", "cvss", "epss", "kev", "category", "source", "evidence", "vuln_kind", "status", "remediation", "first_seen", "last_seen"]),
     "hosts": ("SELECT ip, hostname, os_guess, open_ports, risk, first_seen, last_seen FROM hosts WHERE up=1 ORDER BY risk DESC",
               ["ip", "hostname", "os_guess", "open_ports", "risk", "first_seen", "last_seen"]),
@@ -2837,7 +2876,7 @@ def export(kind: str, request: Request, fmt: str = "csv"):
         raise HTTPException(404, "Unknown export")
     sql, cols = _EXPORTS[kind]
     if kind == "vulns":
-        sql = sql.replace("{vk}", vulnview.evidence_sql(vulnview.kind(dict(request.query_params)), "v"))
+        sql = sql.replace("{vk}", vulnview.sql(vulnview.kind(dict(request.query_params)), "v"))
     rows = _annotate_evidence(db.rows(sql))
     if kind == "vulns":
         for r in rows:
@@ -2852,7 +2891,8 @@ def export(kind: str, request: Request, fmt: str = "csv"):
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     for r in rows:
-        w.writerow(r)
+        # page titles, banners and host names are text a scanned site controls: never a spreadsheet formula
+        w.writerow({k: _reports.safe_cell(v) for k, v in r.items()})
     return PlainTextResponse(buf.getvalue(), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="easm-{kind}-{stamp}.csv"'})
 
@@ -3274,11 +3314,17 @@ def import_nessus(data: dict = Body(...)):
         c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
                      VALUES (?,?,?,?,?,?,?, 'open', ?,?, ?, ?)
                      ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
-                       cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open',
+                       cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, miss_count=0,
+                       status=CASE WHEN vulns.status IN ('accepted','in-progress') THEN vulns.status ELSE 'open' END,
                        source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END""",
                   (ip, port, vid, r.get("name") or vid, sev, float(r.get("cvss") or 0), vsrc, now, now,
                    {"nessus": "Nessus", "openvas": "OpenVAS", "qualys": "Qualys"}.get(engine, "Imported"), r.get("solution") or ""))
         nv += 1
+    if hosts:
+        # the imported findings count towards each host's confidence and risk score, as a scan's would
+        from . import findings as _findings   # `findings` is the /api/easm/findings handler in this module
+        confidence.refresh(hosts, commit=False)
+        _findings.rescore_hosts(hosts)
     c.commit()
     if not hosts:
         raise HTTPException(400, f"No rows with an IP address were found for the {label} template — check the template matches the file")
@@ -3342,11 +3388,17 @@ def import_nessus_results(data: dict = Body(default={})):
             c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, category, remediation)
                          VALUES (?,?,?,?,?,?,?, 'open', ?,?, ?, ?)
                          ON CONFLICT(ip,port,vuln_id) DO UPDATE SET name=excluded.name, severity=excluded.severity,
-                           cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, status='open',
+                           cvss=excluded.cvss, last_seen=excluded.last_seen, remediation=excluded.remediation, miss_count=0,
+                           status=CASE WHEN vulns.status IN ('accepted','in-progress') THEN vulns.status ELSE 'open' END,
                            source=CASE WHEN COALESCE(excluded.source,'')='' THEN vulns.source ELSE excluded.source END""",
                       (ip, v.get("port") or 0, v.get("vuln_id"), v.get("name"), v.get("severity"),
                        v.get("cvss") or 0, vsrc, now, now, v.get("category") or "Nessus", v.get("remediation") or ""))
             nv += 1
+    imported = [ip for ip in res if db.ip_to_num(ip) is not None]
+    if imported:
+        from . import findings as _findings
+        confidence.refresh(imported, commit=False)
+        _findings.rescore_hosts(imported)
     c.commit()
     return {"ok": True, "hosts": nhosts, "findings": nv,
             "message": f"Imported {nv} findings across {nhosts} host(s) from Nessus."}
@@ -4156,18 +4208,27 @@ _ENUM_SETTINGS = {
 _URL_SETTINGS = ("webhook_url", "teams_webhook_url", "splunk_hec_url", "nessus_url", "jira_url", "servicenow_url", "siem_webhook_url")
 
 
+def _validate_setting_num(k, sv, lo, hi):
+    try:
+        n = int(float(sv))
+    except (ValueError, OverflowError):
+        raise HTTPException(400, f"{k} must be a number")
+    if not lo <= n <= hi:
+        raise HTTPException(400, f"{k} must be between {lo} and {hi}")
+    return str(n)
+
+
 def _validate_setting(k, v):
     """Normalised string value for one setting, or HTTPException(400)."""
     sv = str(v if v is not None else "").strip()
     if k in _NUM_SETTINGS:
-        lo, hi = _NUM_SETTINGS[k]
-        try:
-            n = int(float(sv))
-        except ValueError:
-            raise HTTPException(400, f"{k} must be a number")
-        if not lo <= n <= hi:
-            raise HTTPException(400, f"{k} must be between {lo} and {hi}")
-        return str(n)
+        return _validate_setting_num(k, sv, *_NUM_SETTINGS[k])
+    if k in _OPT_NUM_SETTINGS:
+        return _validate_setting_num(k, sv, *_OPT_NUM_SETTINGS[k]) if sv else ""
+    if k == "nmap_version_intensity":   # light | full | 0-9; empty = by nmap mode
+        if sv.lower() in ("", "light", "full") or (sv.isdigit() and int(sv) <= 9):
+            return sv.lower()
+        raise HTTPException(400, "nmap_version_intensity must be light, full or a number 0-9 (empty = by nmap mode)")
     if k in _ENUM_SETTINGS:
         if sv.lower() not in _ENUM_SETTINGS[k]:
             raise HTTPException(400, f"{k} must be one of {', '.join(_ENUM_SETTINGS[k])}")
@@ -5068,6 +5129,18 @@ from . import opsapi, reports as _reports, workflow as _wf  # noqa: E402
 app.include_router(opsapi.router)
 _NUM_SETTINGS.update(opsapi.NUM_SETTINGS)
 _NUM_SETTINGS.update(priority.NUM_SETTINGS)
+# Numbers the scan code reads with int() / float() and passes to a tool. Stored unchecked, "abc" ended every scan at
+# that step (ident_host_timeout, identity_wait), the nuclei template refresh (nuclei_template_days), and an intensity of
+# 12 made nmap refuse to start (it takes 0-9).
+_NUM_SETTINGS.update({
+    "ident_host_timeout": (10, 7200), "ident_max_ports": (0, 1000), "ident_version_intensity": (0, 9),
+    "identity_wait": (0, 3600), "nuclei_template_days": (1, 365), "outside_connect_timeout": (1, 120),
+    "outside_backoff_seconds": (0, 86400), "assetfinder_timeout": (1, 3600), "curl_timeout": (1, 600),
+    "dig_timeout": (1, 3600), "gau_timeout": (1, 3600), "nikto_timeout": (5, 3600), "openssl_timeout": (1, 600),
+    "screenshot_timeout": (1, 600), "sslscan_timeout": (5, 3600), "wafw00f_timeout": (5, 3600),
+    "whatweb_timeout": (5, 3600)})
+# settings whose empty value means "by nmap mode": empty, or a number in range
+_OPT_NUM_SETTINGS = {"nmap_script_timeout": (1, 3600)}
 
 
 @app.on_event("startup")

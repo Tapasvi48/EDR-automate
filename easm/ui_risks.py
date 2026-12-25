@@ -272,7 +272,16 @@ def _scope(p):
     if not t.isdigit():
         return None, None
     tid = int(t)
-    return tid, {r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE target_id=?", (tid,))}
+    msql, mprm = db.seed_host_sql(tid, "h")   # the seed's hosts, its range / domain included, as the seed list counts
+    return tid, {r["ip"] for r in db.rows(f"SELECT h.ip FROM hosts h WHERE {msql}", mprm)}
+
+
+def _seed_scope(tid, col=None):
+    """(" AND ...", params) keeping rows of seed `tid`'s hosts: on the hosts alias h, or on an ip column `col`."""
+    msql, mprm = db.seed_host_sql(tid, "sh")
+    if col:
+        return f" AND {col} IN (SELECT sh.ip FROM hosts sh WHERE {msql})", list(mprm)
+    return f" AND h.ip IN (SELECT sh.ip FROM hosts sh WHERE {msql})", list(mprm)
 
 
 def _risk(key, name, severity, category, kind, source, why="", fix="", generic=False):
@@ -300,7 +309,7 @@ def _finding_risks(c, thr, tid, kind="active"):
     cte, cprm = _thr_cte(thr)
     scope, sprm = ("", [])
     if tid is not None:
-        scope, sprm = " AND h.target_id=?", [tid]
+        scope, sprm = _seed_scope(tid)
     act = "v.status IN ('open','in-progress')"
     actv = vulnview.active_evidence_sql("v")
     rows = c.execute(f"""WITH {cte}
@@ -343,7 +352,7 @@ def _service_risks(c, thr, tid):
     case, kprm = _svc_case()
     scope, sprm = ("", [])
     if tid is not None:
-        scope, sprm = " AND h.target_id=?", [tid]
+        scope, sprm = _seed_scope(tid)
     rows = c.execute(f"""WITH {cte}, m AS (SELECT {case} k, p.ip, p.port, p.state, p.first_seen, p.last_seen, thr.st
                                        FROM ports p LEFT JOIN hosts h ON h.ip=p.ip LEFT JOIN thr ON thr.tid=h.target_id
                                        WHERE 1=1{scope})
@@ -622,7 +631,7 @@ def _assets_at_risk(rows, tid, kind="active"):
     fids = [k[2:] for k in keys if k.startswith("f:")]
     scope, sprm = ("", [])
     if tid is not None:
-        scope, sprm = " AND ip IN (SELECT ip FROM hosts WHERE target_id=?)", [tid]
+        scope, sprm = _seed_scope(tid, "ip")
     for i in range(0, len(fids), 500):
         part = fids[i:i + 500]
         seen |= {r[0] for r in c.execute(f"SELECT DISTINCT ip FROM vulns v WHERE {vulnview.sql(kind, 'v')} AND vuln_id IN "
@@ -630,9 +639,9 @@ def _assets_at_risk(rows, tid, kind="active"):
     slugs = {k[4:] for k in keys if k.startswith("svc:")}
     if slugs:
         case, kprm = _svc_case()
-        sc = " AND p.ip IN (SELECT ip FROM hosts WHERE target_id=?)" if tid is not None else ""
+        sc, scp = _seed_scope(tid, "p.ip") if tid is not None else ("", [])
         seen |= {r[0] for r in c.execute(f"SELECT DISTINCT ip FROM (SELECT {case} k, p.ip FROM ports p WHERE p.state='open'{sc}) "
-                                         f"WHERE k IN ({','.join('?' * len(slugs))})", kprm + sprm + list(slugs))}
+                                         f"WHERE k IN ({','.join('?' * len(slugs))})", kprm + scp + list(slugs))}
     return seen
 
 
@@ -748,8 +757,9 @@ def _finding_assets(vid, p, tid):
     where = [f"v.vuln_id=?", w, _kind_sql(vulnview.kind(p))]
     prm = [vid] + prm
     if tid is not None:
-        where.append("h.target_id=?")
-        prm.append(tid)
+        ssql, sprm_ = _seed_scope(tid)
+        where.append(ssql[len(" AND "):])
+        prm += sprm_
     q = str(p.get("q") or "").strip()
     if q:
         where.append("(v.ip LIKE ? OR h.hostname LIKE ? OR h.asn LIKE ? OR CAST(v.port AS TEXT)=?)")
@@ -797,8 +807,9 @@ def _service_assets(slug, p, tid):
         raise HTTPException(400, "status must be open, in-progress, accepted, fixed or all")
     where, prm = [sw], list(sp)
     if tid is not None:
-        where.append("h.target_id=?")
-        prm.append(tid)
+        ssql, sprm_ = _seed_scope(tid)
+        where.append(ssql[len(" AND "):])
+        prm += sprm_
     q = str(p.get("q") or "").strip()
     if q:
         where.append("(p.ip LIKE ? OR h.hostname LIKE ? OR p.product LIKE ? OR CAST(p.port AS TEXT)=?)")

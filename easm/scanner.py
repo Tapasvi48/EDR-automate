@@ -2414,7 +2414,10 @@ def _raise_scan_alerts(scan_id, ip, settings, failed=()):
                 continue
             if not _min_sev_ok(sev, settings.get("alert_min_vuln_severity", "medium")):
                 continue
-            vid = detail.split(":", 1)[0].strip()
+            # the change detail starts with the finding id: "<id>: name" (new) or "<id> is back after being fixed: ..."
+            # (reopened). Splitting at the colon alone read "<id> is back after being fixed" as the id, found no
+            # finding, and so never delivered a "came back" alert
+            vid = re.split(r"[:\s]", detail.strip(), maxsplit=1)[0]
             row = db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=? ORDER BY last_seen DESC LIMIT 1",
                          (ip, port, vid)) or {}
             if evidence.classify(row.get("source")) != "active":
@@ -2954,8 +2957,12 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
              or any(evidence.classify(p.get("source")) != "passive" for p in rec["ports"]))
     # open_ports counts confirmed-open ports from the store (len(seen) also counted unverified sightings)
     n_open = db.one("SELECT COUNT(*) n FROM ports WHERE ip=? AND state='open'", (ip,))["n"]
+    # A host first heard of from a third-party database alone (InternetDB listing ports on an address none of our
+    # engines got an answer from) is stored as known but not live: up=1 counted it among the live hosts and, after
+    # port_close_misses silent scans, raised "Host … was reachable before but did not answer" for an address that never
+    # answered at all.
     c.execute("""INSERT INTO hosts(ip, ip_num, target_id, hostname, os_guess, os_source, up, first_seen, last_seen, last_scan_id, open_ports, risk)
-                 VALUES (?,?,?,?,?,?,1,?,?,?,?,?)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(ip) DO UPDATE SET
                  hostname=CASE WHEN COALESCE(excluded.hostname,'')<>'' THEN excluded.hostname ELSE hosts.hostname END,
                  target_id=COALESCE(hosts.target_id, excluded.target_id),
@@ -2964,16 +2971,18 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                  up=CASE WHEN ?=1 THEN 1 ELSE hosts.up END,
                  miss_count=CASE WHEN ?=1 THEN 0 ELSE hosts.miss_count END, last_seen=excluded.last_seen,
                  last_scan_id=excluded.last_scan_id, open_ports=excluded.open_ports, risk=excluded.risk""",
-              (ip, num, target_id, rec.get("hostname", ""), osv, os_src, t, t, scan_id, n_open, risk,
+              (ip, num, target_id, rec.get("hostname", ""), osv, os_src, 1 if alive else 0, t, t, scan_id, n_open, risk,
                1 if alive else 0, 1 if alive else 0))
     # per-finding priority needs the host row (its seed's criticality and surface), so it is computed after the upsert
     priority.refresh([ip], commit=False, s=settings)
     if not partial:
         _pre_scan_done(scan_id, ip)
     if not first_baseline and not partial:
-        if not was_host:
+        if alive and (not was_host or (not was_host["up"] and not db.one(
+                "SELECT 1 FROM changes WHERE ip=? AND kind IN ('new_host','host_down') LIMIT 1", (ip,)))):
+            # new to us, or known so far only from a third-party listing (stored not live) and answering for the first time
             _change(scan_id, ip, None, "new_host", "info", f"New host {ip} discovered" + (f" ({rec.get('hostname')})" if rec.get("hostname") else ""))
-        elif not was_host["up"] and alive:
+        elif was_host and not was_host["up"] and alive:
             # previously seen but unreachable in the last scans — reachable again is a change, not an alert
             _change(scan_id, ip, None, "host_back_up", "low", f"Host {ip} was unreachable in previous scans and is reachable again")
         # Alerts are raised only now, from the final apply, so a scan that fails or is cancelled midway cannot
@@ -3105,8 +3114,13 @@ def _auto_deep_reason(tids, s, scan_id=None, now=None):
     if not (first_on or biweekly_on):
         return None
     for tid in tids:
-        if first_on and not db.one("""SELECT 1 FROM scans WHERE target_id=? AND status IN ('ok','error')
-                                     AND (? IS NULL OR id<>?) LIMIT 1""", (tid, scan_id, scan_id)):
+        # a batch scan (target_id NULL, the seed in target_ids) or an all-seeds scan (targets.last_scan_id) counts:
+        # a seed the scheduler only ever scanned in batches read as "first scan" every time, so each batch ran the
+        # slow Nessus / OpenVAS pass again
+        if first_on and not db.one(f"""SELECT 1 FROM scans s WHERE {db.SCAN_COVERS_SEED} AND s.status IN ('ok','error')
+                                       AND (? IS NULL OR s.id<>?) LIMIT 1""", (tid, tid, scan_id, scan_id)) \
+                and not db.one("""SELECT 1 FROM targets t JOIN scans s ON s.id=t.last_scan_id WHERE t.id=?
+                                  AND s.status IN ('ok','error') AND (? IS NULL OR s.id<>?)""", (tid, scan_id, scan_id)):
             return "first scan of this seed"
         if biweekly_on:
             last = (db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,)) or {}).get("t")
@@ -3806,6 +3820,12 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             with_ports.update(r[0] for r in c.execute(
                 f"""SELECT DISTINCT h.target_id FROM hosts h WHERE h.target_id IN ({','.join('?' * len(ch))})
                     AND EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip)""", ch))
+        # hosts.target_id is the seed that found a host FIRST: a subnet seed added over addresses an earlier seed (a
+        # single IP, a smaller range) had already measured owned none of them, so every scan of it was a silent
+        # "first baseline" — no new port, no fixed finding, no host-down — however often it ran
+        for tid in [x for x in tid_list if x not in with_ports]:
+            if seed_range_has_ports(c, by_target[tid][0].get("value")):
+                with_ports.add(tid)
         baseline_tids = {tid for tid in by_target if tid not in with_ports}
         first_baseline = bool(by_target) and baseline_tids == set(by_target)
 
@@ -5367,6 +5387,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             ph = ",".join("?" * len(down_tids))
             need = _miss_threshold(s)
             cand = c.execute(f"SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id IN ({ph})", down_tids).fetchall()
+            # and the live hosts inside each seed's range that another seed found first (hosts.target_id): this scan
+            # swept their addresses too, so their silence is a miss like any other
+            cand = list({r["ip"]: r for r in list(cand) + seed_range_live_hosts(
+                c, [by_target[x][0].get("value") for x in down_tids])}.values())
             for row in cand:
                 ip, mc = row["ip"], row["mc"] + 1
                 if ip in active_seen or ip in unreliable_ips or excl.excluded(ip):
@@ -5571,6 +5595,24 @@ def accept_baseline():
     c.execute("UPDATE ports SET baselined=1 WHERE state='open'")
     c.execute("UPDATE vulns SET baselined=1 WHERE status='open'")
     c.commit()
+
+
+def seed_range_has_ports(c, value):
+    """True when a host inside this IP / CIDR / range seed has a port on record, whichever seed found it."""
+    span = db.seed_span(value)
+    return bool(span and c.execute("""SELECT 1 FROM hosts h WHERE h.ip_num BETWEEN ? AND ?
+                                      AND EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip) LIMIT 1""", span).fetchone())
+
+
+def seed_range_live_hosts(c, values):
+    """Live hosts (ip, mc = miss_count) inside these IP / CIDR / range seeds, whichever seed found them."""
+    out = []
+    for v in values:
+        span = db.seed_span(v)
+        if span:
+            out += c.execute("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND ip_num BETWEEN ? AND ?",
+                             span).fetchall()
+    return out
 
 
 def due_targets(now=None):
