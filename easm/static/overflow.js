@@ -235,7 +235,7 @@
         // the widest text columns (water-filling) until the excess is gone; no column goes below its header
         ths.forEach((h) => h.classList.add("ovf-thwrap"));
         // a column whose usual value is short (addresses, dates) keeps that value whole; only the long tail is cut.
-        // When that is still too wide (a dozen columns), a second pass keeps only values up to ~110 px whole.
+        // When that is still too wide (a dozen columns), a second pass keeps only values up to ~120 px (an IPv4 address) whole.
         const level = (keep) => {
           const floor = {}; text.forEach((i) => { floor[i] = Math.max(FLOOR, thMin(ths[i]), Math.min(MED[i], keep)); });
           const out = Object.assign({}, caps);
@@ -253,13 +253,14 @@
           return { out, left };
         };
         let r = level(220);
-        if (r.left > 1) r = level(110);
+        if (r.left > 1) r = level(120);
+        if (r.left > 1 && !wide) r = level(0);       // a small card (a widget, a panel): cut values rather than scroll
         Object.assign(caps, r.out);
       }
       t._ovfDbg = { W, MED, text, caps, excess, avail };
       Object.entries(caps).forEach(([i, cap]) => cols[i].forEach((td) => { td.style.maxWidth = cap + "px"; td.dataset.ovfCap = "1"; }));
     }
-    t.querySelectorAll("thead th").forEach((h) => { if (h.offsetWidth && h.scrollWidth > h.clientWidth + 1 && norm(h.textContent).includes(" ")) h.classList.add("ovf-thwrap"); });
+    t.querySelectorAll("th").forEach((h) => { if (h.offsetWidth && h.scrollWidth > h.clientWidth + 1) h.classList.add("ovf-thwrap"); });
     markCut(t);
     t.querySelectorAll("th, td").forEach((c) => { c._ovf = 1; });
     t._ovfSig = sig;
@@ -272,6 +273,8 @@
     root.querySelectorAll("td.ovf-cut").forEach((td) => { td.classList.remove("ovf-cut"); if (td.dataset.ovfTitle) { td.removeAttribute("title"); td.removeAttribute("data-ovf-title"); } td._ovfItems = null; td._ovfFull = null; });
   }
 
+  const clear = (c) => !c || c === "transparent" || /rgba\([^)]*,\s*0\)$/.test(c);
+  const chipLook = (k) => { const cs = getComputedStyle(k); return parseFloat(cs.borderTopWidth) > 0 || !clear(cs.backgroundColor); };
   /* the element in a cell that lists several values (chips, tags, ports): the one with the most short children */
   function chipBox(td) {
     let best = null;
@@ -279,7 +282,7 @@
       const kids = [...el.children].filter((k) => !k.matches(".ph,i,svg,br,.ovf-more,.ovf-plus"));
       if (kids.length < 3) return;
       if ([...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.replace(/[\s,·|]+/g, ""))) return;
-      if (!kids.every((k) => { const s = norm(k.textContent); return s && s.length <= 80 && !k.querySelector("div,table,select,input"); })) return;
+      if (!kids.every((k) => { const s = norm(k.textContent); return s && s.length <= 80 && !k.querySelector("div,table,select,input") && chipLook(k); })) return;
       if (!best || kids.length > best.kids.length) best = { el, kids };
     });
     return best;
@@ -290,8 +293,8 @@
       if (td.dataset.ovf === "keep" || td.classList.contains("cell-wrap") || !td.offsetWidth) return;
       let cut = td.scrollWidth > td.clientWidth + 1;
       if (!cut) {
-        // an inner truncate that is cut counts too (it already shows "…")
-        cut = [...td.querySelectorAll(".truncate,.clip-1")].some((x) => x.scrollWidth > x.clientWidth + 1);
+        // an inner truncate that is cut (it already shows "…"), or a chip whose label runs out of it, counts too
+        cut = [...td.querySelectorAll(".truncate,.clip-1,.flex,.inline-flex")].some((x) => x.scrollWidth > x.clientWidth + 1);
       }
       if (!cut) return;
       const full = cellText(td); if (!full) return;

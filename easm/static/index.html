@@ -239,16 +239,17 @@
     /* :where() keeps these at zero specificity, so a cell's own Tailwind classes (block, max-w-…) still win */
     :where(td.ovf-cut) > :where(:not(.ovf-more):not(input):not(select):not(button):not(.ph):not(i):not(svg)) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
     :where(td.ovf-cut) > :where(span:not(.ph), a, code, b, strong) { display: inline-block; vertical-align: middle; }
-    :where(td.ovf-cut) :where(.flex, .inline-flex) { max-width: 100%; min-width: 0; }
+    :where(td.ovf-cut) :where(.flex, .inline-flex) { max-width: 100%; min-width: 0; overflow: hidden; }
     :where(td.ovf-cut) :where(.flex, .inline-flex) > :where(:not(.ph):not(i):not(svg):not(img):not(input):not(button):not(.shrink-0):not(.flex-none)) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     td.ovf-cut .ovf-plus { flex-shrink: 0; }
     /* a table too wide for its card lets long header labels wrap onto a second line (set by overflow.js) */
-    html body table th.ovf-thwrap, html body table th.ovf-thwrap * { white-space: normal; text-wrap: wrap; overflow-wrap: normal; word-break: normal; }
+    html body table th.ovf-thwrap, html body table th.ovf-thwrap * { white-space: normal; text-wrap: wrap; overflow-wrap: normal !important; word-break: normal !important; }
     html body table th.ovf-thwrap { line-height: 1.2; }
     html body table th.ovf-thwrap .aq-th { display: inline-flex; align-items: center; }
     /* …and the sort / filter icons that only show on hover stop reserving room: they float over the label end */
     th.ovf-thwrap .srt:not(.on), th.ovf-thwrap .aq-fbtn:not(.on), th.ovf-thwrap [data-col-filter]:not(.text-accent) { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); margin: 0; background: rgb(var(--c-thead, var(--c-surface2))); border-radius: 4px; }
     th.ovf-thwrap .srt:not(.on) { right: 26px; display: none; }
+    html body table th.ovf-thwrap:has(> [data-col-filter]:not(.text-accent)) { padding-right: 26px; }
     th.ovf-thwrap:hover .srt:not(.on) { display: inline-flex; }
     .ovf-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); opacity: 0; transition: opacity .12s; z-index: 2; }
     tr:hover .ovf-more, .ovf-more:focus-visible, td:focus-within > .ovf-more { opacity: 1; }
