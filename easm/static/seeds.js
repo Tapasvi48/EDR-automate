@@ -51,6 +51,15 @@
   /* ------------------------------------------------------------------ Seeds tab */
   const VIEWS_ = [["all", "All Seeds"], ["allowed", "Allowed seeds"], ["blocked", "Blocked seeds"], ["domains", "Domain seeds"], ["ranges", "IP ranges and addresses"], ["empty", "Seeds with no assets"]];
   const FILTER_KEYS = [["type", "Type"], ["source", "Seed Source"], ["status", "Status"], ["tag", "Tag"]];
+  /* every column of the seeds table filters over the whole seed list (values with counts, search, Only, several,
+     contains — the shared AQ.valuePop); a column's value(s) per seed: */
+  const SD_COLS = [["seed", "Seed", "pl-4 pr-2"], ["type", "Type", "px-2"], ["source", "Seed Source", "px-2"], ["desc", "Description", "px-2"],
+    ["assets", "Assets", "px-2 text-right"], ["last", "Last discovery", "px-2"], ["tags", "Tags", "px-2"], ["status", "Status", "px-2"]];
+  const sdVal = (t, k) => ({ seed: [t.value], type: [t.type], source: [(t.source || {}).label || ""], desc: [t.note || (t.label && t.label !== t.value ? t.label : "")],
+    assets: [String(t.assets || 0)], last: [t.running ? "Running" : t.last_discovery ? String(t.last_discovery).slice(0, 10) : "Never"], tags: (t.tags_list || []).length ? t.tags_list : [""],
+    status: [t.status === "allowed" ? "Allowed" : "Blocked"] })[k].map((x) => String(x == null ? "" : x));
+  const sdColOk = (t, cols, skip) => Object.entries(cols).every(([k, f]) => k === skip || !f || ((!(f.vals || []).length || sdVal(t, k).some((x) => f.vals.includes(x === "" ? "__empty__" : x)))
+    && (!f.text || sdVal(t, k).some((x) => x.toLowerCase().includes(f.text.toLowerCase())))));
   async function seedsTab(b) {
     b.innerHTML = `<div id="sd-summary" class="grid md:grid-cols-2 gap-4"><div class="skel h-[214px]"></div><div class="skel h-[214px]"></div></div>
       <div class="card overflow-hidden mt-4">
@@ -64,8 +73,7 @@
           <span id="sd-chips" class="flex flex-wrap items-center gap-1.5"></span>
           <div class="relative ml-auto w-full sm:w-[260px]">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="sd-q" type="search" value="${esc(S.q)}" placeholder="Search seeds" class="h-8 w-full rounded-lg border border-border bg-surface pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></div></div>
         <div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[13px] min-w-[1040px]"><thead><tr class="border-y border-border text-left">
-          <th class="pl-4 pr-2 py-2.5">Seed</th><th class="px-2 py-2.5">Type</th><th class="px-2 py-2.5">Seed Source</th><th class="px-2 py-2.5">Description</th>
-          <th class="px-2 py-2.5 text-right">Assets</th><th class="px-2 py-2.5">Last discovery</th><th class="px-2 py-2.5">Tags</th><th class="px-2 py-2.5">Status</th><th class="pl-2 pr-4 py-2.5 w-10 text-right">${ph("columns", "text-[15px]")}</th></tr></thead>
+          ${SD_COLS.map(([k, l, cls]) => `<th class="${cls} py-2.5 whitespace-nowrap">${l}<button type="button" data-sdcf="${k}" class="aq-fbtn ml-1 align-middle" title="Filter ${l}" aria-label="Filter ${l}">${ph("funnel", "text-[13px]")}</button></th>`).join("")}<th class="pl-2 pr-4 py-2.5 w-10 text-right">${ph("columns", "text-[15px]")}</th></tr></thead>
           <tbody id="sd-rows"></tbody></table></div>
         <div id="sd-foot" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-border text-[12.5px] text-fg2"></div></div>`;
     let data;
@@ -87,6 +95,7 @@
           const val = f.key === "type" ? t.type : f.key === "source" ? (t.source || {}).label : f.key === "status" ? (t.status === "allowed" ? "Allowed" : "Blocked") : null;
           if (f.key === "tag") { if (!(t.tags_list || []).includes(f.value)) return false; } else if (val !== f.value) return false;
         }
+        if (!sdColOk(t, S.cols || {})) return false;
         return !q || [t.value, t.label, t.note, t.tags, t.type, (t.source || {}).label, t.owner].some((x) => String(x || "").toLowerCase().includes(q));
       });
     };
@@ -97,6 +106,10 @@
       $("#sd-viewname", b).textContent = (VIEWS_.find(([k]) => k === S.view) || VIEWS_[0])[1];
       $("#sd-chips", b).innerHTML = S.filters.map((f, i) => `<span class="inline-flex items-center gap-1 h-7 pl-2.5 pr-1 rounded-md bg-accent/10 text-accent text-[12px]">${esc((FILTER_KEYS.find(([k]) => k === f.key) || [0, f.key])[1])}: <b class="font-semibold">${esc(f.value)}</b><button data-chipx="${i}" class="size-5 grid place-items-center rounded hover:bg-accent/15" aria-label="Remove filter">${ph("x", "text-[11px]")}</button></span>`).join("");
       $("#sd-chips", b).querySelectorAll("[data-chipx]").forEach((x) => x.onclick = () => { S.filters.splice(+x.dataset.chipx, 1); S.seedPage = 1; draw(); });
+      const cols = S.cols || {}, lab = (k) => (SD_COLS.find((c) => c[0] === k) || [k, k])[1];
+      $("#sd-chips", b).insertAdjacentHTML("beforeend", Object.entries(cols).filter(([, f]) => f && ((f.vals || []).length || f.text)).map(([k, f]) => `<span class="aq-pill"><span class="k">${esc(lab(k))}${(f.vals || []).length ? "" : " contains"}</span><span class="v">${esc((f.vals || []).length ? f.vals.map((x) => (x === "__empty__" ? "(blank)" : x)).slice(0, 2).join(", ") + (f.vals.length > 2 ? ` +${f.vals.length - 2}` : "") : `“${f.text}”`)}</span><button type="button" class="x" data-sdcx="${k}" aria-label="Remove filter">${ph("x-circle", "text-[14px]")}</button></span>`).join(""));
+      $("#sd-chips", b).querySelectorAll("[data-sdcx]").forEach((x) => x.onclick = () => { delete cols[x.dataset.sdcx]; S.seedPage = 1; draw(); });
+      b.querySelectorAll("[data-sdcf]").forEach((x) => { const f = cols[x.dataset.sdcf]; const on = !!(f && ((f.vals || []).length || f.text)); x.classList.toggle("on", on); x.innerHTML = ph(on ? "funnel-fill" : "funnel", "text-[13px]"); });
       $("#sd-rows", b).innerHTML = page.length ? page.map(seedRow).join("") : `<tr><td colspan="9" class="px-4 py-12 text-center text-[13px] text-muted">${all.length ? "No seeds match this view." : `No seeds yet.${isAdmin() ? ` <button data-addfirst class="text-accent font-medium hover:underline">Add your first seeds</button>` : ""}`}</td></tr>`;
       const af = $("[data-addfirst]", b); if (af) af.onclick = () => $("#sd-add").click();
       $("#sd-foot", b).innerHTML = `<span class="tnum">${total ? `${fmt(from + 1)} – ${fmt(from + page.length)} of ${fmt(total)}` : "0 of 0"}</span>
@@ -120,6 +133,15 @@
       pop.style.maxHeight = "60vh"; pop.style.overflowY = "auto";
       pop.querySelectorAll("[data-fk]").forEach((x) => x.onclick = () => { pop.remove(); S.filters = S.filters.filter((f) => f.key !== x.dataset.fk).concat({ key: x.dataset.fk, value: x.dataset.fv }); S.seedPage = 1; draw(); });
     };
+    b.querySelectorAll("[data-sdcf]").forEach((x) => x.onclick = (e) => {
+      e.stopPropagation();
+      const k = x.dataset.sdcf, cols = (S.cols = S.cols || {}), cur = cols[k] || {}, counts = {};
+      all.filter((t) => sdColOk(t, cols, k)).forEach((t) => new Set(sdVal(t, k)).forEach((y) => { const v_ = y === "" ? "__empty__" : y; counts[v_] = (counts[v_] || 0) + 1; }));
+      const values = Object.keys(counts).sort((a, c) => a.localeCompare(c, undefined, { numeric: true, sensitivity: "base" })).map((y) => ({ value: y, label: y === "__empty__" ? "(blank)" : y, n: counts[y] }));
+      const set = (nf) => { if (nf && ((nf.vals || []).length || nf.text)) cols[k] = nf; else delete cols[k]; S.seedPage = 1; draw(); };
+      AQ.valuePop(x, { title: (SD_COLS.find((c) => c[0] === k) || [k, k])[1], values, selected: cur.vals || [], contains: cur.text || "",
+        onContains: (t) => set({ vals: (cols[k] || {}).vals || [], text: t }), onApply: (vals) => set({ vals, text: (cols[k] || {}).text || "" }), onReset: () => set(null) });
+    });
     let tm; $("#sd-q", b).oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { S.q = e.target.value.trim(); S.seedPage = 1; draw(); }, 150); };
     $("#sd-refresh", b).onclick = () => render();
     $("#sd-openassets", b).onclick = () => { location.hash = "#assets"; };

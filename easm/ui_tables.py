@@ -106,6 +106,8 @@ def _outer(p):
     tg = [int(x) for x in _multi(p, "target") if x.isdigit()]
     if tg:
         w.add("target", f"a.tid IN ({','.join('?' * len(tg))})", tg)
+    from . import ui_filters
+    ui_filters.apply(w, p, "inventory")
     return w
 
 
@@ -193,6 +195,29 @@ def _source_facet(kinds, w):
     return [{"value": k, "n": len(v)} for k, v in sorted(cnt.items(), key=lambda x: (-len(x[1]), x[0]))]
 
 
+def _inventory_values(p, kinds, names, mode_not, w):
+    """?values=<col> on the inventory: distinct values of one column over every other filter (ui_filters)."""
+    from . import ui_filters
+    col = str(p.get("values") or "").lower()
+    if col == "source":
+        def special(_col, s, prm):
+            # count each engine with the very filter ?source=<engine> runs, so a value's count is the rows it returns
+            class _W:   # _source_facet reads one WHERE: the outer filters without the source column's own
+                def sql(self, exclude=()):
+                    return s, prm
+            toks = {e["value"] for e in _source_facet(kinds, _W())} | {"dns", "seed"}
+            out = []
+            for t in sorted(toks):
+                u, uprm = _union(kinds, [t], False)
+                n = db.one(f"SELECT COUNT(*) n FROM {u} a WHERE {s}", uprm + prm)["n"]
+                if n:
+                    out.append({"value": t, "n": n})
+            return out
+        return ui_filters.values(p, "inventory", w, frm="FROM (SELECT 1) _", special=special)
+    u, uprm = _union(kinds, names, mode_not)
+    return ui_filters.values(p, "inventory", w, frm=f"FROM {u} a", frm_prm=uprm)
+
+
 @router.get("/api/easm/explore/inventory")
 def explore_inventory(request: Request):
     t0 = time.perf_counter()
@@ -202,6 +227,8 @@ def explore_inventory(request: Request):
     names = [x.lower() for x in _multi(p, "source") if re.match(r"^[a-z0-9][a-z0-9._-]*$", x.lower())]
     mode_not = str(p.get("source_mode") or "").lower() == "not"
     w = _outer(p)
+    if p.get("values"):
+        return _inventory_values(p, kinds, names, mode_not, w)
     s, prm = w.sql()
     # tab counts: every filter except the type (and new-within-a-week per tab for the highlight toggle)
     week = db.iso(db.now() - timedelta(days=7))
