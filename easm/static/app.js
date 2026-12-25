@@ -3744,7 +3744,7 @@ const VIEWS = {
         ${th("Severity", "severity", "pl-2 pr-1", "width:86px")}${th("CVE", "cve", "px-2", "width:124px")}${th("Finding", "finding", "px-2")}${th("Asset", "asset", "px-2", "width:150px")}
         ${th("Exploit", "exploit", "px-2", "width:80px")}${th("Tags", "category", "px-2", "width:86px")}${th("Last seen", "seen", "px-2", "width:96px")}
         ${th("Source", "source", "px-2", "width:80px")}${th("Status", "status", "pl-2 pr-3.5", "width:118px")}</tr></thead><tbody id="v-body">${skelRows(10, 8)}</tbody></table></div>
-        <div id="v-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
+        <div id="v-pager" class="aq-foot"></div></div></div>`;
     if (window.REMED) REMED.vulnHeader(v);   // remed.js: risk header, funnel and the Unified / Prioritized / Plans tabs
     let timer, vFacets = {}, vSig = null, vLast = null, vReplace = false;
     // every filter as URL / API parameters (the column filters, the evidence toggle and the explorer facets)
@@ -3928,8 +3928,16 @@ const VIEWS = {
       $("#v-body").querySelectorAll("[data-open]").forEach((td) => { td.onclick = () => { const row = byId[td.dataset.open]; if (row) openVuln(row); };
         td.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); td.click(); } }; });
       const from = d.total ? (F.page - 1) * 25 + 1 : 0, to = Math.min(d.total, F.page * 25);
-      $("#v-pager").innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span><div class="flex items-center gap-2"><button id="pg-prev" ${F.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${F.page}</span><button id="pg-next" ${to >= d.total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
-      $("#pg-prev").onclick = () => { F.page--; refresh(); }; $("#pg-next").onclick = () => { F.page++; refresh(); };
+      // a page past the end (an old link, or the last finding of the last page triaged away) steps back to the last page
+      const pages = Math.max(1, Math.ceil(d.total / 25));
+      if (F.page > pages) { F.page = pages; vReplace = true; refresh(); return; }
+      // the same footer as every inventory table (tables.js .aq-foot): range left, page box and |< < > >| right
+      const pgB = (id, icon, off, lbl) => `<button type="button" id="${id}" class="aq-pg" ${off ? "disabled" : ""} aria-label="${lbl}" title="${lbl}">${ph(icon, "text-[15px]")}</button>`;
+      $("#v-pager").innerHTML = `<span class="tnum">${fmt(from)} – ${fmt(to)} of ${fmt(d.total)}</span><div class="flex items-center gap-1.5"><input id="pg-in" class="aq-pin tnum" inputmode="numeric" aria-label="Page" value="${F.page}"/><span class="tnum text-muted mr-2">of ${fmt(pages)} page${pages === 1 ? "" : "s"}</span>
+        ${pgB("pg-first", "caret-line-left", F.page <= 1, "First page")}${pgB("pg-prev", "caret-left", F.page <= 1, "Previous page")}${pgB("pg-next", "caret-right", F.page >= pages, "Next page")}${pgB("pg-last", "caret-line-right", F.page >= pages, "Last page")}</div>`;
+      const go = (n) => { n = Math.min(pages, Math.max(1, n | 0)); if (n !== F.page) { F.page = n; refresh(); } else $("#pg-in").value = F.page; };
+      $("#pg-first").onclick = () => go(1); $("#pg-prev").onclick = () => go(F.page - 1); $("#pg-next").onclick = () => go(F.page + 1); $("#pg-last").onclick = () => go(pages);
+      $("#pg-in").onkeydown = (e) => { if (e.key === "Enter") go(+e.target.value); }; $("#pg-in").onblur = (e) => go(+e.target.value);
     };
     $("#v-q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { F.q = e.target.value; F.page = 1; vReplace = true; refresh(); }, 250); };
     vReplace = true;   // the first paint rewrites the URL in place — it is not a step the back button should revisit

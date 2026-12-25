@@ -204,7 +204,7 @@
         <div class="relative w-full sm:w-[300px]">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input data-ap-in="svcQ" value="${esc(ui.svcQ)}" placeholder="Filter port, service, product…" class="h-8 w-full pl-8 pr-3 rounded-lg border border-border bg-surface text-[12.5px] outline-none focus:border-accent"/></div>
         <label class="inline-flex items-center gap-2 text-[12.5px] text-fg2"><input type="checkbox" data-ap-chk="svcAll" ${ui.svcAll ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Include closed, claimed and unverified <span class="text-muted tnum">(${nOther})</span></label>
         <span class="ml-auto text-[12px] text-muted tnum">${list.length} of ${all.length}</span></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[1080px] text-[12.5px]">
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[900px] text-[12.5px]">
         <thead><tr class="border-b border-border text-left text-muted text-[11.5px]"><th class="pl-4 pr-2 py-2.5 font-medium">Port</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Service</th><th class="px-2 py-2.5 font-medium">Product / version</th><th class="px-2 py-2.5 font-medium">TLS</th><th class="px-2 py-2.5 font-medium">Risk</th><th class="px-2 py-2.5 font-medium">Evidence</th><th class="px-2 py-2.5 font-medium">First seen</th><th class="pl-2 pr-4 py-2.5 font-medium">Last seen</th></tr></thead>
         <tbody>${list.map((p) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 ${p.state === "open" ? "" : "opacity-70"}">
           <td class="pl-4 pr-2 py-2.5 whitespace-nowrap"><span class="font-mono font-semibold">${p.port}</span><span class="text-muted">/${esc(p.proto || "tcp")}</span>${p.baselined ? "" : ` <span class="text-[10px] font-semibold text-warn ml-1">NEW</span>`}</td>
@@ -240,8 +240,8 @@
         ${Object.entries(ST_LABEL).map(([k, l]) => `<button data-ap-bulkst="${k}" class="btn btn-ghost h-7 px-2.5 text-[12px]">${l}</button>`).join("")}
         <input data-ap-remark placeholder="Remark (optional)" maxlength="500" class="h-7 flex-1 min-w-[160px] rounded-md border border-border bg-surface px-2 text-[12px] outline-none focus:border-accent"/>
         <button data-ap-bulkclear class="text-[12px] text-muted hover:text-fg">Clear</button></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[1080px] text-[12.5px]">
-        <thead><tr class="border-b border-border text-left text-muted text-[11.5px]"><th class="pl-4 pr-1 py-2.5 w-8"><input type="checkbox" data-ap-selall ${allOn ? "checked" : ""} aria-label="Select all" class="size-4 accent-[#2f6bed]"/></th><th class="px-2 py-2.5 font-medium w-[92px]">Severity</th><th class="px-2 py-2.5 font-medium">Finding</th><th class="px-2 py-2.5 font-medium w-[70px]">Port</th><th class="px-2 py-2.5 font-medium w-[110px]">Exploitability</th><th class="px-2 py-2.5 font-medium w-[86px]">Evidence</th><th class="px-2 py-2.5 font-medium w-[90px]">First seen</th><th class="px-2 py-2.5 font-medium w-[90px]">Last seen</th><th class="pl-2 pr-4 py-2.5 font-medium w-[140px]">Status</th></tr></thead>
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[880px] text-[12.5px]">
+        <thead><tr class="border-b border-border text-left text-muted text-[11.5px] whitespace-nowrap"><th class="pl-4 pr-1 py-2.5 w-8"><input type="checkbox" data-ap-selall ${allOn ? "checked" : ""} aria-label="Select all" class="size-4 accent-[#2f6bed]"/></th><th class="px-2 py-2.5 font-medium w-[92px]">Severity</th><th class="px-2 py-2.5 font-medium">Finding</th><th class="px-2 py-2.5 font-medium w-[70px]">Port</th><th class="px-2 py-2.5 font-medium w-[104px]">Exploitability</th><th class="px-2 py-2.5 font-medium w-[86px]">Evidence</th><th class="px-2 py-2.5 font-medium w-[90px]">First seen</th><th class="px-2 py-2.5 font-medium w-[90px]">Last seen</th><th class="pl-2 pr-4 py-2.5 font-medium w-[128px]">Status</th></tr></thead>
         <tbody>${list.map((v) => { const cve = /^CVE-/i.test(v.vuln_id || ""); return `<tr data-ap-vrow="${v.id}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
           <td class="pl-4 pr-1 py-2.5"><input type="checkbox" data-ap-sel="${v.id}" ${ui.vSel.has(v.id) ? "checked" : ""} aria-label="Select" class="size-4 accent-[#2f6bed]"/></td>
           <td class="px-2 py-2.5">${sevPill(v.severity)}</td>
@@ -450,7 +450,13 @@
     wire(v);
     // on a narrow screen the tab strip scrolls: bring the open tab into view
     const strip = v.querySelector("[role=tablist]"), on = strip && strip.querySelector(".asset-tab.active");
-    if (strip && on && strip.scrollWidth > strip.clientWidth) strip.scrollLeft = Math.max(0, on.offsetLeft - 24);
+    // (only when it is cut: offsetLeft counts from the page card, not the strip, so the old jump hid "Overview" half-way
+    // even when every tab up to the open one fitted)
+    if (strip && on && strip.scrollWidth > strip.clientWidth) {
+      const sr = strip.getBoundingClientRect(), r = on.getBoundingClientRect();
+      if (r.right > sr.right) strip.scrollLeft += r.right - sr.right + 24;
+      else if (r.left < sr.left) strip.scrollLeft -= sr.left - r.left + 24;
+    }
   }
   function body(tab) {
     const { h, d } = cache;
