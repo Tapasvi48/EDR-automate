@@ -601,6 +601,14 @@ def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
                 if granted < own and timeout and ratebudget.role(cmd) == "discovery":
                     # the caller sized the limit for the rate it asked for; a sweep sent slower needs longer
                     timeout = int(timeout * own / max(1, granted)) + 1
+                st = ratebudget.stretch(cmd, granted)
+                if st:
+                    # a verify / UDP / identification nmap at a low rate: its per-host limit grows to what its probes
+                    # need at that rate, and the process limit stays above it (ratebudget.stretch)
+                    cmd, old_to, new_to = st
+                    if timeout:
+                        timeout = max(int(timeout), new_to + _STRETCH_MARGIN)
+                    _note_stretch(old_to, new_to, granted, cancel_event)
             try:
                 proc = _run_cancellable_inner(cmd, timeout, cancel_event, **kw)
             except subprocess.TimeoutExpired as e:
@@ -620,6 +628,33 @@ def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
             sem.release()
     finally:
         jobctx.set_cancel(prev)
+
+
+_STRETCH_MARGIN = 120   # seconds the process limit stays above a stretched nmap --host-timeout
+_STRETCH_LOCK = threading.Lock()
+
+
+def _note_stretch(old_to, new_to, granted, cancel_event=None):
+    """Remember on the running job that an nmap's per-host time limit was stretched for its low packet rate; the scan
+    notes then say so once (rate_stretch_note)."""
+    job = (_job_for_event(cancel_event) if cancel_event is not None else None) or jobctx.current()
+    if job is None:
+        return
+    with _STRETCH_LOCK:
+        st = job.setdefault("rate_stretch", {"runs": 0, "max_from": 0, "max_to": 0, "min_rate": 0})
+        st["runs"] += 1
+        st["max_from"] = max(st["max_from"], int(old_to))
+        st["max_to"] = max(st["max_to"], int(new_to))
+        st["min_rate"] = min(st["min_rate"] or int(granted), int(granted))
+
+
+def rate_stretch_note(job):
+    """One scan note for the nmap runs whose time limit a low packet rate stretched, or None."""
+    st = (job or {}).get("rate_stretch")
+    if not st or not st.get("runs"):
+        return None
+    return (f"low packet rate (down to {st['min_rate']}/s): {st['runs']} nmap run(s) got a longer per-host time limit "
+            f"(up to {st['max_to']} s instead of {st['max_from']} s)")
 
 
 def _run_cancellable_inner(cmd, timeout, cancel_event=None, **kw):
@@ -5249,6 +5284,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         if shot_errs:
             notes.append(screenshot_note(shot_errs))
         notes += tool_notes_summary(tool_notes)
+        if rate_stretch_note(STATUS):
+            notes.append(rate_stretch_note(STATUS))
         if unreliable_ips:
             degraded.append(f"nmap verification incomplete on {len(unreliable_ips)} host(s) — their ports were not closed")
         if nuclei_failed:

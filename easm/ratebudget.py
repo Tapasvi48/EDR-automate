@@ -199,3 +199,97 @@ def eta_secs(n_addrs, n_ports, rate, wait=0):
     """Seconds a sweep of n_addrs x n_ports probes at `rate` packets/s needs (plus masscan's wait)."""
     return max(0.0, float(n_addrs) * float(n_ports) / max(1.0, float(rate))) + float(wait)
 
+
+
+# ------------------------------------------------------------------ nmap time limit at a low packet rate
+# At a low ceiling (scan_rate_pps 50-100 for a home router) a verify / UDP / identification nmap sends its probes so
+# slowly that its fixed --host-timeout (45-300 s) fired before it got through the port list, and the host was left
+# "verification incomplete". Once its rate is granted, the per-host limit is stretched to what the probes need at that
+# rate (owner approval, Dec 24); at the default ceiling a run is granted 250/s or more and nothing changes.
+LOW_RATE = 250          # below this granted rate a probe run's --host-timeout may be stretched
+STRETCH_SAFETY = 2.0    # packets sent twice as slowly as planned (RTT waits, nmap's own pacing)
+STRETCH_OVERHEAD = 60   # seconds for version probes, scripts and the OS guess, which the rate does not bound
+STRETCH_CAP = 1800      # never more than 30 minutes per host
+_NMAP_VALUE_FLAGS = {"-oX", "-oN", "-oG", "-oA", "-p", "--top-ports", "--host-timeout", "--min-rate", "--max-rate",
+                     "--max-retries", "--max-rtt-timeout", "--initial-rtt-timeout", "--min-rtt-timeout",
+                     "--min-parallelism", "--max-parallelism", "--script", "--script-args", "--script-timeout",
+                     "--version-intensity", "--max-os-tries", "--exclude", "--excludefile", "-iL", "-e", "-S",
+                     "--source-port", "-g", "--data-length", "--ttl", "--scan-delay", "--max-scan-delay",
+                     "--min-hostgroup", "--max-hostgroup", "--dns-servers"}
+
+
+def _secs(text):
+    """nmap time text ("120s", "2m", "1h", "500ms", "90") -> seconds, or None."""
+    t = str(text or "").strip().lower()
+    for suf, mul in (("ms", 0.001), ("s", 1), ("m", 60), ("h", 3600)):
+        if t.endswith(suf):
+            t, scale = t[:-len(suf)], mul
+            break
+    else:
+        scale = 1
+    try:
+        return float(t) * scale
+    except ValueError:
+        return None
+
+
+def _nmap_ports(cmd):
+    """How many ports this nmap probes per host (-p list / -p- / --top-ports N / -F; nmap's 1,000 otherwise)."""
+    if "-p-" in cmd:
+        return 65535
+    if "-p" in cmd and cmd.index("-p") + 1 < len(cmd):
+        n = 0
+        for part in cmd[cmd.index("-p") + 1].split(","):
+            part = part.split(":")[-1]          # T:80 / U:53
+            lo, sep, hi = part.partition("-")
+            try:
+                n += (int(hi or 65535) - int(lo or 1) + 1) if sep else 1
+            except ValueError:
+                continue
+        return max(1, n)
+    top = _flag_value(cmd, "--top-ports")
+    if top:
+        return int(top)
+    return 100 if "-F" in cmd else 1000
+
+
+def _nmap_hosts(cmd):
+    """Addresses named at the end of the command (an nmap run shares its rate across all of them)."""
+    import ipaddress
+    n = 0
+    for i in range(len(cmd) - 1, 0, -1):
+        tok, prev = cmd[i], cmd[i - 1]
+        if tok.startswith("-") or prev in _NMAP_VALUE_FLAGS:
+            break
+        try:
+            n += ipaddress.ip_network(tok, strict=False).num_addresses if "/" in tok else 1
+        except ValueError:
+            n += 1
+    return max(1, n)
+
+
+def host_timeout_needed(cmd, granted):
+    """Seconds one host of this nmap needs at `granted` packets/s:
+    hosts x ports x (1 + max_retries) / granted x STRETCH_SAFETY + STRETCH_OVERHEAD, capped at STRETCH_CAP."""
+    cmd = [str(x) for x in cmd]
+    retries = _flag_value(cmd, "--max-retries")
+    retries = 6 if retries is None else max(0, int(retries))   # -T4's own default
+    packets = _nmap_hosts(cmd) * _nmap_ports(cmd) * (1 + retries)
+    return int(min(STRETCH_CAP, packets / max(1, int(granted)) * STRETCH_SAFETY + STRETCH_OVERHEAD))
+
+
+def stretch(cmd, granted):
+    """(cmd with --host-timeout raised, old seconds, new seconds) when a probe nmap granted less than LOW_RATE packets/s
+    needs longer than its --host-timeout; None when it is left as it is."""
+    cmd = [str(x) for x in cmd]
+    if _tool(cmd) != "nmap" or role(cmd) != "probe" or "--host-timeout" not in cmd or int(granted) >= LOW_RATE:
+        return None
+    i = cmd.index("--host-timeout")
+    cur = _secs(cmd[i + 1]) if i + 1 < len(cmd) else None
+    if cur is None:
+        return None
+    need = host_timeout_needed(cmd, granted)
+    if need <= cur:
+        return None
+    cmd[i + 1] = f"{need}s"
+    return cmd, int(cur), need
