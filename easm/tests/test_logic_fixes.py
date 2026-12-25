@@ -253,3 +253,10 @@ class RestartWithRemoteScans(unittest.TestCase):
         self.assertEqual(db.one("SELECT status FROM scans WHERE id=?", (first["scan_id"],))["status"], "ok")
         self.assertEqual(db.one("SELECT COUNT(*) n FROM ports WHERE ip='203.0.113.1' AND state='open'")["n"], 2)
         self.assertTrue(self.remote.push(self.auth, body).get("duplicate"))   # once stored, a replay is a duplicate
+
+    def test_remote_scan_records_the_seed_size_as_its_scope(self):
+        rid, sid = self.remote.dispatch(self.auth["id"], db.one("SELECT * FROM targets WHERE id=?", (self.tid,)))
+        self.remote.next_job(self.auth, {}, "127.0.0.1")
+        self.remote.finish(self.auth, rid, {"ok": True, "payload": self.payload()})
+        row = db.one("SELECT ips_total, ips_up FROM scans WHERE id=?", (sid,))
+        self.assertEqual((row["ips_total"], row["ips_up"]), (4, 1))   # 203.0.113.0/30: one of four answered

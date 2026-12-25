@@ -586,6 +586,10 @@ def ingest(job, payload, cancelled=False):
     total_vulns = vt_scan["active"]
     total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
     state = "cancelled" if cancelled else ("error" if scan_status == "error" else "ok")
+    # addresses in scope, as a local scan records it (the seed's size): the number of hosts that answered went here, so
+    # a /26 synced from the laptop read "5 of 5 hosts answered" instead of "5 of 64", and skewed the time estimates
+    seed = db.one("SELECT value FROM targets WHERE id=?", (tid,)) or {}
+    scope_total = db.parse_scope(seed.get("value"))[2] or len(recs)
     summary = "Baseline captured" if first_baseline else f"{total_changes} change(s)"
     extra = str((payload.get("scan") or {}).get("message") or "").strip()
     if state == "cancelled":
@@ -603,7 +607,7 @@ def ingest(job, payload, cancelled=False):
         base += " · DEGRADED: " + "; ".join(errors[:2])
     c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, vulns_found_all=?,
                  changes=?, message=? WHERE id=?""",
-              (state, _iso(), len(recs), total_up, total_ports, total_vulns, vt_scan["all"], total_changes, base[:2000], sid))
+              (state, _iso(), scope_total, total_up, total_ports, total_vulns, vt_scan["all"], total_changes, base[:2000], sid))
     c.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (_iso(), sid, tid))
     c.commit()
     return {"status": state, "hosts": total_up, "ports": total_ports, "vulns": total_vulns, "vulns_all": vt_scan["all"],
