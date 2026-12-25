@@ -2,7 +2,7 @@
    One question per block: how exposed are we right now, and what did the last scan change?
    Backend: GET /api/easm/exposure[?target_id=N] (easm/ui_exposure.py), one aggregated call.
    Every number links to the page that lists those rows, with the filters that page reads from its URL:
-     #qips?target=N · #qservices?port=N · #vulns?severity=a|b&status=open · #vulns?kev=1&status=open ·
+     #qips?target=N · #qservices?port=N · #vulns?severity=a|b · #vulns?kev=1 (no status = open + in progress, as counted) ·
      #vulns?cve_id=CVE-… · #certificates (sorted by days left) · #changes · #assets?target=N · data-host (host drawer). */
 (function () {
   const SEVS = [
@@ -21,7 +21,7 @@
     ["unknown", "No date", "bg-muted", "text-muted"],
   ];
   const n0 = (x) => Number(x) || 0;
-  const sevLink = (s) => `#vulns?severity=${encodeURIComponent(s)}&status=open`;
+  const sevLink = (s) => `#vulns?severity=${encodeURIComponent(s)}`;
 
   /* a number that opens the page listing those rows */
   const num = (value, href, cls = "") => href
@@ -113,15 +113,15 @@
       ${tile({ label: "Live hosts", value: T.hosts, href: tid ? `#qips?target=${tid}` : "#qips", icon: "wifi-high", sub: `${fmt(F.hosts)} with open findings ·`, d: n0(S.new_hosts) - n0(S.hosts_down) })}
       ${tile({ label: "Open ports", value: T.open_ports, href: "#qservices", icon: "plugs-connected", sub: `${plural(T.services, "service")} · ${fmt(T.risky_ports)} risky ·`, d: n0(S.new_ports) - n0(S.closed_ports) })}
       ${tile({ label: "Critical + high findings", value: ch, href: sevLink("critical|high"), icon: "warning", tone: ch ? "text-crit" : "text-muted", sub: `<a href="${sevLink("critical")}" class="hover:text-crit">${fmt(F.critical)} crit</a> · <a href="${sevLink("high")}" class="hover:text-serious">${fmt(F.high)} high</a> ·`, d: S.new_findings, dlabel: "new" })}
-      ${tile({ label: "Known exploited (KEV)", value: F.kev, href: "#vulns?kev=1&status=open", icon: "skull", tone: F.kev ? "text-crit" : "text-muted", sub: F.kev ? "CISA KEV — fix these first" : "none open" })}
+      ${tile({ label: "Known exploited (KEV)", value: F.kev, href: "#vulns?kev=1", icon: "skull", tone: F.kev ? "text-crit" : "text-muted", sub: F.kev ? "CISA KEV — fix these first" : "none open" })}
       ${tile({ label: "Certificates < 30 days", value: certSoon, href: "#certificates?bucket=expired|d7|d30", icon: "certificate", tone: certSoon ? "text-serious" : "text-muted", sub: `${fmt(C.expired)} already expired · ${fmt(C.total)} in use`, cls: "col-span-2 sm:col-span-1" })}
     </div>`;
 
     // ---- severity + certificate bars
     const sevParts = SEVS.map(([k, label, bg, text]) => ({ k, label, bg, text, n: n0(F[k]) }));
     const sevCard = card("Open findings by severity", "warning-diamond",
-      `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(F.total, "#vulns?status=open")}</span><span class="text-[12.5px] text-muted">${F.total_all != null && F.kind !== "all" ? `${F.kind === "passive" ? "passive" : "active"} of ${fmt(F.total_all)} total · ` : ""}open on ${plural(F.hosts, "host")}${F.kev ? ` · <a href="#vulns?kev=1&status=open" class="text-crit font-medium hover:underline">${fmt(F.kev)} KEV</a>` : ""}</span></div>`
-      + stackBar(sevParts, F.total, (p) => sevLink(p.k)), more("#vulns?status=open", "All findings"));
+      `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(F.total, "#vulns")}</span><span class="text-[12.5px] text-muted">${F.total_all != null && F.kind !== "all" ? `${F.kind === "passive" ? "passive" : "active"} of ${fmt(F.total_all)} total · ` : ""}open on ${plural(F.hosts, "host")}${F.kev ? ` · <a href="#vulns?kev=1" class="text-crit font-medium hover:underline">${fmt(F.kev)} KEV</a>` : ""}</span></div>`
+      + stackBar(sevParts, F.total, (p) => sevLink(p.k)), more("#vulns", "All findings"));
     const certParts = CERTS.map(([k, label, bg, text]) => ({ k, label, bg, text, n: n0(C[k]) }));
     const certCard = card("Certificate expiry", "certificate",
       `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(C.total, "#certificates")}</span><span class="text-[12.5px] text-muted">TLS services · days left counted from today</span></div>`
@@ -173,7 +173,7 @@
       const label = w.name || w.vuln_id || "Finding";
       const isCve = /^CVE-\d{4}-\d+$/i.test(w.vuln_id || "");
       return `<span class="inline-flex items-center gap-1.5 min-w-0 max-w-[340px]">${badge(w.severity || "info")}${w.kev ? kev() : ""}${isCve
-        ? `<a href="#vulns?cve_id=${encodeURIComponent(String(w.vuln_id).toUpperCase())}&status=open" class="text-[12.5px] text-fg2 hover:text-accent truncate" title="${esc(label)}">${esc(label)}</a>`
+        ? `<a href="#vulns?cve_id=${encodeURIComponent(String(w.vuln_id).toUpperCase())}" class="text-[12.5px] text-fg2 hover:text-accent truncate" title="${esc(label)}">${esc(label)}</a>`
         : `<span class="text-[12.5px] text-fg2 truncate" title="${esc(label)}">${esc(label)}</span>`}</span>`;
     };
     const hostRows = d.risky_hosts.map((h) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/60">

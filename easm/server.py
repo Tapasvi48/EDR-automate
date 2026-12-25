@@ -131,7 +131,7 @@ def _startup():
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
     threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings),
-                                     None if scanner.offline() else _quiet(sources.backfill_cves),
+                                     None if outside.offline() else _quiet(sources.backfill_cves),
                                      _quiet(scanner.recompute_host_risks),
                                      # re-assess what depends on code / settings, not on a scan: confidence of every
                                      # finding, its priority, and why each asset is attributed to the organisation
