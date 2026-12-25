@@ -133,3 +133,19 @@ class CountsTests(unittest.TestCase):
         # a scope narrows both the same way
         s = c.get("/api/easm/dashboards/tabs/summary?evidence=all&target=1").json()
         self.assertEqual(s["kpis"]["open_findings"], s["kpis"]["open_findings_all"])
+
+    # ---------------------------------------------------------------- item 3: retired view and wording
+    def test_surface_view_retired_and_no_version_match_wording(self):
+        ai = (STATIC / "aifcviews.js").read_text(encoding="utf-8")
+        self.assertNotIn("async function surface", ai)
+        self.assertNotIn("/hosts?size=600", ai)
+        self.assertNotIn("/ports?state=open&size=800", ai)
+        app = (STATIC / "app.js").read_text(encoding="utf-8")
+        self.assertRegex(app, r'ROUTE_ALIASES = \{[^}]*surface: "assets"')
+        self.assertNotIn("A version-based match (nmap-vulners) is inferred", app)
+        self.assertNotIn("(vulners)`", app)
+        self.assertNotIn("vulners, ssl-heartbleed", (STATIC / "r7views.js").read_text(encoding="utf-8"))
+        self.assertNotIn("vulners.mincvss", (STATIC / "tools.js").read_text(encoding="utf-8"))
+        # the Changes list honours ?target=N and the Exposure tiles pass it
+        self.assertIn("cx.target = _cq.target", app)
+        self.assertTrue(re.search(r'if \(seedSel\) q\.push\("target="', (STATIC / "exposure.js").read_text(encoding="utf-8")))
