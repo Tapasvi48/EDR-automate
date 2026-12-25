@@ -619,8 +619,6 @@ def me(request: Request):
     out = {"username": p.get("username"), "role": p.get("role"), "via": p.get("via"), "must_change": bool(p.get("must_change")),
            "roles": list(ROLES), "hidden_modules": hidden_modules(),
            "scan_mode": "remote" if os.environ.get("EASM_SCAN_MODE", "").strip().lower() == "remote" else "local"}
-    from . import priority   # the console hides vulnerability prioritisation unless this is on (owner, Dec 24)
-    out["vuln_priority"] = priority.enabled()
     if p.get("via") == "session":
         out["csrf"] = p.get("csrf")
         u = db.one("SELECT last_login_at, source, email, display_name, password_hash FROM users WHERE id=?", (p.get("user_id"),))

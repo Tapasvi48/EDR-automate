@@ -353,14 +353,8 @@ def digest(period=None, hours=None, since=None, seed=None, cert_days=None, limit
         f["vuln_kind"] = vulnview.row_kind(f)
     new_findings = all_new if kind == "all" else [f for f in all_new if f["vuln_kind"] == kind]
     # highest priority first within the list (the order above is severity; priority adds KEV / EPSS / exposure /
-    # confidence / criticality) -- only while vuln_priority_enabled is on; otherwise the list stays in severity order
-    # and carries no priority (owner, Dec 24: prioritisation lives in VulnManagement)
-    from . import priority
-    if priority.enabled():
-        new_findings.sort(key=lambda f: -(f.get("priority") or 0))
-    else:
-        for f in all_new:
-            f.pop("priority", None)
+    # confidence / criticality)
+    new_findings.sort(key=lambda f: -(f.get("priority") or 0))
     fixed = changes(["vuln_fixed"])
     fixed_manual = db.rows(f"""SELECT l.at, v.ip, v.port, v.vuln_id, v.name, v.severity, l.actor FROM finding_workflow_log l
                                JOIN vulns v ON v.id=l.vid WHERE l.field='status' AND l.new='fixed' AND l.at>=?{scoped('v.ip')}
@@ -471,8 +465,8 @@ def digest_csv(d):
             " ".join(x for x in (p.get("product"), p.get("version")) if x) + f" (risk {p.get('risk') or 0})")
     for f in d["new_findings"]:
         add("new_finding" + ("_kev" if f.get("kev") else ""), f["first_seen"], f["ip"], f["port"], f.get("hostname"), f["severity"],
-            f["vuln_id"], f"{f['name']} [cvss {f.get('cvss') or 0}, {f['evidence']}, {f.get('confidence') or 'possible'}"
-                          + (f", priority {f.get('priority') or 0}" if "priority" in f else "") + "]")
+            f["vuln_id"], f"{f['name']} [cvss {f.get('cvss') or 0}, {f['evidence']}, {f.get('confidence') or 'possible'}, "
+                          f"priority {f.get('priority') or 0}]")
     for f in d["fixed_findings"]:
         add("fixed_finding", f["at"], f["ip"], f["port"], "", "", f.get("by"), f["detail"])
     for c in d["certificates"]:
@@ -539,9 +533,8 @@ def digest_html(d):
     body += "<h2>New findings</h2>" + _table(
         [("Severity", lambda f: _sev(f["severity"]) + (' <span class="sev kev">KEV</span>' if f.get("kev") else "")),
          ("Asset", ipport), ("Host", lambda f: _e(f.get("hostname") or "")), ("Finding", lambda f: _e(f["vuln_id"])),
-         ("Name", lambda f: _e(f["name"])), ("Confidence", lambda f: _e(f.get("confidence") or ""))]
-        + ([("Priority", lambda f: _e(f.get("priority") or 0))] if any("priority" in f for f in d["new_findings"]) else [])
-        + [("First seen", lambda f: _e(f["first_seen"]))],
+         ("Name", lambda f: _e(f["name"])), ("Confidence", lambda f: _e(f.get("confidence") or "")),
+         ("Priority", lambda f: _e(f.get("priority") or 0)), ("First seen", lambda f: _e(f["first_seen"]))],
         d["new_findings"])
     body += "<h2>Fixed and re-opened findings</h2>" + _table(
         [("When", lambda c: _e(c["at"])), ("Asset", ipport), ("What", lambda c: _e(c["detail"]))],

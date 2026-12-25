@@ -345,15 +345,11 @@ console.log(JSON.stringify(out));"""
     def test_views_use_tsdate_for_server_times(self):
         r7 = open(os.path.join(STATIC, "r7views.js"), encoding="utf-8").read()
         self.assertNotIn("new Date(s).toLocaleDateString", r7)
-        # the old query-builder certificate list (r7certList) was retired with the client-side query console; the
-        # Certificates page counts days on the server from the expiry date (ui_certweb.cert_from)
-        self.assertNotIn("function r7certList", r7)
-        for f in ("scanlive.js", "policy.js"):
+        # the query-builder certificate list counts days from the expiry date, not the scan-time days_left
+        self.assertIn("Math.floor((expMs - Date.now()) / 864e5)", r7)
+        for f in ("scanlive.js", "aifcviews.js", "policy.js"):
             src = open(os.path.join(STATIC, f), encoding="utf-8").read()
             self.assertIn("tsDate(", src, f)
-        # aifcviews.js parsed server times only in the retired #surface inventory; it must not start parsing them raw
-        ai = open(os.path.join(STATIC, "aifcviews.js"), encoding="utf-8").read()
-        self.assertNotIn("new Date(", ai)
 
 
 class DemoSeedTests(unittest.TestCase):

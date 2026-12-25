@@ -208,11 +208,6 @@ def _rdap_registrant(domain, lookup=False):
 
 
 def _ptr(ip):
-    """PTR name of a candidate address (lookup=True only). Never asked for an offline install or for an address that is
-    not globally routable: the answer could only come from outside, and the question leaks the inventory."""
-    from . import outside
-    if outside.offline() or not outside.is_global_address(ip):
-        return ""
     try:
         return clean_host(socket.gethostbyaddr(ip)[0])
     except (OSError, socket.herror, UnicodeError):

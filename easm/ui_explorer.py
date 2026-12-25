@@ -76,63 +76,6 @@ def _ports_list(vals):
     return [int(x) for x in vals if x.isdigit() and 0 <= int(x) <= 65535]
 
 
-# ------------------------------------------------------------------ sources (coverage gap)
-# Every port, web and finding row records the engines that saw it (`source`). A host's sources are the union over its
-# rows, so the Assets table can show them and "Coverage gap by source" can list the hosts NO selected engine saw.
-_SRC_NORM = re.compile(r"-(udp|tcp)$")
-
-
-def source_tokens(*sources):
-    """Engine tokens of one or more `source` strings, transport suffix dropped ("nmap-udp" -> "nmap"), as
-    evidence.source_clause reads them, so a token shown in the table filters the same rows."""
-    out = []
-    for s in sources:
-        for t in evidence.tokens(s):
-            t = _SRC_NORM.sub("", t)
-            if t and t not in out:
-                out.append(t)
-    return out
-
-
-def host_source_sql(names, ipcol="h.ip"):
-    """SQL predicate: the host at `ipcol` has a port, web service or open finding seen by any of `names`."""
-    parts, prm = [], []
-    for tbl, col, extra in (("ports", "x.source", " AND x.state<>'closed'"), ("web", "x.source", ""), ("vulns", "x.source", "")):
-        s, pp = evidence.source_clause(col, names)
-        parts.append(f"EXISTS (SELECT 1 FROM {tbl} x WHERE x.ip={ipcol}{extra} AND {s})")
-        prm += pp
-    return "(" + " OR ".join(parts) + ")", prm
-
-
-def host_sources(ips):
-    """{ip: [tokens]} for a set of hosts, in three set queries."""
-    out = {}
-    if not ips:
-        return out
-    for i in range(0, len(ips), 900):
-        ch = list(ips)[i:i + 900]
-        qs = ",".join("?" * len(ch))
-        rows = db.rows(f"""SELECT ip, source FROM ports WHERE ip IN ({qs}) AND state<>'closed' AND COALESCE(source,'')<>'' GROUP BY ip, source
-                           UNION SELECT ip, source FROM web WHERE ip IN ({qs}) AND COALESCE(source,'')<>'' GROUP BY ip, source
-                           UNION SELECT ip, source FROM vulns WHERE ip IN ({qs}) AND COALESCE(source,'')<>'' GROUP BY ip, source""", ch * 3)
-        for r in rows:
-            cur = out.setdefault(r["ip"], [])
-            for t in source_tokens(r["source"]):
-                if t not in cur:
-                    cur.append(t)
-    return out
-
-
-def add_source_filter(w, p, sql_for):
-    """?source=a|b keeps rows seen by any of the engines; with ?source_mode=not (the coverage-gap toggle) it keeps
-    the rows NONE of them saw. `sql_for(names)` returns the (sql, params) predicate for "seen by any"."""
-    names = [x.lower() for x in _multi(p, "source") if re.match(r"^[a-z0-9][a-z0-9._-]*$", x.lower())]
-    if not names:
-        return
-    s, prm = sql_for(names)
-    w.add("source", f"NOT {s}" if str(p.get("source_mode") or "").lower() == "not" else s, prm)
-
-
 class Where:
     """Named WHERE clauses, so a facet can be counted over every filter except its own."""
 
@@ -304,18 +247,6 @@ def add_search(w, q, level):
     return toks
 
 
-def _colfilters(w, p, lst):
-    """Generic column filters (cf_<col> = values, cq_<col> = contains) of ui_filters, on this list's WHERE."""
-    from . import ui_filters
-    ui_filters.apply(w, p, lst)
-
-
-def _colvalues(p, lst, w):
-    """?values=<col>: the distinct values of one column over every other filter (ui_filters.values)."""
-    from . import ui_filters
-    return ui_filters.values(p, lst, w)
-
-
 # ------------------------------------------------------------------ shared host-level filters
 def _host_filters(w, p, level):
     """Facet filters that describe the HOST behind a row. For a service or finding row the port-level facets
@@ -327,20 +258,6 @@ def _host_filters(w, p, level):
     if _multi(p, "country"):
         s, prm = _in("h.country", _multi(p, "country"))
         w.add("country", s, prm)
-    vf = str(p.get("verified") or "").strip()
-    if vf in ("0", "1") and level == "host":
-        # proved live by an engine we ran (an open port with an active source) — the Overview's "Live hosts verified
-        # by an active scan" ring and its "not verified" link (server._evidence_rollup counts the same way)
-        es, ep = _evidence({"evidence": "active"}, "p3.source", "ports")
-        ex = f"EXISTS (SELECT 1 FROM ports p3 WHERE p3.ip=h.ip AND p3.state='open' AND {es or '0'})"
-        w.add("verified", ex if vf == "1" else f"NOT {ex}", ep)
-    cl = str(p.get("cloud") or "").strip()
-    if cl in ("0", "1"):
-        # the Overview's On-Premises / Cloud split (ui_overview._inventory): a network owner that is a cloud or
-        # hosting provider. Its two numbers link here, so each list holds exactly the hosts it counts.
-        from .ui_overview import _CLOUD_WORDS
-        cs = " OR ".join(["LOWER(COALESCE(h.org,'') || ' ' || COALESCE(h.asn_holder,'')) LIKE ?"] * len(_CLOUD_WORDS))
-        w.add("cloud", f"({cs})" if cl == "1" else f"NOT ({cs})", [f"%{x}%" for x in _CLOUD_WORDS])
     tg = [int(x) for x in _multi(p, "target") if x.isdigit()]
     if tg:
         # a seed's assets: scanned under it, inside its IP / CIDR / range, or under its domain (db.seed_match_sql) —
@@ -448,9 +365,6 @@ def _hosts_compat(w, p):
                 w.add("cidr", "h.ip_num BETWEEN ? AND ?", [int(net.network_address), int(net.broadcast_address)])
         except ValueError:
             pass
-    add_source_filter(w, p, host_source_sql)
-    if p.get("new7") == "1":
-        w.add("new7", "h.first_seen>=?", [db.iso(db.now() - timedelta(days=7))])
 
 
 # ------------------------------------------------------------------ facets
@@ -551,16 +465,6 @@ def _host_facets(w, want, kind="active"):
             for t in {x.strip() for x in str(r["tags"]).split(",") if x.strip()}:
                 cnt[t] = cnt.get(t, 0) + 1
         out["tag"] = [{"value": k, "n": n} for k, n in sorted(cnt.items(), key=lambda x: (-x[1], x[0]))[:200]]
-    if "source" in want:
-        # hosts per engine over every filter except the source one (the coverage-gap list shows the full picture)
-        s, prm = hw("source")
-        cnt = {}
-        for r in db.rows(f"""SELECT x.ip, x.source FROM ports x WHERE x.state<>'closed' AND COALESCE(x.source,'')<>'' AND x.ip IN (SELECT h.ip FROM hosts h WHERE {s}) GROUP BY 1, 2
-                            UNION SELECT x.ip, x.source FROM web x WHERE COALESCE(x.source,'')<>'' AND x.ip IN (SELECT h.ip FROM hosts h WHERE {s}) GROUP BY 1, 2
-                            UNION SELECT x.ip, x.source FROM vulns x WHERE COALESCE(x.source,'')<>'' AND x.ip IN (SELECT h.ip FROM hosts h WHERE {s}) GROUP BY 1, 2""", prm * 3):
-            for t in source_tokens(r["source"]):
-                cnt.setdefault(t, set()).add(r["ip"])
-        out["source"] = [{"value": k, "n": len(v)} for k, v in sorted(cnt.items(), key=lambda x: (-len(x[1]), x[0]))]
     return out
 
 
@@ -616,7 +520,6 @@ def host_where(p):
     add_search(w, p.get("q"), "host")
     _host_filters(w, p, "host")
     _hosts_compat(w, p)
-    _colfilters(w, p, "hosts")
     return w
 
 
@@ -651,7 +554,6 @@ def _host_rows(ips, kind="active"):
     ctx = srv._console_assets(set(ips))
     nessus = srv._nessus_status_index([hosts[i] for i in ips if i in hosts])
     intel = db.intel_for(ips)
-    srcs = host_sources(ips)
     out = []
     for ip in ips:
         h = hosts.get(ip)
@@ -666,8 +568,6 @@ def _host_rows(ips, kind="active"):
                  new_ports_7d=sum(1 for x in pl if (x["first_seen"] or "") >= week_ago), last_change_at=chg.get(ip),
                  web_services=web.get(ip, 0), seed=labels.get(h.get("target_id")),
                  ports=[{k: x[k] for k in ("port", "proto", "service", "risk")} for x in pl])
-        h["sources"] = srcs.get(ip, [])
-        h["is_new"] = (h.get("first_seen") or "") >= week_ago
         h["asset"] = ctx.get(ip)
         vt = intel.get(ip, {}).get("virustotal")
         h["vt"] = {k: vt.get(k) for k in ("malicious", "suspicious", "harmless", "undetected", "reputation", "fetched_at", "link")} if vt else None
@@ -681,7 +581,7 @@ _HOST_CSV = [("IP", "ip"), ("Hostname", "hostname"), ("Seed", "seed"), ("ASN", "
              ("Operating system", "os_guess"), ("Open ports", lambda r: len(r.get("ports") or [])),
              ("Ports", lambda r: " ".join(f"{x['port']}/{x['proto'] or 'tcp'}" + (f" {x['service']}" if x.get("service") else "") for x in r.get("ports") or [])),
              ("Open findings", "vulns"), ("Critical", "vulns_critical"), ("High", "vulns_high"), ("KEV", "kev"),
-             ("Web services", "web_services"), ("Sources", lambda r: " ".join(r.get("sources") or [])), ("Risk", "risk"), ("Attribution", "attribution"), ("Tags", "tags"),
+             ("Web services", "web_services"), ("Risk", "risk"), ("Attribution", "attribution"), ("Tags", "tags"),
              ("Watched", "watched"), ("First seen", "first_seen"), ("Last seen", "last_seen")]
 
 
@@ -698,14 +598,12 @@ def _csv_host_rows(ips, kind="active"):
         for r in db.rows(f"SELECT ip, port, proto, service FROM ports WHERE ip IN ({qs}) AND state='open' ORDER BY ip, port", ch):
             ports.setdefault(r["ip"], []).append(r)
         web = {r["ip"]: r["n"] for r in db.rows(f"SELECT ip, COUNT(*) n FROM web WHERE ip IN ({qs}) GROUP BY ip", ch)}
-        srcs = host_sources(ch)
         for ip in ch:
             h = hosts.get(ip)
             if h:
                 h.update({"vulns": 0, "vulns_critical": 0, "vulns_high": 0, "kev": 0, "vulns_active": 0, "vulns_all": 0,
                           "vulns_passive": 0}, **{k: v or 0 for k, v in (vc.get(ip) or {}).items() if k != "ip"})
-                h.update(ports=ports.get(ip, []), web_services=web.get(ip, 0), seed=labels.get(h.get("target_id")),
-                         sources=srcs.get(ip, []))
+                h.update(ports=ports.get(ip, []), web_services=web.get(ip, 0), seed=labels.get(h.get("target_id")))
                 out.append(h)
     return out
 
@@ -715,8 +613,6 @@ def explore_hosts(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w = host_where(p)
-    if p.get("values"):
-        return _colvalues(p, "hosts", w)
     s, prm = w.sql()
     vk = _vkind(p, "host")
     col = _HOST_SORTS.get(str(p.get("sort") or ""), "h.risk").replace("{vk}", vulnview.sql(vk, "v"))
@@ -770,8 +666,6 @@ def service_where(p):
     eq, ep = _evidence(p, "p.source", "ports")
     if eq:
         w.add("evidence", eq, ep)
-    add_source_filter(w, p, lambda names: evidence.source_clause("p.source", names))
-    _colfilters(w, p, "services")
     return w
 
 
@@ -815,13 +709,6 @@ def _svc_facets(w, want, kind="active"):
         out["country"] = grp("country", "h.country")
     if "proto" in want:
         out["proto"] = grp("proto", "LOWER(COALESCE(p.proto,'tcp'))")
-    if "source" in want:
-        s_, prm_ = w.sql(exclude="source")
-        cnt = {}
-        for r in db.rows(f"SELECT p.source k, COUNT(*) n {_SVC_FROM} WHERE {s_} GROUP BY 1", prm_):
-            for t in source_tokens(r["k"]):
-                cnt[t] = cnt.get(t, 0) + r["n"]
-        out["source"] = [{"value": k, "n": n} for k, n in sorted(cnt.items(), key=lambda x: (-x[1], x[0]))]
     if "target" in want:
         labels = _seed_labels()
         out["target"] = [dict(e, label=labels.get(int(e["value"]), "Seed " + e["value"])) for e in grp("target", "h.target_id")]
@@ -914,8 +801,6 @@ def explore_services(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w = service_where(p)
-    if p.get("values"):
-        return _colvalues(p, "services", w)
     s, prm = w.sql()
     vk = _vkind(p, "service")
     col = _SVC_SORTS.get(str(p.get("sort") or ""), "p.risk")
@@ -949,10 +834,10 @@ FIND_FACETS = ("port", "service", "asn", "country", "target", "category", "web",
 def finding_where(p):
     """The /api/easm/vulns filters (same names, same meaning) plus the explorer's host facets and token search.
     Returns (Where, severity list, status string)."""
-    # each status matches only itself (in-progress used to pull in every risk-accepted row too); no status given =
-    # vulnview's "open" (open + in progress), the definition every dashboard count uses
-    st = str(p.get("status") or "").strip().lower() or "open|in-progress"
+    st = str(p.get("status") or "open").strip().lower() or "open"
     sts = [x for x in st.split("|") if x in _VULN_STATUSES + (vulnview.RETIRED,)]
+    if "in-progress" in sts and "accepted" not in sts:
+        sts.append("accepted")
     w = Where(NOT_TELCO)
     if sts:
         s, prm = _in("v.status", sts)
@@ -1019,7 +904,6 @@ def finding_where(p):
     if sevs:
         s, prm = _in("v.severity", sevs)
         w.add("severity", s, prm)
-    _colfilters(w, p, "findings")
     return w, st
 
 
@@ -1075,8 +959,6 @@ def explore_findings(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w, st = finding_where(p)
-    if p.get("values"):
-        return _colvalues(p, "findings", w)
     s, prm = w.sql()
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
     order = _FIND_SORTS.get(str(p.get("sort") or ""), _FIND_SORTS["severity"]).format(d=d) + ", v.id DESC"

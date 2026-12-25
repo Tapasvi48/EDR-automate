@@ -228,10 +228,8 @@ def certificates(request: Request):
 
     Scope: `ips` (comma list, e.g. a domain's addresses). Filters: `bucket` (expired|d7|d30|d90|later|unknown, several
     joined with |), `issuer` (exact, | for several), `self_signed=1`, `wildcard=1`, `weak=1`, `shared=1`, `serial`,
-    `grade` (| for several), `q` (address, host name, CN, SAN, issuer, serial). Sort: `sort` + `dir`.
-    Column filters cf_<col> / cq_<col> and ?values=<col> as in ui_filters."""
-    from . import ui_filters
-    p = ui_filters.strip_own(dict(request.query_params), "certs")
+    `grade` (| for several), `q` (address, host name, CN, SAN, issuer, serial). Sort: `sort` + `dir`."""
+    p = dict(request.query_params)
     ips = [x.strip() for x in str(p.get("ips") or "").split(",") if x.strip()][:5000]
     from .ui_dashboards import _scope_ips, scope_params   # seed / ASN / country scope, as a Dashboards link carries it
     sc = scope_params(p)
@@ -263,9 +261,6 @@ def certificates(request: Request):
         rows = [c for c in rows if q in " ".join([c["ip"], f"{c['ip']}:{c['port']}", c["name"], c["cn"], c["hostname"],
                                                   c["issuer"], c["issuer_raw"], c["serial"], c["proto"], c["sig"],
                                                   c["asn"], " ".join(c["sans"])]).lower()]
-    rows = ui_filters.py_apply(rows, p, "certs")
-    if p.get("values"):
-        return ui_filters.py_values(rows, p, "certs")
     sort = p.get("sort") if p.get("sort") in _SORTS else "days"
     desc = p.get("dir") == "desc"
     rows = sorted(rows, key=lambda c: (_ip_key(c["ip"]), c["port"]))            # stable tie-break
@@ -385,20 +380,13 @@ def web_summary():
     }
 
 
-def _webcell(v):
-    """A JSON list column of a web row (technologies, missing headers) as the names the table shows."""
-    return [_tech_name(t) if isinstance(t, str) else str(t) for t in _jlist(v)]
-
-
 @router.get("/api/easm/web/exposure")
 def web_exposure(request: Request):
     """The web services behind a number on the Web exposure page. Filters (all optional, combined with AND):
     `status` (200|403 or 2xx|4xx), `header` (a missing header, lower case), `grade` (A|F, or `none` for HTTPS without a
     grade), `title` (exact), `tech` (technology name, version ignored), `server`, `panel=1` (login / admin titles),
-    `cleartext=1` (plain-HTTP 2xx), `scheme`, `q`, scope `target` / `asn` / `country` (| for several). Paged: page, size.
-    Column filters cf_<col> / cq_<col> and ?values=<col> as in ui_filters."""
-    from . import ui_filters
-    p = ui_filters.strip_own(dict(request.query_params), "web")
+    `cleartext=1` (plain-HTTP 2xx), `scheme`, `q`, scope `target` / `asn` / `country` (| for several). Paged: page, size."""
+    p = dict(request.query_params)
     w, prm = ["1=1"], []
     from .ui_dashboards import _ip_scope, scope_params   # seed / ASN / country scope, as a Dashboards link carries it
     sc = scope_params(p)
@@ -459,9 +447,6 @@ def web_exposure(request: Request):
         rows = [r for r in rows if any(_tech_name(t).lower() == tech for t in _jlist(r["tech"]))]
     if str(p.get("panel") or "") == "1":
         rows = [r for r in rows if PANEL_RE.search(r.get("title") or "")]
-    rows = ui_filters.py_apply(rows, p, "web", listify=_webcell)
-    if p.get("values"):
-        return ui_filters.py_values(rows, p, "web", listify=_webcell)
     rows.sort(key=lambda r: (_ip_key(r["ip"]), r["port"]))
     size = _int(p.get("size"), 50, 1, _SIZE_MAX)
     pages = max(1, -(-len(rows) // size))

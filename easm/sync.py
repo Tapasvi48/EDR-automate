@@ -84,10 +84,6 @@ def _config():
 
 def _post(path, body, timeout=90, cfg=None):
     cfg = cfg or config()
-    from . import outside
-    why = outside.offline_destination_refusal(cfg.get("url") or "")
-    if why:   # an offline install pushes only to a console on its own network (raised like a dropped connection)
-        raise ConnectionError(why)
     agent = _agent()
     if cfg.get("ca_file") and not cfg.get("ca_pem"):
         return agent._post(cfg["url"], int(cfg["node_id"]), cfg["token"], path, body, timeout, insecure=cfg["insecure"])

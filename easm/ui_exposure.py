@@ -67,9 +67,7 @@ def build(target_id=None, kind="active"):
     vkv = vulnview.sql(kind, "v")
     tid = target_id
     # host scope: every figure joins to the seed's hosts through one indexed sub-select
-    # a seed's hosts: the same rule as every list (db.seed_match_sql: scanned under it, inside its range, or a name /
-    # sub-domain address under its domain); target_id alone missed the hosts a domain seed names (17 of 689)
-    hs, hp, ms, mp = "", (), "1", []
+    hs, hp = ("", ())
     if tid is not None:
         # the seed's hosts: those it found first and every host in its range / under its domain (db.seed_host_sql), as
         # the seed list and its asset list count them; target_id alone left a /26's hosts another seed found first out
@@ -117,18 +115,15 @@ def build(target_id=None, kind="active"):
     # since last scan
     scan_ids = _latest_scans(c, tid)
     since = {k: 0 for k in _CHANGE_GROUPS}
-    since.update({"other": 0, "total": 0, "recent": [], "scan_ids": scan_ids,
-                  "kinds": {g: list(ks) for g, ks in _CHANGE_GROUPS.items()}})   # each tile links to its own changes
+    since.update({"other": 0, "total": 0, "recent": [], "scan_ids": scan_ids})
     last_scan = None
     if scan_ids:
         qm = ",".join("?" * len(scan_ids))
         cw, cp = f"c.scan_id IN ({qm})", list(scan_ids)
         if tid is not None:
-            # a scan row may cover several seeds: keep the changes on this seed's hosts (or made by its own scan) —
-            # db.seed_change_sql, the same rule #changes?target=N filters by, so each tile equals its list's total
-            sq, sp = db.seed_change_sql(tid, "c")
-            cw += " AND " + sq
-            cp += sp
+            # a scan row may cover several seeds: keep the changes on this seed's hosts (or made by its own scan)
+            cw += " AND (s.target_id=?" + hs.replace(" AND ip IN", " OR c.ip IN") + ")"
+            cp += [tid, *hp]
         known = {k: g for g, ks in _CHANGE_GROUPS.items() for k in ks}
         for kind, n in c.execute(f"SELECT c.kind, COUNT(*) FROM changes c LEFT JOIN scans s ON s.id=c.scan_id WHERE {cw} GROUP BY c.kind", cp):
             since[known.get(kind, "other")] += n
@@ -175,14 +170,11 @@ def build(target_id=None, kind="active"):
     # per seed: three grouped scans of hosts / ports / vulns, joined in Python by target id
     seeds = [dict(r) for r in c.execute("""SELECT t.id, t.label, t.kind, t.value, t.enabled, t.last_scan_at, t.last_scan_id,
                 (SELECT MAX(s.id) FROM scans s WHERE s.target_id=t.id) own_scan FROM targets t ORDER BY t.id""")]
-    # per seed with the lists' own membership rule (db.seed_match_sql), so each number equals #qips?target=N
-    hc, pc, vc = {}, {}, {}
-    for sd in seeds:
-        sm, sp = db.seed_match_sql([sd], "h")
-        hc[sd["id"]] = c.execute(f"SELECT COUNT(*) FROM hosts h WHERE h.up=1 AND {sm}", sp).fetchone()[0]
-        pc[sd["id"]] = c.execute(f"SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {sm}", sp).fetchone()[0]
-        vc[sd["id"]] = tuple(c.execute(f"""SELECT SUM(v.severity='critical'), SUM(v.severity='high'), SUM(v.kev=1)
-                               FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vkv} AND {sm}""", sp).fetchone())
+    hc = dict(c.execute("SELECT target_id, COUNT(*) FROM hosts WHERE up=1 GROUP BY target_id").fetchall())
+    pc = dict(c.execute("""SELECT h.target_id, COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip
+                           WHERE p.state='open' GROUP BY h.target_id""").fetchall())
+    vc = {r[0]: (r[1], r[2], r[3]) for r in c.execute(f"""SELECT h.target_id, SUM(v.severity='critical'), SUM(v.severity='high'), SUM(v.kev=1)
+                           FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vkv} GROUP BY h.target_id""")}
     scan_ref = {s["id"]: max(x for x in (s["last_scan_id"], s["own_scan"], 0) if x is not None) for s in seeds}
     srows = {}
     if any(scan_ref.values()):

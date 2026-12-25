@@ -94,7 +94,7 @@
           <span id="rk-took" class="hidden sm:inline text-[11.5px] text-muted tnum"></span>
           <button id="rk-csv" type="button" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]" title="Download every risk that matches the filters">${ph("download-simple", "text-[14px]")}Export CSV</button></span></div></div>
       <div id="rk-chips" class="flex flex-wrap items-center gap-1.5 empty:hidden"></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full table-fixed !min-w-0 text-[13px]" id="rk-table">
+      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="w-full table-fixed !min-w-0 text-[13px]" id="rk-table">
         <thead id="rk-head"></thead><tbody id="rk-body"><tr><td class="p-4"><div class="skel h-64"></div></td></tr></tbody></table></div>
         <div id="rk-foot" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
 
@@ -163,12 +163,12 @@
     /* ---------------------------------------------------------------- table */
     // fixed layout: the Risk column takes what is left, so an expanded row never pushes the table wider than the card
     const COLS = [
-      ["", "", "w-[34px] pl-3 pr-0"], ["severity", "Severity", "pl-1 pr-2 w-[92px] hidden sm:table-cell"], ["name", "Risk", "px-2"],
-      ["category", "Category", "px-2 w-[122px] hidden lg:table-cell"], ["affected", "Affected", "px-2 w-[92px] text-right"],
-      ["open", "Open", "px-2 w-[74px] text-right hidden md:table-cell"], ["accepted", "Accepted", "px-2 w-[96px] text-right hidden xl:table-cell"],
-      ["fixed", "Fixed", "px-2 w-[70px] text-right hidden xl:table-cell"], ["epss", "EPSS", "px-2 w-[72px] text-right hidden lg:table-cell"],
+      ["", "", "w-[34px] pl-3 pr-0"], ["severity", "Severity", "pl-1 pr-2 w-[100px] hidden sm:table-cell"], ["name", "Risk", "px-2"],
+      ["category", "Category", "px-2 w-[150px] hidden lg:table-cell"], ["affected", "Affected", "px-2 w-[84px] text-right"],
+      ["open", "Open", "px-2 w-[70px] text-right hidden md:table-cell"], ["accepted", "Accepted", "px-2 w-[84px] text-right hidden xl:table-cell"],
+      ["fixed", "Fixed", "px-2 w-[62px] text-right hidden xl:table-cell"], ["epss", "EPSS", "px-2 w-[70px] text-right hidden lg:table-cell"],
       ["first_seen", "First seen", "px-2 w-[110px] hidden 2xl:table-cell"], ["last_seen", "Last seen", "px-2 w-[96px] hidden md:table-cell"],
-      ["sla", "SLA", "pl-2 pr-4 w-[112px] hidden lg:table-cell"],
+      ["sla", "SLA", "pl-2 pr-5 w-[118px] hidden lg:table-cell"],
     ];
     // a colspan wider than the columns on screen would add phantom columns to the fixed layout (hidden ones count)
     const visCols = () => { const ths = v.querySelectorAll("#rk-head th"); const n = [...ths].filter((th) => getComputedStyle(th).display !== "none").length; return n || COLS.length; };
@@ -188,7 +188,7 @@
     const row = (r) => {
       const ex = open.has(r.key);
       const sub = [];
-      if (r.kind === "finding" && r.vuln_id && r.vuln_id !== r.name) sub.push(clip(r.vuln_id, { mono: true, cls: "text-[11.5px] text-muted" }));
+      if (r.kind === "finding" && r.vuln_id && r.vuln_id !== r.name) sub.push(`<span class="font-mono text-[11.5px] text-muted">${esc(r.vuln_id)}</span>`);
       if (r.kind === "exposure" && (r.ports || []).length) sub.push(`<span class="font-mono text-[11.5px] text-muted">${esc(r.ports.slice(0, 6).join(", "))}${r.ports.length > 6 ? "…" : ""}</span>`);
       if (r.kind === "exposure") sub.push(`<span class="text-[11.5px] text-muted">derived from ${esc(r.source === "service" ? "open ports" : r.source === "certificate" ? "certificates" : r.source === "web" ? "web services" : "DNS records")}</span>`);
       const tags = [r.kev ? tag("KEV", "bg-crit/12 text-crit", "On the CISA Known Exploited Vulnerabilities list") : "",
@@ -200,17 +200,17 @@
       return `<tr data-rkrow="${esc(r.key)}" aria-expanded="${ex}" tabindex="0" class="rk-row cursor-pointer border-b border-border/60 transition-colors ${ex ? "bg-accent/5" : "hover:bg-surface2/50"}">
         <td class="pl-3 pr-0 py-3 text-muted">${ph(ex ? "caret-down" : "caret-right", "text-[13px]")}</td>
         <td class="pl-1 pr-2 py-3 hidden sm:table-cell">${badge(r.severity)}</td>
-        <td class="px-2 py-3 min-w-0 whitespace-normal" data-fv="${esc(r.name)}"><div class="flex items-center gap-1.5 flex-wrap min-w-0"><span class="sm:hidden">${badge(r.severity)}</span>${clip(r.name, { lines: 2, cls: "font-medium text-fg min-w-0" })}${tags}</div>
-          <div class="flex items-center gap-2 mt-0.5 flex-wrap min-w-0">${sub.join(`<span class="text-muted" aria-hidden="true">·</span>`)}</div></td>
-        <td class="px-2 py-3 hidden lg:table-cell"><span class="inline-flex items-center gap-1.5 text-fg2 whitespace-nowrap max-w-full min-w-0">${ph(CAT_ICON[r.category] || "circle", "text-[14px] text-muted shrink-0")}<span class="truncate" title="${esc(r.category_label)}">${esc(r.category_label)}</span></span></td>
-        <td class="px-2 py-3 text-right" data-fv="${esc(fmt(r.affected))}"><span class="tnum font-semibold text-fg">${fmt(r.affected)}</span>${r.endpoints > r.affected ? `<div class="text-[11px] text-muted tnum whitespace-nowrap">${fmt(r.endpoints)} items</div>` : ""}</td>
-        <td class="px-2 py-3 text-right hidden md:table-cell" data-fv="${esc(fmt(r.open + r.in_progress))}">${num(r.open + r.in_progress, "text-fg")}${r.in_progress ? `<div class="text-[11px] text-info tnum whitespace-nowrap">${fmt(r.in_progress)} in progress</div>` : ""}</td>
+        <td class="px-2 py-3 min-w-0 whitespace-normal"><div class="flex items-center gap-1.5 flex-wrap"><span class="sm:hidden">${badge(r.severity)}</span><span class="font-medium text-fg break-words">${esc(r.name)}</span>${tags}</div>
+          <div class="flex items-center gap-2 mt-0.5 flex-wrap">${sub.join(`<span class="text-muted" aria-hidden="true">·</span>`)}</div></td>
+        <td class="px-2 py-3 hidden lg:table-cell"><span class="inline-flex items-center gap-1.5 text-fg2 whitespace-nowrap">${ph(CAT_ICON[r.category] || "circle", "text-[14px] text-muted")}${esc(r.category_label)}</span></td>
+        <td class="px-2 py-3 text-right"><span class="tnum font-semibold text-fg">${fmt(r.affected)}</span>${r.endpoints > r.affected ? `<div class="text-[11px] text-muted tnum whitespace-nowrap">${fmt(r.endpoints)} items</div>` : ""}</td>
+        <td class="px-2 py-3 text-right hidden md:table-cell">${num(r.open + r.in_progress, "text-fg")}${r.in_progress ? `<div class="text-[11px] text-info tnum whitespace-nowrap">${fmt(r.in_progress)} in progress</div>` : ""}</td>
         <td class="px-2 py-3 text-right hidden xl:table-cell">${noAcc ? na : num(r.accepted, "text-fg2")}</td>
         <td class="px-2 py-3 text-right hidden xl:table-cell">${noFix ? na : num(r.fixed, "text-good")}</td>
         <td class="px-2 py-3 text-right hidden lg:table-cell tnum ${n0(r.epss) >= 0.5 ? "text-serious font-medium" : "text-fg2"}">${epssTxt(r.epss)}</td>
         <td class="px-2 py-3 text-fg2 whitespace-nowrap hidden 2xl:table-cell">${dform(r.first_seen)}</td>
         <td class="px-2 py-3 text-fg2 whitespace-nowrap hidden md:table-cell">${rel(r.last_seen)}</td>
-        <td class="pl-2 pr-4 py-3 whitespace-nowrap hidden lg:table-cell">${slaCell(r)}</td></tr>
+        <td class="pl-2 pr-5 py-3 whitespace-nowrap hidden lg:table-cell">${slaCell(r)}</td></tr>
         ${ex ? `<tr data-rkexp="${esc(r.key)}" class="border-b border-border bg-surface2/30"><td colspan="${visCols()}" class="p-0 whitespace-normal"><div data-rkpanel="${esc(r.key)}" class="px-4 sm:px-5 py-4">${panelHtml(r)}</div></td></tr>` : ""}`;
     };
     const paintTable = () => {

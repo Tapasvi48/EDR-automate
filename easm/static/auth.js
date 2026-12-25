@@ -33,7 +33,6 @@ async function authBoot(start) {
   if (AUTH.user.must_change) return renderPasswordScreen(true);
   document.body.dataset.role = AUTH.user.role || "";
   if (typeof hideModules === "function") hideModules(AUTH.user.hidden_modules);
-  if (typeof prioGate === "function") prioGate(!!AUTH.user.vuln_priority);   // prio.js: prioritisation is off by default
   addAdminPages();
   start();
   paintUserMenu();
@@ -206,7 +205,6 @@ function paintUserMenu() {
 /* ------------------------------------------------------------------ role-aware controls (convenience only) */
 const ADMIN_ROUTES = new Set(["settings", "connectors", "importfeeds"]);
 const WRITE_VERB = /^(scan|rescan|re-scan|run|start|stop|cancel scan|delete|remove|save|add|new|create|accept|ack|acknowledge|close (alert|event|finding|with|all)|reopen|re-open|resolve|import|upload|retry|test|mark|assign|apply|bulk|edit|claim|dismiss|launch|deep scan|full scan|set |change|tag|untag|discard|enable|disable|connect|configure|validate|confirm|verify|update|reset|restore|clear all)/i;
-const WRITE_SELECTS = "select[data-attr-ip], select[data-vuln], select[data-sc-cad], select[data-sc-node], select[data-sdprof], select[data-seedprof], select[data-assign], select[data-role]";
 function roDisable(b, why) {
   if (b.dataset.roGuard) return;
   b.dataset.roGuard = "1"; b.disabled = true; b.setAttribute("aria-disabled", "true"); b.classList.add("ro-guard"); b.title = why;
@@ -226,9 +224,6 @@ function applyRoleGuard() {
   const rb = document.getElementById("rescan-btn"); if (rb) roDisable(rb, why);
   document.querySelectorAll("#view button, .easm-drawer button, .evdrawer button, .assetpage button, #qs-bulk button, .qs-menu-pop button, [role=dialog] button[type=submit]")
     .forEach((b) => { if (b.closest("#um-pop")) return; if (WRITE_VERB.test(label(b)) || b.matches("[data-seed-scan],[type=submit]")) roDisable(b, why); });
-  // drop-downs that save on change: a host's attribution, a finding's status, a seed's scan cadence / scanner / profile
-  // (they stayed live for a viewer and answered 403 on every change)
-  document.querySelectorAll(WRITE_SELECTS).forEach((s) => roDisable(s, why));
 }
 function installRoleGuard() {
   if (!AUTH.user || AUTH.user.role === "admin") return;

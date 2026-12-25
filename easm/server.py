@@ -29,7 +29,7 @@ from . import attribution, auth, confidence, db, evidence, integrations, intel, 
 # findings counted as confirmed: measured by an active engine. Passive-only claims stay visible but out of counts/scores.
 CONF = evidence.counted_sql("source", with_likely=True)
 from .cache import cached_call
-from . import gzipbody, nettrust, outside, sync, ui_certweb
+from . import gzipbody, nettrust, sync, ui_certweb
 
 # a console behind a TLS-inspecting proxy (Zscaler …) trusts its root CA for intel feeds and local scans:
 # EASM_EXTRA_CA_FILE=/path/to/root.crt, or a folder mounted at /certs (docs/zscaler-and-https.md)
@@ -44,7 +44,6 @@ app.include_router(integrations.router)
 app.include_router(attribution.router)
 from . import ui_exposure; app.include_router(ui_exposure.router)  # noqa: E402,E702  Exposure dashboard
 from . import ui_policies; app.include_router(ui_policies.router)   # noqa: E702 Scan Policies preview + Settings catalog (read-only)
-from . import ui_tables; app.include_router(ui_tables.router)   # noqa: E702 unified inventory for the Assets tabs (read-only)
 from . import ui_profiles; app.include_router(ui_profiles.router)   # noqa: E702 named scan profiles: list / create / edit / delete
 from .ui_explorer import router as _explorer_router  # noqa: E402  explorer: server-side search, facets, CSV export
 app.include_router(_explorer_router)
@@ -90,13 +89,6 @@ from . import ui_overview as _ui_overview; app.include_router(_ui_overview.route
 from . import ui_dashboards as _ui_dashboards; app.include_router(_ui_dashboards.router)   # Dashboards page tabs (read-only aggregates)
 from . import ui_assetpage as _ui_assetpage; app.include_router(_ui_assetpage.router)   # asset page: certs, related hosts, logbook, commands per IP
 from . import ui_risks as _ui_risks; app.include_router(_ui_risks.router)   # Risks: findings and exposures grouped by risk type (read-only)
-from . import ui_home as _ui_home; app.include_router(_ui_home.router)   # Overview home: coverage grid, program rings, emergent threats
-from . import ui_seeds as _ui_seeds; app.include_router(_ui_seeds.router)   # Discovery Seeds: seeds, assets per seed, validation, dynamic queries, discoveries review
-from . import ui_asset as _ui_asset; app.include_router(_ui_asset.router)   # asset side panel (per-source properties) + relationship graph per IP
-from . import ui_remed as _ui_remed; app.include_router(_ui_remed.router)   # Remediation Hub, vulnerability funnel, remediation plans, risk configuration
-from . import ui_query as _ui_query; app.include_router(_ui_query.router)   # Queries: builder, saved queries + trends, widgets
-from . import ui_ops as _ui_ops; app.include_router(_ui_ops.router)   # Scan Records, Logbook, Rules & alerts, Domain security (read-only)
-from . import ui_active as _ui_active; app.include_router(_ui_active.router)   # Active / Passive / All switch counts (classifier: easm/vulnview.py)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 
@@ -131,7 +123,7 @@ def _startup():
     # reads the cache instead of paying ~30 version probes while a scan competes for the CPU
     threading.Thread(target=sources.tool_status, daemon=True, name="tool-probe-warmup").start()
     threading.Thread(target=lambda: (_quiet(scanner.merge_duplicate_findings),
-                                     None if outside.offline() else _quiet(sources.backfill_cves),
+                                     None if scanner.offline() else _quiet(sources.backfill_cves),
                                      _quiet(scanner.recompute_host_risks),
                                      # re-assess what depends on code / settings, not on a scan: confidence of every
                                      # finding, its priority, and why each asset is attributed to the organisation
@@ -261,19 +253,14 @@ def _vuln_evidence_clause(p):
     return vulnview.evidence_sql(kind, "v"), []
 
 
-def _annotate_confidence(rows, prio=None):
+def _annotate_confidence(rows):
     """confidence / confidence_why / priority (+ band) on finding rows; assessed on the fly for a row stored before
-    the confidence columns existed. The priority keys only while vuln_priority_enabled is on (owner, Dec 24:
-    prioritisation lives in VulnManagement); otherwise the stored column is dropped from the row."""
-    prio = priority.enabled() if prio is None else prio
+    the confidence columns existed."""
     for r in rows:
         if r.get("confidence") not in confidence.LEVELS:
             r["confidence"], r["confidence_why"] = confidence.assess(r)
         r["shown_by_default"] = r["confidence"] in confidence.SHOWN_BY_DEFAULT \
             or evidence.classify(r.get("source")) == "active"
-        if not prio:
-            r.pop("priority", None)
-            continue
         r["priority"] = int(r.get("priority") or 0)
         r["priority_band"] = priority.band(r["priority"])
     return rows
@@ -726,8 +713,7 @@ def _overview_build(kind="active"):
         "surfaces": _surface_split(kind),
         "edr": _edr_summary(),
         "scan_queue": _scan_queue(),
-        # the newest run by start time (a scan synced in from a laptop console gets a later id than a newer local run)
-        "last_scan": db.one("SELECT * FROM scans ORDER BY COALESCE(started_at,'') DESC, id DESC LIMIT 1"),
+        "last_scan": db.one("SELECT * FROM scans ORDER BY id DESC LIMIT 1"),
         "scanning": scanner.any_running() or bool(db.one("SELECT 1 FROM remote_jobs WHERE status IN ('queued','running') LIMIT 1")),
         "tools": _tool_flags(),
         "top_risky": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports WHERE state='open' ORDER BY risk DESC, ip LIMIT 10"""),
@@ -2055,11 +2041,12 @@ def ports(request: Request):
 @app.get("/api/easm/vulns")
 def vulns(request: Request):
     p = dict(request.query_params)
-    # status: one value, several separated by | (open|in-progress), or "all"
-    # each status matches only itself (in-progress used to pull in every risk-accepted row too); no status given =
-    # vulnview's "open" (open + in progress), the definition every dashboard count uses
-    st = str(p.get("status") or "").strip().lower() or "open|in-progress"
+    # status: one value, several separated by | (open|in-progress), or "all"; in-progress also matches the old
+    # "accepted" state the table shows under the same label
+    st = str(p.get("status") or "open").strip().lower() or "open"
     sts = [x for x in st.split("|") if x in _VULN_STATUSES + (vulnview.RETIRED,)]
+    if "in-progress" in sts and "accepted" not in sts:
+        sts.append("accepted")
     # Telecom exposure classifications are useful inventory context, not vulnerability findings.
     w, prm = ([f"v.status IN ({','.join('?' * len(sts))})"], list(sts)) if sts else ([], [])
     w.append("v.vuln_id NOT LIKE 'telco-exposure-%'")
@@ -2091,11 +2078,8 @@ def vulns(request: Request):
         w.append("v.ip=?")
         prm.append(p["ip"])
     if p.get("port"):
-        try:
-            prm.append(int(p["port"]))
-        except ValueError:
-            raise HTTPException(400, "port must be a number")
         w.append("v.port=?")
+        prm.append(int(p["port"]))
     if p.get("new") == "1":
         w.append("v.baselined=0")
     if p.get("source"):
@@ -2125,8 +2109,7 @@ def vulns(request: Request):
     if confs:   # confirmed | likely | possible, several separated by |
         w.append(f"COALESCE(v.confidence,'possible') IN ({','.join('?' * len(confs))})")
         prm += confs
-    prio_on = priority.enabled()
-    if prio_on and str(p.get("priority_min") or "").isdigit():
+    if str(p.get("priority_min") or "").isdigit():
         w.append("COALESCE(v.priority,0)>=?")
         prm.append(int(p["priority_min"]))
     # counts on the same slice without the evidence filter, so the filter chips show real totals
@@ -2141,7 +2124,7 @@ def vulns(request: Request):
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
     sev_order = "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC"
-    order = f"COALESCE(v.priority,0) DESC, {sev_order}" if prio_on and str(p.get("sort") or "") == "priority" else sev_order
+    order = f"COALESCE(v.priority,0) DESC, {sev_order}" if str(p.get("sort") or "") == "priority" else sev_order
     out = _paged(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
                  order)
     ctx = _console_assets({r["ip"] for r in out["rows"]})
@@ -2246,10 +2229,7 @@ _HOST_SORTS = {"ip": "h.ip_num", "ip_num": "h.ip_num", "risk": "h.risk", "asn": 
 def _host_order(p):
     """Whitelisted ORDER BY for the asset table. A million-row table must sort in SQLite against an index, not by
     shipping every row to the browser; the secondary ip_num key keeps pages stable."""
-    sort = str(p.get("sort") or "")
-    if sort == "priority" and not priority.enabled():   # prioritisation off: no priority_max column to sort on
-        sort = ""
-    col = _HOST_SORTS.get(sort, "h.risk")
+    col = _HOST_SORTS.get(str(p.get("sort") or ""), "h.risk")
     direction = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
     return f"{col} {direction}, h.ip_num ASC"
 
@@ -2350,8 +2330,6 @@ def hosts(request: Request):
             pass
     week_ago = db.iso(db.now() - timedelta(days=7))
     vw = vulnview.sql(vk, "v")
-    prio_on = priority.enabled()   # the per-asset finding priority only while prioritisation is on (owner, Dec 24)
-    prio_col = f",\n                        (SELECT MAX(COALESCE(v.priority,0)) FROM vulns v WHERE v.ip=h.ip AND {vw}) priority_max" if prio_on else ""
     out = _paged(f"""SELECT h.*,
                         (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vw}) vulns,
                         {vulnview.correlated_counts("vv.ip=h.ip", alias="vv", prefix="vulns")},
@@ -2359,7 +2337,8 @@ def hosts(request: Request):
                         (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.severity='high' AND {vw}) vulns_high,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.risk>=80) critical_ports,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.first_seen>=?) new_ports_7d,
-                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at{prio_col}
+                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at,
+                        (SELECT MAX(COALESCE(v.priority,0)) FROM vulns v WHERE v.ip=h.ip AND {vw}) priority_max
                      FROM hosts h WHERE {' AND '.join(w)}""",
                  [week_ago] + prm, p, _host_order(p),
                  count=f"SELECT COUNT(*) FROM hosts h WHERE {' AND '.join(w)}", count_params=prm)
@@ -2373,9 +2352,8 @@ def hosts(request: Request):
         r["vt"] = {k: vt.get(k) for k in ("malicious", "suspicious", "harmless", "undetected", "reputation", "fetched_at", "link")} if vt else None
         r["ports"] = db.rows("SELECT port, proto, service, risk FROM ports WHERE ip=? AND state='open' ORDER BY port", (r["ip"],))
         r["nessus_status"] = _nessus_match(nessus, r["ip"], r.get("target_id"))
-        if prio_on:
-            r["priority_max"] = int(r.get("priority_max") or 0)
-            r["priority_band"] = priority.band(r["priority_max"])
+        r["priority_max"] = int(r.get("priority_max") or 0)
+        r["priority_band"] = priority.band(r["priority_max"])
         r["attribution_detail"] = _attr_detail(r)
     out["evidence_kind"] = vk
     return out
@@ -2389,9 +2367,6 @@ def host_intel_refresh(ip: str):
     s = db.get_settings()
     if not s.get("vt_key"):
         raise HTTPException(400, "Add a VirusTotal API key in Settings → Integrations first")
-    ok, why = intel.may_lookup(ip)
-    if not ok:
-        raise HTTPException(400, f"VirusTotal not asked: {why}")
     data, err = sources.virustotal_ip(ip, s["vt_key"])
     if err:
         raise HTTPException(502, f"VirusTotal: {err}")
@@ -2578,8 +2553,7 @@ def host_detail(ip: str, request: Request):
     _annotate_confidence(h["vulns"])
     h["vulns"].sort(key=lambda r: (r.get("status") not in ("open", "in-progress"), -(r.get("priority") or 0)))
     _annotate_evidence(h["web"])
-    if priority.enabled():   # the asset's finding-priority rollup only while prioritisation is on (owner, Dec 24)
-        h["priority"] = priority.host_rollups([ip], include_possible=kind != "active").get(ip) or priority.rollup([])
+    h["priority"] = priority.host_rollups([ip], include_possible=kind != "active").get(ip) or priority.rollup([])
     h["criticality_effective"] = priority.criticality_of(h.get("criticality"), (h.get("seed") or {}).get("criticality"))
     h["attribution_detail"] = _attr_detail(h)
     h["evidence"] = {
@@ -2735,8 +2709,6 @@ def host_tags(ip: str, data: dict = Body(...)):
     tags = data.get("tags")
     if isinstance(tags, str):
         tags = tags.split(",")
-    if tags is not None and not isinstance(tags, list):   # a number here was a 500 (iterating an int)
-        raise HTTPException(400, "tags must be a list or a comma-separated text")
     joined = ",".join(dict.fromkeys(str(t).strip()[:40] for t in (tags or []) if str(t).strip()))
     conn = db.get_conn()
     changed = conn.execute("UPDATE hosts SET tags=? WHERE ip=?", (joined, ip)).rowcount
@@ -3569,18 +3541,16 @@ def asn_resolve(data: dict = Body(...)):
     if not m:
         raise HTTPException(400, "Enter an AS number such as AS64500")
     num = m.group(1)
-    if outside.offline():   # this used to call RIPEstat even on an offline install
-        raise HTTPException(503, "Offline install (EASM_OFFLINE=1): outside lookups are switched off, nothing was contacted")
-    sess = outside.Session()   # short connect limit and the per-service back-off of every other outside lookup
+    import requests
     try:
-        r = sess.get("https://stat.ripe.net/data/announced-prefixes/data.json", params={"resource": f"AS{num}"}, timeout=20)
+        r = requests.get("https://stat.ripe.net/data/announced-prefixes/data.json", params={"resource": f"AS{num}"}, timeout=20)
         r.raise_for_status()
         prefixes = sorted({p["prefix"] for p in (r.json().get("data") or {}).get("prefixes", []) if ":" not in p.get("prefix", "")},
                           key=lambda x: (db.ip_to_num(x.split("/")[0]) or 0))
         holder = ""
         for _try in range(2):  # RIPEstat occasionally drops a request; one retry is enough
             try:
-                h = sess.get("https://stat.ripe.net/data/as-overview/data.json", params={"resource": f"AS{num}"}, timeout=15).json()
+                h = requests.get("https://stat.ripe.net/data/as-overview/data.json", params={"resource": f"AS{num}"}, timeout=15).json()
                 holder = (h.get("data") or {}).get("holder") or ""
                 if holder:
                     break
@@ -3637,10 +3607,6 @@ def changes(request: Request):
         if sids:
             w.append(f"c.scan_id IN ({','.join('?' * len(sids))})")
             prm += sids
-    if str(p.get("target") or "").isdigit():   # #changes?target=N — one seed's changes (its scans' or on its hosts)
-        sq, sp = db.seed_change_sql(int(p["target"]), "c")
-        w.append(sq)
-        prm += sp
     if str(p.get("days") or "").isdigit() and 0 < int(p["days"]) <= 3650:   # #changes?days=7 — the last N days
         w.append("c.at>=?")
         prm.append(db.iso(db.now() - timedelta(days=int(p["days"]))))
@@ -3949,9 +3915,6 @@ ENGINE_SWITCH = {
 
 def _rdap_probe():
     import requests
-    from . import outside
-    if outside.offline():
-        return {"ok": False, "detail": _OFFLINE_PROBE}
     try:
         r = requests.get("https://rdap.org/ip/1.1.1.1", timeout=15)
         return {"ok": r.status_code == 200, "detail": "RDAP answered" if r.status_code == 200 else f"RDAP HTTP {r.status_code}"}
@@ -3959,17 +3922,10 @@ def _rdap_probe():
         return {"ok": False, "detail": f"RDAP unreachable: {sources.net_reason(e)}"[:300]}
 
 
-_OFFLINE_PROBE = "Offline install (EASM_OFFLINE=1): outside lookups are switched off, nothing was contacted"
-# connectors whose live check asks a third-party internet service (not the admin's own Nessus / OpenVAS / webhook)
-_OUTSIDE_PROBES = {"rdap", "kev", "epss", "nvd", "abuseipdb", "leakix", "urlhaus", "internetdb", "virustotal", "alienvault"}
-
-
 def _connector_probe(name: str):
-    from . import egress, outside
+    from . import egress
     if egress.banned(name):
         return {"ok": False, "detail": f"{name} is {egress.BANNED_REASON} (removed from the scanner)", "proves": "binary"}
-    if outside.offline() and (name in _OUTSIDE_PROBES or name in SUBDOMAIN_PROBES):
-        return {"ok": False, "detail": _OFFLINE_PROBE}
     if name == "rdap":
         return _rdap_probe()
     if name == "takeover":   # pure DNS + fingerprint logic on the scanner: nothing external to reach
@@ -4340,7 +4296,7 @@ def put_settings(data: dict = Body(...)):
     clean = {k: _validate_setting(k, v) for k, v in kept.items()}
     before = db.get_settings()
     db.set_settings(clean)
-    if any((k.startswith("prio_") or k == "vuln_priority_enabled") and str(before.get(k)) != str(v) for k, v in clean.items()):
+    if any(k.startswith("prio_") and str(before.get(k)) != str(v) for k, v in clean.items()):
         # the weights changed: every stored priority is re-scored (in the background on a large inventory)
         threading.Thread(target=lambda: _quiet(priority.refresh), daemon=True, name="priority-refresh").start()
     return get_settings()
@@ -4941,15 +4897,6 @@ def events(request: Request):
     rows = _event_rows(p.get("status") or "any")
     if p.get("ip"):
         rows = [r for r in rows if r["ip"] == p["ip"]]
-    if str(p.get("target") or "").isdigit():
-        # one seed's events: its changes by the same rule as #changes?target=N (db.seed_change_sql), and the alerts
-        # raised from those changes or on its hosts
-        sq, sp = db.seed_change_sql(int(p["target"]), "c")
-        cids = {r["id"] for r in db.rows(f"SELECT c.id FROM changes c WHERE {sq}", sp)}
-        hsql, hprm = db.seed_host_sql(int(p["target"]), "h")
-        ips = {r["ip"] for r in db.rows(f"SELECT h.ip FROM hosts h WHERE {hsql}", hprm)}
-        rows = [r for r in rows if (r["src"] == "change" and int(str(r["id"])[1:]) in cids)
-                or (r["src"] == "alert" and (r.get("change_id") in cids or r.get("ip") in ips))]
     q = (p.get("q") or "").lower()
     if q:
         rows = [r for r in rows if q in (str(r["title"]) + str(r["detail"]) + str(r["ip"]) + str(r["kind"])).lower()]
@@ -5133,10 +5080,7 @@ def pentest_del(cid: int):
 @app.get("/api/easm/ai/summary")
 def ai_summary():
     try:
-        out = ml.summary()
-        if not priority.enabled():   # the ranked queue is prioritisation (owner, Dec 24): left out while it is off
-            out["top_priorities"] = []
-        return out
+        return ml.summary()
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"headline": "AI summary unavailable", "risk_level": "Moderate", "score": 0,
                              "top_priorities": [], "insight_count": 0, "open_vulns": 0, "kev_count": 0,
@@ -5146,9 +5090,7 @@ def ai_summary():
 @app.get("/api/easm/ai/priorities")
 def ai_priorities(limit: int = 25):
     try:
-        if not priority.enabled():   # exploitability ranking = prioritisation: off unless vuln_priority_enabled
-            return {"rows": [], "enabled": False, "note": "Vulnerability prioritisation is off (setting vuln_priority_enabled)"}
-        return {"rows": ml.asset_priority(limit=limit), "enabled": True}
+        return {"rows": ml.asset_priority(limit=limit)}
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"rows": [], "error": str(e)})
 
@@ -5213,41 +5155,10 @@ def index():
     return FileResponse(os.path.join(STATIC, "index.html"))
 
 
-# a 404 detail that could expose the server's insides is replaced by the generic one: a traceback, a source file or
-# an absolute file-system path
-_UNSAFE_DETAIL = re.compile(r"""Traceback|File "|\.py\b|(?:^|[\s"'(=:])(?:/[\w.@~-]+){2,}|[A-Za-z]:\\""")
-
-
-def _own_404_detail(request: Request, exc):
-    """The detail an endpoint of ours gave its 404 ("Unknown seed", "Profile not found", the prioritisation-disabled
-    message …), or None for an unknown route / a static file that is not there, which keep the generic message with
-    no path echo. A route matched only when the router put its endpoint into the request scope."""
-    if request.scope.get("endpoint") is None:
-        return None
-    detail = getattr(exc, "detail", None)
-    if not isinstance(detail, str):
-        return None
-    detail = detail.strip()
-    if not detail or detail.lower() in ("not found", "not found."):
-        return None
-    if _UNSAFE_DETAIL.search(detail):
-        return None
-    return detail[:300]
-
-
-@app.exception_handler(OverflowError)
-def number_out_of_range(request: Request, exc):
-    """An id or a day count past what SQLite / datetime can hold (/targets/99999999999999999999, ?first_days=1e11) was a
-    500 with a traceback in the log on ~20 endpoints; it is the caller's bad input."""
-    return JSONResponse({"detail": "A number in the request is out of range"}, status_code=400)
-
-
 @app.exception_handler(404)
 def spa_fallback(request: Request, exc):
     if request.url.path.startswith("/api/"):
-        detail = _own_404_detail(request, exc)
-        headers = getattr(exc, "headers", None) if detail else None
-        return JSONResponse({"detail": detail or "Not found"}, status_code=404, headers=headers)
+        return JSONResponse({"detail": "Not found"}, status_code=404)
     return FileResponse(os.path.join(STATIC, "index.html"))
 
 

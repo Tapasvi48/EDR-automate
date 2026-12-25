@@ -34,9 +34,6 @@
         brand: "rgb(var(--c-brand) / <alpha-value>)",
       },
       borderRadius: { xl: "12px", "2xl": "14px", "3xl": "18px" },
-      /* tints the views use (bg-good/12, ring-accent/8 ...) that Tailwind's default opacity scale does not have: without
-         these the class generates nothing and the pill loses its background */
-      opacity: { 8: "0.08", 12: "0.12" },
     } } };
   </script>
   <style>
@@ -44,8 +41,8 @@
     * { -webkit-font-smoothing: antialiased; }
     html { scroll-behavior: smooth; }
     body { background: #f4f6fa; color: #16202c; font-family: "Inter", ui-sans-serif, system-ui, sans-serif; }
-    h1, h2, h3, .font-display { letter-spacing: -0.015em; text-wrap-style: balance; }
-    p { text-wrap-style: pretty; }
+    h1, h2, h3, .font-display { letter-spacing: -0.015em; text-wrap: balance; }
+    p { text-wrap: pretty; }
     .mono, .font-mono { font-family: "JetBrains Mono", ui-monospace, monospace; letter-spacing: -0.01em; }
     .tnum { font-variant-numeric: tabular-nums; }
     .lbl { font-size: 12px; color: #77828f; font-weight: 500; }
@@ -75,11 +72,10 @@
     .btn-ghost:hover { border-color: #b9c3d0; color: #16202c; background: #f8fafc; }
     html { scroll-behavior: smooth; }
     /* no single orphaned word on the last line of descriptions; headings stay balanced */
-    /* the longhand: the text-wrap shorthand also reset text-wrap-mode, so a .text-muted span inside a nowrap cell wrapped */
-    p, .text-muted, [data-desc] { text-wrap-style: pretty; }
+    p, .text-muted, [data-desc] { text-wrap: pretty; }
     /* a utility asking for one line wins over the pretty-wrap rule above (it otherwise broke nowrap labels) */
     .whitespace-nowrap, .truncate { text-wrap: nowrap; }
-    h1, h2, h3, #page-title { text-wrap-style: balance; }
+    h1, h2, h3, #page-title { text-wrap: balance; }
     *:focus-visible { outline: 2px solid #2f6bed; outline-offset: 2px; border-radius: 8px; }
     /* utility `outline-none` must not hide the keyboard ring on buttons, links, menu items and form controls */
     button:focus-visible, a:focus-visible, [role="button"]:focus-visible, [data-bw]:focus-visible, [data-seed-scope]:focus-visible,
@@ -94,19 +90,6 @@
        wrapping via .cell-wrap. No min-width, so the table never forces a horizontal scrollbar on a normal screen. */
     .vuln-table td { overflow: hidden; text-overflow: ellipsis; }
     .vuln-table td.cell-wrap { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
-    /* findings table: sticky header inside its own scroll box (like every inventory table), quiet row hover, one tag look */
-    .v-scroll { max-height: calc(100vh - 220px); min-height: 240px; }
-    .vuln-table { border-collapse: separate; border-spacing: 0; }
-    #view .vuln-table thead th.v-th, .vuln-table thead th.v-th { position: sticky; top: 0; z-index: 2; background: rgb(var(--c-thead, var(--c-surface2))); box-shadow: inset 0 -1px 0 rgb(var(--c-border)); }
-    .vuln-table thead th.v-th + th.v-th:not(:nth-child(2)) { box-shadow: inset 0 -1px 0 rgb(var(--c-border)), inset 1px 0 0 rgb(var(--c-border) / .7); }
-    .vuln-table tbody tr.v-row td { border-bottom: 1px solid rgb(var(--c-border) / .75); }
-    .vuln-table tbody tr.v-row:last-child td { border-bottom: 0; }
-    .vuln-table tbody tr.v-row:hover { background: rgb(var(--c-row-hover, var(--c-surface2))); }
-    .vuln-table tbody tr.v-row:has(input[data-vck]:checked) { background: color-mix(in srgb, rgb(var(--c-accent)) 8%, rgb(var(--c-surface))); }
-    .vuln-table td[data-open]:focus-visible { box-shadow: inset 0 0 0 2px rgb(var(--c-accent) / .55); border-radius: 4px; }
-    .v-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 500; line-height: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-      background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg2)); }
-    .v-tag-crit { color: rgb(var(--c-crit)); background: rgb(var(--c-crit) / .1); border-color: rgb(var(--c-crit) / .25); font-weight: 600; }
     tbody tr { transition: background .12s; } tbody tr:hover { background: #f7f9fc; }
     .anim { animation: fade .32s var(--ease); } @keyframes fade { from { opacity: 0; transform: translateY(6px); } }
     .spin { animation: spin 1s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }
@@ -159,7 +142,7 @@
     .tile-slate { background: #e3e7ea; color: #1c1f24; }
     .tile-slate .t-num { color: #1c1f24; }
     .tile-r7blue { background: #2f6db5; color: #fff; }
-    .tile-salmon { background: #c4503f; color: #fff; }   /* white on the old #e0796f was 2.9:1 */
+    .tile-salmon { background: #e0796f; color: #fff; }
     .tile-r7dark { background: #1c1f24; color: #fff; }
     .tile-r7dark .t-num { color: #f2544b; }
     .pill-amber { display: inline-flex; align-items: center; border-radius: 4px; padding: 2px 10px; font-size: 13px; font-weight: 500; background: #f9edcb; color: #7a5a00; }
@@ -229,72 +212,6 @@
     .fc-tabn { display: inline-grid; place-items: center; min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; font-size: 11px; font-weight: 600; background: #eef0f3; color: #3c4048; }
     .fc-tab.active .fc-tabn { background: #fbe3dd; color: #b3261e; }
     @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
-  </style>
-  <style id="ovf-css">
-    /* ---- overflow helpers (static/overflow.js): nothing pushes a page, card or table wider than it is ---- */
-    /* long unbroken strings (hashes, URLs, CPEs) wrap instead of spilling; single-line utilities are unaffected */
-    #app, .easm-drawer, .assetpage, [role="dialog"], .ovf-pop { overflow-wrap: break-word; }
-    .break-any { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
-    /* clip(text): one line with an ellipsis */
-    .clip-1 { display: inline-block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-wrap: nowrap; vertical-align: bottom; }
-    /* clip(text, {lines}): 2-3 line clamp, "Show more" toggle added by overflow.js when it is cut */
-    .clip-n { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; text-wrap: wrap; overflow-wrap: anywhere; min-width: 0; }
-    .clip-n.ovf-open { -webkit-line-clamp: unset !important; display: block; }
-    .clamp-2, .clamp-3 { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-    .clamp-2 { -webkit-line-clamp: 2; } .clamp-3 { -webkit-line-clamp: 3; }
-    .ovf-toggle { display: inline-block; margin-top: 2px; font-size: 11.5px; font-weight: 500; color: rgb(var(--c-accent)); white-space: nowrap; }
-    .ovf-toggle:hover { text-decoration: underline; }
-    /* clipList(items): chips, then "+N more" */
-    .clip-list { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; flex-wrap: nowrap; overflow: hidden; vertical-align: middle; }
-    .ovf-chip { display: inline-block; max-width: 180px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; height: 20px; line-height: 18px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg2)); flex-shrink: 1; }
-    .ovf-plus { flex-shrink: 0; display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; font-weight: 600; color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .08); white-space: nowrap; cursor: pointer; }
-    .ovf-plus:hover { background: rgb(var(--c-accent) / .16); }
-    .ovf-hid { display: none !important; }
-    /* table cells cut by the fitter: ellipsis + tooltip + an expand button */
-    html body table td.ovf-cut { overflow: hidden; text-overflow: ellipsis; }
-    /* the expand button floats over the cell end on row hover (no room reserved, so a cut IP keeps its last octet);
-       on touch screens, where it is always shown, the cell keeps room for it */
-    @media (hover: none) { html body table td.ovf-cut { padding-right: 26px !important; } }
-    /* :where() keeps these at zero specificity, so a cell's own Tailwind classes (block, max-w-…) still win */
-    :where(td.ovf-cut) > :where(:not(.ovf-more):not(input):not(select):not(button):not(.ph):not(i):not(svg)) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-    :where(td.ovf-cut) > :where(span:not(.ph), a, code, b, strong) { display: inline-block; vertical-align: middle; }
-    :where(td.ovf-cut) :where(.flex, .inline-flex) { max-width: 100%; min-width: 0; overflow: hidden; }
-    :where(td.ovf-cut) :where(.flex, .inline-flex) > :where(:not(.ph):not(i):not(svg):not(img):not(input):not(button):not(.shrink-0):not(.flex-none)) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-    td.ovf-cut .ovf-plus { flex-shrink: 0; }
-    /* a table too wide for its card lets long header labels wrap onto a second line (set by overflow.js) */
-    html body table th.ovf-thwrap, html body table th.ovf-thwrap * { white-space: normal; text-wrap: wrap; overflow-wrap: normal !important; word-break: normal !important; }
-    html body table th.ovf-thwrap { line-height: 1.2; }
-    html body table th.ovf-thwrap .aq-th { display: inline-flex; align-items: center; }
-    /* …and the column funnel sits at the right edge of the header instead of wrapping onto a line of its own under the
-       label (where it read as an underline); the sort arrow that only shows on hover floats beside it */
-    html body table th.ovf-thwrap:has(.aq-fbtn):not(:has(.aq-th)) { padding-right: 28px; }
-    th.ovf-thwrap .aq-fbtn { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); margin: 0; }
-    /* inventory headers (.aq-th is a flex row, so the funnel never drops under the label): an active funnel stays in
-       the row, the hover-only one floats over the label end and reserves no room in a crowded table */
-    th.ovf-thwrap .aq-th .aq-fbtn.on { position: static; transform: none; }
-    th.ovf-thwrap .aq-th .aq-fbtn:not(.on) { background: rgb(var(--c-thead, var(--c-surface2))); }
-    /* touch screens show every funnel, so there it keeps its own room instead of covering the label */
-    @media (hover: none) { th.ovf-thwrap .aq-th .aq-fbtn { position: static; transform: none; } }
-    th.ovf-thwrap .aq-th .aq-fbtn:not(.on):hover { background: color-mix(in srgb, rgb(var(--c-fg)) 7%, rgb(var(--c-thead, var(--c-surface2)))); }
-    th.ovf-thwrap .srt:not(.on) { position: absolute; right: 27px; top: 50%; transform: translateY(-50%); margin: 0; display: none; background: rgb(var(--c-thead, var(--c-surface2))); border-radius: 4px; }
-    th.ovf-thwrap:hover .srt:not(.on) { display: inline-flex; }
-    .ovf-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); box-shadow: -6px 0 6px -2px rgb(var(--c-surface)); opacity: 0; transition: opacity .12s; z-index: 2; }
-    tr:hover .ovf-more, .ovf-more:focus-visible, td:focus-within > .ovf-more { opacity: 1; }
-    .ovf-more:hover { color: rgb(var(--c-accent)); border-color: rgb(var(--c-accent) / .5); }
-    @media (hover: none) { .ovf-more { opacity: .9; } }
-    /* fixed-layout tables (a column the user resized) clip instead of painting over the next cell */
-    table[style*="table-layout: fixed"] td { overflow: hidden; text-overflow: ellipsis; }
-    /* the column-resize grip of the last header no longer sticks out of the table (a 4 px horizontal scrollbar) */
-    #view table th:last-child::after { right: 0; width: 5px; }
-    /* the "see more" popover */
-    .ovf-pop { position: fixed; z-index: 97; width: min(440px, calc(100vw - 16px)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); border-radius: 10px; box-shadow: 0 12px 32px -8px rgba(16,24,40,.28); font-size: 13px; color: rgb(var(--c-fg)); }
-    .ovf-pbody { max-height: 300px; overflow-y: auto; padding: 0 12px 12px; }
-    .ovf-ptext { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; line-height: 1.5; user-select: text; }
-    .ovf-pbody ul { margin: 0; padding: 0; list-style: none; }
-    .ovf-pbody li { padding: 4px 0; border-bottom: 1px solid rgb(var(--c-border) / .6); overflow-wrap: anywhere; font-size: 12.5px; }
-    .ovf-pbody li:last-child { border-bottom: 0; }
-    .ovf-pbtn { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: rgb(var(--c-fg2)); }
-    .ovf-pbtn:hover { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); }
   </style>
   <style id="theme-vars">
     /* ---- theme tokens: RGB triplets so Tailwind can add alpha (bg-crit/12). Light = default, html.dark = dark.
@@ -413,62 +330,6 @@
       .spin, .pulse-dot, .skel::after { animation: none !important; }
     }
 
-    /* ---- console shell (app.js shell/paintNav): slim top bar, icon rail of areas, section list of the selected area.
-       Token colours only, so the light theme and the compact dark theme come from the same rules. */
-    .fc-topbar { background: rgb(var(--c-surface)); border-bottom: 1px solid rgb(var(--c-border)); box-shadow: 0 1px 3px rgba(16,24,40,.05); }
-    .tb-btn { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; color: rgb(var(--c-fg2)); flex: none; transition: background .14s var(--ease), color .14s var(--ease); }
-    .tb-btn:hover, .tb-btn[aria-expanded="true"] { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); }
-    .tb-btn.hidden { display: none; }
-    .tb-sep { width: 1px; height: 22px; background: rgb(var(--c-border)); margin: 0 6px 0 4px; flex: none; }
-    .tb-product { font-size: 13.5px; font-weight: 600; color: rgb(var(--c-fg)); white-space: nowrap; }
-    .tb-org { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px; margin-left: 4px; border-radius: 7px; font-size: 13px; color: rgb(var(--c-muted)); max-width: 240px; white-space: nowrap; transition: background .14s var(--ease), color .14s var(--ease); }
-    .tb-org:hover, .tb-org[aria-expanded="true"] { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); }
-    .tb-pop { position: fixed; z-index: 80; }
-    .tb-mi { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 12px; border-radius: 7px; font-size: 13px; color: rgb(var(--c-fg2)); }
-    .tb-mi:hover, .tb-mi:focus-visible { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); }
-    .tb-app { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 4px 10px; border-radius: 10px; font-size: 11.5px; line-height: 1.25; text-align: center; color: rgb(var(--c-fg2)); }
-    .tb-app:hover, .tb-app:focus-visible { background: rgb(var(--c-surface2)); color: rgb(var(--c-accent)); }
-    #topbar #um-btn > span.flex-col { display: none !important; }   /* avatar only, like the references; name + role in its menu */
-    #topbar #um-btn > span:first-child { width: 30px; height: 30px; font-size: 12px; }
-    .shell-side { position: sticky; top: 52px; height: calc(100dvh - 52px); display: flex; flex: none; z-index: 46; background: rgb(var(--c-bg)); }
-    .shell-side.is-drawer { position: fixed; left: 0; top: 52px; bottom: 0; height: auto; z-index: 60; transition: transform .24s var(--ease); }
-    .rail { width: 84px; flex: none; display: flex; flex-direction: column; gap: 2px; padding: 10px 6px; overflow-y: auto; scrollbar-width: none; }
-    .rail-item { position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 9px 2px 8px; border-radius: 10px; color: rgb(var(--c-fg2)); text-align: center; transition: background .14s var(--ease), color .14s var(--ease); }
-    .rail-item:hover { background: rgb(var(--c-elevated) / .7); color: rgb(var(--c-fg)); }
-    .rail-item.on { background: rgb(var(--c-accent) / .11); color: rgb(var(--c-accent)); }
-    .rail-item.on::before { content: ""; position: absolute; left: -6px; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0; background: rgb(var(--c-accent)); }
-    .rail-ic { position: relative; display: grid; place-items: center; }
-    .rail-cap { font-size: 10.5px; line-height: 1.22; font-weight: 500; }
-    .rail-item.on .rail-cap { font-weight: 600; }
-    .rail-dot { position: absolute; top: -2px; right: -5px; width: 8px; height: 8px; border-radius: 50%; background: rgb(var(--c-crit)); box-shadow: 0 0 0 2px rgb(var(--c-bg)); }
-    .rail-dot[hidden] { display: none; }
-    .rail-mini { padding: 8px 2px; color: rgb(var(--c-muted)); }
-    .np { width: 236px; flex: none; display: flex; flex-direction: column; border-left: 1px solid rgb(var(--c-border)); border-right: 1px solid rgb(var(--c-border)); background: rgb(var(--c-bg)); }
-    .np[hidden] { display: none; }
-    .np.is-peek { position: fixed; left: 84px; top: 52px; bottom: 0; z-index: 47; box-shadow: 18px 0 40px -18px rgba(16,24,40,.35); }
-    .np-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 16px 12px 10px 18px; }
-    .np-title { font-size: 15.5px; font-weight: 700; color: rgb(var(--c-fg)); letter-spacing: -.01em; line-height: 1.25; }
-    .np-sub { font-size: 12px; font-style: italic; color: rgb(var(--c-muted)); margin-top: 2px; }
-    .np-pin { width: 26px; height: 26px; flex: none; border-radius: 7px; display: grid; place-items: center; color: rgb(var(--c-muted)); border: 1px solid rgb(var(--c-border)); background: rgb(var(--c-surface)); transition: color .14s, border-color .14s; }
-    .np-pin:hover { color: rgb(var(--c-fg)); border-color: rgb(var(--c-borderStrong)); }
-    .np-scroll { flex: 1; overflow-y: auto; padding: 2px 10px 14px; }
-    .np-group + .np-group { margin-top: 4px; }
-    .np-cap { display: flex; align-items: center; gap: 6px; padding: 9px 8px 4px; border-radius: 6px; font-size: 13px; font-weight: 700; color: rgb(var(--c-fg)); cursor: pointer; user-select: none; }
-    .np-cap .nt-ic { font-size: 12px; color: rgb(var(--c-muted)); }
-    .np-cap:hover .nt-ic { color: rgb(var(--c-fg)); }
-    .np-link { display: flex; align-items: center; height: 31px; padding: 0 10px 0 22px; margin: 1px 0; border-radius: 7px; font-size: 13px; color: rgb(var(--c-fg2)); transition: background .12s var(--ease), color .12s var(--ease); }
-    .np-link.np-top { padding-left: 8px; }
-    .np-link:hover { background: rgb(var(--c-elevated) / .7); color: rgb(var(--c-fg)); }
-    .np-link.on { background: rgb(var(--c-accent) / .12); color: rgb(var(--c-accent)); font-weight: 600; }
-    .np-foot { padding: 10px 18px 12px; font-size: 11px; color: rgb(var(--c-muted)); border-top: 1px solid rgb(var(--c-border)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; min-height: 36px; }
-    /* a phone wraps the title row (Active / Passive / All, last scan, actions) instead of pushing the page 50 px wide */
-    @media (max-width: 640px) { .page-head { flex-wrap: wrap; } .page-head > div:last-child { flex-wrap: wrap; flex-shrink: 1; max-width: 100%; row-gap: 8px; } }
-    html.dark .rail-item.on, html.dark .np-link.on { background: rgb(var(--c-accent) / .16); }
-    @media (max-width: 1023px) { #topbar .tb-md { display: none; } }
-    @media (max-width: 640px) { #topbar .tb-wide { display: none; } }
-    @media (max-width: 767px) { #rail-toggle { display: none; } .shell-side.is-drawer .np { border-left: 0; background: rgb(var(--c-surface)); } .shell-side.is-drawer .rail { background: rgb(var(--c-bg)); } }
-
     /* ---- phones (390 px): top bar fits, page headers stack, wide tables scroll inside their card */
     @media (max-width: 640px) {
       #topbar { gap: 8px; padding-left: 12px; padding-right: 12px; }
@@ -476,9 +337,8 @@
       #topbar > .flex.items-center.shrink-0 { gap: 6px; }
       #user-menu { padding-left: 8px; margin-left: 0; }
       #main > div { padding-left: 14px; padding-right: 14px; padding-top: 18px; }
-      #page-head { flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 16px; }
-      #page-meta { text-align: left; white-space: nowrap; }
-      #page-head > div:last-child { flex-wrap: wrap; row-gap: 6px; max-width: 100%; }   /* "Last scan … · failed" broke into four lines beside the Findings toggle */
+      #main > div > .flex.items-end.justify-between:first-child { flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 16px; }
+      #page-meta { text-align: left; }
       #page-title { font-size: 20px; }
       /* Overview hero: title row, then the two actions side by side; stats as an even three-column row */
       #ov-info, #ov-query { white-space: nowrap; }
@@ -496,12 +356,11 @@
       .r7card .p-6 { padding: 16px; }
       /* tables never push the page sideways: the card scrolls instead */
       #view table.table-fixed { min-width: 880px; }   /* fixed-layout tables would squeeze to 360 px; the card scrolls instead */
-      #view table.table-fixed.vuln-table { min-width: 1040px; }   /* eleven columns: an IP, a CVE id and "Severity" stay whole */
       #view .card:has(> table), #view .r7card:has(> table), #view .card > .overflow-x-auto, #view .r7card > .overflow-x-auto { overflow-x: auto; -webkit-overflow-scrolling: touch; }
       #view .card:has(> table), #view .r7card:has(> table) { max-width: 100%; }
       /* drawers and dialogs fill the phone instead of overflowing it */
       .easm-drawer.fixed { max-width: 100vw; }
-      [role="dialog"].fixed:not(.inset-0):not(.easm-drawer) { max-width: calc(100vw - 16px); }   /* side panels (.easm-drawer) take the full width */
+      [role="dialog"].fixed:not(.inset-0) { max-width: calc(100vw - 16px); }
       .r7tab { margin-right: 22px; font-size: 14.5px; }
       /* the fixed copyright bar costs 40 px of a phone screen */
       body > #app > footer.fixed { display: none; }
@@ -533,14 +392,5 @@
   <script src="/static/assetpage.js"></script>
   <script src="/static/reports.js"></script>
   <script src="/static/risks.js"></script>
-  <script src="/static/tables.js"></script>
-  <script src="/static/seeds.js"></script>
-  <script src="/static/asset.js"></script>
-  <script src="/static/remed.js"></script>
-  <script src="/static/query.js"></script>
-  <script src="/static/ops.js"></script>
-  <script src="/static/overflow.js"></script>
-  <script src="/static/prio.js"></script>
-  <script src="/static/active.js"></script>
 </body>
 </html>

@@ -178,31 +178,6 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(self.tab("certs")["kpis"]["certs"], 0)
         self.assertIsNone(self.tab("changes")["latest"])
 
-    def test_seed_bars_use_the_seed_rule(self):
-        """A domain seed owns the hosts named under it though another seed scanned them: its bar and the scope picker's
-        count equal its #qips?target= list (both used to group by hosts.target_id and showed 0 here)."""
-        self.build()
-        self.seed(4, "Demo domain", kind="domain", value="demo.example")
-        self.c.commit()
-        d = self.tab("summary")
-        seeds = {x["label"]: x for x in d["assets_by_seed"]}
-        self.assertEqual(seeds["Demo domain"]["n"], 5)
-        self.assertEqual(seeds["Demo domain"]["n"], self.total("/api/easm/explore/hosts?target=4&facets=0"))
-        self.assertEqual(seeds["Mobile"]["n"], 5)                       # a host may belong to two seeds
-        opts = {x["label"]: x["n"] for x in d["options"]["seeds"]}
-        self.assertEqual(opts["Demo domain"], 5)
-        self.assertEqual(opts["Shop"], 0)                                 # the picker still lists an empty seed
-
-    def test_change_tiles_open_their_own_kinds(self):
-        """Each change family carries its kinds; #changes?kind=<those> holds exactly the family's count."""
-        self.build()
-        d = self.tab("changes")
-        fams = {f["key"]: f["kinds"] for f in d["families"]}
-        self.assertIn("cert_expiring", fams["certs"])
-        for key, n in d["kpis"].items():
-            if key in fams and n:
-                self.assertEqual(n, self.total("/api/easm/changes?page=1&size=5&kind=" + "|".join(fams[key])), key)
-
     def test_summary_matches_the_lists(self):
         self.build()
         d = self.tab("summary")

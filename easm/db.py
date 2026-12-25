@@ -56,12 +56,7 @@ def now():
 
 
 def iso(d=None):
-    """UTC 'YYYY-MM-DDTHH:MM:SSZ'. An aware datetime in another zone is converted first (it used to be written with
-    its own wall-clock time and a Z, hours off); a naive one is taken as UTC."""
-    d = d or now()
-    if d.tzinfo is not None:
-        d = d.astimezone(timezone.utc)
-    return d.strftime(ISO)
+    return (d or now()).strftime(ISO)
 
 
 def get_conn():
@@ -227,30 +222,10 @@ CREATE TABLE IF NOT EXISTS page_shots (
   first_seen TEXT, last_seen TEXT, last_scan_id INTEGER);
 CREATE INDEX IF NOT EXISTS ix_page_shots_ip ON page_shots(ip);
 
--- Queries area (easm/ui_query.py): saved queries (the builder's JSON), the daily count of each tracked one (recorded
--- lazily when a page that shows it loads, at most once a day), and the widgets on the Dashboards "My dashboard" tab
-CREATE TABLE IF NOT EXISTS saved_queries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT DEFAULT '', entity TEXT, query TEXT NOT NULL,
-  tracked INTEGER DEFAULT 0, created_by TEXT, created_at TEXT, updated_at TEXT);
-CREATE TABLE IF NOT EXISTS query_trend (
-  query_id INTEGER NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (query_id, day));
-CREATE TABLE IF NOT EXISTS dash_widgets (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, chart TEXT NOT NULL, saved_id INTEGER, builtin TEXT,
-  group_by TEXT, config TEXT, width INTEGER DEFAULT 1, position INTEGER DEFAULT 0, created_at TEXT);
-
 -- remediation hub: one row per remediation action (grouped findings), with owner / SLA / status tracking
 CREATE TABLE IF NOT EXISTS remediation (
   sig TEXT PRIMARY KEY, title TEXT, severity TEXT, category TEXT, owner TEXT DEFAULT '',
   status TEXT DEFAULT 'open', due_at TEXT, note TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
-
--- remediation plans (Vulnerabilities → Remediation plans): a named group of unified findings (one per address +
--- finding id) with an owner and a due date. Items keep their (ip, vuln_id) so a plan survives port changes.
-CREATE TABLE IF NOT EXISTS remed_plans (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, owner TEXT DEFAULT '', due_at TEXT DEFAULT '',
-  status TEXT DEFAULT 'open', note TEXT DEFAULT '', solution TEXT DEFAULT '', created_at TEXT, created_by TEXT, updated_at TEXT);
-CREATE TABLE IF NOT EXISTS remed_plan_items (
-  plan_id INTEGER NOT NULL, ip TEXT NOT NULL, vuln_id TEXT NOT NULL, added_at TEXT, PRIMARY KEY (plan_id, ip, vuln_id));
-CREATE INDEX IF NOT EXISTS ix_remed_plan_items_vuln ON remed_plan_items(ip, vuln_id);
 
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
@@ -1046,12 +1021,8 @@ def seed_match_sql(seeds, alias="h"):
             sp += [span[0], span[1]]
         elif parse_scope(sd.get("value"))[0] == "host":
             v = str(sd["value"]).strip().lower()
-            # ... or an address one of its sub-domains resolves to (the Discovery Seeds page counted these, the lists
-            # did not: 689 assets on the seed, 662 in the list it opened)
-            sub.append(f"""(LOWER(COALESCE({alias}.hostname,''))=? OR LOWER(COALESCE({alias}.hostname,'')) LIKE ?
-                       OR {alias}.ip IN (SELECT j.value FROM subdomains s, json_each(CASE WHEN json_valid(s.ips) THEN s.ips ELSE '[]' END) j
-                                        WHERE LOWER(s.host)=? OR LOWER(s.host) LIKE ?))""")
-            sp += [v, "%." + v, v, "%." + v]
+            sub.append(f"(LOWER(COALESCE({alias}.hostname,''))=? OR LOWER(COALESCE({alias}.hostname,'')) LIKE ?)")
+            sp += [v, "%." + v]
         parts.append("(" + " OR ".join(sub) + ")")
         prm += sp
     if not parts:
@@ -1064,15 +1035,6 @@ def seed_host_sql(tid, alias="h"):
     under its domain (seed_match_sql). An unknown seed id matches by target_id alone."""
     t = one("SELECT id, value FROM targets WHERE id=?", (int(tid),))
     return seed_match_sql([t], alias) if t else (f"{alias}.target_id=?", [int(tid)])
-
-
-def seed_change_sql(tid, alias="c"):
-    """(SQL, params) true for a change row (aliased `alias`) that belongs to seed `tid`: written by one of its own scans,
-    or on one of its hosts (seed_host_sql). The Exposure page's "Since last scan" tiles and the change lists they open
-    (#changes / #events / #logbook ?target=N) all use this one rule, so a tile's number equals its list's total."""
-    msql, mprm = seed_host_sql(tid, "sh")
-    return (f"({alias}.scan_id IN (SELECT ss.id FROM scans ss WHERE ss.target_id=?)"
-            f" OR {alias}.ip IN (SELECT sh.ip FROM hosts sh WHERE {msql}))", [int(tid), *mprm])
 
 
 def iter_scope(value, cap=4096):
