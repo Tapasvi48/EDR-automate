@@ -144,11 +144,19 @@ def pick_node():
     return db.one("SELECT * FROM scanner_nodes WHERE id=?", (rows[0]["id"],))
 
 
-def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual", profile=None):
+def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="ondemand", trigger="manual", profile=None,
+             profile_source=None):
     """Queue one scan for a node. Returns (remote_job_id, scan_id). `profile` (a built-in or saved profile key) runs
     that profile's steps instead of the policy's for this scan only; the scanner receives them in the job's settings
-    (resolved here when it claims the job, so a saved profile never has to exist on the scanner)."""
+    (resolved here when it claims the job, so a saved profile never has to exist on the scanner).
+    `profile_source` (run | seed | cadence) is recorded on the scan row: why the run uses those steps."""
     profile = str(profile).strip().lower() if profile and _policy_mod.is_profile(profile) else None
+    if mode != "full":
+        profile, profile_source = None, None
+    elif profile_source not in ("run", "seed", "cadence") or (profile_source == "cadence" and profile):
+        profile_source = "run" if profile else "cadence"
+    elif not profile:
+        profile_source = "cadence"
     node = db.one("SELECT * FROM scanner_nodes WHERE id=?", (int(node_id),))
     if not node:
         raise ValueError("No such scanner")
@@ -164,10 +172,11 @@ def dispatch(node_id, target, mode="full", deep=False, asset_ips=None, policy="o
     c = db.get_conn()
     sid = c.execute(
         """INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
-                             scan_profile)
-           VALUES (?,?,?, 'standard', 'running', ?, ?, ?, ?, ?, ?)""",
+                             scan_profile, policy, profile_source)
+           VALUES (?,?,?, 'standard', 'running', ?, ?, ?, ?, ?, ?, ?, ?)""",
         (tid, scope, mode, _iso(), f"remote:{node['name']}", str(trigger or "manual"), json.dumps(asset_ips),
-         f"Queued on {node['name']}", profile)).lastrowid
+         f"Queued on {node['name']}", profile, (policy or "ondemand") if mode == "full" else None,
+         profile_source)).lastrowid
     rid = c.execute(
         """INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at, message,
                                    profile)
@@ -427,7 +436,10 @@ def ingest(job, payload, cancelled=False):
     """Apply a worker's measured inventory to the central store, then diff/alert exactly like a local scan."""
     sid, tid = int(job["scan_id"]), int(job["target_id"])
     settings = db.get_settings()
-    first_baseline = not db.one("SELECT 1 FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=? LIMIT 1", (tid,))
+    seed_value = (db.one("SELECT value FROM targets WHERE id=?", (tid,)) or {}).get("value")
+    # a seed whose range holds hosts an earlier seed found first (hosts.target_id) is not on its first scan
+    first_baseline = not (db.one("SELECT 1 FROM ports p JOIN hosts h ON h.ip=p.ip WHERE h.target_id=? LIMIT 1", (tid,))
+                          or scanner.seed_range_has_ports(db.get_conn(), seed_value))
     scan_status = str((payload.get("scan") or {}).get("status") or "ok").lower()
     partial = bool(cancelled or scan_status == "error")
     ran = {str(x) for x in (payload.get("ran_engines") or [])}
@@ -507,9 +519,17 @@ def ingest(job, payload, cancelled=False):
         need = scanner._miss_threshold(settings)
         failed_global = {str(f.get("engine") or "").lower() for f in (payload.get("engine_failures") or [])}
         if not ({"nmap", "discovery", "naabu", "masscan"} & failed_global):
-            for h in db.rows("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id=?", (tid,)):
+            live = {r["ip"]: dict(r) for r in db.rows("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id=?", (tid,))}
+            live.update({r["ip"]: dict(r) for r in scanner.seed_range_live_hosts(db.get_conn(), [seed_value])})
+            # a host is seen only when one of the worker's own engines got an answer from it, as in a local scan: an
+            # InternetDB record still listing a dead address in the payload kept it up for ever
+            # (the worker's host list holds the hosts it found live)
+            answered = {str(h.get("ip") or "") for h in host_rows} | {
+                ip for ip, r in recs.items()
+                if any(evidence.classify(x.get("source")) != "passive" for x in (r.get("ports") or []) + (r.get("web") or []))}
+            for h in sorted(live.values(), key=lambda r: r["ip"]):
                 ip = h["ip"]
-                if ip in recs:
+                if ip in answered:
                     continue
                 failed = failed_by_ip.get(ip, set())
                 if {"nmap", "discovery", "naabu", "masscan"} & failed:
@@ -586,6 +606,10 @@ def ingest(job, payload, cancelled=False):
     total_vulns = vt_scan["active"]
     total_changes = db.one("SELECT COUNT(*) n FROM changes WHERE scan_id=?", (sid,))["n"]
     state = "cancelled" if cancelled else ("error" if scan_status == "error" else "ok")
+    # addresses in scope, as a local scan records it (the seed's size): the number of hosts that answered went here, so
+    # a /26 synced from the laptop read "5 of 5 hosts answered" instead of "5 of 64", and skewed the time estimates
+    seed = db.one("SELECT value FROM targets WHERE id=?", (tid,)) or {}
+    scope_total = db.parse_scope(seed.get("value"))[2] or len(recs)
     summary = "Baseline captured" if first_baseline else f"{total_changes} change(s)"
     extra = str((payload.get("scan") or {}).get("message") or "").strip()
     if state == "cancelled":
@@ -603,7 +627,7 @@ def ingest(job, payload, cancelled=False):
         base += " · DEGRADED: " + "; ".join(errors[:2])
     c.execute("""UPDATE scans SET status=?, finished_at=?, ips_total=?, ips_up=?, ports_found=?, vulns_found=?, vulns_found_all=?,
                  changes=?, message=? WHERE id=?""",
-              (state, _iso(), len(recs), total_up, total_ports, total_vulns, vt_scan["all"], total_changes, base[:2000], sid))
+              (state, _iso(), scope_total, total_up, total_ports, total_vulns, vt_scan["all"], total_changes, base[:2000], sid))
     c.execute("UPDATE targets SET last_scan_at=?, last_scan_id=? WHERE id=?", (_iso(), sid, tid))
     c.commit()
     return {"status": state, "hosts": total_up, "ports": total_ports, "vulns": total_vulns, "vulns_all": vt_scan["all"],
@@ -637,6 +661,15 @@ def push(node, body):
         raise PushRefused(400, f"{value[:80]} is not a valid seed")
     done = db.one("SELECT scan_id, remote_job_id FROM sync_pushes WHERE node_id=? AND source_scan_id=?", (node["id"], src_id))
     if done:
+        rj = (db.one("SELECT status, target_id FROM remote_jobs WHERE id=?", (done["remote_job_id"],))
+              if done.get("remote_job_id") else None)
+        if rj and rj["status"] == "running":
+            # the console restarted while it ingested this push (db.recover_interrupted put the job back to running):
+            # the retried push is the result it never stored, not a duplicate
+            res = finish(node, done["remote_job_id"], {"ok": True, "cancelled": bool(body.get("cancelled")),
+                                                       "message": body.get("message") or "", "payload": payload})
+            if res is not None and not res.get("duplicate"):
+                return {"ok": True, "scan_id": done["scan_id"], "target_id": rj["target_id"], **res}
         return {"ok": True, "duplicate": True, "scan_id": done["scan_id"]}
     started = str(body.get("started_at") or "")
     newer = db.one("""SELECT MAX(source_started_at) t FROM sync_pushes WHERE node_id=? AND LOWER(target_value)=LOWER(?)""",
@@ -666,11 +699,15 @@ def push(node, body):
     # the profile it ran there: a built-in, or a profile saved on that console (recorded by key even when this console
     # has no profile of that name)
     pushed_profile = pushed_profile if _policy_mod.KEY_RX.match(pushed_profile) else None
+    pushed_source = str(body.get("profile_source") or "").strip().lower()
+    pushed_source = pushed_source if pushed_source in ("run", "seed", "cadence") and mode == "full" else None
+    pushed_policy = str(body.get("policy") or "").strip().lower()
+    pushed_policy = pushed_policy if pushed_policy in _policy_mod.CADENCES and mode == "full" else None
     sid = c.execute("""INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips, message,
-                                         scan_profile)
-                       VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?, ?)""",
+                                         scan_profile, profile_source, policy)
+                       VALUES (?,?,?, 'standard', 'running', ?, ?, 'sync', ?, ?, ?, ?, ?)""",
                     (tid, scope, mode, started or _iso(), f"remote:{node['name']}", json.dumps(asset_ips),
-                     f"Synced from {node['name']}", pushed_profile)).lastrowid
+                     f"Synced from {node['name']}", pushed_profile, pushed_source, pushed_policy)).lastrowid
     rid = c.execute("""INSERT INTO remote_jobs(node_id, scan_id, target_id, mode, deep, policy, asset_ips, status, created_at,
                                                started_at, heartbeat_at, message)
                        VALUES (?,?,?,?,0,?,?, 'running', ?, ?, ?, ?)""",

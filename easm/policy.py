@@ -238,6 +238,63 @@ def check_profile(name):
     return key
 
 
+PROFILE_SOURCES = ("run", "seed", "cadence")
+SOURCE_LABEL = {"run": "chosen for this run", "seed": "the seed's own profile", "cadence": "the cadence policy"}
+
+
+def parse_run_choice(value):
+    """What a Scan now / Run now / re-run asks for, as (choice, key):
+    ("seed", None)  — missing, empty, "seed" or "own": each seed's own profile, else the On-demand policy (the default);
+    ("policy", None) — "policy", "default", "none", "cadence" or "ondemand": the On-demand policy as saved, ignoring
+                       the seeds' own profiles;
+    ("profile", key) — a built-in or saved profile key, for every seed of the run.
+    An unknown name raises ValueError with a message for the API."""
+    key = str(value if value is not None else "").strip().lower()
+    if key in ("", "seed", "own"):
+        return "seed", None
+    if key in ("policy", "default", "none", "cadence", "ondemand"):
+        return "policy", None
+    if not is_profile(key):
+        raise ValueError("profile must be one of: " + ", ".join(PROFILE_ORDER) + ", the key of a saved profile, \"seed\" "
+                         "(each seed's own profile — the default) or \"policy\" (the On-demand policy)")
+    return "profile", key
+
+
+def run_plan(seeds, choice, key=None, mode="full", cadence="ondemand"):
+    """[{target_id, label, value, profile, profile_name, profile_source}]: the profile each seed of a run actually
+    runs with (`seeds` are rows with id / label / value / scan_profile). profile is the cadence's profile key
+    ("custom" when its steps match none) when profile_source is "cadence"; a passive / fast run names no profile
+    (profile and profile_source None)."""
+    names = {p["key"]: p["name"] for p in list_profiles()}
+    cad_key = cadence_profile_key(cadence)
+    cad_name = names.get(cad_key) or f"{CADENCE_LABEL.get(cadence, cadence)} policy (custom steps)"
+    out = []
+    for t in seeds:
+        row = {"target_id": t.get("id"), "label": t.get("label") or t.get("value"), "value": t.get("value")}
+        if mode != "full":
+            row.update(profile=None, profile_name="", profile_source=None)
+        elif choice == "profile" and key:
+            row.update(profile=key, profile_name=names.get(key, key), profile_source="run")
+        else:
+            own = seed_profile(t, set(names)) if choice == "seed" else None
+            if own:
+                row.update(profile=own, profile_name=names.get(own, own), profile_source="seed")
+            else:
+                row.update(profile=cad_key, profile_name=cad_name, profile_source="cadence")
+        out.append(row)
+    return out
+
+
+def scan_profile_label(row, names=None):
+    """A scans row's "which profile ran" for display: the chosen / seed profile's name, else "<cadence> policy"."""
+    key = str((row or {}).get("scan_profile") or "").strip().lower()
+    if key:
+        names = names if names is not None else {p["key"]: p["name"] for p in list_profiles()}
+        return names.get(key) or key
+    pol = (row or {}).get("policy")
+    return f"{CADENCE_LABEL.get(pol, pol)} policy" if pol else ""
+
+
 def for_run(cadence, profile=None):
     """The steps one run takes: the chosen profile's (built-in or saved) when the run names one, else the stored
     policy of its cadence (which may itself follow a profile, see `save`)."""
@@ -281,6 +338,10 @@ def init_schema(c):
         c.execute("ALTER TABLE scans ADD COLUMN policy TEXT")
     if "scan_profile" not in cols:
         c.execute("ALTER TABLE scans ADD COLUMN scan_profile TEXT")
+    # why the run used its steps: run (a profile chosen for that run), seed (the seed's own profile) or cadence (the
+    # cadence policy as saved — scans.policy says which); empty for a passive / fast run and older rows
+    if "profile_source" not in cols:
+        c.execute("ALTER TABLE scans ADD COLUMN profile_source TEXT")
     rcols = {r[1] for r in c.execute("PRAGMA table_info(remote_jobs)")}
     if rcols and "profile" not in rcols:
         c.execute("ALTER TABLE remote_jobs ADD COLUMN profile TEXT")
@@ -664,7 +725,8 @@ import re as _re
 import sqlite3 as _sqlite3
 
 KEY_RX = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-RESERVED_KEYS = frozenset(PROFILES) | {"policy", "default", "none", "custom", "all", "new", "steps", "preview",
+RESERVED_KEYS = frozenset(PROFILES) | {"policy", "default", "none", "custom", "all", "new", "steps", "preview", "seed",
+                                       "own", "cadence",
                                        *CADENCES}
 NAME_MAX, DESC_MAX = 80, 600
 _TUNE_RX = _re.compile(r"(_timeout|_workers|_parallel|_rate)$")
@@ -710,6 +772,15 @@ def validate_tuning(tuning):
                 errs.append(f"tuning: {k} must be comma-separated ports 1-65535")
                 continue
             out[k] = ",".join(str(int(x)) for x in dict.fromkeys(parts))
+            continue
+        if k == "nmap_version_intensity":
+            # nmap -sV takes --version-light, its full default, or --version-intensity 0-9; a larger number made nmap
+            # refuse to start, so every host's verification failed on that profile's runs
+            iv = str(v).strip().lower()
+            if isinstance(v, bool) or not (iv in ("light", "full") or (iv.isdigit() and int(iv) <= 9)):
+                errs.append(f"tuning: {k} must be light, full or a number 0-9")
+                continue
+            out[k] = iv
             continue
         if isinstance(v, bool):
             errs.append(f"tuning: {k} must be a whole number")

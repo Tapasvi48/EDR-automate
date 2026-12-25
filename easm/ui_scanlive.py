@@ -157,7 +157,8 @@ def scan_timeline(sid: int, q: str = "", sort: str = "time", limit: int = 50, of
     (time | commands | errors | timeouts | max | span | ip), `limit` (1-500) / `offset` page it."""
     sid = int(sid)
     run = db.one("SELECT id, target_id, scope, kind, profile, status, started_at, finished_at, ips_total, ips_up,"
-                 " ports_found, vulns_found, vulns_found_all, changes, tool, trigger, message FROM scans WHERE id=?", (sid,))
+                 " ports_found, vulns_found, vulns_found_all, changes, tool, trigger, message, policy, scan_profile, profile_source"
+                 " FROM scans WHERE id=?", (sid,))
     c = db.get_conn()
     total = c.execute("SELECT COUNT(*) FROM scan_artifacts WHERE scan_id=?", (sid,)).fetchone()[0]
     if not run and not total:
@@ -269,6 +270,9 @@ def scan_timeline(sid: int, q: str = "", sort: str = "time", limit: int = 50, of
                     if live["overall"] is None:
                         live["overall"] = round(min(0.99, (now - started) / typical), 3)
 
+    if run:
+        from . import policy   # lazy: keeps this module's imports light
+        run["scan_profile_name"] = policy.scan_profile_label(run)
     return {"scan_id": sid, "run": run, "overall": overall, "live": live, "now": now,
             "stage_order": [{"stage": k, "label": lbl, "icon": ic} for k, lbl, ic in STAGES],
             "stages": stages, "tools": tools,

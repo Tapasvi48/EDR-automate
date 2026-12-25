@@ -272,7 +272,8 @@ def _bound_node(target_id):
     return db.one("SELECT n.* FROM targets t JOIN scanner_nodes n ON n.id=t.scanner_id WHERE t.id=?", (target_id,))
 
 
-def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=None):
+def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=None, profile_source=None,
+                seed_profiles=True):
     """run_scan on a remote-only console: queue the seed (or every enabled seed) on a scanner. Returns the negative
     remote job id the status view understands, or None (the reason is kept for refusal_reason)."""
     from . import remote   # lazy: remote imports this module
@@ -285,9 +286,16 @@ def _run_remote(target_id, trigger, mode, asset_ips, deep, policy, scan_profile=
             return None
         t = db.one("SELECT * FROM targets WHERE id=?", (tid,))
         try:
-            prof = scan_profile or (_policy_mod().seed_profile(t) if mode == "full" else None)   # the seed's own
+            prof, src = scan_profile, profile_source
+            if not prof and mode == "full" and seed_profiles:   # the seed's own
+                prof = _policy_mod().seed_profile(t)
+                src = "seed" if prof else src
+            if mode == "full":
+                src = src or ("run" if prof else "cadence")
+            else:
+                prof, src = None, None
             rid, _sid = remote.dispatch(node["id"], t, mode=mode, deep=deep, asset_ips=asset_ips,
-                                        policy=policy or "ondemand", trigger=trigger, profile=prof)
+                                        policy=policy or "ondemand", trigger=trigger, profile=prof, profile_source=src)
         except ValueError as exc:
             _REMOTE_REFUSED[target_id] = str(exc)
             continue
@@ -601,6 +609,14 @@ def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
                 if granted < own and timeout and ratebudget.role(cmd) == "discovery":
                     # the caller sized the limit for the rate it asked for; a sweep sent slower needs longer
                     timeout = int(timeout * own / max(1, granted)) + 1
+                st = ratebudget.stretch(cmd, granted)
+                if st:
+                    # a verify / UDP / identification nmap at a low rate: its per-host limit grows to what its probes
+                    # need at that rate, and the process limit stays above it (ratebudget.stretch)
+                    cmd, old_to, new_to = st
+                    if timeout:
+                        timeout = max(int(timeout), new_to + _STRETCH_MARGIN)
+                    _note_stretch(old_to, new_to, granted, cancel_event)
             try:
                 proc = _run_cancellable_inner(cmd, timeout, cancel_event, **kw)
             except subprocess.TimeoutExpired as e:
@@ -620,6 +636,33 @@ def _run_cancellable(cmd, timeout, cancel_event=None, **kw):
             sem.release()
     finally:
         jobctx.set_cancel(prev)
+
+
+_STRETCH_MARGIN = 120   # seconds the process limit stays above a stretched nmap --host-timeout
+_STRETCH_LOCK = threading.Lock()
+
+
+def _note_stretch(old_to, new_to, granted, cancel_event=None):
+    """Remember on the running job that an nmap's per-host time limit was stretched for its low packet rate; the scan
+    notes then say so once (rate_stretch_note)."""
+    job = (_job_for_event(cancel_event) if cancel_event is not None else None) or jobctx.current()
+    if job is None:
+        return
+    with _STRETCH_LOCK:
+        st = job.setdefault("rate_stretch", {"runs": 0, "max_from": 0, "max_to": 0, "min_rate": 0})
+        st["runs"] += 1
+        st["max_from"] = max(st["max_from"], int(old_to))
+        st["max_to"] = max(st["max_to"], int(new_to))
+        st["min_rate"] = min(st["min_rate"] or int(granted), int(granted))
+
+
+def rate_stretch_note(job):
+    """One scan note for the nmap runs whose time limit a low packet rate stretched, or None."""
+    st = (job or {}).get("rate_stretch")
+    if not st or not st.get("runs"):
+        return None
+    return (f"low packet rate (down to {st['min_rate']}/s): {st['runs']} nmap run(s) got a longer per-host time limit "
+            f"(up to {st['max_to']} s instead of {st['max_from']} s)")
 
 
 def _run_cancellable_inner(cmd, timeout, cancel_event=None, **kw):
@@ -2371,7 +2414,10 @@ def _raise_scan_alerts(scan_id, ip, settings, failed=()):
                 continue
             if not _min_sev_ok(sev, settings.get("alert_min_vuln_severity", "medium")):
                 continue
-            vid = detail.split(":", 1)[0].strip()
+            # the change detail starts with the finding id: "<id>: name" (new) or "<id> is back after being fixed: ..."
+            # (reopened). Splitting at the colon alone read "<id> is back after being fixed" as the id, found no
+            # finding, and so never delivered a "came back" alert
+            vid = re.split(r"[:\s]", detail.strip(), maxsplit=1)[0]
             row = db.one("SELECT source FROM vulns WHERE ip=? AND port=? AND vuln_id=? ORDER BY last_seen DESC LIMIT 1",
                          (ip, port, vid)) or {}
             if evidence.classify(row.get("source")) != "active":
@@ -2911,8 +2957,12 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
              or any(evidence.classify(p.get("source")) != "passive" for p in rec["ports"]))
     # open_ports counts confirmed-open ports from the store (len(seen) also counted unverified sightings)
     n_open = db.one("SELECT COUNT(*) n FROM ports WHERE ip=? AND state='open'", (ip,))["n"]
+    # A host first heard of from a third-party database alone (InternetDB listing ports on an address none of our
+    # engines got an answer from) is stored as known but not live: up=1 counted it among the live hosts and, after
+    # port_close_misses silent scans, raised "Host … was reachable before but did not answer" for an address that never
+    # answered at all.
     c.execute("""INSERT INTO hosts(ip, ip_num, target_id, hostname, os_guess, os_source, up, first_seen, last_seen, last_scan_id, open_ports, risk)
-                 VALUES (?,?,?,?,?,?,1,?,?,?,?,?)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(ip) DO UPDATE SET
                  hostname=CASE WHEN COALESCE(excluded.hostname,'')<>'' THEN excluded.hostname ELSE hosts.hostname END,
                  target_id=COALESCE(hosts.target_id, excluded.target_id),
@@ -2921,16 +2971,18 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                  up=CASE WHEN ?=1 THEN 1 ELSE hosts.up END,
                  miss_count=CASE WHEN ?=1 THEN 0 ELSE hosts.miss_count END, last_seen=excluded.last_seen,
                  last_scan_id=excluded.last_scan_id, open_ports=excluded.open_ports, risk=excluded.risk""",
-              (ip, num, target_id, rec.get("hostname", ""), osv, os_src, t, t, scan_id, n_open, risk,
+              (ip, num, target_id, rec.get("hostname", ""), osv, os_src, 1 if alive else 0, t, t, scan_id, n_open, risk,
                1 if alive else 0, 1 if alive else 0))
     # per-finding priority needs the host row (its seed's criticality and surface), so it is computed after the upsert
     priority.refresh([ip], commit=False, s=settings)
     if not partial:
         _pre_scan_done(scan_id, ip)
     if not first_baseline and not partial:
-        if not was_host:
+        if alive and (not was_host or (not was_host["up"] and not db.one(
+                "SELECT 1 FROM changes WHERE ip=? AND kind IN ('new_host','host_down') LIMIT 1", (ip,)))):
+            # new to us, or known so far only from a third-party listing (stored not live) and answering for the first time
             _change(scan_id, ip, None, "new_host", "info", f"New host {ip} discovered" + (f" ({rec.get('hostname')})" if rec.get("hostname") else ""))
-        elif not was_host["up"] and alive:
+        elif was_host and not was_host["up"] and alive:
             # previously seen but unreachable in the last scans — reachable again is a change, not an alert
             _change(scan_id, ip, None, "host_back_up", "low", f"Host {ip} was unreachable in previous scans and is reachable again")
         # Alerts are raised only now, from the final apply, so a scan that fails or is cancelled midway cannot
@@ -3062,8 +3114,13 @@ def _auto_deep_reason(tids, s, scan_id=None, now=None):
     if not (first_on or biweekly_on):
         return None
     for tid in tids:
-        if first_on and not db.one("""SELECT 1 FROM scans WHERE target_id=? AND status IN ('ok','error')
-                                     AND (? IS NULL OR id<>?) LIMIT 1""", (tid, scan_id, scan_id)):
+        # a batch scan (target_id NULL, the seed in target_ids) or an all-seeds scan (targets.last_scan_id) counts:
+        # a seed the scheduler only ever scanned in batches read as "first scan" every time, so each batch ran the
+        # slow Nessus / OpenVAS pass again
+        if first_on and not db.one(f"""SELECT 1 FROM scans s WHERE {db.SCAN_COVERS_SEED} AND s.status IN ('ok','error')
+                                       AND (? IS NULL OR s.id<>?) LIMIT 1""", (tid, tid, scan_id, scan_id)) \
+                and not db.one("""SELECT 1 FROM targets t JOIN scans s ON s.id=t.last_scan_id WHERE t.id=?
+                                  AND s.status IN ('ok','error') AND (? IS NULL OR s.id<>?)""", (tid, scan_id, scan_id)):
             return "first scan of this seed"
         if biweekly_on:
             last = (db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,)) or {}).get("t")
@@ -3391,7 +3448,7 @@ def parse_cdncheck(text):
 
 
 def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_ips=None, deep=False, policy=None,
-             target_ids=None, scan_profile=None):
+             target_ids=None, scan_profile=None, profile_source=None, seed_profiles=True):
     """Start a scan in its own background thread. Several scans can run at once (up to `max_concurrent_scans`).
     mode: full (passive → fast ports → active), fast (passive → fast ports), passive (internet databases only).
     `policy` (an easm/policy.py name: "ondemand" for a scan started by hand or a new seed, "weekly" for the
@@ -3405,37 +3462,47 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
     recorded on the scan row (scans.scan_profile). It applies to a full scan, like `policy`.
     Without a chosen `scan_profile`, a full scan of a seed that names its own profile (targets.scan_profile) runs
     that profile; seeds of a batch or of "all seeds" that name different profiles are scanned as one job per
-    profile."""
+    profile. `seed_profiles=False` ignores the seeds' own profiles (Scan now with profile "policy": the cadence
+    policy as saved). `profile_source` (run | seed | cadence) is recorded on the scan row (scans.profile_source);
+    left out it is "run" for a chosen `scan_profile`, else "seed" when a seed's own profile applies, else "cadence"."""
     target_ids = sorted({int(x) for x in (target_ids or [])}) if not target_id else []
     if len(target_ids) == 1:
         target_id, target_ids = target_ids[0], []
-    if mode == "full" and not scan_profile and trigger != "remote" and (target_id or target_ids):
+    if scan_profile and not profile_source:
+        profile_source = "run"
+    pass_on = {"profile_source": profile_source, "seed_profiles": seed_profiles}
+    if mode == "full" and not scan_profile and seed_profiles and trigger != "remote" and (target_id or target_ids):
         groups = _policy_mod().profiles_of_seeds(target_ids or [int(target_id)])
         if len(groups) > 1:   # a batch whose seeds name different profiles: one job per profile
-            started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids, scan_profile=key or None)
+            started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids, scan_profile=key or None,
+                                profile_source="seed" if key else profile_source, seed_profiles=False)
                        for key, ids in groups.items()]
             return next((j for j in started if j is not None), None)
         scan_profile = next(iter(groups), "") or None
+        if scan_profile:
+            profile_source = pass_on["profile_source"] = "seed"
     if target_ids and trigger != "remote" and (remote_only() or any(_bound_node(t) for t in target_ids)):
         # a batch is a local optimisation; a remote-only console (or a pinned seed) scans seed by seed remotely
-        started = [run_scan(t, profile, trigger, mode, None, deep, policy, scan_profile=scan_profile) for t in target_ids]
+        started = [run_scan(t, profile, trigger, mode, None, deep, policy, scan_profile=scan_profile, **pass_on)
+                   for t in target_ids]
         return next((j for j in started if j is not None), None)
     if trigger != "remote" and not target_ids:
         tid_ = int(target_id) if target_id else None
         if remote_only() or (tid_ and _bound_node(tid_)):
-            return _run_remote(tid_, trigger, mode, asset_ips, deep, policy, scan_profile)
+            return _run_remote(tid_, trigger, mode, asset_ips, deep, policy, scan_profile, **pass_on)
         if tid_ is None and db.one("SELECT 1 FROM targets WHERE enabled=1 AND scanner_id IS NOT NULL"):
             # "scan all seeds" with some seeds pinned to scanners: one scan per seed, each where it belongs
-            started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy, scan_profile=scan_profile)
+            started = [run_scan(t["id"], profile, trigger, mode, None, deep, policy, scan_profile=scan_profile, **pass_on)
                        for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")]
             return next((j for j in started if j is not None), None)
-        if tid_ is None and mode == "full" and not scan_profile and \
+        if tid_ is None and mode == "full" and not scan_profile and seed_profiles and \
                 db.one("SELECT 1 FROM targets WHERE enabled=1 AND COALESCE(scan_profile,'')<>''"):
             # "scan all seeds" with some seeds on their own profile: one job per profile
             groups = _policy_mod().profiles_of_seeds([t["id"] for t in db.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY id")])
             if len(groups) > 1 or "" not in groups:
                 started = [run_scan(None, profile, trigger, mode, None, deep, policy, target_ids=ids,
-                                    scan_profile=key or None) for key, ids in groups.items()]
+                                    scan_profile=key or None, profile_source="seed" if key else profile_source,
+                                    seed_profiles=False) for key, ids in groups.items()]
                 return next((j for j in started if j is not None), None)
     cap = int(db.get_settings().get("max_concurrent_scans") or 3)
     target_id = int(target_id) if target_id else None
@@ -3455,6 +3522,10 @@ def run_scan(target_id=None, profile=None, trigger="manual", mode="full", asset_
         job["asset_ips"] = list(asset_ips or [])
         job["policy"] = policy if (policy and mode == "full") else None
         job["scan_profile"] = scan_profile if (scan_profile and mode == "full") else None
+        # why these steps: run / seed / cadence (None for a passive / fast run, or a full run without a policy)
+        job["profile_source"] = ((profile_source if profile_source in ("run", "seed", "cadence") else None)
+                                 or ("run" if job["scan_profile"] else ("cadence" if job["policy"] else None))
+                                 if mode == "full" else None)
     th = threading.Thread(target=_worker_guarded, args=(job, target_id, profile, trigger, mode, list(asset_ips or []), bool(deep), job["policy"]), daemon=True, name=f"easm-scan-{job['job_id']}")
     try:
         th.start()
@@ -3610,7 +3681,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
     sid = c.execute("INSERT INTO scans(target_id, scope, kind, profile, status, started_at, tool, trigger, asset_ips) VALUES (?,?,?,?, 'running', ?, ?, ?, ?)",
                     (target_id, scope_label, mode, profile, db.iso(), "nmap" if use_nmap else "passive-only", trigger, json.dumps(asset_ips or []))).lastrowid
     if policy or scan_profile:
-        c.execute("UPDATE scans SET policy=?, scan_profile=? WHERE id=?", (policy or "ondemand", scan_profile, sid))
+        c.execute("UPDATE scans SET policy=?, scan_profile=?, profile_source=? WHERE id=?",
+                  (policy or "ondemand", scan_profile, job.get("profile_source"), sid))
     tids_all = [t["id"] for t in targets]
     # read before this scan stamps itself as the seeds' latest attempt: did an interrupted scan just stop on them?
     resume_since = None if (asset_ips or mode != "full") else _resume_since(tids_all, s)
@@ -3748,6 +3820,12 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             with_ports.update(r[0] for r in c.execute(
                 f"""SELECT DISTINCT h.target_id FROM hosts h WHERE h.target_id IN ({','.join('?' * len(ch))})
                     AND EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip)""", ch))
+        # hosts.target_id is the seed that found a host FIRST: a subnet seed added over addresses an earlier seed (a
+        # single IP, a smaller range) had already measured owned none of them, so every scan of it was a silent
+        # "first baseline" — no new port, no fixed finding, no host-down — however often it ran
+        for tid in [x for x in tid_list if x not in with_ports]:
+            if seed_range_has_ports(c, by_target[tid][0].get("value")):
+                with_ports.add(tid)
         baseline_tids = {tid for tid in by_target if tid not in with_ports}
         first_baseline = bool(by_target) and baseline_tids == set(by_target)
 
@@ -5249,6 +5327,8 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
         if shot_errs:
             notes.append(screenshot_note(shot_errs))
         notes += tool_notes_summary(tool_notes)
+        if rate_stretch_note(STATUS):
+            notes.append(rate_stretch_note(STATUS))
         if unreliable_ips:
             degraded.append(f"nmap verification incomplete on {len(unreliable_ips)} host(s) — their ports were not closed")
         if nuclei_failed:
@@ -5307,6 +5387,10 @@ def _worker_body(job, target_id, profile, trigger, mode="full", asset_ips=None, 
             ph = ",".join("?" * len(down_tids))
             need = _miss_threshold(s)
             cand = c.execute(f"SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND target_id IN ({ph})", down_tids).fetchall()
+            # and the live hosts inside each seed's range that another seed found first (hosts.target_id): this scan
+            # swept their addresses too, so their silence is a miss like any other
+            cand = list({r["ip"]: r for r in list(cand) + seed_range_live_hosts(
+                c, [by_target[x][0].get("value") for x in down_tids])}.values())
             for row in cand:
                 ip, mc = row["ip"], row["mc"] + 1
                 if ip in active_seen or ip in unreliable_ips or excl.excluded(ip):
@@ -5513,6 +5597,24 @@ def accept_baseline():
     c.commit()
 
 
+def seed_range_has_ports(c, value):
+    """True when a host inside this IP / CIDR / range seed has a port on record, whichever seed found it."""
+    span = db.seed_span(value)
+    return bool(span and c.execute("""SELECT 1 FROM hosts h WHERE h.ip_num BETWEEN ? AND ?
+                                      AND EXISTS (SELECT 1 FROM ports p WHERE p.ip=h.ip) LIMIT 1""", span).fetchone())
+
+
+def seed_range_live_hosts(c, values):
+    """Live hosts (ip, mc = miss_count) inside these IP / CIDR / range seeds, whichever seed found them."""
+    out = []
+    for v in values:
+        span = db.seed_span(v)
+        if span:
+            out += c.execute("SELECT ip, COALESCE(miss_count,0) mc FROM hosts WHERE up=1 AND ip_num BETWEEN ? AND ?",
+                             span).fetchall()
+    return out
+
+
 def due_targets(now=None):
     """Seeds whose own repeat interval has elapsed since their last scan ATTEMPT (finished, failed or cancelled).
 
@@ -5629,10 +5731,13 @@ def scheduler_tick(now=None):
             break
         # every recurring run gets the weekly policy, or the seed's own profile
         pol = policy.cadence_for(item[0], s, now)
+        src = "seed" if prof else "cadence"   # already grouped by profile: run_scan need not look the seeds up again
         if len(item) == 1:
-            jid = run_scan(item[0]["id"], trigger="scheduled", policy=pol, scan_profile=prof)
+            jid = run_scan(item[0]["id"], trigger="scheduled", policy=pol, scan_profile=prof, profile_source=src,
+                           seed_profiles=False)
         else:
-            jid = run_scan(None, trigger="scheduled", policy=pol, target_ids=[t["id"] for t in item], scan_profile=prof)
+            jid = run_scan(None, trigger="scheduled", policy=pol, target_ids=[t["id"] for t in item], scan_profile=prof,
+                           profile_source=src, seed_profiles=False)
         if jid is not None:
             started.append(jid)
             sent += sum(_seed_size(t) for t in item)

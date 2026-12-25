@@ -90,7 +90,10 @@ jobs:
         env:
           U: ${{ env.HUB_USER }}
         run: |
-          docker run --rm --entrypoint sh "${{ steps.meta.outputs.smoke }}" -c '
+          # the ZAP version the image should carry: the first of the Dockerfile's ZAP_VERSIONS
+          ZAP_WANT=$(sed -n 's/^ARG ZAP_VERSIONS="\([^ "]*\).*/\1/p' easm/Dockerfile)
+          echo "expected ZAP ${ZAP_WANT:?no ZAP_VERSIONS in easm/Dockerfile}"
+          docker run --rm -e ZAP_WANT="$ZAP_WANT" --entrypoint sh "${{ steps.meta.outputs.smoke }}" -c '
             set -e
             for t in nmap masscan curl whatweb openssl sslscan testssl nikto dig assetfinder hakrawler gospider gau chromium dnsmasq \
                      nuclei httpx tlsx dnsx subfinder katana; do
@@ -125,9 +128,15 @@ jobs:
               if ls /opt/zap/plugin/oast-*.zap /opt/zap/plugin/ascanrules*.zap >/dev/null 2>&1; then
                 echo "PRESENT (should be gone) ZAP oast / active-rule add-ons"; exit 1
               fi
-              java -Xmx512m -jar "$(ls /opt/zap/zap-*.jar | tail -1)" -installdir /opt/zap -dir /tmp/zap-smoke -cmd -silent -notel \
-                -config callhome.tel.enabled=false -config start.checkForUpdates=false -version
-              echo "ok   ZAP starts"
+              # the newest release comes first in the Dockerfile ZAP_VERSIONS: a fallback install is reported, an
+              # unexpected version or a ZAP that does not print its version fails the run
+              want="$ZAP_WANT"
+              got=$(java -Xmx512m -jar "$(ls /opt/zap/zap-*.jar | tail -1)" -installdir /opt/zap -dir /tmp/zap-smoke -cmd -silent -notel \
+                -config callhome.tel.enabled=false -config start.checkForUpdates=false -version 2>/dev/null \
+                | grep -E "^[0-9]+\.[0-9]+\.[0-9]+$" | tail -1)
+              [ -n "$got" ] || { echo "ZAP did not print its version"; exit 1; }
+              [ "$got" = "$(cat /opt/zap/VERSION)" ] || { echo "ZAP $got but /opt/zap/VERSION says $(cat /opt/zap/VERSION)"; exit 1; }
+              if [ "$got" = "$want" ]; then echo "ok   ZAP $got starts"; else echo "WARN ZAP $got starts (fallback; expected $want)"; fi
             else
               echo "WARN ZAP not installed (best-effort, ZAP step skipped)"
             fi'
