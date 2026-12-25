@@ -244,3 +244,34 @@ class InputValidationTests(ApiBase):
         self.assertEqual(r.status_code, 400)
         r = self.c.put("/api/easm/host/10.0.0.1/tags", json={"tags": ["a", "b", "a"]})
         self.assertEqual(r.json()["tags"], "a,b")
+
+
+class OfflineSyncTests(unittest.TestCase):
+    def setUp(self):
+        _fresh_db()
+
+    def test_sync_to_a_public_console_is_refused_offline_but_internal_is_allowed(self):
+        from easm import sync
+        cfg = {"url": "https://8.8.8.8", "node_id": "1", "token": "t", "insecure": False}
+        with mock.patch.dict(os.environ, OFFLINE), mock.patch("urllib.request.urlopen", side_effect=_no_net):
+            with self.assertRaises(ConnectionError):
+                sync._post("/api/easm/nodes/1/push", {}, cfg=cfg)
+        sent = []
+        with mock.patch.dict(os.environ, OFFLINE), \
+                mock.patch("easm.agent._post", side_effect=lambda *a, **k: sent.append(a[0]) or {"ok": True}):
+            sync._post("/api/easm/nodes/1/push", {}, cfg={**cfg, "url": "https://10.20.30.40"})
+        self.assertEqual(sent, ["https://10.20.30.40"])
+
+    def test_asn_lookup_is_refused_offline(self):
+        from fastapi.testclient import TestClient
+        from easm import server
+        auth.reset_rate_limits()
+        with mock.patch.dict(os.environ, {**OFFLINE, "EASM_API_TOKEN": "", "EASM_COOKIE_SECURE": "auto"}), \
+                mock.patch("requests.Session.request", side_effect=_no_net):
+            auth.create_user("adm", PW, "admin", must_change=False)
+            c = TestClient(server.app)
+            r = c.post("/api/easm/auth/login", json={"username": "adm", "password": PW})
+            c.headers["X-CSRF-Token"] = r.json()["csrf"]
+            r = c.post("/api/easm/asn/resolve", json={"asn": "AS64500"})
+            self.assertEqual(r.status_code, 503)
+            self.assertIn("EASM_OFFLINE", r.json()["detail"])
