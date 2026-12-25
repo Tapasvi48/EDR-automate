@@ -25,9 +25,13 @@
       <div class="text-[22px] sm:text-[28px] leading-none font-semibold tnum text-fg">${fmt(n)}</div>
       <div class="text-[12.5px] sm:text-[14px] text-fg2 mt-1.5 inline-flex items-center group-hover:text-accent transition-colors whitespace-nowrap"><span class="sm:hidden">${short}</span><span class="hidden sm:inline">${label}</span><span class="ml-1">›</span></div>
       ${cap ? `<div class="hidden sm:block text-[11.5px] text-muted mt-0.5">${cap}</div>` : ""}</a>`;
-  const actionCard = (i, num, label, desc, go, tone) => `<a href="${go}" class="r7card block p-5 sm:p-6 hover:shadow-md hover:border-borderStrong transition">
-      <div class="flex items-baseline gap-2.5 flex-wrap"><span class="self-center">${icon(i)}</span><span class="text-[28px] leading-none font-bold tnum ${tone || "text-fg"}">${typeof num === "number" ? fmt(num) : num}</span><span class="text-[14px] text-muted">${label}</span></div>
-      <div class="text-[13.5px] text-fg2 mt-3 leading-snug pl-[34px]">${desc}</div></a>`;
+  // every tile has the same grid: icon | number + label (the label wraps beside the number, never under it) | description
+  // under the label column, so neighbouring tiles line up whatever the label length (the KEV tile used to wrap its label
+  // onto a line of its own and push its description out of line with the other two)
+  const actionCard = (i, num, label, desc, go, tone) => `<a href="${go}" class="r7card h-full grid grid-cols-[22px_minmax(0,1fr)] gap-x-3 p-5 sm:p-6 hover:shadow-md hover:border-borderStrong transition group">
+      <span class="pt-1">${icon(i)}</span>
+      <span class="flex items-start gap-2.5 min-w-0"><span class="text-[28px] leading-[30px] font-bold tnum shrink-0 ${tone || "text-fg"}">${typeof num === "number" ? fmt(num) : num}</span><span class="text-[14px] leading-[18px] text-muted pt-[7px] min-w-0 group-hover:text-fg2">${label}</span></span>
+      <span class="col-start-2 text-[13.5px] text-fg2 mt-2.5 leading-snug">${desc}</span></a>`;
   const secHead = (title, go, btn, sub, id) => `<div class="flex flex-wrap items-end justify-between gap-2 pt-5"${id ? ` id="${id}"` : ""}><div><h2 class="text-[19px] font-semibold text-fg">${title}</h2>${sub ? `<div class="text-[12.5px] text-muted mt-0.5">${sub}</div>` : ""}</div>${go ? `<a href="${go}" class="r7btn">${btn}</a>` : ""}</div>`;
 
   /* ring gauge: pct 0-100 (null = no data), drawn with currentColor so the token class sets the colour */
@@ -73,7 +77,7 @@
         <span class="inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold ${S[1]} bg-surface2 shrink-0 w-[58px] justify-center">${S[0]}</span>
         <span class="min-w-0 flex-1"><span class="block text-[13px] font-medium text-fg group-hover:text-accent truncate">${esc(r.name || r.vuln_id)}</span>
           <span class="block text-[11.5px] text-muted font-mono truncate">${esc(r.vuln_id)}${r.epss ? ` · EPSS ${Math.round(n0(r.epss) * 100)}%` : ""} · first seen ${r.first_seen ? esc(rel(r.first_seen)) : "—"}</span></span>
-        <span class="text-right shrink-0 text-[12.5px] text-fg2 tnum">${plural(n0(r.hosts), "host")}</span>${ph("caret-right", "text-[13px] text-muted group-hover:text-accent shrink-0")}</a>`; }).join("");
+        <span class="text-right shrink-0 tnum"><span class="block text-[12.5px] font-semibold text-fg">${plural(n0(r.hosts), "host")}</span><span class="block text-[11px] text-muted">${plural(n0(r.n), "finding")}</span></span>${ph("caret-right", "text-[13px] text-muted group-hover:text-accent shrink-0")}</a>`; }).join("");
     return `<div class="r7card overflow-hidden !border-crit/50" id="ov-emergent">
       <button type="button" id="ov-em-toggle" aria-expanded="${open}" class="w-full flex items-center gap-3 px-5 py-3.5 text-left hover:bg-crit/5">
         ${ph("warning", "text-[20px] text-crit")}<span class="text-[15px] font-semibold text-fg">Emergent threat${n0(E.n) === 1 ? "" : "s"}</span>
@@ -179,10 +183,10 @@
   function hint(cat) {
     const items = cat.items || [];
     if (!items.length) return "";
-    if (cat.ready === cat.total) return `<div class="mt-3 pt-2.5 border-t border-border/60 text-[11.5px] text-good inline-flex items-center gap-1.5">${ph("check-circle", "text-[13px]")}All ready</div>`;
+    if (cat.ready === cat.total) return `<div class="mt-3 pt-2.5 border-t border-border/60 text-[11.5px] text-good flex items-start gap-1.5 leading-snug">${ph("check-circle", "text-[13px] shrink-0 mt-px")}<span class="min-h-[2.75em]">All ready</span></div>`;
     const first = items.find((i) => i.status !== "ready" && i.status !== "fallback");
     const tip = first && first.note ? (first.note.toLowerCase().startsWith(String(first.key).toLowerCase()) ? first.note : `${first.label}: ${first.note}`) : `${plural(cat.total - cat.ready, "tool")} not ready`;
-    return `<div class="mt-3 pt-2.5 border-t border-border/60 text-[11.5px] text-muted flex items-start gap-1.5 leading-snug" title="${esc(tip)}">${ph("info", "text-[13px] shrink-0 mt-px")}<span class="line-clamp-2">${esc(tip)}</span></div>`;
+    return `<div class="mt-3 pt-2.5 border-t border-border/60 text-[11.5px] text-muted flex items-start gap-1.5 leading-snug" title="${esc(tip)}">${ph("info", "text-[13px] shrink-0 mt-px")}<span class="line-clamp-2 min-h-[2.75em]">${esc(tip)}</span></div>`;
   }
   function covTile(cat) {
     const p = cat.total ? Math.round(cat.ready / cat.total * 100) : null;
@@ -193,7 +197,7 @@
         ${chip(it)}<span class="min-w-0 flex-1 truncate text-[13px] ${it.status === "ready" || it.status === "fallback" ? "text-fg" : "text-fg2"} group-hover:text-accent">${esc(it.label)}</span>
         <span class="size-6 grid place-items-center rounded-md border border-border text-fg2 group-hover:border-borderStrong group-hover:text-fg shrink-0">${ph(conf ? "gear-six" : "plus", "text-[12px]")}</span></a>`; };
     const more = items.length - SHOW;
-    return `<div class="r7card p-4 sm:p-5 flex flex-col">
+    return `<div class="r7card p-4 sm:p-5 hidden md:flex flex-col">
       <a href="${safeHref(cat.href)}" class="group flex items-center gap-3">
         ${ring(p, 40, 4.5, tone, `<span class="text-[10.5px] font-semibold tnum text-fg">${cat.ready}/${cat.total}</span>`)}
         <span class="min-w-0 flex-1"><span class="flex items-center gap-1.5 text-[14.5px] font-medium text-fg group-hover:text-accent">${ph(cat.icon, "text-[15px] text-accent")}${esc(cat.title)}</span>
@@ -208,13 +212,13 @@
     const none = cats.filter((c) => !c.ready);
     const p = C.total ? Math.round(C.ready / C.total * 100) : null;
     const mini = (c) => { const q = c.total ? Math.round(c.ready / c.total * 100) : 0;
-      return `<a href="${safeHref(c.href)}" class="group flex items-center gap-2.5 py-[3px] min-w-0"><span class="w-[118px] shrink-0 truncate text-[12.5px] ${c.ready ? "text-fg" : "text-fg2"} group-hover:text-accent">${esc(c.title)}</span>
-        <span class="flex-1 h-1.5 rounded-full bg-surface2 overflow-hidden min-w-[24px]"><span class="block h-full rounded-full ${c.ready === c.total ? "bg-good" : c.ready ? "bg-accent" : "bg-crit/60"}" style="width:${Math.max(c.ready ? 4 : 0, q)}%"></span></span>
-        <span class="w-9 text-right text-[11.5px] tnum text-muted">${c.ready}/${c.total}</span></a>`; };
+      return `<a href="${safeHref(c.href)}" class="group grid grid-cols-[minmax(0,124px)_minmax(18px,1fr)_30px] items-center gap-2 py-[3px] min-w-0" title="${esc(c.title)}: ${c.ready} of ${c.total} ready"><span class="truncate text-[12.5px] ${c.ready ? "text-fg" : "text-fg2"} group-hover:text-accent">${esc(c.title)}</span>
+        <span class="h-1.5 rounded-full bg-surface2 overflow-hidden"><span class="block h-full rounded-full ${c.ready === c.total ? "bg-good" : c.ready ? "bg-accent" : "bg-crit/60"}" style="width:${Math.max(c.ready ? 4 : 0, q)}%"></span></span>
+        <span class="text-right text-[11.5px] tnum text-muted">${c.ready}/${c.total}</span></a>`; };
     return `<div class="r7card min-w-0 p-4 sm:p-5 md:col-span-2 flex flex-col sm:flex-row sm:items-center gap-5">
-      <div class="flex items-center gap-4 sm:w-[270px] shrink-0">
-        ${ring(p, 96, 9, p === 100 ? "text-good" : "text-accent", `<span class="text-[22px] font-bold tnum text-fg">${n0(C.ready)}/${n0(C.total)}</span>`)}
-        <div class="min-w-0 text-[12.5px] text-fg2 leading-snug"><div class="text-[14.5px] font-medium text-fg mb-1">Recommended coverage</div>
+      <div class="flex items-center gap-4 sm:w-[236px] shrink-0">
+        ${ring(p, 84, 8, p === 100 ? "text-good" : "text-accent", `<span class="text-[19px] font-bold tnum text-fg">${n0(C.ready)}/${n0(C.total)}</span>`)}
+        <div class="min-w-0 text-[12px] text-fg2 leading-snug"><div class="text-[14px] font-medium text-fg mb-1">Recommended coverage</div>
           ${none.length ? `Get at least one tool ready in every category. Nothing is ready yet for <span class="font-medium text-fg">${plural(none.length, "category", "categories")}</span>.`
             : `Every category has at least one tool ready.`}
           <div class="mt-1 text-muted tnum">${fmt(n0(C.tools_ready))} of ${fmt(n0(C.tools_total))} tools and sources ready</div></div></div>
@@ -233,7 +237,7 @@
         ${ph("caret-right", "text-[13px] text-muted group-hover:text-accent shrink-0")}</a>`; };
     const body = groups.length ? groups.map(([s, rows]) => `<div class="px-5 pt-2.5 pb-0.5 flex items-center gap-2"><span class="eyebrow ${SEV[s][1]}" style="color:inherit">${SEV[s][0]}</span><span class="h-px flex-1 bg-border/70"></span></div>${rows.map(row).join("")}`).join("")
       : `<div class="px-5 py-10 text-center text-[13px] text-muted">${ph("seal-check", "text-[22px] text-good block mx-auto mb-2")}No observations — nothing known-exploited, expired or risky is exposed right now.</div>`;
-    return `<div class="r7card overflow-hidden xl:col-span-2 flex flex-col">
+    return `<div class="r7card overflow-hidden flex flex-col">
       <div class="px-5 pt-4 pb-3 border-b border-border/70 flex flex-wrap items-center gap-x-4 gap-y-1.5">
         <div class="flex items-center gap-2">${icon("lightbulb", "text-[18px]")}<span class="text-[15px] font-semibold text-fg">Top observations</span></div>
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">${counts}</div>
@@ -244,16 +248,16 @@
   function seedsPanel(seeds) {
     const rows = (seeds || []).filter((s) => s.enabled || s.hosts).slice(0, 6);
     const tr = (s) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
-      <td class="pl-5 pr-2 py-2"><a href="${href("assets", { target: s.id })}" class="block text-[12.5px] font-medium text-fg hover:text-accent truncate max-w-[150px]" title="${esc(s.label || s.value)}">${esc(s.label || s.value)}</a><span class="block font-mono text-[11px] text-muted truncate max-w-[150px]">${esc(s.value)}</span></td>
-      <td class="px-2 py-2 text-right"><a href="${href("qips", { target: s.id })}" class="tnum text-[12.5px] text-fg2 hover:text-accent">${fmt(s.hosts)}</a></td>
-      <td class="px-2 py-2 text-right"><a href="${href("qservices", { target: s.id })}" class="tnum text-[12.5px] text-fg2 hover:text-accent">${fmt(s.services)}</a></td>
-      <td class="pl-2 pr-5 py-2 text-right whitespace-nowrap"><a href="${href("vulns", { target: s.id, evidence: FM() })}" class="block tnum text-[12.5px] font-medium text-fg hover:text-accent">${fmt(s.findings)}</a>
+      <td class="pl-5 pr-2 py-2 min-w-0"><a href="${href("assets", { target: s.id })}" class="block text-[12.5px] font-medium text-fg hover:text-accent truncate" title="${esc(s.label || s.value)}">${esc(s.label || s.value)}</a><span class="block font-mono text-[11px] text-muted truncate" title="${esc(s.value)}">${esc(s.value)}</span></td>
+      <td class="px-2 py-2 text-right align-top"><a href="${href("qips", { target: s.id })}" class="tnum text-[12.5px] text-fg2 hover:text-accent">${fmt(s.hosts)}</a></td>
+      <td class="px-2 py-2 text-right align-top"><a href="${href("qservices", { target: s.id })}" class="tnum text-[12.5px] text-fg2 hover:text-accent">${fmt(s.services)}</a></td>
+      <td class="pl-2 pr-5 py-2 text-right whitespace-nowrap align-top"><a href="${href("vulns", { target: s.id, evidence: FM() })}" class="block tnum text-[12.5px] font-medium text-fg hover:text-accent">${fmt(s.findings)}</a>
         ${s.critical ? `<a href="${href("vulns", { target: s.id, severity: "critical", evidence: FM() })}" class="mt-0.5 inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum bg-crit/10 text-crit hover:bg-crit/20" title="Critical findings">${fmt(s.critical)} C</a>` : ""}
         ${s.kev ? `<a href="${href("vulns", { target: s.id, kev: 1, evidence: FM() })}" class="ml-0.5 inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum bg-serious/10 text-serious hover:bg-serious/20" title="Known-exploited (KEV)">${fmt(s.kev)} KEV</a>` : ""}</td></tr>`;
     return `<div class="r7card overflow-hidden flex flex-col">
       <div class="px-5 pt-4 pb-3 border-b border-border/70 flex items-center gap-2">${icon("crosshair", "text-[18px]")}<span class="text-[15px] font-semibold text-fg">By seed</span>
         <a href="#seeds" class="ml-auto text-[12px] text-accent font-medium hover:underline">Seeds</a></div>
-      ${rows.length ? `<div class="overflow-x-auto"><table class="w-full text-[12.5px]" data-native-filters="1" data-colkey="ov-seeds"><thead><tr class="text-left text-muted border-b border-border/70"><th class="pl-5 pr-2 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium text-right">Hosts</th><th class="px-2 py-2 font-medium text-right">Services</th><th class="pl-2 pr-5 py-2 font-medium text-right">Findings</th></tr></thead>
+      ${rows.length ? `<div class="overflow-x-auto"><table class="w-full table-fixed text-[12.5px]" data-native-filters="1" data-colkey="ov-seeds" data-ovf="off"><colgroup><col><col class="w-[52px]"><col class="w-[66px]"><col class="w-[118px]"></colgroup><thead><tr class="text-left text-muted border-b border-border/70"><th class="pl-5 pr-2 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium text-right">Hosts</th><th class="px-2 py-2 font-medium text-right">Services</th><th class="pl-2 pr-5 py-2 font-medium text-right">Findings</th></tr></thead>
         <tbody>${rows.map(tr).join("")}</tbody></table></div>`
         : `<div class="px-5 py-10 text-center text-[13px] text-muted">No seeds yet. <a href="#seeds" class="text-accent font-medium hover:underline">Add one</a></div>`}</div>`;
   }
@@ -270,6 +274,15 @@
         : `<div class="px-5 py-8 text-center text-[13px] text-muted">No open ports yet.</div>`}</div></div>`;
   }
 
+  /* the sparkline's scale under it: first and last scan date, and the lowest / highest value drawn */
+  const dday = (iso) => { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "—"; };
+  function axis(points, key) {
+    if (points.length < 2) return "";
+    const vals = points.map((p) => n0(p[key])), lo = Math.min(...vals), hi = Math.max(...vals);
+    return `<div class="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-muted tnum"><span>${esc(dday(points[0].finished_at))}</span>
+      <span title="Lowest and highest value over these scans">${lo === hi ? "flat at " + fmt(lo) : `range ${fmt(lo)} – ${fmt(hi)}`}</span><span>${esc(dday(points[points.length - 1].finished_at))}</span></div>`;
+  }
+
   /* trend (last scans) and the evidence source, one card */
   function trendCard(T, ov) {
     const pts = (T && T.points) || [], now = (T && T.now) || {};
@@ -277,7 +290,7 @@
     const cell = (key, label, go, tone, badUp, ic) => `<div class="min-w-0 px-5 py-3 flex sm:block items-center gap-4">
       <div class="shrink-0 w-[132px] sm:w-auto"><div class="flex items-center justify-between gap-2"><span class="text-[12.5px] text-fg2 inline-flex items-center gap-1.5">${ph(ic, "text-[14px] text-muted")}${label}</span><span class="hidden sm:inline">${pts.length > 1 ? delta(now[key], first[key], badUp) : ""}</span></div>
       <a href="${go}" class="inline-block sm:block text-[22px] leading-tight font-semibold tnum text-fg hover:text-accent mt-1">${fmt(n0(now[key]))}</a><span class="sm:hidden ml-2">${pts.length > 1 ? delta(now[key], first[key], badUp) : ""}</span></div>
-      <div class="flex-1 min-w-0 sm:mt-1">${spark(pts, key, tone)}</div></div>`;
+      <div class="flex-1 min-w-0 sm:mt-1">${spark(pts, key, tone)}${axis(pts, key)}</div></div>`;
     const span = pts.length > 1 ? `${dshort_(pts[0].finished_at)} → ${dshort_(pts[pts.length - 1].finished_at)}` : "";
     const ev = ov.evidence || {}, P = ev.ports || {}, V = ev.vulns || {}, H = ev.hosts || {};
     const num = (n, unit) => `<span class="font-semibold tnum">${fmt(n0(n))}</span> <span class="text-fg2">${unit}</span>`;
@@ -300,9 +313,9 @@
 
   function internalStrip(I) {
     const any = n0(I.targets) || n0(I.hosts) || n0(I.open_ports) || n0(I.vulns);
-    if (!any) return `<div class="r7card px-5 py-3.5 flex flex-wrap items-center gap-3 text-[13px] text-fg2">${icon("buildings", "text-[19px]")}
-        <span><span class="font-medium text-fg">Internal Attack Surface</span> · no internal seeds yet — ranges scanned from a remote scanner show up here, kept apart from the internet-facing surface.</span>
-        <a href="#seeds" class="r7btn sm:ml-auto">Add an internal seed</a></div>`;
+    if (!any) return `<div class="r7card px-5 py-3.5 flex flex-col sm:flex-row sm:items-center gap-3 text-[13px] text-fg2"><span class="flex items-start gap-3 min-w-0 flex-1">${icon("buildings", "text-[19px]")}
+        <span class="min-w-0"><span class="font-medium text-fg">Internal Attack Surface</span> · no internal seeds yet — ranges scanned from a remote scanner show up here, kept apart from the internet-facing surface.</span></span>
+        <a href="#seeds" class="r7btn self-start sm:self-center shrink-0 whitespace-nowrap">Add an internal seed</a></div>`;
     const c = (n, label, go) => `<a href="${go}" class="group inline-flex items-baseline gap-1.5"><span class="text-[18px] font-semibold tnum text-fg">${fmt(n0(n))}</span><span class="text-[12.5px] text-fg2 group-hover:text-accent">${label} ›</span></a>`;
     return `<div class="r7card px-5 py-3.5 flex flex-wrap items-center gap-x-8 gap-y-2">
       <span class="inline-flex items-center gap-2 text-[14px] font-medium text-fg">${icon("buildings", "text-[19px]")}Internal Attack Surface</span>
@@ -310,7 +323,18 @@
   }
 
   /* ---------------------------------------------------------------- view */
+  /* the page's own outline while its three calls load, so nothing jumps when the numbers arrive */
+  const skel = (h, cls) => `<div class="skel ${cls || ""}" style="height:${h}px"></div>`;
+  const ovSkeleton = () => `<div class="space-y-4 ov-page" aria-busy="true" aria-label="Loading the overview">
+      ${skel(236, "rounded-[10px]")}
+      <div class="pt-5 flex items-end justify-between">${skel(24, "w-40 rounded-md")}${skel(32, "w-36 rounded-md")}</div>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5">${skel(150, "rounded-[10px]").repeat(3)}</div>
+      <div class="pt-5">${skel(24, "w-56 rounded-md")}</div>${skel(256, "rounded-[10px]")}
+      <div class="pt-5">${skel(24, "w-32 rounded-md")}</div>
+      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">${skel(190, "rounded-[10px] md:col-span-2")}${skel(190, "rounded-[10px]")}</div></div>`;
+
   async function overviewView(v) {
+    v.innerHTML = ovSkeleton();
     const [ov, ins, home] = await Promise.all([api("/overview"), api("/overview/insights").catch(() => null), api("/overview/home").catch(() => null)]);
     if (viewStale(v)) return;
     const X = ins || { insights: [], trend: { points: [], now: {} }, since: null, inventory: {}, seeds: [], certs: {} };
@@ -331,7 +355,7 @@
       ${hero(inv, X.since)}
       ${secHead("Top actions", "#dashboards", "View Dashboards")}
       <div class="grid grid-cols-1 md:grid-cols-3 ${edrCard ? "xl:grid-cols-4" : ""} gap-4 sm:gap-5">
-        ${actionCard("shield-warning", kev, "Known-exploited vulnerabilities", `Remediate the CISA KEV findings on your surface first${ov.vulns && ov.vulns.total_all != null && ov.evidence_kind !== "all" ? ` · counts ${ov.evidence_kind === "passive" ? "passive" : "active"} findings (${fmt(ov.vulns.total)} of ${fmt(ov.vulns.total_all)} open)` : ""}`, href("vulns", { kev: 1, evidence: FM() }), kev ? "text-crit" : "text-fg")}
+        ${actionCard("shield-warning", kev, "Known-exploited vulnerabilities", `Remediate the CISA KEV findings on your surface first${ov.vulns && ov.vulns.total_all != null && ov.evidence_kind !== "all" && n0(ov.vulns.total) !== n0(ov.vulns.total_all) ? ` · ${ov.evidence_kind === "passive" ? "passive" : "active"} evidence only, ${fmt(ov.vulns.total)} of ${fmt(ov.vulns.total_all)} open findings` : ""}`, href("vulns", { kev: 1, evidence: FM() }), kev ? "text-crit" : "text-fg")}
         ${actionCard("plugs-connected", n0(ov.risky_ports), "High-risk services exposed", "Restrict remote desktop, databases and cleartext logins scoring 80 or more", href("qservices", { risky: 1 }))}
         ${actionCard("certificate", n0(C.expired), "Certificates expired", `Renew TLS certificates past their expiry date${n0(C.soon) ? ` · ${fmt(C.soon)} more expire within 30 days` : ""}`, href("certificates", { bucket: "expired" }))}
         ${edrCard}
@@ -347,7 +371,7 @@
         ${actionCard("plugs-connected", n0(inv.services), "Services", "Running services exposed on external hosts", "#qservices")}
       </div>
       ${secHead("Attack surface insights", "", "", "Top observations by severity — each opens the list filtered to exactly what it counts")}
-      <div class="grid grid-cols-1 xl:grid-cols-3 gap-4 sm:gap-5 items-start">${insightsPanel(X.insights || [])}<div class="space-y-4 sm:space-y-5 min-w-0">${seedsPanel(X.seeds)}${portsPanel(ov.port_dist, ov.open_ports)}</div></div>
+      <div class="grid grid-cols-1 xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)] gap-4 sm:gap-5 items-start">${insightsPanel(X.insights || [])}<div class="space-y-4 sm:space-y-5 min-w-0">${seedsPanel(X.seeds)}${portsPanel(ov.port_dist, ov.open_ports)}</div></div>
       ${trendCard(X.trend, ov)}
       ${internalStrip(SF.internal || {})}
       <div class="flex flex-wrap items-center justify-between gap-3 pt-5 mt-2 border-t border-border">
