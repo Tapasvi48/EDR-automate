@@ -353,6 +353,8 @@ const riskPill = (r) => `<span class="inline-flex items-center gap-1.5 rounded-f
 const emptyRow = (cols, msg, cta) => `<tr><td colspan="${cols}" class="px-4 py-14 text-center"><div class="flex flex-col items-center gap-2.5">
   <span class="grid place-items-center size-10 rounded-xl bg-surface2 border border-border text-muted">${ph("tray", "text-[20px]")}</span>
   <div class="text-fg2 text-[13.5px]">${esc(msg)}</div>${cta ? `<a href="${cta[1]}" class="text-accent text-[12.5px] font-medium hover:underline">${esc(cta[0])}</a>` : ""}</div></td></tr>`;
+/* placeholder rows while a table loads, so a page never flashes an empty table body */
+const skelRows = (cols, n = 5) => Array(n).fill(`<tr class="border-b border-border/50">${Array(cols).fill('<td class="px-3 py-3.5"><div class="skel h-3.5 rounded"></div></td>').join("")}</tr>`).join("");
 const ipLink = (ip, extra = "") => `<a href="#" data-host="${esc(ip)}" class="font-mono text-[12.5px] text-fg hover:text-accent transition-colors">${esc(ip)}</a>${extra}`;
 
 /* routes: id, label, group, icon, subtitle, action?, tag? — sidebar is split into two clearly-labelled sections: Rapid7 Surface Command features (group "__r7__" band) and FireCompass features (group "FireCompass" band). */
@@ -2970,7 +2972,7 @@ const VIEWS = {
     const kpi = (rows, n, label, tone, icon, tab) => `<button data-sc-tab="${tab}" class="card card-hover p-4 text-left block"><div class="flex items-center justify-between"><span class="text-[12px] text-muted">${label}</span>${ph(icon, "text-[16px] " + (tone || "text-muted"))}</div><div class="text-[26px] font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div></button>`;
     v.innerHTML = `<div class="space-y-4 anim">
       <div id="dash-scan"></div>
-      <div id="sc-kpis" class="grid grid-cols-2 xl:grid-cols-4 gap-3"></div>
+      <div id="sc-kpis" class="grid grid-cols-2 xl:grid-cols-4 gap-3">${Array(4).fill('<div class="skel h-[88px] rounded-xl"></div>').join("")}</div>
       <div class="card overflow-hidden">
         <div class="px-4 pt-3.5 flex flex-wrap items-center gap-2 border-b border-border">
           <div class="flex items-center gap-1 flex-wrap pb-3" id="sc-tabs"></div>
@@ -2982,10 +2984,10 @@ const VIEWS = {
             <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
         <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1000px] w-full"><thead><tr class="border-b border-border text-left text-muted">
           <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="px-2 py-2.5 font-medium">Scanner</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
-          <tbody id="sc-rows"></tbody></table></div></div>
+          <tbody id="sc-rows">${skelRows(7)}</tbody></table></div></div>
       <div class="card p-5"><div class="text-[13.5px] font-medium mb-1">Recent runs</div><div class="text-[11.5px] text-muted mb-3">The last scans across every seed — pick a task above to drill into its assets.</div>
         <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[760px] w-full"><thead><tr class="border-b border-border text-left text-muted"><th class="pl-5 pr-2 py-2.5 font-medium">Scope</th><th class="px-2 py-2.5 font-medium">Type</th><th class="px-2 py-2.5 font-medium">Trigger</th><th class="px-2 py-2.5 font-medium">Started</th><th class="px-2 py-2.5 font-medium">Duration</th><th class="px-2 py-2.5 font-medium">Status</th><th class="pl-2 pr-5 py-2.5 font-medium">Results</th></tr></thead>
-          <tbody id="sc-hist"></tbody></table></div></div>
+          <tbody id="sc-hist">${skelRows(7, 3)}</tbody></table></div></div>
     </div>`;
     const paint = () => {
       const rows = build(), n = (t) => inTab(rows, t).length;

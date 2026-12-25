@@ -74,7 +74,7 @@
           <div class="relative ml-auto w-full sm:w-[260px]">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="sd-q" type="search" value="${esc(S.q)}" placeholder="Search seeds" class="h-8 w-full rounded-lg border border-border bg-surface pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></div></div>
         <div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[13px] min-w-[1040px]"><thead><tr class="border-y border-border text-left">
           ${SD_COLS.map(([k, l, cls]) => `<th class="${cls} py-2.5 whitespace-nowrap">${l}<button type="button" data-sdcf="${k}" class="aq-fbtn ml-1 align-middle" title="Filter ${l}" aria-label="Filter ${l}">${ph("funnel", "text-[13px]")}</button></th>`).join("")}<th class="pl-2 pr-4 py-2.5 w-10 text-right">${ph("columns", "text-[15px]")}</th></tr></thead>
-          <tbody id="sd-rows"></tbody></table></div>
+          <tbody id="sd-rows">${typeof skelRows === "function" ? skelRows(9) : ""}</tbody></table></div>
         <div id="sd-foot" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-border text-[12.5px] text-fg2"></div></div>`;
     let data;
     try { data = await api("/discovery/seeds"); }
