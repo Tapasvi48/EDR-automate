@@ -18,7 +18,7 @@
   const cache = { ip: "", h: null, d: null, at: 0 };
   const ui = { svcAll: false, svcQ: "", vSev: "", vStatus: "open", vSel: new Set(), histF: "", cmdQ: "" };
   const enc = encodeURIComponent;
-  const hostHref = (ip, tab) => `#host?ip=${enc(ip)}${tab && tab !== "overview" ? "&tab=" + tab : ""}${window.FMODE && FMODE.get("host") !== "active" ? "&mode=" + FMODE.get("host") : ""}`;
+  const hostHref = (ip, tab) => `#host?ip=${enc(ip)}${tab && tab !== "overview" ? "&tab=" + tab : ""}${window.FMODE && FMODE.get("host") !== "active" ? "&evidence=" + FMODE.get("host") : ""}`;
 
   /* ------------------------------------------------------------------ small pieces */
   const card = (title, body, opts = {}) => `<section class="card overflow-hidden ${opts.cls || ""}">
@@ -98,7 +98,7 @@
         <div class="flex items-center gap-3 shrink-0">
           ${ring(h.risk || 0, 62)}
           <div class="leading-tight"><div class="text-[11px] text-muted">Risk score</div><div class="text-[14px] font-semibold ${riskWord(h.risk || 0)[1]}">${riskWord(h.risk || 0)[0]}</div>
-            <div class="text-[11px] text-muted tnum mt-0.5">${fmt(d.counts.vulns_open)} ${({ active: "active ", passive: "passive " })[h.finding_mode] || "open "}finding${d.counts.vulns_open === 1 ? "" : "s"}${h.finding_modes && h.finding_mode !== "all" ? ` · ${fmt(h.finding_modes.all)} total` : ""}</div></div>
+            <div class="text-[11px] text-muted tnum mt-0.5">${fmt(d.counts.vulns_open)} ${({ active: "active ", passive: "passive " })[h.evidence_kind] || "open "}finding${d.counts.vulns_open === 1 ? "" : "s"}${h.vuln_totals && h.evidence_kind !== "all" ? ` · ${fmt(h.vuln_totals.all)} total` : ""}</div></div>
         </div>
         <div class="w-full lg:w-auto flex flex-wrap items-center gap-2 lg:ml-2">
           <div class="relative">
@@ -439,7 +439,7 @@
   function paint(v) {
     recount();
     const { h, d } = cache;
-    if (window.FMODE) FMODE.local(h.finding_modes, "Findings on this asset");   // the switch counts this asset's open findings
+    if (window.FMODE) FMODE.local(h.vuln_totals, "Findings on this asset");   // the switch counts this asset's open findings
     const tab = TABS.some((t) => t[0] === (state.routeQuery || {}).tab) ? state.routeQuery.tab : "overview";
     v.innerHTML = `<div class="space-y-4 assetpage-v" data-ap-root>
       <nav class="flex items-center gap-1.5 text-[12.5px] text-muted" aria-label="Breadcrumb"><a href="#qips" class="hover:text-accent">IP Addresses</a>${ph("caret-right", "text-[11px]")}<span class="font-mono text-fg">${esc(h.ip)}</span>

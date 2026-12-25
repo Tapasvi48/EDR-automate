@@ -18,18 +18,18 @@ Every count is returned with the deep link (#route?filter) of the list that show
 import math
 from datetime import datetime, timezone
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
-from . import db, notify, remote, ui_active, ui_certweb, ui_exposure
+from . import db, notify, remote, ui_certweb, ui_exposure, vulnview
 
 router = APIRouter()
 
 _NOT_TELCO = "vuln_id NOT LIKE 'telco-exposure-%'"
 
 
-def _fm(alias=""):
-    """Not a telecom-exposure row, and in the request's findings mode (?mode=active|passive|all, easm/ui_active.py)."""
-    return f"{alias + '.' if alias else ''}{_NOT_TELCO} AND {ui_active.pred(alias)}"
+def _fk(kind):
+    """Not a telecom roll-up row, not a retired version-only row, and of the ?evidence= kind (easm/vulnview.py)."""
+    return f"{_NOT_TELCO} AND status<>'{vulnview.RETIRED}' AND {vulnview.evidence_sql(kind, '')}"
 
 # (key, title, icon, one line, [(tool key, label), ...]) — tool keys are server._policy_tool_status keys
 CATEGORIES = [
@@ -181,7 +181,7 @@ def _pct(n, d):
     return round(100 * n / d) if d else None
 
 
-def program(c):
+def program(c, kind=vulnview.DEFAULT_KIND):
     srv = _server()
     up = _int(c.execute("SELECT COUNT(*) FROM hosts WHERE up=1").fetchone()[0])
     ev = srv._evidence_rollup().get("hosts") or {}
@@ -195,7 +195,7 @@ def program(c):
           "('accepted_risk','false_positive'))") if has_wf else ""
     f = c.execute(f"""SELECT COUNT(*), SUM(CASE WHEN status IN ('accepted','in-progress') {wf} THEN 1 ELSE 0 END),
                              SUM(status='open')
-                      FROM vulns WHERE status<>'fixed' AND {_fm()}""").fetchone()
+                      FROM vulns WHERE status<>'fixed' AND {_fk(kind)}""").fetchone()
     ftot, ftri = _int(f[0]), _int(f[1])
     return {
         "hosts_verified": {"pct": _pct(active, up), "n": active, "of": up, "rest": up - active,
@@ -209,14 +209,14 @@ def program(c):
                         "title": "HTTPS with a valid certificate",
                         "detail": f"{valid:,} of {len(certs):,} TLS endpoints · {expired:,} expired · {selfs:,} self-signed"},
         "findings_triaged": {"pct": _pct(ftri, ftot), "n": ftri, "of": ftot, "untriaged": ftot - ftri,
-                             "href": _q("vulns", status="in-progress|accepted", mode=ui_active.current()),
-                             "rest_href": _q("vulns", status="open", mode=ui_active.current()),
+                             "href": _q("vulns", status="in-progress|accepted", evidence=kind),
+                             "rest_href": _q("vulns", status="open", evidence=kind),
                              "title": "Findings triaged",
                              "detail": f"{ftri:,} of {ftot:,} unresolved findings are owned, in progress or accepted"},
     }
 
 
-def emergent(c):
+def emergent(c, kind=vulnview.DEFAULT_KIND):
     """Open KEV findings first seen since the latest scans started (the scans the Overview's 'since last scan' uses)."""
     ids = ui_exposure._latest_scans(c, None)
     out = {"n": 0, "findings": 0, "hosts": 0, "items": [], "since": None, "href": ""}
@@ -233,29 +233,30 @@ def emergent(c):
                    CASE MIN(CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END)
                         WHEN 0 THEN 'critical' WHEN 1 THEN 'high' WHEN 2 THEN 'medium' WHEN 3 THEN 'low' ELSE 'info' END severity, COUNT(*) n, COUNT(DISTINCT ip) hosts,
                    MIN(first_seen) first_seen, MAX(epss) epss
-            FROM vulns WHERE status='open' AND kev=1 AND first_seen>=? AND {_fm()}
+            FROM vulns WHERE status='open' AND kev=1 AND first_seen>=? AND {_fk(kind)}
             GROUP BY vuln_id ORDER BY hosts DESC, n DESC, vuln_id LIMIT 50""", (cut,))]
     tot = c.execute(f"""SELECT COUNT(*), COUNT(DISTINCT ip), COUNT(DISTINCT vuln_id) FROM vulns
-                        WHERE status='open' AND kev=1 AND first_seen>=? AND {_fm()}""", (cut,)).fetchone()
+                        WHERE status='open' AND kev=1 AND first_seen>=? AND {_fk(kind)}""", (cut,)).fetchone()
     try:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(cut).replace("Z", "+00:00"))).total_seconds()
     except ValueError:
         age = 86400
     days = max(1, math.ceil(age / 86400))
     for r in rows:
-        r["href"] = _q("vulns", cve_id=r["vuln_id"], kev=1, mode=ui_active.current()) if str(r["vuln_id"]).upper().startswith("CVE-") \
-            else _q("vulns", q=r["vuln_id"], kev=1, mode=ui_active.current())
+        r["href"] = _q("vulns", cve_id=r["vuln_id"], kev=1, evidence=kind) if str(r["vuln_id"]).upper().startswith("CVE-") \
+            else _q("vulns", q=r["vuln_id"], kev=1, evidence=kind)
     out.update(n=_int(tot[2]), findings=_int(tot[0]), hosts=_int(tot[1]), items=rows[:6], since=cut,
-               href=_q("vulns", kev=1, mode=ui_active.current(), first_days=days))
+               href=_q("vulns", kev=1, evidence=kind, first_days=days))
     return out
 
 
-def build():
+def build(kind=vulnview.DEFAULT_KIND):
     c = db.get_conn()
-    return {"generated_at": db.iso(), "coverage": coverage(), "program": program(c), "emergent": emergent(c),
-            "finding_modes": ui_active.counts(), "mode": ui_active.current()}
+    return {"generated_at": db.iso(), "coverage": coverage(), "program": program(c, kind), "emergent": emergent(c, kind),
+            "evidence_kind": kind, "findings_totals": vulnview.totals("v.vuln_id NOT LIKE 'telco-exposure-%'")}
 
 
 @router.get("/api/easm/overview/home")
-def overview_home():
-    return build()
+def overview_home(request: Request):
+    """?evidence=active (default) | passive | all: which findings the triage and emergent-threat numbers count."""
+    return build(vulnview.kind(dict(request.query_params)))

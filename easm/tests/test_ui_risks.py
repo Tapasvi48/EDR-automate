@@ -13,7 +13,6 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from easm import ui_active  # noqa: E402
 from easm import db, server, ui_risks
 
 _TMP = None
@@ -22,18 +21,12 @@ _TOKEN = "risks-test-token"
 
 
 def setUpModule():
-    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
-    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
-    global _MODE_PATCH
-    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
-    _MODE_PATCH.start()
     global _TMP, _ORIG_DB
     _TMP = tempfile.mkdtemp(prefix="easm-risks-test-")
     _ORIG_DB = db.DB_PATH
 
 
 def tearDownModule():
-    _MODE_PATCH.stop()
     _close_conn()
     db.DB_PATH = _ORIG_DB
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -343,7 +336,7 @@ class RisksApiTests(unittest.TestCase):
                                    (ip, port, "https" if port == 443 else "http", f"x://{ip}", rnd.choice(["Login", "Portal"]),
                                     '["content-security-policy"]', _iso(-20), _iso(0)))
             for vid in rnd.sample(vids, 3):
-                self.c.execute("INSERT INTO vulns(ip, port, vuln_id, name, severity, status, first_seen, last_seen) VALUES(?,443,?,?,?,'open',?,?)",
+                self.c.execute("INSERT INTO vulns(ip, port, vuln_id, name, severity, status, first_seen, last_seen, source) VALUES(?,443,?,?,?,'open',?,?,'nuclei')",
                                (ip, vid, vid, rnd.choice(["critical", "high", "medium"]), _iso(-20), _iso(0)))
         self.c.commit()
         self.get("/api/easm/risks")   # warm

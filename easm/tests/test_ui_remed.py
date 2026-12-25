@@ -11,7 +11,6 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from easm import ui_active  # noqa: E402
 from easm import auth, db, server, ui_remed
 
 _TMP = None
@@ -20,18 +19,12 @@ _TOKEN = "remed-test-token"
 
 
 def setUpModule():
-    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
-    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
-    global _MODE_PATCH
-    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
-    _MODE_PATCH.start()
     global _TMP, _ORIG_DB
     _TMP = tempfile.mkdtemp(prefix="easm-remed-test-")
     _ORIG_DB = db.DB_PATH
 
 
 def tearDownModule():
-    _MODE_PATCH.stop()
     _close_conn()
     db.DB_PATH = _ORIG_DB
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -131,7 +124,7 @@ class RemedApiTests(unittest.TestCase):
     def host(self, ip, hostname=""):
         self.c.execute("INSERT OR IGNORE INTO hosts(ip, ip_num, target_id, up, hostname) VALUES(?,?,1,1,?)", (ip, db.ip_to_num(ip), hostname))
 
-    def vuln(self, ip, port, vid, sev="high", status="open", first=None, kev=0, epss=0.1, cvss=7.5, name=None, remediation="", source="nmap-vulners"):
+    def vuln(self, ip, port, vid, sev="high", status="open", first=None, kev=0, epss=0.1, cvss=7.5, name=None, remediation="", source="nuclei"):
         self.host(ip)
         self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, kev, epss, remediation)
                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -263,7 +256,7 @@ class RemedApiTests(unittest.TestCase):
         s = self.get("/remed/summary")
         # 5 active rows (telco out) from three engines; (198.18.1.2, CVE-2023-38408) is reported twice -> 4 unified
         self.assertEqual(s["funnel"]["rows"], 5)
-        self.assertEqual({x["source"]: x["count"] for x in s["funnel"]["sources"]}, {"nmap-vulners": 3, "whatweb": 1, "zap": 1})
+        self.assertEqual({x["source"]: x["count"] for x in s["funnel"]["sources"]}, {"nuclei": 3, "whatweb": 1, "zap": 1})
         self.assertEqual(s["unresolved"], 4)
         self.assertEqual(s["tabs"], {"vulnerabilities": 5, "unified": 4, "prioritized": s["funnel"]["prioritized"], "plans": 0})
         self.assertGreater(s["overall_score"], 0)

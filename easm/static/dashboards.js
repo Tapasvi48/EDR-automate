@@ -42,7 +42,7 @@
   const link = (route, params) => {
     const all = Object.assign({}, params || {}, SCOPED.has(route) ? SCOPE : {});
     // the findings widgets count the dashboard's Active / Passive / All mode (active.js); the list they open shows the same rows
-    if (route === "vulns" && all.mode == null) all.mode = window.FMODE ? FMODE.get() : "all";
+    if (route === "vulns" && all.evidence == null) all.evidence = window.FMODE ? FMODE.get() : "all";
     const q = qs(all);
     return "#" + route + (q ? "?" + q : "");
   };
@@ -112,9 +112,11 @@
   const T = {};
 
   /* Active / Passive / All (active.js): what the findings numbers count, and the active / total split */
-  const fmLabel = (d) => ({ active: "Active findings", passive: "Passive findings" })[d.mode] || "Open findings";
-  const fmSplit = (d) => (d.modes && d.mode !== "all" ? ` · ${fmt(d.modes.all)} total` : d.modes ? ` · ${fmt(d.modes.active)} active` : "");
-  const fmSub = (d) => ({ active: "Open findings proved by an active check", passive: "Open findings without active proof (version matches, third-party data)" })[d.mode] || "Every open finding, all engines";
+  // the response's evidence_kind is the choice counted (easm/vulnview.py); the active / all totals come with every tab
+  const fmModes = (d) => d.totals || (window.FMODE && (FMODE.split(d.kpis, "open_findings") || FMODE.split(d.kpis, "open"))) || null;
+  const fmLabel = (d) => ({ active: "Active findings", passive: "Passive findings" })[d.evidence_kind] || "Open findings";
+  const fmSplit = (d) => { const m = fmModes(d); return !m ? "" : d.evidence_kind !== "all" ? ` · ${fmt(m.all)} total` : ` · ${fmt(m.active)} active`; };
+  const fmSub = (d) => ({ active: "Open findings measured by an engine of ours", passive: "Open findings not measured by us (third-party claims)" })[d.evidence_kind] || "Every open finding, all engines";
 
   T.summary = (d) => {
     const K = d.kpis || {};

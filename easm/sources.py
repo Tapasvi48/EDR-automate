@@ -707,7 +707,7 @@ def _epss_batch(cves):
     answered for without a record scores 0 (and is cached like the others, instead of asked again on every host).
 
     No answer (blocked, timed out, an error status) stops the batch and pauses EPSS requests for 10 minutes, as the KEV
-    download does: cvematch calls this once per host on every verify thread, and on a network that drops first.org
+    download does: a scan calls this for its CVE findings on every verify thread, and on a network that drops first.org
     each host waited out the 20 s timeout again (2,000 hosts / 16 threads: ~40 minutes of a scan)."""
     import requests
     got = {}
@@ -752,7 +752,7 @@ def backfill_kev_epss(s=None, limit=2000):
     s = s or db.get_settings()
     c = db.get_conn()
     cves = [r[0] for r in c.execute("""SELECT DISTINCT vuln_id FROM vulns WHERE vuln_id LIKE 'CVE-%' AND COALESCE(kev,0)=0
-                                        AND COALESCE(epss,0)=0 AND status<>'fixed' LIMIT ?""", (limit,))]
+                                        AND COALESCE(epss,0)=0 AND status NOT IN ('fixed','retired') LIMIT ?""", (limit,))]
     n = 0
     for cve, e in kev_epss(cves, s).items():
         if e["kev"] or e["epss"]:

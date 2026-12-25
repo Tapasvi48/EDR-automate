@@ -33,6 +33,8 @@ Endpoints (all under /api/easm/query):
     GET  builtin/hygiene             data hygiene summary (per dataset and source)
     GET  builtin/sla                 SLA compliance of open findings
 """
+import contextvars
+import functools
 import json
 import re
 import time
@@ -41,7 +43,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import db, ui_active
+from . import db, vulnview
 
 router = APIRouter()
 
@@ -174,13 +176,29 @@ ENTITIES["web"] = {
         ("last_seen", ("Last seen", "{a}.last_seen", "date")),
     ]),
 }
+_FKIND = contextvars.ContextVar("easm_query_findings_kind", default=vulnview.DEFAULT_KIND)
+
+
 class _FindingsWhere(str):
-    """The findings entity's base WHERE: not a telecom roll-up row, and in the request's findings mode
-    (?mode=active|passive|all, easm/ui_active.py; default active) — every query, count, saved query and widget over
-    findings follows the switch."""
+    """The findings entity's base WHERE: not a telecom roll-up row, and of the ?evidence= kind of the request being
+    served (easm/vulnview.py; active by default), so every query, count, value list and widget over findings follows
+    the page's Active / Passive / All switch. The kind is set per request by `_kinded`."""
 
     def format(self, *args, **kw):
-        return f"{str.format(self, *args, **kw)} AND {ui_active.pred(kw.get('a', ''))}"
+        return f"{str.format(self, *args, **kw)} AND {vulnview.evidence_sql(_FKIND.get(), kw.get('a', ''))}"
+
+
+def _kinded(fn):
+    """Endpoint decorator: the request's ?evidence= kind (vulnview.kind) holds for the findings entity while it runs."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kw):
+        req = kw.get("request")
+        tok = _FKIND.set(vulnview.kind(dict(req.query_params)) if req is not None else vulnview.DEFAULT_KIND)
+        try:
+            return fn(*args, **kw)
+        finally:
+            _FKIND.reset(tok)
+    return wrapper
 
 
 ENTITIES["findings"] = {
@@ -743,7 +761,8 @@ def query_schema():
 
 
 @router.get("/api/easm/query/counts")
-def query_counts():
+@_kinded
+def query_counts(request: Request):
     out = []
     for k, e in ENTITIES.items():
         frm = e["from"].format(a="e0", h="e0h")
@@ -753,6 +772,7 @@ def query_counts():
 
 
 @router.get("/api/easm/query/run")
+@_kinded
 def query_run(request: Request):
     p = dict(request.query_params)
     t0 = time.perf_counter()
@@ -768,7 +788,8 @@ def query_run(request: Request):
 
 
 @router.get("/api/easm/query/values")
-def query_values(entity: str = "hosts", field: str = "", q: str = ""):
+@_kinded
+def query_values(request: Request, entity: str = "hosts", field: str = "", q: str = ""):
     e = ENTITIES.get(entity)
     if not e or field not in e["fields"]:
         raise HTTPException(400, "unknown field")
@@ -1015,6 +1036,7 @@ def widget_data(source, chart, group=None, size=8):
 
 
 @router.get("/api/easm/query/widget-data")
+@_kinded
 def widget_data_ep(request: Request):
     p = dict(request.query_params)
     src = {}
@@ -1131,7 +1153,8 @@ async def widgets_order(request: Request):
 
 
 @router.get("/api/easm/query/widgets/{wid}/data")
-def widgets_data(wid: int):
+@_kinded
+def widgets_data(request: Request, wid: int):
     r = db.one("SELECT * FROM dash_widgets WHERE id=?", (wid,))
     if not r:
         raise HTTPException(404, "no such widget")
@@ -1183,16 +1206,16 @@ def hygiene():
     return {"rows": rows, "generated_at": db.iso()}
 
 
-def sla():
+def sla(kind="active"):
     """SLA compliance of open findings per severity (open = open + in progress; compliant = not past its due date),
     plus the finding ids with the most overdue occurrences."""
     from . import workflow
-    s = workflow.sla_summary()
+    s = workflow.sla_summary(kind=kind)
     sev = [{"severity": b["severity"], "sla_days": b["sla_days"], "open": b["open"], "overdue": b["overdue"],
             "compliant": b["open"] - b["overdue"], "due_7d": b["due_7d"],
             "compliant_pct": round(100 * (b["open"] - b["overdue"]) / b["open"], 1) if b["open"] else 100.0}
            for b in s["by_severity"]]
-    rows, _ = workflow.query({"status": "open|in-progress", "overdue": "1"})
+    rows, _ = workflow.query({"status": "open|in-progress", "overdue": "1", "evidence": kind})
     top = {}
     for r in rows:
         if r.get("overdue"):
@@ -1209,5 +1232,6 @@ def builtin_hygiene():
 
 
 @router.get("/api/easm/query/builtin/sla")
-def builtin_sla():
-    return sla()
+def builtin_sla(evidence: str = "active"):
+    from . import vulnview
+    return sla(vulnview.kind({"evidence": evidence}))

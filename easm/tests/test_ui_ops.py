@@ -11,7 +11,6 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from easm import ui_active  # noqa: E402
 from easm import db, server, ui_ops
 
 _TMP = None
@@ -20,18 +19,12 @@ _TOKEN = "ops-test-token"
 
 
 def setUpModule():
-    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
-    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
-    global _MODE_PATCH
-    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
-    _MODE_PATCH.start()
     global _TMP, _ORIG_DB
     _TMP = tempfile.mkdtemp(prefix="easm-ops-test-")
     _ORIG_DB = db.DB_PATH
 
 
 def tearDownModule():
-    _MODE_PATCH.stop()
     _close_conn()
     db.DB_PATH = _ORIG_DB
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -118,8 +111,8 @@ class OpsApiTests(unittest.TestCase):
         c.execute("INSERT INTO ports(ip, port, proto, service, product, version, state, tls, first_seen, last_seen, last_scan_id) VALUES('198.18.1.1',443,'tcp','https','nginx','1.24',?,?,?,?,10)",
                   ("open", tls, _iso(-9), _iso(hours=-2)))
         c.execute("INSERT INTO ports(ip, port, proto, service, state, first_seen, last_seen, last_scan_id) VALUES('198.18.1.2',22,'tcp','ssh','open',?,?,10)", (_iso(-9), _iso(hours=-2)))
-        for vid, ip, port, sev, src, status in (("CVE-2024-6387", "198.18.1.2", 22, "critical", "nmap-vulners", "open"),
-                                                ("CVE-2024-6387", "198.18.1.3", 22, "critical", "nmap-vulners", "open"),
+        for vid, ip, port, sev, src, status in (("CVE-2024-6387", "198.18.1.2", 22, "critical", "nmap-nse", "open"),
+                                                ("CVE-2024-6387", "198.18.1.3", 22, "critical", "nmap-nse", "open"),
                                                 ("HTTP-MISSING-HSTS", "198.18.1.1", 443, "low", "curl", "open"),
                                                 ("SSL-WEAK", "198.18.1.1", 443, "medium", "sslscan", "fixed")):
             c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, last_scan_id)

@@ -120,7 +120,7 @@
     // ---- severity + certificate bars
     const sevParts = SEVS.map(([k, label, bg, text]) => ({ k, label, bg, text, n: n0(F[k]) }));
     const sevCard = card("Open findings by severity", "warning-diamond",
-      `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(F.total, "#vulns?status=open")}</span><span class="text-[12.5px] text-muted">${F.all != null && F.mode !== "all" ? `${F.mode === "passive" ? "passive" : "active"} of ${fmt(F.all)} total · ` : ""}open on ${plural(F.hosts, "host")}${F.kev ? ` · <a href="#vulns?kev=1&status=open" class="text-crit font-medium hover:underline">${fmt(F.kev)} KEV</a>` : ""}</span></div>`
+      `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(F.total, "#vulns?status=open")}</span><span class="text-[12.5px] text-muted">${F.total_all != null && F.kind !== "all" ? `${F.kind === "passive" ? "passive" : "active"} of ${fmt(F.total_all)} total · ` : ""}open on ${plural(F.hosts, "host")}${F.kev ? ` · <a href="#vulns?kev=1&status=open" class="text-crit font-medium hover:underline">${fmt(F.kev)} KEV</a>` : ""}</span></div>`
       + stackBar(sevParts, F.total, (p) => sevLink(p.k)), more("#vulns?status=open", "All findings"));
     const certParts = CERTS.map(([k, label, bg, text]) => ({ k, label, bg, text, n: n0(C[k]) }));
     const certCard = card("Certificate expiry", "certificate",

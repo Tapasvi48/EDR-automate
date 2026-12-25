@@ -21,8 +21,8 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Request
 
-from . import db, evidence
-from .ui_explorer import (NOT_TELCO, PAGE_MAX, nt, Where, _int, _multi, host_source_sql, host_sources, source_tokens)
+from . import db, evidence, vulnview
+from .ui_explorer import (NOT_TELCO, PAGE_MAX, Where, _int, _multi, host_source_sql, host_sources, source_tokens)
 
 router = APIRouter()
 
@@ -106,6 +106,8 @@ def _outer(p):
     tg = [int(x) for x in _multi(p, "target") if x.isdigit()]
     if tg:
         w.add("target", f"a.tid IN ({','.join('?' * len(tg))})", tg)
+    from . import ui_filters
+    ui_filters.apply(w, p, "inventory")
     return w
 
 
@@ -113,7 +115,7 @@ _SORTS = {"name": "LOWER(a.name)", "kind": "a.kind", "risk": "a.risk", "first_se
           "ip": "COALESCE(a.sk, 0)"}
 
 
-def _row_details(rows):
+def _row_details(rows, kind=vulnview.DEFAULT_KIND):
     """Sources and open findings for one page of assets (set queries per type, no per-row look-ups)."""
     by = {k: [r for r in rows if r["kind"] == k] for k in KINDS}
     hsrc = host_sources(sorted({r["ip"] for r in by["host"]}))
@@ -122,7 +124,7 @@ def _row_details(rows):
     if ips:
         qs = ",".join("?" * len(ips))
         for r in db.rows(f"""SELECT v.ip, v.port, COUNT(*) n FROM vulns v WHERE v.ip IN ({qs}) AND v.status='open'
-                             AND {nt()} GROUP BY v.ip, v.port""", ips):
+                             AND {NOT_TELCO} AND {vulnview.evidence_sql(kind, 'v')} GROUP BY v.ip, v.port""", ips):
             fnd[(r["ip"], r["port"])] = r["n"]
             fnd[(r["ip"], None)] = fnd.get((r["ip"], None), 0) + r["n"]
     wsrc, psrc = {}, {}
@@ -193,6 +195,29 @@ def _source_facet(kinds, w):
     return [{"value": k, "n": len(v)} for k, v in sorted(cnt.items(), key=lambda x: (-len(x[1]), x[0]))]
 
 
+def _inventory_values(p, kinds, names, mode_not, w):
+    """?values=<col> on the inventory: distinct values of one column over every other filter (ui_filters)."""
+    from . import ui_filters
+    col = str(p.get("values") or "").lower()
+    if col == "source":
+        def special(_col, s, prm):
+            # count each engine with the very filter ?source=<engine> runs, so a value's count is the rows it returns
+            class _W:   # _source_facet reads one WHERE: the outer filters without the source column's own
+                def sql(self, exclude=()):
+                    return s, prm
+            toks = {e["value"] for e in _source_facet(kinds, _W())} | {"dns", "seed"}
+            out = []
+            for t in sorted(toks):
+                u, uprm = _union(kinds, [t], False)
+                n = db.one(f"SELECT COUNT(*) n FROM {u} a WHERE {s}", uprm + prm)["n"]
+                if n:
+                    out.append({"value": t, "n": n})
+            return out
+        return ui_filters.values(p, "inventory", w, frm="FROM (SELECT 1) _", special=special)
+    u, uprm = _union(kinds, names, mode_not)
+    return ui_filters.values(p, "inventory", w, frm=f"FROM {u} a", frm_prm=uprm)
+
+
 @router.get("/api/easm/explore/inventory")
 def explore_inventory(request: Request):
     t0 = time.perf_counter()
@@ -202,6 +227,8 @@ def explore_inventory(request: Request):
     names = [x.lower() for x in _multi(p, "source") if re.match(r"^[a-z0-9][a-z0-9._-]*$", x.lower())]
     mode_not = str(p.get("source_mode") or "").lower() == "not"
     w = _outer(p)
+    if p.get("values"):
+        return _inventory_values(p, kinds, names, mode_not, w)
     s, prm = w.sql()
     # tab counts: every filter except the type (and new-within-a-week per tab for the highlight toggle)
     week = db.iso(db.now() - timedelta(days=7))
@@ -225,7 +252,7 @@ def explore_inventory(request: Request):
     for r in rows:
         r["is_new"] = (r.get("first_seen") or "") >= week
     out = {"total": total, "page": page, "size": size, "type": typ if typ in KINDS else "all",
-           "rows": _row_details(rows), "tabs": tabs, "tabs_new": tabs_new}
+           "rows": _row_details(rows, vulnview.kind(p)), "tabs": tabs, "tabs_new": tabs_new}
     if names or w.parts:
         ub, ubprm = _union(list(KINDS), [], False)
         out["total_all"] = db.one(f"SELECT COUNT(*) n FROM {ub} a WHERE a.kind IN ({','.join('?' * len(kinds))})", ubprm + kinds)["n"]

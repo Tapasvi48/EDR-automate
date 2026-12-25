@@ -14,7 +14,6 @@ import time
 import unittest
 from unittest import mock
 
-from easm import ui_active  # noqa: E402
 from easm import db, evidence
 
 _TMP = _ORIG = None
@@ -28,11 +27,6 @@ def _close():
 
 
 def setUpModule():
-    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
-    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
-    global _MODE_PATCH
-    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
-    _MODE_PATCH.start()
     global _TMP, _ORIG
     _TMP = tempfile.mkdtemp(prefix="easm-explorer-test-")
     _ORIG = db.DB_PATH
@@ -51,7 +45,6 @@ def setUpModule():
 
 
 def tearDownModule():
-    _MODE_PATCH.stop()
     _close()
     db.DB_PATH = _ORIG
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -330,8 +323,13 @@ class FindingTests(unittest.TestCase):
                                  sorted(r["id"] for r in old["rows"]) if old["total"] <= 25 else len(old["rows"]))
 
     def test_host_facets_and_tokens(self):
-        g = lambda **p: self.c.get("/api/easm/explore/findings", params=p).json()   # noqa: E731
+        # these checks are about the host facets: every finding kind (evidence=all), compared with raw SQL
+        g = lambda **p: self.c.get("/api/easm/explore/findings", params={"evidence": "all", **p}).json()   # noqa: E731
         n_asn = db.one("SELECT COUNT(*) n FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open' AND h.asn='AS64500'")["n"]
+        # the default (active) leaves the passive-only claim out, and says so beside the total
+        act = self.c.get("/api/easm/explore/findings", params={"asn": "AS64500", "facets": 0}).json()
+        self.assertEqual((act["evidence_kind"], act["total"]), ("active", n_asn - 1))
+        self.assertEqual(act["evidence"]["all"], n_asn)
         self.assertEqual(g(asn="AS64500", facets=0)["total"], n_asn)
         self.assertEqual(g(port="443|22", facets=0)["total"], db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND port IN (443,22)")["n"])
         self.assertEqual(g(q="443", facets=0)["total"], db.one("SELECT COUNT(*) n FROM vulns WHERE status='open' AND port=443")["n"])
@@ -358,9 +356,7 @@ class FindingTests(unittest.TestCase):
         out = self.c.get("/api/easm/explore/findings", params={"format": "csv", "status": "all", "evidence": "passive"})
         rows = list(csv.reader(io.StringIO(out.text.lstrip("\ufeff"))))
         self.assertEqual(rows[0][:3], ["IP", "Port", "Hostname"])
-        # ?evidence=passive reads as mode=passive (easm/ui_active.py): every finding without active proof
-        passive = sum(1 for r in db.rows("SELECT source FROM vulns WHERE vuln_id NOT LIKE 'telco-exposure-%'")
-                      if not ui_active.is_active(r["source"]))
+        passive = sum(1 for r in db.rows("SELECT source FROM vulns") if evidence.classify(r["source"]) == "passive")
         self.assertEqual(len(rows) - 1, passive)
         self.assertGreaterEqual(passive, 1)
 

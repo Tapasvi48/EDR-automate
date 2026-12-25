@@ -744,7 +744,7 @@ async function pollStatus() {
   try {
     const s = await api("/scan/status"); state.scan = s; renderProgress(s);
     const dp = $("#dash-scan"); if (dp) renderJobs(dp, (s.jobs || []).filter((j) => j.running));
-    const ov = await api("/overview?mode=active").catch(() => null);   // the nav badge counts active findings
+    const ov = await api("/overview?evidence=active").catch(() => null);   // the nav badge counts active findings
     if (ov) {
       const sub = $("#ws-sub"); if (sub) sub.textContent = `${fmt(ov.targets.n || 0)} seed${(ov.targets.n || 0) === 1 ? "" : "s"} · ${fmt(ov.hosts_up)} live`;
       setBadge("alerts", ov.alerts_open, "crit"); setBadge("vulns", (ov.vulns.critical || 0) + (ov.vulns.high || 0), "serious");
@@ -2611,29 +2611,63 @@ function colCellVals(td) {
   const fv = td.getAttribute("data-fv"); if (fv != null) return fv ? [fv] : [];
   const sel = td.querySelector("select");
   if (sel) { const o = sel.options[sel.selectedIndex]; return o ? [o.text.trim()] : []; }
+  // a value with a sub-line under it ("40 issues" above "by severity …"): the first line is the value
+  const first = td.firstElementChild;
+  if (first && td.children.length > 1 && td.isConnected && getComputedStyle(first).display === "block") { const t = qsCellText(first); if (t) return [t]; }
   const c = td.cloneNode(true);
   c.querySelectorAll("option,select,button,input,script,style,[data-col-filter]").forEach((n) => n.remove());
   const t = qsCellText(c);
   return t ? [t] : [];
 }
+/* A plain table (one that is not drawn by qpage and has no filters of its own) gets a funnel on every column: the
+   value list of that column with counts (over the rows the other column filters keep), a search, Only / several
+   values, and "contains" text — the same popover as the inventory tables (AQ.valuePop) — and removable pills above. */
+const _cfRowOk = (tr, fs, skip) => {
+  const cells = tr.querySelectorAll("td");
+  return Object.entries(fs).every(([k, f]) => {
+    if (k === skip || !f) return true;
+    const i = +k, td = cells[i];
+    if (f.vals && f.vals.length && !colCellVals(td).some((x) => f.vals.includes(x))) return false;
+    if (f.text && !(td ? qsCellText(td) : "").toLowerCase().includes(f.text.toLowerCase())) return false;
+    return true;
+  });
+};
+function _cfApply(table) {
+  const key = table.dataset.columnFilterKey, fs = _tableColFilters.get(key) || {};
+  // a detail row (one cell spanning the table, e.g. an expanded risk) follows the row above it
+  let last = false;
+  table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length > 1) { last = !_cfRowOk(tr, fs); tr.hidden = last; } else tr.hidden = Object.keys(fs).length ? last : false; });
+  table.querySelectorAll("[data-col-filter]").forEach((b) => { const on = !!fs[b.dataset.colFilter]; b.classList.toggle("text-accent", on); b.classList.toggle("bg-accent/10", on); b.classList.toggle("text-muted", !on); const ic = `<i class="${on ? "ph-fill" : "ph"} ph-funnel-simple text-[13px]"></i>`; if (b.dataset.ic !== ic) { b.innerHTML = ic; b.dataset.ic = ic; } });
+  // the active filters as removable pills right above the table
+  const wrap = table.closest(".overflow-x-auto") || table;
+  let strip = wrap.previousElementSibling && wrap.previousElementSibling.matches("[data-cf-pills]") ? wrap.previousElementSibling : null;
+  const act = Object.entries(fs).filter(([, f]) => f && ((f.vals && f.vals.length) || f.text));
+  const heads = [...table.querySelectorAll("thead th")].map((th) => (th.textContent || "").replace(/\s+/g, " ").trim());
+  const html = act.length ? act.map(([i, f]) => `<span class="aq-pill"><button type="button" data-cfe="${i}" class="inline-flex items-center gap-1.5 min-w-0"><span class="k">${esc(heads[+i] || "Column")}${f.text && !(f.vals || []).length ? " contains" : ""}</span><span class="v">${esc((f.vals || []).length ? f.vals.slice(0, 2).join(", ") + (f.vals.length > 2 ? ` +${f.vals.length - 2}` : "") : `“${f.text}”`)}</span></button><button type="button" class="x" data-cfx="${i}" aria-label="Remove filter">${ph("x-circle", "text-[14px]")}</button></span>`).join("")
+    + `<button type="button" data-cfclear class="text-[12px] text-muted hover:text-fg px-1">Clear all</button>` : "";
+  if (!act.length) { if (strip) strip.remove(); return; }
+  if (!strip) { strip = document.createElement("div"); strip.dataset.cfPills = "1"; strip.className = "flex flex-wrap items-center gap-1.5 px-4 py-2 border-b border-border"; wrap.parentNode.insertBefore(strip, wrap); }
+  if (strip.dataset.sig !== html) { strip.innerHTML = html; strip.dataset.sig = html; }
+  strip.querySelectorAll("[data-cfx]").forEach((x) => x.onclick = (e) => { e.stopPropagation(); delete fs[x.dataset.cfx]; _tableColFilters.set(key, fs); _cfApply(table); });
+  strip.querySelectorAll("[data-cfe]").forEach((x) => x.onclick = (e) => { e.stopPropagation(); const b = table.querySelector(`[data-col-filter="${x.dataset.cfe}"]`); if (b) b.click(); });
+  const ca = strip.querySelector("[data-cfclear]"); if (ca) ca.onclick = () => { _tableColFilters.set(key, {}); _cfApply(table); };
+}
 function installTableColumnFilters(root = document) {
   root.querySelectorAll("table").forEach((table) => {
     if (table.dataset.nativeFilters === "1") return;  // qpage tables carry their own filter/sort integrated with pagination
-    const tableKey = table.id || (table.closest(".card,.r7card")?.querySelector("h1,h2,h3,[data-table-title]")?.textContent || "table") + ":" + [...table.querySelectorAll("th")].map((x) => x.textContent.trim()).join("|");
+    if (!table.querySelector("thead th")) return;
+    const tableKey = table.id || (table.closest(".card,.r7card")?.querySelector("h1,h2,h3,[data-table-title]")?.textContent || "table") + ":" + [...table.querySelectorAll("thead th")].map((x) => x.textContent.trim()).join("|");
     table.dataset.columnFilterKey = tableKey;
-    const filters = _tableColFilters.get(tableKey) || {};
     table.querySelectorAll("thead th").forEach((th, i) => {
-      const label = (th.textContent || "").replace(/\s+/g, " ").trim();
-      if (!label || th.querySelector("[data-col-filter]")) return;
+      const c = th.cloneNode(true); c.querySelectorAll(".sr-only,[data-col-filter]").forEach((n) => n.remove());
+      const label = (c.textContent || "").replace(/\s+/g, " ").trim();   // a header with no visible name (expand, actions) gets none
+      if (!label || th.querySelector("[data-col-filter]") || th.querySelector("input[type=checkbox]")) return;
       const b = document.createElement("button"); b.type = "button"; b.dataset.colFilter = String(i); b.title = `Filter ${label}`; b.setAttribute("aria-label", `Filter ${label}`);
-      b.className = `ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle ${filters[i] ? "text-accent bg-accent/10" : "text-muted hover:bg-surface2"}`;
+      b.className = "ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle text-muted hover:bg-surface2";
       b.innerHTML = '<i class="ph ph-funnel-simple text-[13px]"></i>'; th.appendChild(b);
     });
-    const apply = () => table.querySelectorAll("tbody tr").forEach((tr) => {
-      const cells = tr.querySelectorAll("td");
-      tr.hidden = Object.entries(filters).some(([idx, selected]) => selected?.length && !colCellVals(cells[+idx]).some((x) => selected.includes(x)));
-    });
-    apply();
+    const fs = _tableColFilters.get(tableKey);
+    if (fs && Object.keys(fs).length) _cfApply(table);
   });
 }
 if (!window.__tableColumnFilterEvents) {
@@ -2644,16 +2678,21 @@ if (!window.__tableColumnFilterEvents) {
     const table = b.closest("table"), key = table?.dataset.columnFilterKey, idx = b.dataset.colFilter;
     if (!table || !key) return;
     const th = b.closest("th"), label = (th.textContent || "").replace(/\s+/g, " ").trim();
-    const cells = [...table.querySelectorAll("tbody tr")].flatMap((tr) => colCellVals(tr.querySelectorAll("td")[+idx]));
-    const values = [...new Set(cells.filter(Boolean))].sort((a, c) => a.localeCompare(c, undefined, { numeric: true, sensitivity: "base" }));
-    const selected = (_tableColFilters.get(key) || {})[idx] || [];
-    const options = values.map((value) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-col-value value="${esc(value)}" ${selected.includes(value) ? "checked" : ""}/><span class="truncate">${esc(value)}</span></label>`).join("");
-    const pop = qsMenu(b, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(label)}</div><div class="flex gap-2 px-2 py-1 text-[11px]"><button type="button" data-col-select-all class="text-accent">Select all</button><button type="button" data-col-select-none class="text-muted">Clear</button></div><div class="max-h-64 overflow-y-auto">${options || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-col-done class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
-    const update = () => { const fs = _tableColFilters.get(key) || {}; const checked = [...pop.querySelectorAll("[data-col-value]:checked")].map((x) => x.value); if (checked.length === values.length || !checked.length) delete fs[idx]; else fs[idx] = checked; _tableColFilters.set(key, fs); const active = !!fs[idx]; b.className = `ml-1.5 inline-grid place-items-center size-6 rounded-md align-middle ${active ? "text-accent bg-accent/10" : "text-muted hover:bg-surface2"}`; table.querySelectorAll("tbody tr").forEach((tr) => { const cells = tr.querySelectorAll("td"); tr.hidden = Object.entries(fs).some(([col, vals]) => vals?.length && !vals.includes((cells[+col]?.textContent || "").replace(/\s+/g, " ").trim())); }); };
-    pop.querySelectorAll("[data-col-value]").forEach((x) => x.onchange = update);
-    pop.querySelector("[data-col-select-all]").onclick = () => { pop.querySelectorAll("[data-col-value]").forEach((x) => x.checked = true); update(); };
-    pop.querySelector("[data-col-select-none]").onclick = () => { pop.querySelectorAll("[data-col-value]").forEach((x) => x.checked = false); update(); };
-    pop.querySelector("[data-col-done]").onclick = () => pop.remove();
+    const fs = _tableColFilters.get(key) || {}; _tableColFilters.set(key, fs);
+    const counts = {};
+    // counted over the rows the OTHER column filters keep, so the numbers match what picking a value shows
+    table.querySelectorAll("tbody tr").forEach((tr) => { if (tr.querySelectorAll("td").length < 2 || !_cfRowOk(tr, fs, idx)) return; new Set(colCellVals(tr.querySelectorAll("td")[+idx])).forEach((x) => { if (x) counts[x] = (counts[x] || 0) + 1; }); });
+    const values = Object.keys(counts).sort((a, c) => a.localeCompare(c, undefined, { numeric: true, sensitivity: "base" })).map((x) => ({ value: x, n: counts[x] }));
+    const cur = fs[idx] || {};
+    const set = (f) => { if (f && ((f.vals && f.vals.length) || f.text)) fs[idx] = f; else delete fs[idx]; _cfApply(table); };
+    if (window.AQ && AQ.valuePop) {
+      AQ.valuePop(b, { title: label, values, selected: cur.vals || [], contains: cur.text || "",
+        onContains: (t) => set({ vals: (fs[idx] || {}).vals || [], text: t }), onApply: (vals) => set({ vals, text: (fs[idx] || {}).text || "" }), onReset: () => set(null) });
+      return;
+    }
+    const options = values.map((x) => `<label class="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-surface2 cursor-pointer"><input type="checkbox" data-col-value value="${esc(x.value)}" ${(cur.vals || []).includes(x.value) ? "checked" : ""}/><span class="truncate flex-1">${esc(x.value)}</span><span class="text-muted tnum text-[11px]">${x.n}</span></label>`).join("");
+    const pop = qsMenu(b, `<div class="px-2 pt-2 pb-1 text-[11px] text-muted">Filter ${esc(label)}</div><div class="max-h-64 overflow-y-auto">${options || '<div class="px-2 py-2 text-muted">No values available</div>'}</div><div class="border-t border-border mt-1 pt-1 flex justify-end"><button type="button" data-col-done class="btn btn-accent h-8 px-3 text-[12px]">Apply</button></div>`);
+    pop.querySelector("[data-col-done]").onclick = () => { set({ vals: [...pop.querySelectorAll("[data-col-value]:checked")].map((x) => x.value) }); pop.remove(); };
   });
   const obs = new MutationObserver(() => installTableColumnFilters());
   obs.observe(document.getElementById("app") || document.body, { childList: true, subtree: true });
@@ -3638,7 +3677,7 @@ const VIEWS = {
     // the URL is the source of truth (explorer.js writes every filter back to #vulns?…), so a shared link, a reload or
     // the back button lands on exactly the same slice
     const VFACETS = ["port", "service", "asn", "country", "target", "web", "cert"];
-    const F = state.f_vulns = Object.assign({}, DEF, { ex: {}, sort: "", dir: "" });
+    const F = state.f_vulns = Object.assign({}, DEF, { ex: {}, cf: {}, sort: "", dir: "" });
     // honour deep-link filters, e.g. #vulns?kev=1 or #vulns?severity=critical|high, so redirects land pre-filtered
     const _rqv = state.routeQuery || {};
     if (_rqv.q) F.q = _rqv.q;
@@ -3650,12 +3689,13 @@ const VIEWS = {
     if (+_rqv.page > 1) F.page = +_rqv.page;
     if (_rqv.sort) { F.sort = _rqv.sort; F.dir = _rqv.dir === "asc" ? "asc" : "desc"; }
     VFACETS.forEach((k) => { if (_rqv[k]) F.ex[k] = EX.list(_rqv[k]); });
+    Object.keys(_rqv).forEach((k) => { if (/^c[fq]_[a-z_]+$/.test(k) && _rqv[k]) F.cf[k] = _rqv[k]; });   // column funnels (ui_filters)
     const list_ = (x) => String(x).split("|").filter(Boolean);
     if (_rqv.kev != null) { F.exploit = (_rqv.kev === "1" || _rqv.kev === "true") ? ["kev"] : []; F.page = 1; }
     if (_rqv.severity) { F.severity = list_(_rqv.severity); F.page = 1; }
     if (_rqv.status) { F.status = _rqv.status === "all" ? [] : list_(_rqv.status); F.page = 1; }
     if (_rqv.source) { F.engines = list_(_rqv.source); F.page = 1; }
-    // Active / Passive / All (active.js): the URL's mode=, else this page's remembered choice, else active
+    // Active / Passive / All (active.js): the URL's evidence=, else this page's remembered choice, else active
     if (window.FMODE) { const m = FMODE.get("vulns"); F.evidence = m === "all" ? "" : m; }
     else if (_rqv.evidence != null) { F.evidence = _rqv.evidence === "all" ? "" : _rqv.evidence; F.page = 1; }
     if (_rqv.category) { F.category = list_(_rqv.category); F.page = 1; }
@@ -3696,17 +3736,19 @@ const VIEWS = {
     // every filter as URL / API parameters (the column filters, the evidence toggle and the explorer facets)
     const vParams = () => {
       const o = { q: F.q, status: F.status.length === 1 && F.status[0] === "open" ? "" : (F.status.length ? F.status : "all"), severity: F.severity, source: F.engines,
-        category: F.category, exploit: F.exploit, mode: F.evidence === "active" ? "" : (F.evidence || "all"), cve: F.cve, cvss_min: F.cvss, cve_id: F.cveid,
+        category: F.category, exploit: F.exploit, evidence: F.evidence === "active" ? "" : (F.evidence || "all"), cve: F.cve, cvss_min: F.cvss, cve_id: F.cveid,
         asset: F.asset, first_days: F.first, last_days: F.last, sort: F.sort, dir: F.sort ? F.dir : "" };
       VFACETS.forEach((k) => { o[k] = F.ex[k] || []; });
+      Object.entries(F.cf || {}).forEach(([k, x]) => { o[k] = x; });
       return o;
     };
-    const vApi = (o) => { const a = { ...o, status: o.status || "open", mode: o.mode || "active" }; if (a.severity && a.severity.length) a.severity = a.severity.map((x) => (x === "info" ? "info|unknown" : x)); return a; };
+    const vApi = (o) => { const a = { ...o, status: o.status || "open", evidence: o.evidence || "active" }; if (a.severity && a.severity.length) a.severity = a.severity.map((x) => (x === "info" ? "info|unknown" : x)); return a; };
     const paintVFacets = (d) => EX.facetBar($("#v-facets"), { keys: VFACETS, facets: vFacets, get: (k) => F.ex[k] || [], set: (k, vals) => { F.ex[k] = vals; F.page = 1; refresh(); },
       total: d.total, totalAll: d.total_all, noun: `${F.status.length === 1 ? (F.status[0] === "open" ? "open " : F.status[0] === "fixed" ? "fixed " : "") : ""}findings`, took: d.took_ms,
       clearAll: () => { F.ex = {}; F.page = 1; refresh(); } });
     $("#v-csv").onclick = () => EX.download(`/explore/findings?${EX.qs({ ...vApi(vParams()), format: "csv" })}`, `${fmt((vLast && vLast.total) || 0)} findings`);
-    const isOn = (key) => ({ severity: F.severity.length, cve: F.cve || F.cvss || F.cveid, finding: false, asset: F.asset, exploit: F.exploit.length, category: F.category.length,
+    const cfOn = (col) => !!(F.cf["cf_" + col] || F.cf["cq_" + col]);
+    const isOn = (key) => ({ severity: F.severity.length, cve: F.cve || F.cvss || F.cveid || cfOn("cve"), finding: cfOn("name"), asset: F.asset || cfOn("asset"), exploit: F.exploit.length, category: F.category.length,
       first: F.first, last: F.last, source: F.engines.length, status: !(F.status.length === 1 && F.status[0] === "open") })[key];
     const paintHeads = () => v.querySelectorAll("[data-vfh]").forEach((sp) => { sp.innerHTML = fbtn(sp.dataset.vfh, !!isOn(sp.dataset.vfh)); });
     let vSeq = 0;
@@ -3723,6 +3765,21 @@ const VIEWS = {
     };
     /* a column's filter: a small popover with that column's own values (checkboxes, one choice, or text) */
     const openFilter = (anchor, key) => {
+      /* Finding, Asset and CVE: every value of the column from the server (all findings in the current filters), with
+         counts, a search, Only / several, and "contains" (ui_filters: cf_<col> / cq_<col>) */
+      const VCOL = { finding: ["name", "Finding"], asset: ["asset", "Asset"], cve: ["cve", "CVE"] }[key];
+      if (VCOL && window.AQ && AQ.valuePop) {
+        const [col, title] = VCOL;
+        const setCf = (p, x) => { if (x) F.cf[p] = x; else delete F.cf[p]; F.page = 1; refresh(); };
+        const radio = (name, items, cur) => items.map(([k, l]) => `<label class="row"><input type="radio" name="vt-${name}" data-vt="${name}" value="${esc(k)}" ${String(cur) === String(k) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/><span class="text-[12.5px]">${esc(l)}</span></label>`).join("");
+        AQ.valuePop(anchor, { title, load: (s) => EX.colValues("/explore/findings", col, vApi(vParams()), s), mono: col === "cve",
+          selected: String(F.cf["cf_" + col] || "").split("|").filter(Boolean), contains: F.cf["cq_" + col] || "",
+          top: key === "cve" ? `<div class="grid grid-cols-2 gap-x-1"><div>${radio("cve", [["", "Any identifier"], ["only", "Has a CVE"], ["none", "No CVE"]], F.cve)}</div><div>${radio("cvss", [["", "Any CVSS"], ["9", "CVSS ≥ 9.0"], ["7", "CVSS ≥ 7.0"], ["4", "CVSS ≥ 4.0"]], F.cvss)}</div></div>` : "",
+          wireTop: (pop, close) => pop.querySelectorAll("[data-vt]").forEach((x) => x.onchange = () => { F[x.dataset.vt] = x.value; F.page = 1; close(); refresh(); }),
+          onContains: (t) => setCf("cq_" + col, t), onApply: (vals) => setCf("cf_" + col, vals.join("|")),
+          onReset: () => { delete F.cf["cf_" + col]; delete F.cf["cq_" + col]; if (key === "cve") Object.assign(F, { cve: "", cvss: "", cveid: "" }); if (key === "asset") F.asset = ""; F.page = 1; refresh(); } });
+        return;
+      }
       const checks = (name, items, sel) => `<div class="px-1 pb-1 max-h-60 overflow-y-auto">${items.length ? items.map(([k, l]) => `<label class="flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-surface2 cursor-pointer"><input type="checkbox" data-c="${name}" value="${esc(k)}" ${sel.includes(k) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/><span class="truncate">${esc(l)}</span></label>`).join("") : `<div class="px-2 py-2 text-[12px] text-muted">No values yet.</div>`}</div>`;
       const radios = (name, items, cur) => `<div class="px-1 pb-1">${items.map(([k, l]) => `<label class="flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-surface2 cursor-pointer"><input type="radio" name="vf-${name}" data-r="${name}" value="${esc(k)}" ${String(cur) === String(k) ? "checked" : ""} class="size-4 accent-[#2b4bf2]"/><span>${esc(l)}</span></label>`).join("")}</div>`;
       const sub = (t) => `<div class="px-3 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">${t}</div>`;
@@ -3766,7 +3823,7 @@ const VIEWS = {
         if (k === "kev") F.exploit = F.exploit.length === 1 && F.exploit[0] === "kev" ? [] : ["kev"];
         else F.severity = F.severity.includes(k) ? F.severity.filter((x) => x !== k) : [...F.severity, k];
         F.page = 1; refresh(); });
-      const es = d.evidence || {}, ms = d.modes || null;
+      const es = d.evidence || {}, ms = d.evidence || null;   // counts of every filter but the choice (vulnview)
       const passiveElsewhere = F.evidence === "active" && !d.rows.length && ((ms ? ms.passive : es.passive) || 0) > 0;
       $("#v-total").textContent = fmt(d.total);
       // Active / Passive / All (active.js): counts of every filter except the mode; a switch re-renders the page so the
@@ -3794,11 +3851,13 @@ const VIEWS = {
         ...(F.asset ? [chipB(`Asset: ${F.asset}`, () => { F.asset = ""; })] : []),
         ...(F.first ? [chipB(`First seen: ${DAYL[F.first]}`, () => { F.first = ""; })] : []),
         ...(F.last ? [chipB(`Last seen: ${DAYL[F.last]}`, () => { F.last = ""; })] : []),
+        ...Object.entries(F.cf || {}).filter(([, x]) => x).map(([p, x]) => { const c = p.slice(3), nm = { name: "Finding", asset: "Asset", cve: "CVE" }[c] || c, vs = String(x).split("|").map((y) => (y === "__empty__" ? "(blank)" : y));
+          return chipB(p.startsWith("cq_") ? `${nm} contains “${x}”` : `${nm}: ${vs.slice(0, 2).join(", ")}${vs.length > 2 ? ` +${vs.length - 2}` : ""}`, () => { delete F.cf[p]; }); }),
       ];
       $("#v-chips").innerHTML = chips.length ? chips.map((ch, i) => `<button data-chip="${i}" class="inline-flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-full border border-accent/30 bg-accent/[.07] text-[12px] text-accent hover:bg-accent/15 transition-colors">${esc(ch.label)}${ph("x", "text-[11px]")}</button>`).join("")
         + `<button id="v-clear" class="h-7 px-2 text-[12px] text-muted hover:text-fg">Clear all</button>` : "";
       $("#v-chips").querySelectorAll("[data-chip]").forEach((b) => b.onclick = () => { chips[+b.dataset.chip].clear(); F.page = 1; refresh(); });
-      const clr = $("#v-clear"); if (clr) clr.onclick = () => { Object.assign(F, { ...DEF, evidence: F.evidence, status: ["open"], severity: [], engines: [], category: [], exploit: [], ex: {} }); $("#v-q").value = ""; refresh(); };
+      const clr = $("#v-clear"); if (clr) clr.onclick = () => { Object.assign(F, { ...DEF, evidence: F.evidence, status: ["open"], severity: [], engines: [], category: [], exploit: [], ex: {}, cf: {} }); $("#v-q").value = ""; refresh(); };
       const any = chips.length || F.q || F.evidence;
       const rowTr = (r) => {
         const cve = /^CVE-/i.test(r.vuln_id);
@@ -4047,9 +4106,10 @@ const VIEWS = {
     // Server mode over /explore/hosts: search, column filters, facets, sort, paging and CSV run in SQLite over every
     // host (explorer.js keeps them in the URL). The seed-scope deep links (ips / domain / target / cidr / new30) pass through.
     const ipsFetch = EX.qfetch({ v, route: "qips", key: "qips", path: "/explore/hosts", heads: QIP_HEADS, noun: "IP addresses",
-      colParams: { "Sources": "source", "Tags": "tag", "ASN": "asn", "Operating System": "os", "Network": "netname", "Attribution": "attribution" },
+      colKeys: { "IP Address": "ip", "Sources": "source", "IP Version": "version", "Network": "netname", "ASN": "asn", "Owner / Organization": "org", "Operating System": "os",
+        "VirusTotal": "vt", "Attribution": "attribution", "Tags": "tag" }, quick: ["severity", "port", "asn", "target"],
       sortMap: { 0: "ip", 3: "netname", 4: "asn", 5: "org", 6: "os_guess", 10: "attribution" },
-      facets: ["severity", "kev", "port", "service", "asn", "country", "target", "web", "cert"], extraFacets: ["source", "os", "netname", "attribution", "tag"],
+      facets: ["severity", "kev", "port", "service", "asn", "country", "target", "web", "cert"], extraFacets: [],
       scope: ["ips", "domain", "cidr", "new30", "watched", "vt", "critical"] });
     v = ipsFetch.host;
     await qpage(v, "qips", "All IP Addresses", "IPADDRESS", QIP_HEADS, "IP Address",
@@ -4079,9 +4139,10 @@ const VIEWS = {
     // exported in SQLite (explorer.js keeps the filters in the URL, so #qservices?port=3389 links straight to RDP).
     const SVC_HEADS = ["IP Address", "ASN", "Port Number", "Protocol", "Hostname", "Service Name", "Product / Version", "Sources", "Response", "Risk", "First Seen", "Last Seen"];
     const svcFetch = EX.qfetch({ v, route: "qservices", key: "qsvc", path: "/explore/services", heads: SVC_HEADS, noun: "services",
-      colParams: { "Port Number": "port", "Protocol": "proto", "ASN": "asn", "Service Name": "service", "Product / Version": "product", "Sources": "source" },
+      colKeys: { "IP Address": "ip", "ASN": "asn", "Port Number": "port", "Protocol": "proto", "Hostname": "hostname", "Service Name": "service", "Product / Version": "version",
+        "Sources": "source", "Response": "response", "Risk": "risk", "First Seen": "first_seen", "Last Seen": "last_seen" }, quick: ["port", "service", "severity", "target"],
       sortMap: { 0: "ip", 1: "asn", 2: "port", 3: "proto", 4: "hostname", 5: "service", 6: "product", 9: "risk", 10: "first_seen", 11: "last_seen" },
-      facets: ["severity", "kev", "port", "service", "product", "asn", "country", "target", "web", "cert"], extraFacets: ["proto", "source"],
+      facets: ["severity", "kev", "port", "service", "product", "asn", "country", "target", "web", "cert"], extraFacets: [],
       scope: ["state", "ip", "risky", "new", "evidence"] });
     const host_ = svcFetch.host;
     await qpage(host_, "qsvc", "All Network Services", "NETWORKSERVICE", SVC_HEADS, "Port Number",

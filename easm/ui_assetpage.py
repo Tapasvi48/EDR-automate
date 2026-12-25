@@ -21,7 +21,7 @@ import json
 
 from fastapi import APIRouter, HTTPException
 
-from . import db, ui_active
+from . import db
 from .ui_certweb import cert_from
 
 router = APIRouter()
@@ -269,14 +269,18 @@ def _scans_for(ip, h, ports, vulns, web, commands_scan_ids):
 
 
 @router.get("/api/easm/host/{ip}/detail")
-def host_detail_extra(ip: str):
+def host_detail_extra(ip: str, evidence: str = "active"):
+    """Asset page extras. counts.vulns_open / by_severity / kev count the open findings of ?evidence=active (default)
+    | passive | all (easm/vulnview.py); vulns_open_active / vulns_open_all are always given. History lists every
+    finding except retired version-only CVEs."""
+    from . import vulnview
+    kind = vulnview.kind({"evidence": evidence})
     h = db.one("SELECT ip, ip_num, target_id, hostname, asn, asn_holder, org, first_seen, last_seen, last_scan_id FROM hosts WHERE ip=?", (ip,))
     if not h:
         raise HTTPException(404, "Unknown host")
     ports = db.rows("SELECT port, proto, service, product, version, state, tls, risk, first_seen, last_seen, last_scan_id FROM ports WHERE ip=? ORDER BY port", (ip,))
-    # the request's findings mode (?mode=active|passive|all, easm/ui_active.py; default active)
-    vulns = db.rows(f"""SELECT id, port, vuln_id, name, severity, status, kev, first_seen, last_seen, last_scan_id FROM vulns
-                       WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' AND {ui_active.pred()}""", (ip,))
+    vulns = db.rows(f"""SELECT id, port, vuln_id, name, severity, status, kev, first_seen, last_seen, last_scan_id, source, confidence
+                       FROM vulns WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' AND status<>'{vulnview.RETIRED}'""", (ip,))
     web = db.rows("SELECT port, scheme, title, tls, first_seen, last_seen, last_scan_id FROM web WHERE ip=? ORDER BY port", (ip,))
     certs = _certificates(ip, ports, web)
     related = _related(ip, h, certs)
@@ -284,12 +288,15 @@ def host_detail_extra(ip: str):
     commands = _commands(ip, hostnames)
     scans = _scans_for(ip, h, ports, vulns, web, [s["scan_id"] for s in commands["scans"]])
     history = _history(ip, h, ports, vulns, web, certs, scans)
-    open_v = [v for v in vulns if v.get("status") == "open"]
+    open_all = [v for v in vulns if vulnview.is_open(v)]
+    open_act = [v for v in open_all if vulnview.is_active(v)]
+    open_v = {"active": open_act, "all": open_all, "passive": [v for v in open_all if not vulnview.is_active(v)]}[kind]
     counts = {
         "services": sum(1 for p in ports if p.get("state") == "open"),
         "ports": len(ports),
         "vulns": len(vulns),
-        "vulns_open": len(open_v),
+        "vulns_open": len(open_v), "vulns_open_active": len(open_act), "vulns_open_all": len(open_all),
+        "evidence_kind": kind,
         "by_severity": {s: sum(1 for v in open_v if v.get("severity") == s) for s in _SEV_ORDER},
         "kev": sum(1 for v in open_v if v.get("kev")),
         "certificates": len(certs),
@@ -298,8 +305,6 @@ def host_detail_extra(ip: str):
         "related": sum(g["count"] for g in related["certificate"]) + related["subnet"]["count"]
                    + related["asn"]["count"] + related["seed"]["count"],
         "commands": commands["total"],
-        "finding_modes": ui_active.counts("ip=? AND status='open'", (ip,)),
-        "mode": ui_active.current(),
     }
     for c in certs:
         c.pop("issuer_raw", None)

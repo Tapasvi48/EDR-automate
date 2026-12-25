@@ -1,5 +1,5 @@
 """Finding confidence (confirmed / likely / possible) and the 0-100 priority model, on recorded finding shapes the
-engines emit (nmap NSE, nmap vulners, the console's CVE matcher, InternetDB, Nessus import, service exposure)."""
+engines emit (nmap NSE, the retired version-only engines, InternetDB, Nessus import, service exposure)."""
 import json
 import os
 import shutil
@@ -57,38 +57,20 @@ def cve_match(vid="CVE-2023-38408", cpe="cpe:2.3:a:openbsd:openssh:8.2p1:*:*:*:*
 
 
 class ConfidenceTests(unittest.TestCase):
-    def test_exact_version_match_is_likely(self):
-        conf, why = confidence.assess(cve_match(), {"product": "OpenSSH", "version": "8.2p1", "extrainfo": "protocol 2.0"})
-        self.assertEqual(conf, "likely")
-        self.assertIn("exact version", why)
-
-    def test_distro_build_is_possible_and_says_backport(self):
-        for port in ({"product": "OpenSSH", "version": "8.2p1 Ubuntu 4ubuntu0.11", "extrainfo": "Ubuntu Linux; protocol 2.0"},
-                     {"product": "Apache httpd", "version": "2.4.41", "extrainfo": "(Ubuntu)"},
-                     {"product": "OpenSSH", "version": "7.9p1 Debian 10+deb10u2"},
-                     {"product": "Apache httpd", "version": "2.4.6", "extrainfo": "(CentOS) OpenSSL/1.0.2k-fips"},
-                     {"product": "OpenSSH", "version": "7.4", "extrainfo": "protocol 2.0; el7"}):
-            conf, why = confidence.assess(cve_match(), port)
-            self.assertEqual(conf, "possible", port)
-            self.assertIn("backport", why)
-
-    def test_kev_lifts_a_distro_match_to_likely_but_keeps_the_caveat(self):
-        conf, why = confidence.assess(cve_match(kev=1), {"product": "Apache httpd", "version": "2.4.41", "extrainfo": "(Ubuntu)"})
-        self.assertEqual(conf, "likely")
-        self.assertIn("KEV", why)
-        self.assertIn("backport", why)
-
-    def test_imprecise_version_is_possible(self):
-        for ver in ("2", "5.X", "2.0 - 2.6", "< 1.2", "1.x or later"):
-            conf, _ = confidence.assess(cve_match(cpe=""), {"product": "Apache httpd", "version": ver})
-            self.assertEqual(conf, "possible", ver)
-
-    def test_nmap_vulners_uses_its_own_product_text(self):
-        v = {"vuln_id": "CVE-2021-41773", "source": "nmap-vulners", "kev": 0,
-             "info": json.dumps({"cpe": "cpe:/a:apache:http_server:2.4.49", "product": "Apache httpd 2.4.49"})}
-        self.assertEqual(confidence.assess(v)[0], "likely")
-        v["info"] = json.dumps({"cpe": "cpe:/a:apache:http_server:2.4.41", "product": "Apache httpd 2.4.41 (Ubuntu)"})
-        self.assertEqual(confidence.assess(v)[0], "possible")
+    def test_version_only_cves_are_never_likely(self):
+        """A CVE claimed from a product version is not evidence (owner, Dec 24): exact version, KEV or not, nmap vulners
+        or the CVE matcher, it is `possible` and its why says it is not counted."""
+        ports = ({"product": "OpenSSH", "version": "8.2p1", "extrainfo": "protocol 2.0"},
+                 {"product": "Apache httpd", "version": "2.4.41", "extrainfo": "(Ubuntu)"}, {})
+        for port in ports:
+            for v in (cve_match(), cve_match(kev=1),
+                      {"vuln_id": "CVE-2021-41773", "source": "nmap-vulners", "kev": 1,
+                       "info": json.dumps({"cpe": "cpe:/a:apache:http_server:2.4.49", "product": "Apache httpd 2.4.49"})}):
+                conf, why = confidence.assess(v, port)
+                self.assertEqual(conf, "possible", (v, port))
+                self.assertIn("Version match only", why)
+                self.assertIn("not counted", why)
+                self.assertEqual(priority.score(dict(v, confidence=conf)), 0)
 
     def test_probes_are_confirmed(self):
         cases = [
@@ -183,6 +165,7 @@ class StoredModelTests(unittest.TestCase):
 
     def setUp(self):
         _fresh()
+        db.set_settings({"vuln_priority_enabled": "1"})   # the scorer is off by default; these tests exercise it
         self.s = db.get_settings()
         self.n = mock.patch.object(scanner.notify, "dispatch", return_value={})
         self.n.start()
@@ -198,38 +181,33 @@ class StoredModelTests(unittest.TestCase):
         rec = {"ports": [dict(p) for p in ports], "vulns": [dict(v) for v in vulns], "web": [], "hostname": ""}
         return scanner._apply_host(sid, self.IP, rec, self.s, first, target_id=1)
 
-    def test_scan_stores_confidence_priority_and_default_view_shows_likely(self):
-        ssh = {"port": 22, "proto": "tcp", "service": "ssh", "product": "OpenSSH", "version": "8.2p1 Ubuntu 4ubuntu0.11",
-               "extrainfo": "Ubuntu Linux; protocol 2.0", "source": "nmap"}
+    def test_scan_stores_confidence_priority_and_default_view_shows_active_only(self):
         web = {"port": 80, "proto": "tcp", "service": "http", "product": "Apache httpd", "version": "2.4.49", "source": "nmap"}
         cm = dict(cve_match("CVE-2021-41773", "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"), port=80)
-        ssh_cm = dict(cve_match(), port=22)
-        self.apply(1, [ssh, web], [cm, ssh_cm])
+        nse = {"port": 80, "vuln_id": "CVE-2011-3192", "name": "Apache byterange DoS", "severity": "high", "cvss": 7.8,
+               "source": "nmap-nse", "kev": 0, "epss": 0, "info": {"script": "http-vuln-cve2011-3192", "state": "VULNERABLE"}}
+        idb = {"port": 0, "vuln_id": "CVE-2020-1", "name": "claimed", "severity": "high", "cvss": 7.5, "source": "internetdb",
+               "kev": 0, "epss": 0}
+        self.apply(1, [web], [cm, nse, idb])
         rows = {r["vuln_id"]: r for r in db.rows("SELECT * FROM vulns")}
-        self.assertEqual(rows["CVE-2021-41773"]["confidence"], "likely")
-        self.assertEqual(rows["CVE-2023-38408"]["confidence"], "possible")
-        self.assertTrue(rows["CVE-2021-41773"]["confidence_why"])
-        self.assertGreater(rows["CVE-2021-41773"]["priority"], rows["CVE-2023-38408"]["priority"])
-        # A CVE matched by product version only is not active proof (the user's rule, easm/ui_active.py): the default
-        # (active) view lists neither version match; the passive view lists both, the exact-version one still "likely".
-        d = api().get("/api/easm/vulns", params={"evidence": "active"}).json()
-        self.assertEqual({r["vuln_id"] for r in d["rows"]}, set())
-        self.assertEqual(api().get("/api/easm/vulns").json()["total"], 0)
-        d = api().get("/api/easm/vulns", params={"mode": "passive"}).json()
-        ids = {r["vuln_id"] for r in d["rows"]}
-        self.assertEqual(ids, {"CVE-2021-41773", "CVE-2023-38408"})
-        self.assertEqual(d["modes"], {"active": 0, "passive": 2, "all": 2})
-        self.assertEqual(d["confidence"], {"confirmed": 0, "likely": 1, "possible": 1})
-        self.assertEqual(d["evidence"]["active"], 1)
-        self.assertTrue(all(r["fmode"] == "passive" and r["fmode_why"] == "version_match" for r in d["rows"]))
+        self.assertEqual(rows["CVE-2011-3192"]["confidence"], "confirmed")
+        self.assertEqual(rows["CVE-2020-1"]["confidence"], "possible")
+        self.assertGreater(rows["CVE-2011-3192"]["priority"], rows["CVE-2020-1"]["priority"])
+        # the API's default view is active: the probe-proved finding only
+        d = api().get("/api/easm/vulns").json()
+        self.assertEqual({r["vuln_id"] for r in d["rows"]}, {"CVE-2011-3192"})
+        self.assertEqual(d["evidence_kind"], "active")
         row = d["rows"][0]
         for k in ("confidence", "confidence_why", "priority", "priority_band", "shown_by_default"):
             self.assertIn(k, row)
+        allv = api().get("/api/easm/vulns", params={"evidence": "all"}).json()
+        self.assertIn("CVE-2020-1", {r["vuln_id"] for r in allv["rows"]})
 
     def test_criticality_raises_stored_priority(self):
         web = {"port": 80, "proto": "tcp", "service": "http", "product": "Apache httpd", "version": "2.4.49", "source": "nmap"}
-        cm = dict(cve_match("CVE-2021-41773", "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"), port=80)
-        self.apply(1, [web], [cm])
+        nse = {"port": 80, "vuln_id": "CVE-2011-3192", "name": "Apache byterange DoS", "severity": "high", "cvss": 7.8,
+               "source": "nmap-nse", "kev": 0, "epss": 0, "info": {"script": "http-vuln-cve2011-3192", "state": "VULNERABLE"}}
+        self.apply(1, [web], [nse])
         before = db.one("SELECT priority FROM vulns")["priority"]
         db.get_conn().execute("UPDATE targets SET criticality='high'")
         priority.refresh([self.IP])
@@ -249,3 +227,13 @@ class StoredModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PriorityOffByDefault(unittest.TestCase):
+    def test_scoring_is_off_unless_enabled(self):
+        _fresh()
+        from easm import priority
+        self.assertEqual(db.DEFAULT_SETTINGS["vuln_priority_enabled"], "0")
+        self.assertFalse(priority.enabled())
+        self.assertEqual(priority.refresh(), 0)
+

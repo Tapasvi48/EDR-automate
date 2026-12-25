@@ -9,7 +9,6 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
-from easm import ui_active  # noqa: E402
 from easm import auth, db
 
 PW = "correct-horse-battery"
@@ -18,18 +17,12 @@ _ORIG_DB = None
 
 
 def setUpModule():
-    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
-    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
-    global _MODE_PATCH
-    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
-    _MODE_PATCH.start()
     global _TMP, _ORIG_DB
     _TMP = tempfile.mkdtemp(prefix="easm-exposure-test-")
     _ORIG_DB = db.DB_PATH
 
 
 def tearDownModule():
-    _MODE_PATCH.stop()
     _close()
     db.DB_PATH = _ORIG_DB
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -78,7 +71,7 @@ def _seed():
              ("10.0.0.2", 443, "X-5", "info", "open", 0), ("10.0.0.2", 443, "CVE-6", "critical", "fixed", 1),
              ("10.0.0.1", 23, "telco-exposure-ss7", "critical", "open", 0), ("10.0.1.1", 443, "CVE-7", "high", "open", 1)]
     for ip, port, vid, sev, st, kev in vulns:
-        x("INSERT INTO vulns(ip,port,vuln_id,name,severity,status,kev) VALUES (?,?,?,?,?,?,?)", (ip, port, vid, vid + " name", sev, st, kev))
+        x("INSERT INTO vulns(ip,port,vuln_id,name,severity,status,kev,source) VALUES (?,?,?,?,?,?,?,'nuclei')", (ip, port, vid, vid + " name", sev, st, kev))
     changes = [(1, "10.0.0.2", None, "new_host"),                               # old scan: not counted
                (2, "10.0.0.1", 23, "new_port"), (2, "10.0.0.2", 22, "closed_port"), (2, "10.0.0.2", 21, "port_closed"),
                (2, "10.0.0.1", 23, "new_vuln"), (2, "10.0.0.1", 443, "cert_expiring"), (2, "10.0.0.2", None, "web-page-changed"),
@@ -201,7 +194,7 @@ class ExposureApiTests(unittest.TestCase):
                 c.execute("INSERT INTO ports(ip,port,proto,service,risk,state,tls) VALUES (?,?,'tcp','svc',?,'open',?)",
                           (ip, port, 85 if port == 6379 else 10, _tls(i % 120) if port == 443 else None))
             if i % 3 == 0:
-                c.execute("INSERT INTO vulns(ip,port,vuln_id,name,severity,status) VALUES (?,443,'CVE-X','x','high','open')", (ip,))
+                c.execute("INSERT INTO vulns(ip,port,vuln_id,name,severity,status,source) VALUES (?,443,'CVE-X','x','high','open','nuclei')", (ip,))
         c.execute("COMMIT")
         from easm import ui_exposure
         t = time.perf_counter()

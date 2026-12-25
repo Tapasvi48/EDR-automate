@@ -13,7 +13,6 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from easm import ui_active  # noqa: E402
 from easm import db, server, ui_assetpage
 
 _TMP = None
@@ -22,18 +21,12 @@ _TOKEN = "assetpage-test-token"
 
 
 def setUpModule():
-    # These tests predate the Active / Passive / All switch (easm/ui_active.py) and check counts over every finding,
-    # so they run with the "all" default; test_ui_active.py covers the active default and the three modes.
-    global _MODE_PATCH
-    _MODE_PATCH = mock.patch.object(ui_active, "DEFAULT", "all")
-    _MODE_PATCH.start()
     global _TMP, _ORIG_DB
     _TMP = tempfile.mkdtemp(prefix="easm-assetpage-test-")
     _ORIG_DB = db.DB_PATH
 
 
 def tearDownModule():
-    _MODE_PATCH.stop()
     _close_conn()
     db.DB_PATH = _ORIG_DB
     shutil.rmtree(_TMP, ignore_errors=True)
@@ -127,8 +120,11 @@ class AssetPageApiTests(unittest.TestCase):
         self.c.execute("""INSERT INTO web(ip, port, scheme, url, status, title, tls, first_seen, last_seen)
                           VALUES('10.1.0.5', 9443, 'https', 'https://10.1.0.5:9443/', 200, 'Admin', ?, ?, ?)""",
                        (json.dumps({"subject": "CN=admin.example", "issuer": "Self", "self_signed": True, "serial": "s9443", "expires": _iso(-2)}), _iso(-5), _iso(0)))
-        self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, status, kev, first_seen, last_seen, last_scan_id)
-                          VALUES('10.1.0.5', 443, 'CVE-2024-0001', 'Bad thing', 'critical', 'open', 1, ?, ?, 1)""", (_iso(-3), _iso(0)))
+        self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, status, kev, first_seen, last_seen, last_scan_id, source)
+                          VALUES('10.1.0.5', 443, 'CVE-2024-0001', 'Bad thing', 'critical', 'open', 1, ?, ?, 1, 'nuclei')""", (_iso(-3), _iso(0)))
+        # an open third-party claim: counted only with evidence=all (easm/vulnview.py)
+        self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, status, kev, first_seen, last_seen, last_scan_id, source)
+                          VALUES('10.1.0.5', 443, 'CVE-2019-9999', 'Claimed', 'high', 'open', 0, ?, ?, 1, 'internetdb')""", (_iso(-3), _iso(0)))
         self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, status, first_seen, last_seen, last_scan_id)
                           VALUES('10.1.0.5', 22, 'SSH-WEAK', 'Weak ssh', 'low', 'fixed', ?, ?, 1)""", (_iso(-9), _iso(-1)))
         self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, status, first_seen, last_seen)
@@ -223,8 +219,9 @@ class AssetPageApiTests(unittest.TestCase):
         c = d["counts"]
         self.assertEqual(c["services"], 2)
         self.assertEqual(c["ports"], 3)
-        self.assertEqual(c["vulns"], 2)                                # telco-exposure rows are not findings
-        self.assertEqual(c["vulns_open"], 1)
+        self.assertEqual(c["vulns"], 3)                                # telco-exposure rows are not findings
+        self.assertEqual(c["vulns_open"], 1)                           # active by default: the InternetDB claim is not
+        self.assertEqual((c["vulns_open_active"], c["vulns_open_all"]), (1, 2))
         self.assertEqual(c["by_severity"]["critical"], 1)
         self.assertEqual(c["kev"], 1)
         self.assertEqual(c["certificates"], 2)

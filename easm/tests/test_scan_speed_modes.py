@@ -14,7 +14,8 @@ class NmapModes(unittest.TestCase):
         self.assertNotIn("-O", c)
         scripts = c[c.index("--script") + 1]
         self.assertNotIn("default", scripts)
-        self.assertIn("vulners", scripts)
+        self.assertNotIn("vulners", scripts)   # a version-only CVE is no finding (easm/vulnview.py)
+        self.assertIn("ssl-heartbleed", scripts)
         # 20 s killed slow vulnerability scripts before they printed (owner: "nmap finds no vulnerabilities now")
         self.assertEqual(c[c.index("--script-timeout") + 1], "30s")
 
