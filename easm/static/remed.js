@@ -494,7 +494,7 @@
         <div class="text-[30px] font-semibold tnum text-fg leading-tight mt-2">${val}</div>${sub ? `<div class="text-[12px] text-muted mt-1">${sub}</div>` : ""}</div>`;
       host.querySelector("[data-vk]").innerHTML = [
         card("Overall risk score", S.overall_score.toFixed(1), `out of 10 · threshold ${S.threshold}%`, `<a href="#riskconfig" class="size-7 grid place-items-center rounded-md text-muted hover:text-accent hover:bg-surface2" title="Risk score configuration" aria-label="Risk score configuration">${ph("pencil-simple", "text-[15px]")}</a>`),
-        card("Unresolved vulnerabilities", fmt(S.unresolved), `${fmt(S.kev)} known exploited`),
+        card("Unresolved vulnerabilities", fmt(S.unresolved), S.modes ? `${fmt(S.modes.active)} active · ${fmt(S.modes.all)} total · ${fmt(S.kev)} KEV` : `${fmt(S.kev)} known exploited`),
         card("Critical findings", fmt(S.critical.total), `${fmt(S.critical.prioritized)} prioritized · ${fmt(S.critical.without_plan)} without a plan`),
         card("Active remediation plans", fmt(S.active_plans), `${fmt(S.funnel.planned)} of ${fmt(S.funnel.prioritized)} prioritized in a plan`),
       ].join("");

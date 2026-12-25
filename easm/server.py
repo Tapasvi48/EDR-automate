@@ -96,6 +96,7 @@ from . import ui_asset as _ui_asset; app.include_router(_ui_asset.router)   # as
 from . import ui_remed as _ui_remed; app.include_router(_ui_remed.router)   # Remediation Hub, vulnerability funnel, remediation plans, risk configuration
 from . import ui_query as _ui_query; app.include_router(_ui_query.router)   # Queries: builder, saved queries + trends, widgets
 from . import ui_ops as _ui_ops; app.include_router(_ui_ops.router)   # Scan Records, Logbook, Rules & alerts, Domain security (read-only)
+from . import ui_active as _ui_active; app.include_router(_ui_active.router)   # Active / Passive / All switch counts (classifier: easm/vulnview.py)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
 

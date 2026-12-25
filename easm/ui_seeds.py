@@ -32,7 +32,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import Response
 
-from . import db
+from . import db, vulnview
 
 router = APIRouter()
 
@@ -532,7 +532,7 @@ def _sev_label(rank):
     return "unspecified"
 
 
-def discoveries_all():
+def discoveries_all(kind=vulnview.DEFAULT_KIND):
     """Every external discovery: live hosts outside every IP / CIDR / range seed, sub-domain names that are not seeds
     themselves, and attribution proposals; each with severity, review status, dates and owner."""
     ensure()
@@ -542,7 +542,7 @@ def discoveries_all():
     seed_names = {str(t["value"]).strip().lower() for t in seeds if db.parse_scope(t["value"])[0] == "host"}
     sev_ip = {r["ip"]: r["r"] for r in db.rows(f"""SELECT v.ip, MAX(CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4
                      WHEN 'medium' THEN 3 WHEN 'low' THEN 2 WHEN 'info' THEN 1 ELSE 0 END) r FROM vulns v
-                     WHERE v.status='open' AND {NOT_TELCO} GROUP BY v.ip""")}
+                     WHERE v.status='open' AND {NOT_TELCO} AND {vulnview.evidence_sql(kind, 'v')} GROUP BY v.ip""")}
     review = {(r["kind"], r["value"]): r for r in db.rows("SELECT * FROM asset_review")}
     out = {}
 
@@ -617,7 +617,7 @@ def _day(v):
 def discoveries(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
-    rows = discoveries_all()
+    rows = discoveries_all(vulnview.kind(p))   # severity of the ?evidence= findings (easm/vulnview.py)
     month_ago = db.iso(db.now() - timedelta(days=30))
     kpis = {"not_reviewed": sum(1 for r in rows if r["status"] == "not_reviewed"),
             "critical": sum(1 for r in rows if r["severity"] == "critical"),

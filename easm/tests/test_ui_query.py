@@ -60,7 +60,7 @@ class Base(unittest.TestCase):
         self.c.execute("""INSERT INTO ports(ip, port, proto, service, product, state, tls, risk, first_seen, last_seen)
                           VALUES(?,?,?,?,?,'open',?,?,?,?)""", (ip, port, proto, service, product, json.dumps(tls) if tls else None, risk, _iso(-30), _iso(0)))
 
-    def vuln(self, ip, port, vid, sev, status="open", kev=0, source="nmap-vulners", first=-10):
+    def vuln(self, ip, port, vid, sev, status="open", kev=0, source="nmap-nse", first=-10):
         self.c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, kev, first_seen, last_seen)
                           VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (ip, port, vid, vid, sev, 9.0, source, status, kev, _iso(first), _iso(0)))
 

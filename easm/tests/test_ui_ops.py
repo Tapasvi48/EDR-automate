@@ -111,8 +111,8 @@ class OpsApiTests(unittest.TestCase):
         c.execute("INSERT INTO ports(ip, port, proto, service, product, version, state, tls, first_seen, last_seen, last_scan_id) VALUES('198.18.1.1',443,'tcp','https','nginx','1.24',?,?,?,?,10)",
                   ("open", tls, _iso(-9), _iso(hours=-2)))
         c.execute("INSERT INTO ports(ip, port, proto, service, state, first_seen, last_seen, last_scan_id) VALUES('198.18.1.2',22,'tcp','ssh','open',?,?,10)", (_iso(-9), _iso(hours=-2)))
-        for vid, ip, port, sev, src, status in (("CVE-2024-6387", "198.18.1.2", 22, "critical", "nmap-vulners", "open"),
-                                                ("CVE-2024-6387", "198.18.1.3", 22, "critical", "nmap-vulners", "open"),
+        for vid, ip, port, sev, src, status in (("CVE-2024-6387", "198.18.1.2", 22, "critical", "nmap-nse", "open"),
+                                                ("CVE-2024-6387", "198.18.1.3", 22, "critical", "nmap-nse", "open"),
                                                 ("HTTP-MISSING-HSTS", "198.18.1.1", 443, "low", "curl", "open"),
                                                 ("SSL-WEAK", "198.18.1.1", 443, "medium", "sslscan", "fixed")):
             c.execute("""INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, first_seen, last_seen, last_scan_id)

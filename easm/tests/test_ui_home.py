@@ -109,7 +109,7 @@ class OverviewHomeTests(unittest.TestCase):
         db.get_conn().commit()
         ft = self.get()["program"]["findings_triaged"]
         self.assertEqual((ft["n"], ft["of"], ft["pct"], ft["untriaged"]), (1, 3, 33, 2))
-        self.assertEqual(ft["href"], "#vulns?status=in-progress|accepted&evidence=all")
+        self.assertEqual(ft["href"], "#vulns?status=in-progress|accepted&evidence=active")
 
     def test_emergent_threats(self):
         _seed()
@@ -127,9 +127,9 @@ class OverviewHomeTests(unittest.TestCase):
         self.assertEqual((e["n"], e["findings"], e["hosts"]), (1, 2, 2))
         self.assertEqual(e["items"][0]["vuln_id"], "CVE-2024-0001")
         self.assertEqual(e["items"][0]["severity"], "critical")          # worst severity across its rows
-        self.assertEqual(e["items"][0]["href"], "#vulns?cve_id=CVE-2024-0001&kev=1&evidence=all")
+        self.assertEqual(e["items"][0]["href"], "#vulns?cve_id=CVE-2024-0001&kev=1&evidence=active")
         # the earliest latest-scan started two days and an hour ago: the list link covers three days
-        self.assertEqual(e["href"], "#vulns?kev=1&evidence=all&first_days=3")
+        self.assertEqual(e["href"], "#vulns?kev=1&evidence=active&first_days=3")
 
     def test_alert_delivery_and_switches(self):
         db.set_settings({"webhook_url": "https://hooks.example.test/x", "teams_webhook_url": "https://teams.example.test/y",

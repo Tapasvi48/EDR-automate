@@ -21,7 +21,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Request
 
-from . import db, evidence
+from . import db, evidence, vulnview
 from .ui_explorer import (NOT_TELCO, PAGE_MAX, Where, _int, _multi, host_source_sql, host_sources, source_tokens)
 
 router = APIRouter()
@@ -115,7 +115,7 @@ _SORTS = {"name": "LOWER(a.name)", "kind": "a.kind", "risk": "a.risk", "first_se
           "ip": "COALESCE(a.sk, 0)"}
 
 
-def _row_details(rows):
+def _row_details(rows, kind=vulnview.DEFAULT_KIND):
     """Sources and open findings for one page of assets (set queries per type, no per-row look-ups)."""
     by = {k: [r for r in rows if r["kind"] == k] for k in KINDS}
     hsrc = host_sources(sorted({r["ip"] for r in by["host"]}))
@@ -124,7 +124,7 @@ def _row_details(rows):
     if ips:
         qs = ",".join("?" * len(ips))
         for r in db.rows(f"""SELECT v.ip, v.port, COUNT(*) n FROM vulns v WHERE v.ip IN ({qs}) AND v.status='open'
-                             AND {NOT_TELCO} GROUP BY v.ip, v.port""", ips):
+                             AND {NOT_TELCO} AND {vulnview.evidence_sql(kind, 'v')} GROUP BY v.ip, v.port""", ips):
             fnd[(r["ip"], r["port"])] = r["n"]
             fnd[(r["ip"], None)] = fnd.get((r["ip"], None), 0) + r["n"]
     wsrc, psrc = {}, {}
@@ -252,7 +252,7 @@ def explore_inventory(request: Request):
     for r in rows:
         r["is_new"] = (r.get("first_seen") or "") >= week
     out = {"total": total, "page": page, "size": size, "type": typ if typ in KINDS else "all",
-           "rows": _row_details(rows), "tabs": tabs, "tabs_new": tabs_new}
+           "rows": _row_details(rows, vulnview.kind(p)), "tabs": tabs, "tabs_new": tabs_new}
     if names or w.parts:
         ub, ubprm = _union(list(KINDS), [], False)
         out["total_all"] = db.one(f"SELECT COUNT(*) n FROM {ub} a WHERE a.kind IN ({','.join('?' * len(kinds))})", ubprm + kinds)["n"]

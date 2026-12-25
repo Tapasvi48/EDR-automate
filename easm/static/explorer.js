@@ -21,6 +21,8 @@
   };
   // replaceState while typing, pushState for a deliberate filter change — back / forward then walk the filters
   EX.setUrl = (route, obj, push) => {
+    // the page's Active / Passive / All choice (active.js) stays in the address next to the filters
+    if (window.FMODE && FMODE.ROUTES.has(route)) obj = Object.assign({}, obj, FMODE.link(route));
     const q = EX.qs(obj), h = "#" + route + (q ? "?" + q : "");
     if (location.hash === h || (location.hash === "" && h === "#" + route)) return;
     history[push ? "pushState" : "replaceState"](null, "", h);
@@ -195,6 +197,9 @@
     if (rq.sort) { const i = Object.entries(o.sortMap || {}).find(([, s]) => s === rq.sort); st.sort = i ? { i: +i[0], dir: rq.dir === "desc" ? -1 : 1 } : null; } else st.sort = null;
     const keys = [...new Set([...(o.facets || []), ...(o.extraFacets || []), ...Object.values(o.colParams || {}), ...(o.scope || []), "source"])];
     const NOTURL = new Set(["q", "page", "size", "sort", "dir", "tab", "source_mode", ...Object.keys(o.fixed || {})]);
+    // the Active / Passive / All switch (active.js) is not a filter pill: vuln_evidence always, evidence where it names
+    // the finding kind (every list but services, whose `evidence` filters the ports by engine)
+    NOTURL.add("vuln_evidence"); if ((o.list || EX.LIST_OF[o.path]) !== "services") NOTURL.add("evidence");
     let flt = {};
     const readUrl = (obj) => { flt = {}; Object.entries(obj || {}).forEach(([k, val]) => { if (!NOTURL.has(k) && val !== "" && val != null) flt[k] = EX.list(val); }); flt.source_mode = obj && obj.source_mode === "not" ? ["not"] : []; };
     readUrl(rq);

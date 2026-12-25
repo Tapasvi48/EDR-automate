@@ -19,9 +19,9 @@ a 2,000-host surface as on a 20-host one."""
 import ipaddress
 import json
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
-from . import db, evidence
+from . import db, evidence, vulnview
 from .ui_assetpage import _supernets
 from .ui_certweb import cert_from
 
@@ -227,7 +227,7 @@ def _commands_by_tool(ip, h):
     return out
 
 
-def _load(ip):
+def _load(ip, kind="all"):
     h = db.one("SELECT * FROM hosts WHERE ip=?", (ip,))
     if not h:
         raise HTTPException(404, "Unknown host")
@@ -235,8 +235,9 @@ def _load(ip):
                          FROM ports WHERE ip=? ORDER BY port""", (ip,))
     web = db.rows("""SELECT port, scheme, url, status, title, server, tech, missing_headers, tls_grade, cdn, waf, source,
                             first_seen, last_seen FROM web WHERE ip=? ORDER BY port""", (ip,))
-    vulns = db.rows("""SELECT id, port, vuln_id, name, severity, status, source, kev, first_seen, last_seen FROM vulns
-                        WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%'""", (ip,))
+    # the findings of ?evidence= (easm/vulnview.py; the graph's default is active, like every findings view)
+    vulns = db.rows(f"""SELECT id, port, vuln_id, name, severity, status, source, kev, first_seen, last_seen FROM vulns
+                        WHERE ip=? AND vuln_id NOT LIKE 'telco-exposure-%' AND {vulnview.evidence_sql(kind, '')}""", (ip,))
     return h, ports, web, vulns
 
 
@@ -437,8 +438,8 @@ def _host_node(r, hop):
 
 
 @router.get("/api/easm/graph/{ip}")
-def asset_graph(ip: str, depth: int = Query(1, ge=1, le=2)):
-    h, ports, web, vulns = _load(ip)
+def asset_graph(request: Request, ip: str, depth: int = Query(1, ge=1, le=2)):
+    h, ports, web, vulns = _load(ip, vulnview.kind(dict(request.query_params)))
     nodes, edges, seen_e = {}, [], set()
     truncated = {"value": False}
 
