@@ -577,3 +577,39 @@ class ReopenedFindingAlerts(unittest.TestCase):
         a = db.one("SELECT kind, title FROM alerts WHERE kind='vuln_reopened'")
         self.assertIsNotNone(a)
         self.assertIn("CVE-2021-41773 came back", a["title"])
+
+
+class PassiveOnlyHostIsNotLive(unittest.TestCase):
+    """A host first heard of from a third-party database alone was stored live (up=1): it counted among the live hosts,
+    and after two silent scans raised "was reachable before but did not answer" for an address that never answered."""
+
+    def setUp(self):
+        from easm import scanner
+        self.scanner = scanner
+        _fresh_db()
+        self.s = {**db.get_settings(), "alert_new_host": "1"}
+        self._n = mock.patch.object(scanner.notify, "dispatch", return_value={})
+        self._n.start()
+        # the seed already has a measured host, so these scans are not its silent first baseline
+        db.get_conn().execute("INSERT INTO hosts(ip, ip_num, target_id, up) VALUES ('10.1.2.1', ?, 1, 1)", (db.ip_to_num("10.1.2.1"),))
+        db.get_conn().execute("INSERT INTO ports(ip, port, proto, state, source) VALUES ('10.1.2.1', 22, 'tcp', 'open', 'nmap')")
+
+    def tearDown(self):
+        self._n.stop()
+
+    def apply(self, sid, source):
+        rec = {"ports": [{"port": 443, "proto": "tcp", "service": "https", "source": source}], "vulns": [], "web": [], "hostname": ""}
+        self.scanner._apply_host(sid, "10.1.2.3", rec, self.s, False, target_id=1)
+
+    def test_claim_then_answer(self):
+        self.apply(1, "internetdb")
+        self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='10.1.2.3'")["up"], 0)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM changes WHERE kind='new_host'")["n"], 0)
+        self.apply(2, "nmap")    # our own engine gets an answer: now it is a new live host
+        self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='10.1.2.3'")["up"], 1)
+        self.assertEqual([r["kind"] for r in db.rows("SELECT kind FROM changes WHERE kind IN ('new_host','host_back_up')")], ["new_host"])
+
+    def test_measured_new_host_is_live_and_new(self):
+        self.apply(1, "nmap")
+        self.assertEqual(db.one("SELECT up FROM hosts WHERE ip='10.1.2.3'")["up"], 1)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM changes WHERE kind='new_host'")["n"], 1)

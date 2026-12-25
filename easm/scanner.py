@@ -2914,8 +2914,12 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
              or any(evidence.classify(p.get("source")) != "passive" for p in rec["ports"]))
     # open_ports counts confirmed-open ports from the store (len(seen) also counted unverified sightings)
     n_open = db.one("SELECT COUNT(*) n FROM ports WHERE ip=? AND state='open'", (ip,))["n"]
+    # A host first heard of from a third-party database alone (InternetDB listing ports on an address none of our
+    # engines got an answer from) is stored as known but not live: up=1 counted it among the live hosts and, after
+    # port_close_misses silent scans, raised "Host … was reachable before but did not answer" for an address that never
+    # answered at all.
     c.execute("""INSERT INTO hosts(ip, ip_num, target_id, hostname, os_guess, os_source, up, first_seen, last_seen, last_scan_id, open_ports, risk)
-                 VALUES (?,?,?,?,?,?,1,?,?,?,?,?)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(ip) DO UPDATE SET
                  hostname=CASE WHEN COALESCE(excluded.hostname,'')<>'' THEN excluded.hostname ELSE hosts.hostname END,
                  target_id=COALESCE(hosts.target_id, excluded.target_id),
@@ -2924,16 +2928,18 @@ def _apply_host(scan_id, ip, rec, settings, first_baseline, partial=False, targe
                  up=CASE WHEN ?=1 THEN 1 ELSE hosts.up END,
                  miss_count=CASE WHEN ?=1 THEN 0 ELSE hosts.miss_count END, last_seen=excluded.last_seen,
                  last_scan_id=excluded.last_scan_id, open_ports=excluded.open_ports, risk=excluded.risk""",
-              (ip, num, target_id, rec.get("hostname", ""), osv, os_src, t, t, scan_id, n_open, risk,
+              (ip, num, target_id, rec.get("hostname", ""), osv, os_src, 1 if alive else 0, t, t, scan_id, n_open, risk,
                1 if alive else 0, 1 if alive else 0))
     # per-finding priority needs the host row (its seed's criticality and surface), so it is computed after the upsert
     priority.refresh([ip], commit=False, s=settings)
     if not partial:
         _pre_scan_done(scan_id, ip)
     if not first_baseline and not partial:
-        if not was_host:
+        if alive and (not was_host or (not was_host["up"] and not db.one(
+                "SELECT 1 FROM changes WHERE ip=? AND kind IN ('new_host','host_down') LIMIT 1", (ip,)))):
+            # new to us, or known so far only from a third-party listing (stored not live) and answering for the first time
             _change(scan_id, ip, None, "new_host", "info", f"New host {ip} discovered" + (f" ({rec.get('hostname')})" if rec.get("hostname") else ""))
-        elif not was_host["up"] and alive:
+        elif was_host and not was_host["up"] and alive:
             # previously seen but unreachable in the last scans — reachable again is a change, not an alert
             _change(scan_id, ip, None, "host_back_up", "low", f"Host {ip} was unreachable in previous scans and is reachable again")
         # Alerts are raised only now, from the final apply, so a scan that fails or is cancelled midway cannot
