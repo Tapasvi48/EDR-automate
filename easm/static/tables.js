@@ -56,6 +56,9 @@
       table.aqt { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; }
       table.aqt thead th { position: sticky; top: 0; z-index: 3; background: rgb(var(--c-thead, var(--c-surface2))); color: rgb(var(--c-fg2)); font-weight: 600; font-size: 12.5px;
         height: 38px; padding: 0 8px; border-bottom: 1px solid rgb(var(--c-border)); text-align: left; white-space: nowrap; letter-spacing: 0; }
+      /* app.js's column-resize CSS sets "#view table th { position: relative }" (an id selector), which beat the sticky
+         rule above, so the header scrolled away with the rows; the same id weight keeps it pinned */
+      #view table.aqt thead th, #app table.aqt thead th { position: sticky; }
       table.aqt thead th + th { box-shadow: inset 1px 0 0 rgb(var(--c-border) / .7); }
       table.aqt thead th.aq-chk, table.aqt thead th.aq-chk + th { box-shadow: none; }
       table.aqt thead th:first-child { padding-left: 14px; }
@@ -127,6 +130,8 @@
       .aq-tab.on b { color: rgb(var(--c-accent)); }
       .aq-tab .nw { font-size: 11px; font-weight: 600; color: rgb(var(--c-accent)); margin-left: 6px; }
       .aq-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg2)); white-space: nowrap; }
+      .aq-chip-src { min-width: 0; max-width: 104px; overflow: hidden; text-overflow: ellipsis; display: inline-block; line-height: 18px; }
+      .aq-chip-n { flex-shrink: 0; font-weight: 600; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); }
       .aq-dot { width: 7px; height: 7px; border-radius: 999px; background: rgb(var(--c-accent)); display: inline-block; flex-shrink: 0; }
       @media (max-width: 640px) {
         .aq-scroll { max-height: none; }
@@ -265,7 +270,9 @@
   /* engine chips for a Sources cell: two chips and "+N more" (the full list in the tooltip) */
   AQ.tokens = (src) => [...new Set(String(src || "").split(/[+,]/).map((x) => x.trim().toLowerCase().replace(/-(udp|tcp)$/, "")).filter(Boolean))];
   AQ.srcCell = (list) => { const lab = (t) => (window.EX && EX.srcLabel ? EX.srcLabel(t) : t); const a = (list || []).map(lab); if (!a.length) return `<span class="text-muted">—</span>`;
-    return `<span class="inline-flex items-center gap-1 max-w-[240px] overflow-hidden" title="${esc(a.join(", "))}">${a.slice(0, 2).map((x) => `<span class="aq-chip">${esc(x)}</span>`).join("")}${a.length > 2 ? `<span class="text-[11.5px] text-accent font-medium whitespace-nowrap">+${a.length - 2} more</span>` : ""}</span>`; };
+    // the first engine as a chip and a "+N" count for the rest: two chips were cut mid-word ("Masscan Nm") in the
+    // narrower Sources columns of IP Addresses and Network Services; every engine is in the tooltip
+    return `<span data-ovf="keep" class="inline-flex items-center gap-1 max-w-full min-w-0" title="${esc(a.join(", "))}"><span class="aq-chip aq-chip-src">${esc(a[0])}</span>${a.length > 1 ? `<span class="aq-chip aq-chip-n" aria-label="and ${a.length - 1} more: ${esc(a.slice(1).join(", "))}">+${a.length - 1}</span>` : ""}</span>`; };
 
   /* a small menu of buttons (views menu, + Filter field list, row actions) */
   AQ.menu = (anchor, html, width) => { const pop = qsMenu(anchor, html); if (width) pop.style.width = width + "px"; return pop; };
