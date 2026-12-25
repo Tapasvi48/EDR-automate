@@ -437,3 +437,26 @@ class FindingsExport(ApiBase):
         self.assertEqual(r.status_code, 200)
         self.assertIn("'=HYPERLINK", r.text)
         self.assertIn("'@evil", r.text)
+
+
+class FirstScanDeepPassAndBatches(unittest.TestCase):
+    """first_scan_deep runs Nessus / OpenVAS on a seed's first scan. "Scanned before" was looked up by scans.target_id,
+    which a batch scan leaves empty, so a seed the scheduler only ever scanned in batches got the slow deep pass on
+    every batch."""
+
+    def setUp(self):
+        _fresh_db()
+        self.s = {**db.get_settings(), "nessus_enabled": "1", "nessus_url": "https://nessus:8834", "nessus_user": "u",
+                  "nessus_pass": "p", "deep_scan_engine": "nessus", "first_scan_deep": "1", "deep_scan_biweekly": "0"}
+        c = db.get_conn()
+        self.a = c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES ('a','ip','10.9.0.1',?)", (db.iso(),)).lastrowid
+        self.b = c.execute("INSERT INTO targets(label, kind, value, created_at) VALUES ('b','ip','10.9.0.2',?)", (db.iso(),)).lastrowid
+
+    def test_a_finished_batch_counts_as_the_seeds_first_scan(self):
+        from easm import scanner
+        self.assertEqual(scanner._auto_deep_reason([self.a], self.s), "first scan of this seed")
+        sid = db.get_conn().execute("INSERT INTO scans(target_id, target_ids, scope, kind, status, started_at) "
+                                    "VALUES (NULL, ?, 'batch', 'full', 'ok', ?)", (f"[{self.a}, {self.b}]", db.iso())).lastrowid
+        self.assertIsNone(scanner._auto_deep_reason([self.a], self.s))
+        self.assertIsNone(scanner._auto_deep_reason([self.b], self.s))
+        self.assertEqual(scanner._auto_deep_reason([self.a], self.s, sid), "first scan of this seed")   # this very run

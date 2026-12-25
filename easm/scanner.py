@@ -3062,8 +3062,13 @@ def _auto_deep_reason(tids, s, scan_id=None, now=None):
     if not (first_on or biweekly_on):
         return None
     for tid in tids:
-        if first_on and not db.one("""SELECT 1 FROM scans WHERE target_id=? AND status IN ('ok','error')
-                                     AND (? IS NULL OR id<>?) LIMIT 1""", (tid, scan_id, scan_id)):
+        # a batch scan (target_id NULL, the seed in target_ids) or an all-seeds scan (targets.last_scan_id) counts:
+        # a seed the scheduler only ever scanned in batches read as "first scan" every time, so each batch ran the
+        # slow Nessus / OpenVAS pass again
+        if first_on and not db.one(f"""SELECT 1 FROM scans s WHERE {db.SCAN_COVERS_SEED} AND s.status IN ('ok','error')
+                                       AND (? IS NULL OR s.id<>?) LIMIT 1""", (tid, tid, scan_id, scan_id)) \
+                and not db.one("""SELECT 1 FROM targets t JOIN scans s ON s.id=t.last_scan_id WHERE t.id=?
+                                  AND s.status IN ('ok','error') AND (? IS NULL OR s.id<>?)""", (tid, scan_id, scan_id)):
             return "first scan of this seed"
         if biweekly_on:
             last = (db.one("SELECT last_deep_scan_at t FROM targets WHERE id=?", (tid,)) or {}).get("t")
