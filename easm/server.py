@@ -813,17 +813,21 @@ _SEED_MATCH = """(h.target_id=t.id OR (sp.lo IS NOT NULL AND h.ip_num BETWEEN sp
 
 
 @app.get("/api/easm/targets")
-def targets():
+def targets(request: Request):
     # A domain seed and the IP seed that resolves to it must still report the same live hosts / ports, and a subnet
     # seed every host inside it whichever seed scanned it last.
     match = _SEED_MATCH
+    # open findings of the kind asked for (?evidence= active — the default, as on every other page — | passive | all):
+    # this counted every status='open' row, passive claims included and in-progress left out, so a seed's number
+    # disagreed with its own Vulnerabilities page
+    vk = vulnview.kind(dict(request.query_params))
     rows = db.rows(f"""{_seed_spans_cte()}
                       SELECT t.*, (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE h.up=1 AND {match}) hosts_up,
                       (SELECT COUNT(DISTINCT h.ip) FROM hosts h WHERE {match}) assets,
                       (SELECT GROUP_CONCAT(DISTINCT h.asn) FROM hosts h WHERE h.asn IS NOT NULL AND h.asn!='' AND {match}) asns,
                       (SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {match}) open_ports,
-                      (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'
-                          AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {match}) vulns_open,
+                      (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.sql(vk, 'v')} AND {match}) vulns_open,
+                      (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.sql('all', 'v')} AND {match}) vulns_open_all,
                       lr.status last_scan_status, lr.finished_at last_scan_finished,
                       COALESCE(lr.finished_at, lr.started_at) last_run_at
                       FROM targets t
@@ -871,6 +875,8 @@ def target_assets(tid: int, request: Request):
     if not t:
         raise HTTPException(404, "Unknown seed")
     p = dict(request.query_params)
+    vk = vulnview.kind(p, key="vuln_evidence")   # finding counts: active by default, like every other page
+    vo = vulnview.sql(vk, "v")
     sql, prm = db.seed_match_sql([t], "h")
     w = [sql]
     if str(p.get("up") or "1") != "all":
@@ -887,12 +893,9 @@ def target_assets(tid: int, request: Request):
     out = _paged(f"""SELECT h.ip, h.hostname, h.up, h.risk, h.os_guess, h.asn, h.asn_holder, h.org, h.country,
                             h.first_seen, h.last_seen, h.target_id seed_id, st.label seed_label,
                             (SELECT COUNT(*) FROM ports pp WHERE pp.ip=h.ip AND pp.state='open') open_ports,
-                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_open,
-                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='critical'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_critical,
-                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.severity='high'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%') vulns_high
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vo}) vulns_open,
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vo} AND v.severity='critical') vulns_critical,
+                            (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vo} AND v.severity='high') vulns_high
                      FROM hosts h LEFT JOIN targets st ON st.id=h.target_id WHERE {where}""",
                  prm, p, order, count=f"SELECT COUNT(*) FROM hosts h WHERE {where}", count_params=prm)
     span = db.seed_span(t["value"])
@@ -904,14 +907,15 @@ def target_assets(tid: int, request: Request):
                              "ORDER BY proto, port", (r["ip"],))
     tot = db.one(f"""SELECT COUNT(*) assets, SUM(h.up=1) live,
                             (SELECT COUNT(*) FROM ports pp JOIN hosts h ON h.ip=pp.ip WHERE pp.state='open' AND {sql}) open_ports,
-                            (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open'
-                               AND v.vuln_id NOT LIKE 'telco-exposure-%' AND {sql}) vulns_open
-                     FROM hosts h WHERE {sql}""", db.seed_match_sql([t], "h")[1] * 3) or {}
+                            (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vo} AND {sql}) vulns_open,
+                            (SELECT COUNT(*) FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vulnview.sql('all', 'v')} AND {sql}) vulns_open_all
+                     FROM hosts h WHERE {sql}""", db.seed_match_sql([t], "h")[1] * 4) or {}
     kind, _d, size = db.parse_scope(t["value"])
     out["seed"] = {**t, "scope_kind": kind, "scope_size": size,
                    "first": str(ipaddress.ip_address(span[0])) if span else None,
                    "last": str(ipaddress.ip_address(span[1])) if span else None}
-    out["totals"] = {k: int(tot.get(k) or 0) for k in ("assets", "live", "open_ports", "vulns_open")}
+    out["totals"] = {k: int(tot.get(k) or 0) for k in ("assets", "live", "open_ports", "vulns_open", "vulns_open_all")}
+    out["evidence_kind"] = vk
     return out
 
 
