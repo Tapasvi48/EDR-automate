@@ -216,8 +216,8 @@
     const LABEL = { watched: "Watched", critical: "Critical exposure", new30: "New in 30 days", new7: "New in 7 days", vt: "VirusTotal", ips: "Addresses", domain: "Domain",
       cidr: "Range", state: "State", risky: "Risky (≥ 80)", new: "New since baseline", evidence: "Evidence", ip: "IP", new_ports: "New ports (7 days)", type: "Type",
       hostname: "Hostname", version: "IP version", org: "Owner", findings: "Findings", risk: "Risk", first_seen: "First seen", last_seen: "Last seen", name: "Name", kind: "Type",
-      sub: "Details", response: "Response", exploit: "Exploit", cvss: "CVSS", cve: "CVE", asset: "Asset", status: "Status" };
-    const VAL = { new30: () => "last 30 days", new7: () => "last 7 days", risky: () => "≥ 80", new: () => "yes", watched: () => "yes", critical: () => "yes", new_ports: () => "last 7 days", vt: (x) => x === "flagged" ? "flagged" : x };
+      sub: "Details", response: "Response", cloud: "Network owner", verified: "Active scan", exploit: "Exploit", cvss: "CVSS", cve: "CVE", asset: "Asset", status: "Status" };
+    const VAL = { verified: (x) => (x === "1" ? "verified" : "not verified"), cloud: (x) => (x === "1" ? "cloud / hosting" : "on-premises"), new30: () => "last 30 days", new7: () => "last 7 days", risky: () => "≥ 80", new: () => "yes", watched: () => "yes", critical: () => "yes", new_ports: () => "last 7 days", vt: (x) => x === "flagged" ? "flagged" : x };
     const fdef = (k) => Object.assign({ label: LABEL[k] || cap(k), icon: COLICON[k] || "funnel-simple" }, EX.FACETS[k] || {}, colLabel[k] ? { label: colLabel[k] } : {}, TOGGLES[k] && !(EX.FACETS[k] || {}).toggle ? { toggle: TOGGLES[k] } : {});
     const fmtV = (k, x) => { if (x === "__empty__") return "(blank)"; const e = (facets[k] || []).find((y) => String(y.value) === String(x)) || (STATIC[k] || []).find((y) => y.value === x) || { value: x };
       if (k === "target" && !e.label && vlabels[x]) return vlabels[x];
@@ -270,7 +270,9 @@
       Object.keys(o.fixed || {}).forEach((k) => delete u[k]);
       if ((flt.source_mode || [])[0] === "not") u.source_mode = "not";
       if (o.urlExtra) Object.assign(u, o.urlExtra());
-      EX.setUrl(o.route, u, pushNext); pushNext = false;
+      // a page change is a step of its own too: Back from page 2 returns to page 1 (it used to leave the list)
+      const pageMoved = (+((state.routeQuery || {}).page) || 1) !== s.page;
+      EX.setUrl(o.route, u, pushNext || pageMoved); pushNext = false;
       if (o.onData) o.onData(d);
       return d;
     };
@@ -413,19 +415,16 @@
   }
   window.exAssets = exAssets;
 
-  /* the Assets route: the Seeds tab stays in r7views.js, the asset list is drawn here */
-  if (typeof VIEWS !== "undefined" && VIEWS.assets) {
-    const seedsView = VIEWS.assets;
+  /* the Assets route: the asset list is drawn here; the old Seeds tab is the Discovery Seeds page (#seeds) */
+  if (typeof VIEWS !== "undefined") {
     VIEWS.assets = (v) => {
-      // a filtered link (a seed's "View", a facet, a search) always lands on the asset list, even from the Seeds tab
       const rq = state.routeQuery || {};
-      if (state.r7asTab === "seeds" && Object.keys(rq).some((k) => k !== "tab")) state.r7asTab = "assets";
-      if (rq.tab === "seeds") state.r7asTab = "seeds";
-      return state.r7asTab === "seeds" ? seedsView(v) : exAssets(v);
+      if (rq.tab === "seeds") { location.replace("#seeds"); return; }
+      return exAssets(v);
     };
   }
   try {   // a deep link that rendered before this file loaded painted the old view: draw it again
     const vw = document.getElementById("view");
-    if (vw && state.route === "assets" && state.r7asTab !== "seeds") render();
+    if (vw && state.route === "assets") render();
   } catch (e) { /* first paint only */ }
 })();

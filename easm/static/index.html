@@ -34,6 +34,9 @@
         brand: "rgb(var(--c-brand) / <alpha-value>)",
       },
       borderRadius: { xl: "12px", "2xl": "14px", "3xl": "18px" },
+      /* tints the views use (bg-good/12, ring-accent/8 ...) that Tailwind's default opacity scale does not have: without
+         these the class generates nothing and the pill loses its background */
+      opacity: { 8: "0.08", 12: "0.12" },
     } } };
   </script>
   <style>
@@ -482,7 +485,7 @@
       #view .card:has(> table), #view .r7card:has(> table) { max-width: 100%; }
       /* drawers and dialogs fill the phone instead of overflowing it */
       .easm-drawer.fixed { max-width: 100vw; }
-      [role="dialog"].fixed:not(.inset-0) { max-width: calc(100vw - 16px); }
+      [role="dialog"].fixed:not(.inset-0):not(.easm-drawer) { max-width: calc(100vw - 16px); }   /* side panels (.easm-drawer) take the full width */
       .r7tab { margin-right: 22px; font-size: 14.5px; }
       /* the fixed copyright bar costs 40 px of a phone screen */
       body > #app > footer.fixed { display: none; }

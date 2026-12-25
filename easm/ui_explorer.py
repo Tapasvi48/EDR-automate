@@ -327,6 +327,20 @@ def _host_filters(w, p, level):
     if _multi(p, "country"):
         s, prm = _in("h.country", _multi(p, "country"))
         w.add("country", s, prm)
+    vf = str(p.get("verified") or "").strip()
+    if vf in ("0", "1") and level == "host":
+        # proved live by an engine we ran (an open port with an active source) — the Overview's "Live hosts verified
+        # by an active scan" ring and its "not verified" link (server._evidence_rollup counts the same way)
+        es, ep = _evidence({"evidence": "active"}, "p3.source", "ports")
+        ex = f"EXISTS (SELECT 1 FROM ports p3 WHERE p3.ip=h.ip AND p3.state='open' AND {es or '0'})"
+        w.add("verified", ex if vf == "1" else f"NOT {ex}", ep)
+    cl = str(p.get("cloud") or "").strip()
+    if cl in ("0", "1"):
+        # the Overview's On-Premises / Cloud split (ui_overview._inventory): a network owner that is a cloud or
+        # hosting provider. Its two numbers link here, so each list holds exactly the hosts it counts.
+        from .ui_overview import _CLOUD_WORDS
+        cs = " OR ".join(["LOWER(COALESCE(h.org,'') || ' ' || COALESCE(h.asn_holder,'')) LIKE ?"] * len(_CLOUD_WORDS))
+        w.add("cloud", f"({cs})" if cl == "1" else f"NOT ({cs})", [f"%{x}%" for x in _CLOUD_WORDS])
     tg = [int(x) for x in _multi(p, "target") if x.isdigit()]
     if tg:
         # a seed's assets: scanned under it, inside its IP / CIDR / range, or under its domain (db.seed_match_sql) —

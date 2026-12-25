@@ -353,6 +353,8 @@ const riskPill = (r) => `<span class="inline-flex items-center gap-1.5 rounded-f
 const emptyRow = (cols, msg, cta) => `<tr><td colspan="${cols}" class="px-4 py-14 text-center"><div class="flex flex-col items-center gap-2.5">
   <span class="grid place-items-center size-10 rounded-xl bg-surface2 border border-border text-muted">${ph("tray", "text-[20px]")}</span>
   <div class="text-fg2 text-[13.5px]">${esc(msg)}</div>${cta ? `<a href="${cta[1]}" class="text-accent text-[12.5px] font-medium hover:underline">${esc(cta[0])}</a>` : ""}</div></td></tr>`;
+/* placeholder rows while a table loads, so a page never flashes an empty table body */
+const skelRows = (cols, n = 5) => Array(n).fill(`<tr class="border-b border-border/50">${Array(cols).fill('<td class="px-3 py-3.5"><div class="skel h-3.5 rounded"></div></td>').join("")}</tr>`).join("");
 const ipLink = (ip, extra = "") => `<a href="#" data-host="${esc(ip)}" class="font-mono text-[12.5px] text-fg hover:text-accent transition-colors">${esc(ip)}</a>${extra}`;
 
 /* routes: id, label, group, icon, subtitle, action?, tag? — sidebar is split into two clearly-labelled sections: Rapid7 Surface Command features (group "__r7__" band) and FireCompass features (group "FireCompass" band). */
@@ -2036,7 +2038,13 @@ async function render() {
   v.onclick = v.onkeydown = v.oninput = v.onchange = null;   // delegated handlers a previous page hung on #view
   if (state._scTimer && route !== "dashboard") { clearInterval(state._scTimer); state._scTimer = null; }
   const view = VIEWS[route];
-  if (!view) { if (token === render._t) v.innerHTML = notFound(route); return; }
+  if (!view) {
+    if (token === render._t) v.innerHTML = notFound(route);
+    // a deep link can render before the file that registers its view has run (sign-in answered between two
+    // <script> tags): draw it again once every script has loaded instead of leaving "Page not found"
+    if (document.readyState !== "complete") window.addEventListener("load", () => { if (token === render._t && VIEWS[route]) render(); }, { once: true });
+    return;
+  }
   try { await view(v); } catch (e) { if (token === render._t) v.innerHTML = viewError(e); }
 }
 /* a page that failed to load says what failed and offers the one useful next step */
@@ -2959,7 +2967,7 @@ const VIEWS = {
         <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">
           <button data-sc-run="${r.id}" class="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("play", "text-[12px]")}Run now</button>
           ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="ml-1.5 inline-flex items-center h-8 px-2.5 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">Cancel</button>` : ""}
-          <a href="#assets?target=${r.id}" class="inline-flex items-center h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5">Assets</a>
+          <a href="#assets?target=${r.id}" class="inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-fg2 hover:text-accent hover:border-borderStrong transition-colors ml-1.5" title="This seed's assets" aria-label="Assets of ${esc(r.label || r.value)}">${ph("monitor", "text-[14px]")}</a>
           ${isAdmin_ ? `<button data-sc-del="${r.id}" class="ml-1.5 inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-muted hover:text-crit hover:border-crit/40 transition-colors" title="Delete this seed and its scan configuration">${ph("trash", "text-[14px]")}</button>` : ""}
           ${r.job ? `<a href="#artifacts?job=${r.job.job_id}" class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5" title="Commands this scan ran">${ph("scroll", "text-[12px]")}Artifacts</a>` : ""}</td></tr>`;
     };
@@ -2973,22 +2981,22 @@ const VIEWS = {
     const kpi = (rows, n, label, tone, icon, tab) => `<button data-sc-tab="${tab}" class="card card-hover p-4 text-left block"><div class="flex items-center justify-between"><span class="text-[12px] text-muted">${label}</span>${ph(icon, "text-[16px] " + (tone || "text-muted"))}</div><div class="text-[26px] font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div></button>`;
     v.innerHTML = `<div class="space-y-4 anim">
       <div id="dash-scan"></div>
-      <div id="sc-kpis" class="grid grid-cols-2 xl:grid-cols-4 gap-3"></div>
+      <div id="sc-kpis" class="grid grid-cols-2 xl:grid-cols-4 gap-3">${Array(4).fill('<div class="skel h-[88px] rounded-xl"></div>').join("")}</div>
       <div class="card overflow-hidden">
         <div class="px-4 pt-3.5 flex flex-wrap items-center gap-2 border-b border-border">
           <div class="flex items-center gap-1 flex-wrap pb-3" id="sc-tabs"></div>
-          <div class="ml-auto flex items-center gap-2 pb-3">
-            <label class="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-border bg-white text-[12.5px] text-fg2 cursor-pointer select-none" title="The full scan always runs. Turn this on to also run the deep vulnerability scan (Nessus / OpenVAS) with it.">
+          <div class="ml-auto flex flex-wrap items-center gap-2 pb-3">
+            <label class="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-border bg-surface text-[12.5px] text-fg2 cursor-pointer select-none" title="The full scan always runs. Turn this on to also run the deep vulnerability scan (Nessus / OpenVAS) with it.">
               <input id="sc-deep" type="checkbox" class="size-4 accent-[#2b4bf2]" ${state.deepScan ? "checked" : ""}/>Include deep scan</label>
             <select id="sc-profile" title="Scan profile for Run now / Scan all seeds (this run only). On-demand policy = the steps saved on Scan Policies." class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <select id="sc-node" title="Run the selected scan on this server or on a remote scanner" class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
-        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1080px] w-full"><thead><tr class="border-b border-border text-left text-muted">
+        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1000px] w-full"><thead><tr class="border-b border-border text-left text-muted">
           <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="px-2 py-2.5 font-medium">Scanner</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
-          <tbody id="sc-rows"></tbody></table></div></div>
+          <tbody id="sc-rows">${skelRows(7)}</tbody></table></div></div>
       <div class="card p-5"><div class="text-[13.5px] font-medium mb-1">Recent runs</div><div class="text-[11.5px] text-muted mb-3">The last scans across every seed — pick a task above to drill into its assets.</div>
         <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[760px] w-full"><thead><tr class="border-b border-border text-left text-muted"><th class="pl-5 pr-2 py-2.5 font-medium">Scope</th><th class="px-2 py-2.5 font-medium">Type</th><th class="px-2 py-2.5 font-medium">Trigger</th><th class="px-2 py-2.5 font-medium">Started</th><th class="px-2 py-2.5 font-medium">Duration</th><th class="px-2 py-2.5 font-medium">Status</th><th class="pl-2 pr-5 py-2.5 font-medium">Results</th></tr></thead>
-          <tbody id="sc-hist"></tbody></table></div></div>
+          <tbody id="sc-hist">${skelRows(7, 3)}</tbody></table></div></div>
     </div>`;
     const paint = () => {
       const rows = build(), n = (t) => inTab(rows, t).length;
@@ -2998,7 +3006,7 @@ const VIEWS = {
         + kpi(rows, n("completed"), "Completed", "", "seal-check", "completed");
       $("#sc-tabs", v).innerHTML = TABS.map(([k, l]) => `<button data-sc-tab="${k}" class="h-8 px-3 rounded-lg text-[12.5px] font-medium transition-colors ${state.scTab === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${l}<span class="ml-1.5 tnum ${state.scTab === k ? "text-accent/70" : "text-muted"}">${n(k)}</span></button>`).join("");
       const list = inTab(rows, state.scTab);
-      $("#sc-rows", v).innerHTML = list.length ? list.map(rowHtml).join("") : emptyRow(7, state.scTab === "all" ? "No seeds yet — add one from External Attack Surface → Seeds." : `Nothing in ${state.scTab}.`, state.scTab === "all" ? ["Add seeds", "#attacksurface?tab=seeds"] : null);
+      $("#sc-rows", v).innerHTML = list.length ? list.map(rowHtml).join("") : emptyRow(7, state.scTab === "all" ? "No seeds yet — add one on Discovery Seeds." : `Nothing in ${state.scTab}.`, state.scTab === "all" ? ["Add seeds", "#seeds"] : null);
       const paintNodes = () => {
         const sel = $("#sc-node", v); if (!sel) return;
         const cur = String(state.scanNode || "");
@@ -3490,7 +3498,7 @@ const VIEWS = {
                 ${r.state !== "acknowledged" ? `<button data-tk="${r.id}" data-st="acknowledged" class="btn btn-ghost h-7 px-2 text-[11.5px]" title="Acknowledge">Ack</button>` : ""}
                 ${r.state !== "resolved" ? `<button data-tk="${r.id}" data-st="resolved" class="btn btn-ghost h-7 px-2 text-[11.5px] text-good" title="Mark resolved">Resolve</button>` : ""}
                 ${r.state !== "ignored" ? `<button data-tk="${r.id}" data-st="ignored" class="btn btn-ghost h-7 px-2 text-[11.5px] text-muted" title="Ignore (false positive)">Ignore</button>` : ""}
-              </div></td></tr>`).join("") : emptyRow(8, "No takeover candidates — run a scan on a domain target with sub-domain discovery enabled.", ["Add a domain", "#attacksurface?tab=seeds"])}</tbody></table></div></div></div>`;
+              </div></td></tr>`).join("") : emptyRow(8, "No takeover candidates — run a scan on a domain target with sub-domain discovery enabled.", ["Add a domain", "#seeds"])}</tbody></table></div></div></div>`;
       v.querySelectorAll("[data-tk]").forEach((b) => b.onclick = async () => { b.disabled = true; try { await api(`/takeovers/${b.dataset.tk}`, { method: "POST", body: { state: b.dataset.st } }); toast(`Marked ${b.dataset.st}`); load(); } catch (e) { toast(e.message, true); b.disabled = false; } });
     };
     await load();
@@ -3608,14 +3616,14 @@ const VIEWS = {
 
   async targets(v) {
     // #targets (Scopes) removed: seed management now lives in External Attack Surface → Seeds and the Scan Console.
-    location.replace("#attacksurface?tab=seeds");
+    location.replace("#seeds");
   },
 
   /* External Attack Surface is retired: seeds (external + internal) live under Assets → Seeds, the inventory pages
      hold IPs / services / domains / certificates, and Vector Command lives under Labs. Old links are redirected. */
   async attacksurface(v) {
     const q = state.routeQuery || {};
-    if (q.tab === "seeds" || !q.tab) { state.r7asTab = "seeds"; state.r7seedScope = "external"; location.replace("#assets"); }
+    if (q.tab === "seeds" || !q.tab) location.replace("#seeds");
     else if (q.tab === "ips") location.replace("#qips");
     else if (q.tab === "svc") location.replace("#qservices");
     else if (q.tab === "vector") location.replace("#vector");
@@ -3641,7 +3649,7 @@ const VIEWS = {
       ["risk", "Risk", (r) => riskPill(r.risk)],
     ], [["risky", "High-risk only"]], (holder) => {  // whole row opens the full-screen asset page
       holder.querySelectorAll("tbody tr").forEach((tr) => { const a = tr.querySelector("[data-host]"); if (a) tr.dataset.host = a.dataset.host; });
-    }, fq.asn || fq.org ? "No hosts in this group." : "No live hosts yet — add a target and scan.", ["Add a seed", "#attacksurface?tab=seeds"], extra);
+    }, fq.asn || fq.org ? "No hosts in this group." : "No live hosts yet — add a target and scan.", ["Add a seed", "#seeds"], extra);
   },
 
   async ports(v) { await tableView(v, "ports", "/ports", [
@@ -3985,7 +3993,7 @@ const VIEWS = {
     v.innerHTML = `<div class="space-y-3 anim">
       <div class="flex items-center gap-3 flex-wrap text-[13px] text-fg2"><span><b class="text-fg tnum">${fmt(d.targets.length)}</b> targets → <b class="text-fg tnum">${fmt(d.total_hosts)}</b> live hosts${d.shown < d.total_hosts ? ` <span class="text-muted">(top ${fmt(d.shown)} by risk)</span>` : ""}</span>
         <div class="ml-auto flex items-center gap-4 text-[12px] text-muted">${lg("bg-crit", "Critical")}${lg("bg-warn", "Risky")}${lg("bg-good", "Low")}<span class="inline-flex items-center gap-1.5"><span class="size-3 rounded-full border-[1.5px] border-accent"></span>Telecom exposure</span></div></div>
-      <div class="card p-3 overflow-hidden" style="height:min(74dvh,780px)">${d.total_hosts ? topology(d) : `<div class="h-full grid place-items-center text-center text-muted text-[13.5px]"><div>${ph("graph", "text-[30px] text-border block mb-2")}No hosts discovered yet.<br/><a href="#attacksurface?tab=seeds" class="text-accent font-medium hover:underline">Add a seed</a> and run a scan.</div></div>`}</div>
+      <div class="card p-3 overflow-hidden" style="height:min(74dvh,780px)">${d.total_hosts ? topology(d) : `<div class="h-full grid place-items-center text-center text-muted text-[13.5px]"><div>${ph("graph", "text-[30px] text-border block mb-2")}No hosts discovered yet.<br/><a href="#seeds" class="text-accent font-medium hover:underline">Add a seed</a> and run a scan.</div></div>`}</div>
       <p class="text-[12.5px] text-muted">Select a host to see its ports, services and findings. Ringed hosts expose telecom signalling, core or OAM services.</p></div>`;
   },
 
@@ -4116,7 +4124,7 @@ const VIEWS = {
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[220px]" title="${esc(own)}">${esc(own)}${r.country && r.country !== "—" ? ` <span class="text-muted">· ${esc(r.country)}</span>` : ""}</span></td>
         <td class="px-2 py-3.5 text-fg2"><span class="block truncate max-w-[190px]">${osCell({ ...r, os: r.asset && r.asset.os })}</span></td>
         <td class="px-2 py-3.5">${vtPill(r.vt)}</td>
-        <td class="px-2 py-3.5">${pub ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#dcefe4;color:#1e7f4f">${ph("check-circle", "text-[13px]")}True</span>` : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium" style="background:#e8ebf0;color:#3c4048">${ph("prohibit", "text-[13px]")}False</span>`}</td>
+        <td class="px-2 py-3.5">${pub ? `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium bg-good/12 text-good">${ph("check-circle", "text-[13px]")}True</span>` : `<span class="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-0.5 text-[13px] font-medium bg-surface2 text-fg2">${ph("prohibit", "text-[13px]")}False</span>`}</td>
         <td class="px-2 py-3.5 text-fg2">${cp || "—"}</td>
         <td class="px-2 py-3.5">${attrSelect(r.ip, attr, cp)}</td>
         <td class="px-2 py-3.5">${tagsCell(r.ip, r.tags)}</td>
@@ -4156,138 +4164,7 @@ const VIEWS = {
       "No open network services yet — run a scan to populate the surface.");
   },
 
-  /* ---------- Dashboards — Rapid7 Surface Command "External Attack Surface Insights" replica ---------- */
-  async dashboards(v) {
-    const d = await api("/dashboards");
-    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    const S = d.summary || {}, V = d.vuln || {}, R = Object.assign({ by_port: [] }, d.risky), A = Object.assign({ providers: [], server_types: [], version_series: {} }, d.applications);
-    $("#page-sub").textContent = "";   // §8: the view owns the 26px title + the two intro lines
-    const PERI = "#5a67d8";
-    const PIE = [PERI, "#f28e4e", "#4fb3a9", "#e05252", "#57a6e8", "#7bc96f", "#b8bcc4", "#8a94a6"];
-    /* §8: group heading = 20px/600 ink + hairline rule */
-    const sec = (t) => `<div class="flex items-center gap-3 mt-9 mb-4"><h2 class="text-[20px] font-semibold tracking-tight text-[#17181c]">${t}</h2><span class="flex-1 h-px bg-[#e4e6eb]"></span></div>`;
-    /* §8 tile anatomy: label top-LEFT, value bottom-LEFT (left-aligned so it never clips), hover arrow signals it is clickable */
-    const bigTile = (cls, label, value, href) => `<a href="${href || "#"}" class="tile ${cls} min-h-[150px] p-5 group relative block hover:shadow-md transition-shadow">
-      <div class="flex items-start justify-between gap-2">
-        <div class="t-lbl font-medium" style="font-size:14px;line-height:1.3;opacity:1">${label}</div>
-        <span class="shrink-0 mt-0.5 opacity-0 group-hover:opacity-80 transition-opacity">${ph("arrow-up-right", "text-[14px]")}</span></div>
-      <div class="t-num mt-auto leading-none truncate" style="font-size:40px">${fmt(value)}</div></a>`;
-    /* §8 widget card: title ~16px/600 top-left, optional ghost toolbar top-right */
-    const dcard = (title, id, h, foot, tools) => `<div class="card p-5 flex flex-col">
-      <div class="flex items-start justify-between gap-3 mb-3"><div class="text-[16px] font-semibold leading-tight text-[#17181c]">${title}</div>${tools || ""}</div>
-      <div class="relative flex-1" style="min-height:${h}px"><canvas id="${id}"></canvas></div>${foot || ""}</div>`;
-    const ghost = (icon, key, title) => `<button data-dtool="${key}" class="size-8 grid place-items-center rounded-md hover:bg-[#f5f6f7]" style="color:#6b7280" title="${title}" aria-label="${title}">${ph(icon, "text-[15px]")}</button>`;
-    const pieTools = `<div class="flex items-center gap-0.5 shrink-0">${ghost("camera", "snapshot", "Snapshot")}${ghost("arrows-clockwise", "refresh", "Refresh")}${ghost("fullscreen", "full", "Fullscreen")}</div>`;
-    const lum = (col) => { const m = /^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(String(col || "")); if (!m) return 0.5; const f = (x) => { const c = parseInt(x, 16) / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }; return 0.2126 * f(m[1]) + 0.7152 * f(m[2]) + 0.0722 * f(m[3]); };
-    /* §8: pies carry "xx.x %" on-percentage labels via a tiny opt-in plugin (datalabels is not loaded) */
-    const piePct = { id: "piePct", afterDatasetsDraw(c) {
-      const cfg = (c.options.plugins || {}).piePct; if (!cfg) return;
-      const meta = c.getDatasetMeta(0), ds = c.data.datasets[0] || {}, ctx = c.ctx;
-      const vals = ds.data || [], total = vals.reduce((a, b) => a + (Math.abs(+b) || 0), 0);
-      const min = (typeof cfg === "object" && cfg.minPct != null) ? +cfg.minPct : 3;
-      ctx.save(); ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = "600 11px Inter, ui-sans-serif, sans-serif";
-      meta.data.forEach((arc, i) => {
-        const share = total ? Math.abs(+vals[i] || 0) / total * 100 : 0;
-        if (share < min) return;
-        const mid = (arc.startAngle + arc.endAngle) / 2, r = (arc.innerRadius + arc.outerRadius) / 2;
-        const col = Array.isArray(ds.backgroundColor) ? ds.backgroundColor[i % ds.backgroundColor.length] : ds.backgroundColor;
-        ctx.fillStyle = lum(col) > 0.55 ? "#17181c" : "#ffffff";
-        ctx.fillText(share.toFixed(1) + " %", arc.x + Math.cos(mid) * r, arc.y + Math.sin(mid) * r);
-      });
-      ctx.restore();
-    } };
-    if (window.Chart && !window.__piePct) { Chart.register(piePct); window.__piePct = true; }
-    const kfmt = (x) => Math.abs(x) >= 1000 ? (x / 1000) + "k" : x;
-    const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    /* _daily_series returns "M/D"; §8 wants "Apr 20, Apr 22 …" */
-    const tickDay = (lab) => { const p = String(lab || "").split("/"); return p.length === 2 && +p[0] >= 1 && +p[0] <= 12 ? `${MON[+p[0] - 1]} ${+p[1]}` : String(lab); };
-    const lineCfg = (step) => ({ responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
-      scales: {
-        x: { grid: { display: false }, border: { display: false }, ticks: { autoSkip: false, maxRotation: 0, color: "#6b7280", font: { size: 11, family: "Inter" }, callback: function (v, i) { return i % (step || 2) === 0 ? tickDay(this.getLabelForValue(v)) : ""; } } },
-        y: { beginAtZero: true, border: { display: false }, grid: { color: "#edeef2" }, ticks: { color: "#6b7280", font: { size: 11, family: "Inter" }, callback: (x) => kfmt(x) } } } });
-    const dotLine = (id, t, step) => (t = t || { labels: [], values: [] }, chart(id, "line", { labels: t.labels, datasets: [{ data: t.values, borderColor: PERI, backgroundColor: PERI, pointRadius: 3, pointBackgroundColor: PERI, borderWidth: 1.6, tension: 0 }] }, lineCfg(step)));
-    const upd = tsDate(d.generated_at);
-    v.innerHTML = `<div class="anim">
-      <div class="flex items-center gap-1.5">
-        <h2 class="text-[26px] font-semibold leading-[1.2] tracking-[-0.02em] text-[#17181c]">External Attack Surface Insights</h2>
-</div>
-      <p class="text-[14px] mt-2.5 max-w-[112ch]" style="color:#6b7280">This dashboard is driven from data in the Aether external attack surface management engine.</p>
-      <p class="text-[14px] mt-1 max-w-[112ch]" style="color:#6b7280">To analyze your organization's footprint - go to Attack Surface, External Assets and add some seeds of your public domains, ASNs and any public IP ranges.</p>
-      <div class="h-px mt-5" style="background:#e4e6eb"></div>
-      ${sec("EASM Summary")}
-      <div class="grid xl:grid-cols-[minmax(0,560px)_minmax(0,1fr)] gap-4 items-stretch">
-        <div class="grid grid-cols-2 gap-4">
-          ${bigTile("tile-slate", "Total External IPs", S.external_ips, "#qips")}
-          ${bigTile("tile-slate", "Total Network Services", S.network_services, "#qservices")}
-          ${bigTile("tile-slate", "Total Certs", S.certs, "#certificates")}
-          ${bigTile("tile-slate", "Total Domains &amp; Subdomains", (S.domains || 0) + (S.subdomains || 0), "#domains")}</div>
-        ${dcard("Network Services Trend", "ds-sum", 300)}</div>
-      ${sec("EASM Vulnerability Insights")}
-      <div class="grid xl:grid-cols-[minmax(0,430px)_230px_minmax(0,1fr)_230px] gap-4 items-stretch">
-        <div class="card p-5"><div class="text-[16px] font-semibold mb-3 text-[#17181c]">Services with Critical CVEs</div>
-          <table class="w-full"><thead><tr style="border-bottom:1px solid #e4e6eb">
-            <th class="py-2 font-medium text-center" style="font-size:13px;color:#6b7280">Name (r)</th><th class="py-2 font-medium text-center" style="font-size:13px;color:#6b7280">Id (v)</th><th class="py-2 font-medium text-center pr-1" style="font-size:13px;color:#6b7280">Maximum CVSS Score</th></tr></thead>
-            <tbody>${(V.critical_services || []).slice(0, 9).map((s) => `<tr style="border-bottom:1px solid #edeff2">
-              <td class="py-2 text-center"><a href="#" data-host="${esc(s.name.split("-")[0])}" class="font-mono hover:underline" style="color:#3b4cc0">${esc(s.name)}</a></td>
-              <td class="py-2 text-center font-mono" style="font-size:13px;color:#3c4048">${esc(s.id)}</td><td class="py-2 text-center pr-1 tnum font-medium" style="font-size:13px;color:#17181c">${s.cvss}</td></tr>`).join("")
-              || `<tr><td colspan="3" class="py-6 text-center" style="font-size:13px;color:#6b7280">No critical CVEs on exposed services.</td></tr>`}</tbody></table></div>
-        <div class="grid grid-rows-2 gap-4">
-          ${bigTile("tile-r7blue", "Total CVEs on Network Services", V.total_cves, "#vulns")}
-          ${bigTile("tile-r7blue tile-r7blue2", "Services with CISA KEV", V.kev, "#vulns?kev=1")}</div>
-        ${dcard("CVES on Services Trend", "ds-vul", 300)}
-        ${bigTile("tile-r7blue", "Non 80 or 443 Vulnerabilities", V.non_std, "#vulns")}</div>
-      ${sec("EASM Application Insights")}
-      <div class="grid md:grid-cols-3 gap-4">
-        ${[["Nginx Versions", "ds-ng"], ["Apache Versions", "ds-ap"], ["IIS Versions", "ds-iis"]].map(([t, id]) => dcard(t, id, 190)).join("")}</div>
-      <div class="grid lg:grid-cols-2 gap-4 mt-4">
-        <div class="card p-5"><div class="text-[16px] font-semibold mb-3 text-[#17181c]">Server Types</div>
-          <table class="w-full"><tbody>${(A.server_types || []).slice(0, 9).map((s) => `<tr style="border-bottom:1px solid #edeff2">
-            <td class="py-2" style="font-size:13px;color:#3c4048">${esc(s.name)}</td><td class="py-2 text-right tnum font-medium w-24" style="font-size:13px;color:#17181c">${fmt(s.n)}</td></tr>`).join("")
-            || `<tr><td class="py-6 text-center" style="font-size:13px;color:#6b7280">No HTTP server banners captured yet — run an active scan.</td></tr>`}</tbody></table></div>
-        ${dcard("Hosting Providers", "ds-prov", 230)}</div>
-      ${sec("EASM Risky Service Insights")}
-      <div class="grid xl:grid-cols-[230px_minmax(0,1fr)_230px_minmax(0,1fr)] gap-4 items-stretch">
-        <div class="grid grid-rows-2 gap-4">
-          ${bigTile("tile-salmon", "Total Risky Services", R.total, "#ports?risky=1")}
-          ${bigTile("tile-r7dark", "Total non-SSH Risky Services", R.non_ssh, "#ports?risky=1")}</div>
-        ${dcard("Risky Services by Port", "ds-ports", 260,
-          `<div class="flex flex-wrap gap-x-5 gap-y-1.5 pt-3 tnum leading-none" style="font-size:13px;color:#17181c">${R.by_port.map((p, i) => `<a href="#qservices?port=${encodeURIComponent(p.port)}" class="inline-flex items-center gap-1.5 hover:opacity-70 transition-opacity" title="Open network services on port ${esc(String(p.port))}"><span class="size-2.5 rounded-full shrink-0" style="background:${PIE[i % PIE.length]}"></span>${esc(String(p.port))}<span class="text-[11px] text-muted">${fmt(p.n)}</span></a>`).join("")}</div>
-           <div class="pt-3 mt-3 leading-relaxed" style="border-top:1px solid #e4e6eb;font-size:12px;color:#6b7280">Click a port (or a pie slice) to open its network services<br/>Updated at ${String(upd.getHours() % 12 || 12).padStart(2, "0")}:${String(upd.getMinutes()).padStart(2, "0")} ${upd.getHours() < 12 ? "am" : "pm"}</div>`,
-          pieTools)}
-        <div class="grid grid-rows-2 gap-4">
-          ${bigTile("tile-salmon", "Risky Database Services", R.database, "#ports?q=sql")}
-          ${bigTile("tile-r7dark", "RDP Services", R.rdp, "#ports?q=3389")}</div>
-        ${dcard("Risky Services Trend", "ds-rtrend", 300)}</div>
-      <p class="text-[12px] text-muted mt-6">Insights regenerated ${rel(d.generated_at)} from passive intelligence and active scans.</p></div>`;
-    dotLine("ds-sum", S.trend_network_services, 2);    // §8 Group 1: Apr 20, Apr 22 …
-    dotLine("ds-vul", V.trend_cves, 14);               // §8 Group 2: Mar 31, Apr 14, Apr 28, May 12
-    dotLine("ds-rtrend", R.trend, 7);                  // §8 Group 4: Apr 21 … May …
-    const vs = A.version_series || {};
-    [["ds-ng", vs.nginx], ["ds-ap", vs.apache], ["ds-iis", vs.iis]].forEach(([id, series]) => {
-      chart(id, "bar", { labels: (series || []).map((x) => x.label), datasets: [{ data: (series || []).map((x) => x.n), backgroundColor: PERI, borderRadius: 5, barThickness: 26 }] },
-        { plugins: { legend: { display: false } }, scales: { x: { grid: { display: false } }, y: { beginAtZero: true, ticks: { precision: 0 } } } });
-    });
-    chart("ds-prov", "pie", { labels: A.providers.map((p) => p.name), datasets: [{ data: A.providers.map((p) => p.n), backgroundColor: PIE, borderWidth: 0 }] },
-      { responsive: true, maintainAspectRatio: false, plugins: {
-        piePct: { minPct: 3 },
-        legend: { position: "top", labels: { boxWidth: 9, usePointStyle: true, color: "#3c4048", font: { size: 12, family: "Inter" }, padding: 10 } } } });
-    chart("ds-ports", "pie", { labels: R.by_port.map((p) => String(p.port)), datasets: [{ data: R.by_port.map((p) => p.n), backgroundColor: PIE, borderWidth: 0 }] },
-      { responsive: true, maintainAspectRatio: false, onClick: (e, els) => { if (els.length) { const p = R.by_port[els[0].index]; if (p) location.hash = "#qservices?port=" + encodeURIComponent(p.port); } },
-        plugins: {
-        piePct: { minPct: 2.5 },
-        legend: { display: false },
-        tooltip: { callbacks: { label: (c) => `port ${c.label} · ${fmt(c.parsed)} (${(c.parsed / Math.max(1, R.total) * 100).toFixed(1)} %)` } } } });
-    /* ghost toolbar: refresh re-pulls the dashboard, fullscreen takes the card, rest are honest stubs */
-    v.querySelectorAll("[data-dtool]").forEach((b) => b.onclick = (e) => {
-      const k = b.dataset.dtool, card = e.currentTarget.closest(".card");
-      if (k === "refresh") { render(); return; }
-      if (k === "full") { if (document.fullscreenElement) document.exitFullscreen(); else card?.requestFullscreen?.(); return; }
-      if (k === "snapshot") { const cv = card ? card.querySelector("canvas") : null; if (cv) { const a = document.createElement("a"); a.href = cv.toDataURL("image/png"); a.download = "aether_chart_snapshot.png"; a.click(); toast("Snapshot downloaded as PNG"); } else toast("No chart on this card to snapshot."); return; }
-      toast("This widget action is not available on this card.");
-    });
-  },
-
-  /* ---------- Events — unified alert + change stream with severity timeline ---------- */
+  /* Dashboards: dashboards.js (VIEWS.dashboards) */
   async events(v) {
     const F = state.f_events = Object.assign({ sev: [], type: "", source: "", status: "", q: "", mode: "delta", page: 1, ppage: 1 }, state.f_events || {});
     if (F.ev !== undefined) delete F.ev;   // the source toggle is retired: the two evidence classes are separate sections
@@ -4531,80 +4408,10 @@ const VIEWS = {
       v.querySelectorAll("[data-tech]").forEach((b) => b.onclick = () => ptModal(d, tg, b.dataset.tech));
   },
 
-  /* ---------- Asset Graph — typed relationship graph (IP → ASN, netblock, hostname, services) ---------- */
+  /* #assetgraph (the old typed relationship canvas) is retired: the relationship graph is #graph (asset.js) */
   async assetgraph(v) {
-    const d = await api("/hosts?size=100");
-    if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
-    const TYPES = { ip: ["IP", "#17181c"], asn: ["ASN", "#2f6bed"], net: ["Netblock", "#2f6bed"], host: ["Hostname", "#2f6bed"], service: ["Service", "#2f6bed"] };
-    v.innerHTML = `<div class="space-y-3 anim">
-      <div class="flex flex-wrap items-center gap-3" style="font-size:12px;color:#6b7280">
-        <span class="font-medium" style="font-size:13px;color:#17181c">Asset relationships</span>
-        ${Object.values(TYPES).map(([l, c]) => `<span class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-full" style="background:${c}"></span>${l}</span>`).join("")}
-        <span class="ml-auto">Select an IP to trace its network, owner and exposed services.</span></div>
-      <div class="grid lg:grid-cols-[290px_minmax(0,1fr)] gap-4">
-        <div class="card overflow-hidden flex flex-col" style="max-height:min(72dvh,720px)">
-          <div class="p-3" style="border-bottom:1px solid #e4e6eb">${ph("magnifying-glass", "text-[15px] absolute left-6 top-1/2 -translate-y-1/2 pointer-events-none")}<input id="ag-q" placeholder="Filter IPs" class="h-9 w-full pl-9 pr-3 outline-none" style="border:1px solid #d6d9e0;border-radius:10px;font-size:13px;color:#17181c;background:#fff"/></div>
-          <div id="ag-list" class="flex-1 overflow-y-auto divide-y divide-[#edeff2]"></div></div>
-        <div class="relative overflow-hidden" id="ag-canvas" style="height:min(78dvh,760px);border:1px solid #e4e6eb;background-color:#fff;background-image:radial-gradient(#e4e6eb 1px,transparent 1px);background-size:18px 18px"><div class="h-full grid place-items-center" style="font-size:13px;color:#6b7280">No host selected.</div></div></div></div>`;
-    const listEl = $("#ag-list"), cv = $("#ag-canvas");
-    const drawList = (q) => {
-      const rows = d.rows.filter((h) => !q || (h.ip + (h.hostname || "") + (h.asn || "") + (h.org || "")).toLowerCase().includes(q.toLowerCase()));
-      listEl.innerHTML = rows.map((h) => `<button data-ip="${esc(h.ip)}" class="w-full text-left px-4 py-2.5 hover:bg-surface2 transition-colors flex items-center gap-2.5 ${state.agSel === h.ip ? "bg-surface2" : ""}">
-        <span class="font-mono text-[12.5px] text-fg">${esc(h.ip)}</span>
-        <span class="ml-auto text-[11px] text-muted truncate max-w-[110px]">${esc(h.hostname || h.org || h.asn || "")}</span>${riskPill(h.risk || 0)}</button>`).join("")
-        || `<div class="px-4 py-8 text-center text-muted text-[12.5px]">${d.rows.length ? "No IPs match." : "No hosts yet — run a scan to discover assets."}</div>`;
-      listEl.querySelectorAll("[data-ip]").forEach((b) => b.onclick = () => { state.agSel = b.dataset.ip; drawList(q); drawGraph(b.dataset.ip); });
-    };
-    const drawGraph = async (ip) => {
-      const h = d.rows.find((x) => x.ip === ip); if (!h) return;
-      cv.innerHTML = `<div class="h-full grid place-items-center text-muted text-[12.5px]"><span class="animate-pulse">Loading relationships…</span></div>`;
-      let ports = [];
-      try { ports = (await api("/ports?state=open&ip=" + encodeURIComponent(ip) + "&size=8")).rows || []; } catch {}
-      /* Rapid7 relationship canvas: typed circular nodes on a light field, hairline edges, pill overlays, zoom toolbar */
-      const ORANGE = "#2f6bed";                                        // single accent (brand blue)
-      const HAIR = "#c9cdd4";                                          // §12 edge stroke
-      const cx = 50, cy = 46;
-      const asterisk = `<i class="absolute not-italic font-bold" style="top:-8px;right:-4px;font-size:13px;color:#17181c;text-shadow:0 0 3px #fff,0 0 3px #fff">*</i>`;
-      /* selected IP: pale-pink ring holding a smaller solid dark disc with a serif IP monogram */
-      const ring = `<span class="relative rounded-full grid place-items-center" style="width:64px;height:64px;background:#fbe3dd"><span class="rounded-full grid place-items-center" style="width:34px;height:34px;background:#17181c"><b style="font-family:Georgia,'Times New Roman',serif;font-size:14px;letter-spacing:.01em;color:#fff">IP</b></span></span>`;
-      const solid = (glyph, hidden) => `<span class="relative rounded-full grid place-items-center text-white" style="width:44px;height:44px;background:${ORANGE}">${ph(glyph, "text-[19px]")}${hidden ? asterisk : ""}</span>`;
-      const node = (x, y, core, label, hot, sel) => `<div class="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center" style="left:${x}%;top:${y}%">${hot ? `<button data-qrow="${esc(ip)}" class="focus:outline-none" style="margin-bottom:6px">${core}</button>` : `<span style="margin-bottom:6px">${core}</span>`}<span class="max-w-[150px] truncate" style="font-size:13px;${sel ? "font-weight:600;color:#17181c" : "color:#6b7280"}">${esc(label)}</span></div>`;
-      const nbrs = [];
-      if (h.netname || h.org) nbrs.push({ pos: [30, 24], core: solid("share-network", true), label: h.netname || h.org });
-      if (h.asn) nbrs.push({ pos: [70, 24], core: solid("broadcast", true), label: `${h.asn}${h.asn_holder ? " (" + h.asn_holder.split(" ")[0] + "…)" : ""}` });
-      if (h.hostname) nbrs.push({ pos: [30, 72], core: solid("laptop", true), label: h.hostname });
-      const svcPos = [[56, 78], [74, 66], [82, 44]];
-      ports.slice(0, 3).forEach((p, i) => nbrs.push({ pos: svcPos[i], core: solid(p.service === "http" || p.service === "https" ? "globe" : "plugs-connected", false), label: `${p.service || p.port}/${p.proto}` }));
-      const zoom = state.agZoom || 1;
-      cv.innerHTML = `<svg class="absolute inset-0 w-full h-full pointer-events-none" style="transform:scale(${zoom})">${nbrs.map((n) => `<line x1="${cx}%" y1="${cy}%" x2="${n.pos[0]}%" y2="${n.pos[1]}%" stroke="${HAIR}" stroke-width="1"/>`).join("")}</svg>
-        <span class="absolute pointer-events-none rounded-full" style="left:${cx}%;top:${cy}%;width:560px;height:560px;transform:translate(-50%,-50%) scale(${zoom});background:radial-gradient(circle,rgba(120,128,140,.13),rgba(120,128,140,0) 62%)"></span>
-        <div class="absolute inset-0" style="transform:scale(${zoom})">
-          ${node(cx, cy, ring, h.hostname || ip + " External", true, true)}
-          ${nbrs.map((n) => node(n.pos[0], n.pos[1], n.core, n.label, true, false)).join("")}</div>
-        <div class="absolute left-4 top-4 flex items-center gap-2">
-          <div class="relative"><button id="ag-types" class="inline-flex items-center gap-2 bg-white" style="border:1px solid #e4e6eb;border-radius:16px;height:36px;padding:8px 18px;font-size:14px;color:#17181c">Types${ph("caret-down", "text-[12px]")}</button>
-            <div id="ag-types-pop" class="hidden absolute left-0 top-11 z-20 p-3 w-[190px] space-y-1.5 bg-white" style="border:1px solid #e4e6eb;border-radius:10px;box-shadow:0 4px 16px rgba(16,24,40,.16);font-size:12.5px;color:#3c4048">
-              ${[["#17181c", "IP Address"], [ORANGE, "Network / ASN"], [ORANGE, "Host & Service"]].map(([c, l]) => `<span class="flex items-center gap-2"><span class="size-3 rounded-full" style="background:${c}"></span>${l}</span>`).join("")}</div></div>
-          <button id="ag-hidden" class="inline-flex items-center gap-2 bg-white" style="border:1px solid #e4e6eb;border-radius:16px;height:36px;padding:8px 18px;font-size:14px;color:#17181c">Hidden nodes</button></div>
-        <div class="absolute left-4 bottom-4 flex flex-col overflow-hidden bg-white" style="border:1px solid #e4e6eb;border-radius:10px;box-shadow:0 2px 10px rgba(16,24,40,.12);width:36px">
-          ${[["plus", "zoomin", "Zoom in"], ["minus", "zoomout", "Zoom out"], ["arrows-in-line-horizontal", "fit", "Fit to screen"], ["broom", "clean", "Re-layout"]].map(([i, k, t], idx) => `<button data-agz="${k}" class="size-9 shrink-0 grid place-items-center" style="color:#3c4048;border-top:${idx ? "1px solid #edeff2" : "0"}" title="${t}" aria-label="${t}">${ph(i, "text-[16px]")}</button>`).join("")}</div>
-        <div class="absolute right-4 bottom-4 text-[11.5px] text-muted bg-white/85 rounded-md px-2 py-1">${esc(h.org || h.asn_holder || "unassigned")} · first seen ${dshort(h.first_seen)} · last seen ${rel(h.last_seen)}</div>`;
-      cv.querySelectorAll("[data-qrow]").forEach((a) => a.onclick = () => asIpPanel(ip));
-      $("#ag-types", cv).onclick = (e) => { e.stopPropagation(); $("#ag-types-pop", cv).classList.toggle("hidden"); };
-      $("#ag-hidden", cv).onclick = () => toast("A node marked * has more neighbours than the canvas shows — select it to open its detail.");
-      cv.querySelectorAll("[data-agz]").forEach((b) => b.onclick = () => {
-        const k = b.dataset.agz;
-        if (k === "zoomin") state.agZoom = Math.min(1.8, (state.agZoom || 1) + 0.15);
-        else if (k === "zoomout") state.agZoom = Math.max(0.6, (state.agZoom || 1) - 0.15);
-        else if (k === "fit") state.agZoom = 1;
-        else { const f = (d.rows[0] || {}).ip; if (f) { state.agSel = f; drawList(""); drawGraph(f); } return; }
-        drawGraph(ip);
-      });
-    };
-    $("#ag-q").oninput = (e) => drawList(e.target.value.trim());
-    drawList("");
-    const first = d.rows.find((x) => x.ip === state.agSel) ? state.agSel : (d.rows[0] || {}).ip;
-    if (first) { state.agSel = first; drawList(""); drawGraph(first); }
+    const ip = state.agSel || (state.routeQuery || {}).ip || "";
+    location.replace(ip ? `#graph?ip=${encodeURIComponent(ip)}` : "#graph");
   },
 
   async telecom(v) {

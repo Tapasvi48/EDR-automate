@@ -86,7 +86,9 @@
   /* ---------------------------------------------------------------- hero: Your Attack Surface */
   function hero(inv, since) {
     const tot = Math.max(1, inv.hosts || 1);
-    const pctOn = inv.hosts ? Math.max(3, Math.min(97, Math.round((inv.on_prem / tot) * 100))) : 50;
+    // a side with no hosts gets no bar at all (it used to keep a 3 % sliver, so "0 cloud assets" still drew cloud);
+    // with no hosts at all the bar stays empty grey instead of a made-up 50 / 50 split
+    const pctOn = !inv.hosts ? -1 : !n0(inv.cloud) ? 100 : !n0(inv.on_prem) ? 0 : Math.max(3, Math.min(97, Math.round((inv.on_prem / tot) * 100)));
     return `<div class="r7card relative overflow-hidden">
       <div class="absolute inset-0 pointer-events-none bg-gradient-to-br from-surface via-surface to-accent/[.09]"></div>
       <div class="absolute -right-24 -bottom-28 size-[320px] rounded-full bg-accent/[.07] blur-3xl pointer-events-none"></div>
@@ -99,11 +101,11 @@
         <div class="flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
           <div class="min-w-0 w-full md:w-auto md:min-w-[300px] flex-1 max-w-[680px]">
             <div class="flex items-end justify-between text-[24px] sm:text-[30px] font-bold tnum text-fg">
-              <a href="#qips" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts outside the cloud providers' address space">${ph("buildings", "text-[19px] font-normal text-fg2")}${fmt(inv.on_prem)}</a>
-              <a href="#assets" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is a cloud or hosting provider (see the Cloud provider column)">${ph("cloud", "text-[19px] font-normal text-fg2")}${fmt(inv.cloud)}</a></div>
+              <a href="#qips?cloud=0" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is not a cloud or hosting provider">${ph("buildings", "text-[19px] font-normal text-fg2")}${fmt(inv.on_prem)}</a>
+              <a href="#qips?cloud=1" class="inline-flex items-center gap-2 hover:text-accent" title="Live hosts whose network owner is a cloud or hosting provider">${ph("cloud", "text-[19px] font-normal text-fg2")}${fmt(inv.cloud)}</a></div>
             <div class="mt-3 h-[9px] sm:h-[10px] rounded-full overflow-hidden flex gap-[2px] bg-surface2">
-              <div class="h-full rounded-l-full bg-accent" style="width:${pctOn}%"></div>
-              <div class="h-full rounded-r-full bg-accent2/60" style="width:${100 - pctOn}%"></div></div>
+              ${pctOn > 0 ? `<div class="h-full ${pctOn === 100 ? "rounded-full" : "rounded-l-full"} bg-accent" style="width:${pctOn}%"></div>` : ""}
+              ${pctOn >= 0 && pctOn < 100 ? `<div class="h-full ${pctOn ? "rounded-r-full" : "rounded-full"} bg-accent2/60" style="width:${100 - pctOn}%"></div>` : ""}</div>
             <div class="mt-2 flex justify-between text-[13px] text-fg2"><span>On-Premises Assets</span><span>Cloud Assets</span></div></div>
           <div class="ov-stats grid grid-cols-3 gap-x-3 sm:gap-x-9 gap-y-4 w-full sm:w-auto">
             ${statLink(inv.hosts, "Total Assets", "Assets", "#qips", "proved live by scans")}
@@ -154,8 +156,8 @@
           <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-x-4 sm:gap-x-6 gap-y-3 lg:pl-8">
             ${cnt(inv.hosts, "Live hosts", "Hosts", "#qips")}
             ${cnt(inv.services, "Services", "Services", "#qservices")}
-            ${cnt(inv.subdomains, "External Discoveries", "Discoveries", "#domains")}
-            ${cnt(inv.cloud, "Cloud Assets", "Cloud", "#assets")}</div></div>
+            ${cnt(inv.dns_names != null ? inv.dns_names : inv.subdomains, "External Discoveries", "Discoveries", "#domains")}
+            ${cnt(inv.cloud, "Cloud Assets", "Cloud", "#qips?cloud=1")}</div></div>
         <div class="grid grid-cols-3 gap-1.5 sm:gap-6">
           ${gauge(H, "hard-drives", sub(H.rest, "not verified", H.rest_href, "text-warn"))}
           ${gauge(C, "certificate", sub(C.expired, "expired", C.expired_href, "text-crit") + sub(C.self_signed, "self-signed", C.self_href, "text-warn"))}
@@ -248,10 +250,10 @@
         ${s.kev ? `<a href="${href("vulns", { target: s.id, kev: 1, evidence: "all" })}" class="ml-0.5 inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum bg-serious/10 text-serious hover:bg-serious/20" title="Known-exploited (KEV)">${fmt(s.kev)} KEV</a>` : ""}</td></tr>`;
     return `<div class="r7card overflow-hidden flex flex-col">
       <div class="px-5 pt-4 pb-3 border-b border-border/70 flex items-center gap-2">${icon("crosshair", "text-[18px]")}<span class="text-[15px] font-semibold text-fg">By seed</span>
-        <a href="#attacksurface?tab=seeds" class="ml-auto text-[12px] text-accent font-medium hover:underline">Seeds</a></div>
+        <a href="#seeds" class="ml-auto text-[12px] text-accent font-medium hover:underline">Seeds</a></div>
       ${rows.length ? `<div class="overflow-x-auto"><table class="w-full text-[12.5px]" data-native-filters="1" data-colkey="ov-seeds"><thead><tr class="text-left text-muted border-b border-border/70"><th class="pl-5 pr-2 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium text-right">Hosts</th><th class="px-2 py-2 font-medium text-right">Services</th><th class="pl-2 pr-5 py-2 font-medium text-right">Findings</th></tr></thead>
         <tbody>${rows.map(tr).join("")}</tbody></table></div>`
-        : `<div class="px-5 py-10 text-center text-[13px] text-muted">No seeds yet. <a href="#attacksurface?tab=seeds" class="text-accent font-medium hover:underline">Add one</a></div>`}</div>`;
+        : `<div class="px-5 py-10 text-center text-[13px] text-muted">No seeds yet. <a href="#seeds" class="text-accent font-medium hover:underline">Add one</a></div>`}</div>`;
   }
 
   function portsPanel(rows, total) {
@@ -298,11 +300,11 @@
     const any = n0(I.targets) || n0(I.hosts) || n0(I.open_ports) || n0(I.vulns);
     if (!any) return `<div class="r7card px-5 py-3.5 flex flex-wrap items-center gap-3 text-[13px] text-fg2">${icon("buildings", "text-[19px]")}
         <span><span class="font-medium text-fg">Internal Attack Surface</span> · no internal seeds yet — ranges scanned from a remote scanner show up here, kept apart from the internet-facing surface.</span>
-        <a href="#attacksurface?tab=seeds" class="r7btn sm:ml-auto">Add an internal seed</a></div>`;
+        <a href="#seeds" class="r7btn sm:ml-auto">Add an internal seed</a></div>`;
     const c = (n, label, go) => `<a href="${go}" class="group inline-flex items-baseline gap-1.5"><span class="text-[18px] font-semibold tnum text-fg">${fmt(n0(n))}</span><span class="text-[12.5px] text-fg2 group-hover:text-accent">${label} ›</span></a>`;
     return `<div class="r7card px-5 py-3.5 flex flex-wrap items-center gap-x-8 gap-y-2">
       <span class="inline-flex items-center gap-2 text-[14px] font-medium text-fg">${icon("buildings", "text-[19px]")}Internal Attack Surface</span>
-      ${c(I.targets, "Seeds", "#attacksurface?tab=seeds")}${c(I.hosts, "Live hosts", "#assets")}${c(I.open_ports, "Open ports", "#qservices")}${c(I.vulns, "Open findings", href("vulns", { evidence: "all" }))}</div>`;
+      ${c(I.targets, "Seeds", "#seeds")}${c(I.hosts, "Live hosts", "#assets")}${c(I.open_ports, "Open ports", "#qservices")}${c(I.vulns, "Open findings", href("vulns", { evidence: "all" }))}</div>`;
   }
 
   /* ---------------------------------------------------------------- view */
@@ -335,9 +337,9 @@
       ${HM.program ? secHead("Your Security Program", "#exposure", "View Exposure", "How much of the surface is measured, trusted and handled") + programCard(HM.program, inv) : ""}
       ${cov.categories.length ? secHead("Coverage", "#connectors", "Set Up Connectors", `${fmt(n0(cov.tools_ready))} of ${fmt(n0(cov.tools_total))} tools and sources ready across ${plural(n0(cov.total), "category", "categories")}`, "ov-coverage") +
         `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">${covSummary(cov)}${cov.categories.map(covTile).join("")}</div>` : ""}
-      ${secHead("External Attack Surface", "#attacksurface", "View All")}
+      ${secHead("External Attack Surface", "#assets", "View All")}
       <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5">
-        ${actionCard("globe-hemisphere-west", n0(inv.domains) + n0(inv.subdomains), "Domains", `Externally accessible domains and sub-domains${n0(inv.domains) ? ` · ${plural(n0(inv.domains), "seed")}` : ""}`, "#domains")}
+        ${actionCard("globe-hemisphere-west", inv.dns_names != null ? n0(inv.dns_names) : n0(inv.domains) + n0(inv.subdomains), "Domains", `Externally accessible domains and sub-domains${n0(inv.domains) ? ` · ${plural(n0(inv.domains), "seed")}` : ""}`, "#domains")}
         ${actionCard("wifi-high", n0(inv.hosts), "IP Addresses", "Externally accessible hosts proved live", "#qips")}
         ${actionCard("certificate", n0(inv.certificates), "Certificates", "SSL / TLS certificates on external hosts", "#certificates")}
         ${actionCard("plugs-connected", n0(inv.services), "Services", "Running services exposed on external hosts", "#qservices")}
