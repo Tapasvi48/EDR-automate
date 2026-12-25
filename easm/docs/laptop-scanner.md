@@ -105,33 +105,36 @@ If the VPN drops or the VM is restarting, the result is kept on the laptop and s
   Results through Zscaler describe Zscaler where it intercepts. A scanner outside the proxy (for example on the VM,
   `deploy/scanner/docker-compose.same-host.yml`) gives the faithful picture.
 
-## Tools: no ProjectDiscovery, nothing that can call back
+## Tools: the ProjectDiscovery fast stack, nothing that can call back
 
-No ProjectDiscovery tool is installed or run, and no tool that is able to call an OAST / interactsh, webhook or paste
-service (easm/egress.py keeps the list; the tool lookup and the process runner both refuse them, even where one is
-installed on a laptop).
+The rule (Dec 24): the fast stack is in (nuclei, httpx, tlsx, dnsx, subfinder, katana), and no callback can happen,
+not even one attempt. easm/egress.py closes every way to one:
 
-| Was | Now | Notes |
+| Guard | What it does |
+|---|---|
+| nuclei `-ni -duc` | interactsh client off, no update check, no template download; added by the process runner if a command lacks them |
+| refused switches | `-iserver`, `-itoken`, `-ut` / `-update-templates`, `-cloud-upload`, `-dashboard` ... make the runner refuse the command |
+| template tree | a pinned release (v10.5.0) fetched at image build only; every template that names interactsh, an OAST host or another blocked domain, and every self-contained template (requests to third-party hosts: token-spray, credential-stuffing) is deleted (2,763 of 14,036 in v10.5.0); the build fails if one is left, and a scan re-checks the tree whenever it changed |
+| excluded tags | `oast, interactsh, token-spray, creds-stuffing` plus `dos, fuzz, intrusive, default-login, brute` |
+| every PD tool | `-duc`; environment without `PDCP_API_KEY`, `DISABLE_CLOUD_UPLOAD=true`; DNS through this machine's resolver (the filter below) |
+| refused tools | interactsh client / server, BBOT, amass, theHarvester, notify; naabu and RustScan (masscan + nmap are the port engines) |
+| template refresh | off by default (`nuclei_template_update` = 0); when switched on, the refreshed tree is stripped again at once |
+
+Each ProjectDiscovery step falls back to a standard tool when its binary is missing:
+
+| Step | Runs | Fallback |
 |---|---|---|
-| naabu | masscan, then nmap | nmap also sweeps when masscan is missing |
-| httpx | curl + whatweb | curl: status, title, server, headers (security-header findings); whatweb: technologies |
-| httpx -ss | Chromium, headless | background services off; only the target's own host is contacted |
-| tlsx | openssl + sslscan | certificate, SANs, TLS version and cipher; sslscan grades protocols and ciphers |
-| dnsx | dig | system resolver, A / AAAA / CNAME / MX / NS / TXT |
-| subfinder | assetfinder | plus crt.sh and the keyless OSINT feeds |
-| katana | hakrawler | same site only |
-| mapcidr | Python's ipaddress | range sharding |
-| asnmap | RIPEstat | AS numbers and IPs; organisation names are no longer expanded |
-| nuclei | none | removed: interactsh client, and templates that send interact.sh / oast.* payloads |
-| cdncheck | none | CDN names now come from response headers; a CDN address is no longer spotted before the port sweep |
-| BBOT, amass, theHarvester | none | removed: BBOT has an interactsh module, amass a Pastebin source |
-
-What is lost with nuclei: its template checks (CVE-specific checks, exposed panels and files, misconfigurations,
-takeover templates). nmap (version-matched CVEs via vulners), nikto, sslscan / testssl and a Nessus / OpenVAS deep scan
-remain. Older nuclei findings stay open until you close them, because nothing re-measures them.
+| web probe | httpx (one run per host: status, title, server, Wappalyzer technologies, CDN / WAF, headers, landing page) | curl + whatweb, also for a port httpx did not answer |
+| certificate | tlsx (key size / signature read locally from its PEM) | openssl s_client |
+| DNS records | dnsx | dig |
+| sub-domains | subfinder (chaos excluded) + assetfinder | assetfinder |
+| crawl | katana (same host, no headless, no form filling) | hakrawler |
+| templates | nuclei (Standard and Complete profiles) | none |
+| screenshots | Chromium, headless, background services off | none |
 
 As an extra layer, the images run a local DNS filter (dnsmasq, started by `easm/egress-entrypoint.sh`): the webhook /
-OAST / paste domains (webhook-test.com, requestbin, pipedream, interact.sh, oast.*, pastebin.com and the rest) and all
+OAST / paste domains (webhook-test.com, requestbin, pipedream, interact.sh, oast.*, pastebin.com and the rest), the
+tools' update and telemetry hosts (pdtm.sh, projectdiscovery.io, zaproxy.org) and all
 their sub-domains resolve to 0.0.0.0 inside the container. `python -m easm.egress list` prints the list;
 `EASM_EGRESS_BLOCK_EXTRA` adds more; `EASM_EGRESS_FILTER=0` turns the filter off.
 

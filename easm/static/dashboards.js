@@ -17,6 +17,7 @@
     ["apps", "Applications", "browsers"],
     ["certs", "Certificates & domains", "certificate"],
     ["changes", "Changes", "git-diff"],
+    ["mine", "My dashboard", "user-square"],   // widgets from the Queries area (static/query.js)
   ];
   const SEVS = ["critical", "high", "medium", "low", "info"];
   const SEVL = { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Info" };
@@ -40,7 +41,8 @@
   let SCOPE = {};
   const link = (route, params) => {
     const all = Object.assign({}, params || {}, SCOPED.has(route) ? SCOPE : {});
-    if (route === "vulns" && all.evidence == null) all.evidence = "all";   // the dashboards count every open finding
+    // the findings widgets count the dashboard's Active / Passive / All mode (active.js); the list they open shows the same rows
+    if (route === "vulns" && all.evidence == null) all.evidence = window.FMODE ? FMODE.get() : "all";
     const q = qs(all);
     return "#" + route + (q ? "?" + q : "");
   };
@@ -109,6 +111,13 @@
   /* ---------------------------------------------------------------- tabs */
   const T = {};
 
+  /* Active / Passive / All (active.js): what the findings numbers count, and the active / total split */
+  // the response's evidence_kind is the choice counted (easm/vulnview.py); the active / all totals come with every tab
+  const fmModes = (d) => d.totals || (window.FMODE && (FMODE.split(d.kpis, "open_findings") || FMODE.split(d.kpis, "open"))) || null;
+  const fmLabel = (d) => ({ active: "Active findings", passive: "Passive findings" })[d.evidence_kind] || "Open findings";
+  const fmSplit = (d) => { const m = fmModes(d); return !m ? "" : d.evidence_kind !== "all" ? ` · ${fmt(m.all)} total` : ` · ${fmt(m.active)} active`; };
+  const fmSub = (d) => ({ active: "Open findings measured by an engine of ours", passive: "Open findings not measured by us (third-party claims)" })[d.evidence_kind] || "Every open finding, all engines";
+
   T.summary = (d) => {
     const K = d.kpis || {};
     const html = kpiRow([
@@ -117,7 +126,7 @@
       KPI("tile-slate", "Web services", K.web_services, link("webexposure"), "HTTP / HTTPS endpoints"),
       KPI("tile-slate", "Certificates", K.certificates, link("certificates"), `${fmt(K.certs_expiring)} expired / ≤ 30 d`),
       KPI("tile-r7blue", "Host names", K.hostnames, "#dashboards?" + qs(Object.assign({ tab: "certs" }, SCOPE)), `in ${plural(K.domains || 0, "registered domain")}`),
-      KPI("tile-r7dark", "Open findings", K.open_findings, link("vulns"), `${fmt(K.critical_high)} crit / high · ${fmt(K.kev)} KEV`),
+      KPI("tile-r7dark", fmLabel(d), K.open_findings, link("vulns"), `${fmt(K.critical_high)} crit / high · ${fmt(K.kev)} KEV${fmSplit(d)}`),
     ]);
     const types = d.assets_by_type || [];
     const typeHref = { ips: link("qips"), services: link("qservices"), web: link("webexposure"), certs: link("certificates"), hostnames: "#dashboards?" + qs(Object.assign({ tab: "certs" }, SCOPE)), domains: "#dashboards?" + qs(Object.assign({ tab: "certs" }, SCOPE)) };
@@ -136,7 +145,7 @@
         body: bars(types.map((t) => ({ label: esc(t.label), n: t.n, href: typeHref[t.key], color: "bg-accent" }))) })}
       ${W({ title: "Network services by risk", sub: "Risk score ≥ 90 · 80–89 · 40–79 · < 40", href: link("qservices", { risky: 1 }), hrefLabel: "Risky services", span: "xl:col-span-4", isEmpty: !riskTotal,
         body: donutBlock("dw-risk", risk.map((r) => ({ label: RL[r.key], n: r.n, color: RISKC[r.key], href: riskHref(r.key) })), riskTotal, "services") })}
-      ${W({ title: "Open findings by severity", sub: "Every open finding, all engines", href: link("vulns"), span: "md:col-span-2 xl:col-span-4", isEmpty: !sevTotal, emptyIcon: "shield-check", emptyMsg: "No open findings in this scope.",
+      ${W({ title: "Open findings by severity", sub: fmSub(d), href: link("vulns"), span: "md:col-span-2 xl:col-span-4", isEmpty: !sevTotal, emptyIcon: "shield-check", emptyMsg: "No open findings in this scope.",
         body: donutBlock("dw-sev", sev.map((s) => ({ label: SEVL[s.key], n: s.n, color: SEVC[s.key], href: link("vulns", { severity: s.key }) })), sevTotal, "open") })}
       ${W({ title: "New findings per week", sub: "By severity, when first seen (last 12 weeks)", href: link("vulns", { status: "all", sort: "first_seen", dir: "desc" }), span: "md:col-span-2 xl:col-span-8", isEmpty: !fwTotal, emptyMsg: "No findings were first seen in the last 12 weeks.",
         body: canvas("dw-fweek", 230) + legend(SEVS.map((s) => [SEVC[s], SEVL[s], link("vulns", { severity: s, status: "all" })])) })}
@@ -167,7 +176,7 @@
   T.vulns = (d) => {
     const K = d.kpis || {};
     const html = kpiRow([
-      KPI("tile-r7blue", "Open findings", K.open, link("vulns"), `on ${plural(K.hosts || 0, "host")} · ${fmt(K.cves)} distinct CVEs`),
+      KPI("tile-r7blue", fmLabel(d), K.open, link("vulns"), `on ${plural(K.hosts || 0, "host")} · ${fmt(K.cves)} distinct CVEs${fmSplit(d)}`),
       KPI("tile-salmon", "Critical", K.critical, link("vulns", { severity: "critical" }), "open, every engine"),
       KPI("tile-salmon", "High", K.high, link("vulns", { severity: "high" }), "open, every engine"),
       KPI("tile-r7dark", "Known exploited (KEV)", K.kev, link("vulns", { exploit: "kev" }), "CISA KEV catalogue"),
@@ -432,6 +441,7 @@
       <div class="mt-3 border-b border-border overflow-x-auto"><nav class="flex min-w-max" role="tablist" aria-label="Dashboard tabs">${TABS.map(([k, l, ic]) => `<a role="tab" aria-selected="${k === tab}" href="${hashFor(k, SCOPE)}" class="r7tab ${k === tab ? "on" : ""} inline-flex items-center gap-1.5 !text-[14px] !mr-7">${ph(ic, "text-[15px]")}${l}</a>`).join("")}</nav></div>
       <div id="dw-scope" class="mt-3 min-h-[32px]"></div>
       <div id="dw-body" class="mt-3">${skeletonGrid()}</div></div>`;
+    if (tab === "mine") { $("#dw-scope", v).remove(); if (window.aetherMyDashboard) window.aetherMyDashboard($("#dw-body", v)); return; }
     let d;
     try { d = await api(`/dashboards/tabs/${tab}?${qs(SCOPE)}`); }
     catch (e) { if (!viewStale(v)) $("#dw-body", v).innerHTML = `<div class="card p-8 text-center text-[13px] text-crit">${esc(e.message || "The dashboard could not load.")}</div>`; return; }

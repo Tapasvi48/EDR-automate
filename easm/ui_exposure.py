@@ -4,7 +4,9 @@ GET /api/easm/exposure[?target_id=N] — read-only, aggregated in SQL (no per-ho
 milliseconds on thousands of hosts. Counting rules match the Overview and the Vulnerabilities page:
   * live hosts            hosts.up = 1
   * open ports            ports.state = 'open'
-  * open findings         vulns.status = 'open', telco-exposure roll-up rows left out (as everywhere else)
+  * open findings         the ?evidence= kind of easm/vulnview.py: active (the default: open / in-progress, measured
+                          by our engines or confirmed / likely) | passive | all; telco-exposure roll-up rows left out.
+                          findings.total_active / findings.total_all are always given
   * certificates          ports.tls JSON on open ports; days left are worked out from `expires` against today when
                           the scanner stored it, otherwise the `days_left` it measured at scan time
   * since last scan       the changes rows written by each seed's latest finished scan (a running scan's changes
@@ -13,7 +15,7 @@ With target_id, every figure is limited to the hosts whose target_id is that see
 """
 from fastapi import APIRouter, HTTPException, Request
 
-from . import db
+from . import db, vulnview
 
 router = APIRouter()
 
@@ -59,13 +61,20 @@ def _latest_scans(c, target_id):
     return sorted(i for i in ids if i)
 
 
-def build(target_id=None):
+def build(target_id=None, kind="active"):
     c = db.get_conn()
+    vk = vulnview.sql(kind, "")       # open findings of the kind, on an unaliased vulns
+    vkv = vulnview.sql(kind, "v")
     tid = target_id
     # host scope: every figure joins to the seed's hosts through one indexed sub-select
-    hs, hp = ("", ())
+    # a seed's hosts: the same rule as every list (db.seed_match_sql: scanned under it, inside its range, or a name /
+    # sub-domain address under its domain); target_id alone missed the hosts a domain seed names (17 of 689)
+    hs, hp, ms, mp = "", (), "1", []
     if tid is not None:
-        hs, hp = " AND ip IN (SELECT ip FROM hosts WHERE target_id=?)", (tid,)
+        # the seed's hosts: those it found first and every host in its range / under its domain (db.seed_host_sql), as
+        # the seed list and its asset list count them; target_id alone left a /26's hosts another seed found first out
+        msql, mprm = db.seed_host_sql(tid, "sh")
+        hs, hp = f" AND ip IN (SELECT sh.ip FROM hosts sh WHERE {msql})", tuple(mprm)
 
     hosts = c.execute(f"SELECT COUNT(*) FROM hosts WHERE up=1{hs}", hp).fetchone()[0]
     p = c.execute(f"""SELECT COUNT(*) n, COUNT(DISTINCT NULLIF(service,'')) svc, SUM(risk>=80) risky
@@ -76,13 +85,14 @@ def build(target_id=None):
                              SUM(severity NOT IN ('critical','high','medium','low') OR severity IS NULL) info,
                              SUM(kev=1) kev, SUM(kev=1 AND severity IN ('critical','high')) kev_ch,
                              COUNT(DISTINCT ip) hosts
-                      FROM vulns WHERE status='open' AND {_NOT_TELCO}{hs}""", hp).fetchone()
+                      FROM vulns WHERE {vk}{hs}""", hp).fetchone()
+    vt = vulnview.totals("1=1" + hs.replace(" AND ip IN", " AND v.ip IN"), hp)
 
     # certificate expiry, worked out against today from the stored expiry date (days_left is a scan-time snapshot).
     # Same population and rounding as the Certificates page (ui_certweb): open TLS ports plus web rows that carry TLS
     # for a port without it, and days compared as a real number — CAST(... AS INTEGER) truncated -0.4 days to 0 and
     # kept a certificate that expired this morning in "< 7 days".
-    hs_w = " AND w.ip IN (SELECT ip FROM hosts WHERE target_id=?)" if tid is not None else ""
+    hs_w = hs.replace(" AND ip IN", " AND w.ip IN") if tid is not None else ""
     tls_ok = "tls IS NOT NULL AND tls NOT IN ('', '{}', 'null') AND json_valid(tls)"
     cert = c.execute(f"""WITH src AS (
             SELECT tls FROM ports WHERE state='open' AND {tls_ok}{hs}
@@ -107,15 +117,18 @@ def build(target_id=None):
     # since last scan
     scan_ids = _latest_scans(c, tid)
     since = {k: 0 for k in _CHANGE_GROUPS}
-    since.update({"other": 0, "total": 0, "recent": [], "scan_ids": scan_ids})
+    since.update({"other": 0, "total": 0, "recent": [], "scan_ids": scan_ids,
+                  "kinds": {g: list(ks) for g, ks in _CHANGE_GROUPS.items()}})   # each tile links to its own changes
     last_scan = None
     if scan_ids:
         qm = ",".join("?" * len(scan_ids))
         cw, cp = f"c.scan_id IN ({qm})", list(scan_ids)
         if tid is not None:
-            # a scan row may cover several seeds: keep the changes on this seed's hosts (or made by its own scan)
-            cw += " AND (s.target_id=? OR c.ip IN (SELECT ip FROM hosts WHERE target_id=?))"
-            cp += [tid, tid]
+            # a scan row may cover several seeds: keep the changes on this seed's hosts (or made by its own scan) —
+            # db.seed_change_sql, the same rule #changes?target=N filters by, so each tile equals its list's total
+            sq, sp = db.seed_change_sql(tid, "c")
+            cw += " AND " + sq
+            cp += sp
         known = {k: g for g, ks in _CHANGE_GROUPS.items() for k in ks}
         for kind, n in c.execute(f"SELECT c.kind, COUNT(*) FROM changes c LEFT JOIN scans s ON s.id=c.scan_id WHERE {cw} GROUP BY c.kind", cp):
             since[known.get(kind, "other")] += n
@@ -141,14 +154,14 @@ def build(target_id=None):
 
     # riskiest hosts with their worst open finding: one correlated lookup per row, ten rows, indexed on (ip, status, severity)
     risky_hosts = [dict(r) for r in c.execute(f"""SELECT h.ip, h.hostname, h.risk, h.open_ports, h.target_id, t.label target_label,
-                (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.{_NOT_TELCO}) findings,
+                (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vkv}) findings,
                 (SELECT v.id || char(31) || COALESCE(v.vuln_id,'') || char(31) || COALESCE(v.name,'') || char(31)
                         || COALESCE(v.severity,'') || char(31) || COALESCE(v.kev,0) || char(31) || COALESCE(v.port,'')
-                   FROM vulns v WHERE v.ip=h.ip AND v.status='open' AND v.{_NOT_TELCO}
+                   FROM vulns v WHERE v.ip=h.ip AND {vkv}
                    ORDER BY CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC,
                             v.kev DESC, COALESCE(v.cvss,0) DESC LIMIT 1) worst
             FROM hosts h LEFT JOIN targets t ON t.id=h.target_id
-            WHERE h.up=1{' AND h.target_id=?' if tid is not None else ''}
+            WHERE h.up=1{hs.replace(' AND ip IN', ' AND h.ip IN')}
             ORDER BY h.risk DESC, h.open_ports DESC, h.ip_num LIMIT 10""", hp)]
     for h in risky_hosts:
         w = h.pop("worst")
@@ -162,11 +175,14 @@ def build(target_id=None):
     # per seed: three grouped scans of hosts / ports / vulns, joined in Python by target id
     seeds = [dict(r) for r in c.execute("""SELECT t.id, t.label, t.kind, t.value, t.enabled, t.last_scan_at, t.last_scan_id,
                 (SELECT MAX(s.id) FROM scans s WHERE s.target_id=t.id) own_scan FROM targets t ORDER BY t.id""")]
-    hc = dict(c.execute("SELECT target_id, COUNT(*) FROM hosts WHERE up=1 GROUP BY target_id").fetchall())
-    pc = dict(c.execute("""SELECT h.target_id, COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip
-                           WHERE p.state='open' GROUP BY h.target_id""").fetchall())
-    vc = {r[0]: (r[1], r[2], r[3]) for r in c.execute(f"""SELECT h.target_id, SUM(v.severity='critical'), SUM(v.severity='high'), SUM(v.kev=1)
-                           FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE v.status='open' AND v.{_NOT_TELCO} GROUP BY h.target_id""")}
+    # per seed with the lists' own membership rule (db.seed_match_sql), so each number equals #qips?target=N
+    hc, pc, vc = {}, {}, {}
+    for sd in seeds:
+        sm, sp = db.seed_match_sql([sd], "h")
+        hc[sd["id"]] = c.execute(f"SELECT COUNT(*) FROM hosts h WHERE h.up=1 AND {sm}", sp).fetchone()[0]
+        pc[sd["id"]] = c.execute(f"SELECT COUNT(*) FROM ports p JOIN hosts h ON h.ip=p.ip WHERE p.state='open' AND {sm}", sp).fetchone()[0]
+        vc[sd["id"]] = tuple(c.execute(f"""SELECT SUM(v.severity='critical'), SUM(v.severity='high'), SUM(v.kev=1)
+                               FROM vulns v JOIN hosts h ON h.ip=v.ip WHERE {vkv} AND {sm}""", sp).fetchone())
     scan_ref = {s["id"]: max(x for x in (s["last_scan_id"], s["own_scan"], 0) if x is not None) for s in seeds}
     srows = {}
     if any(scan_ref.values()):
@@ -190,7 +206,9 @@ def build(target_id=None):
                    "web": web},
         "findings": {"total": _int(v["total"]), "critical": _int(v["critical"]), "high": _int(v["high"]),
                      "medium": _int(v["medium"]), "low": _int(v["low"]), "info": _int(v["info"]), "kev": _int(v["kev"]),
-                     "kev_critical_high": _int(v["kev_ch"]), "hosts": _int(v["hosts"])},
+                     "kev_critical_high": _int(v["kev_ch"]), "hosts": _int(v["hosts"]), "kind": kind,
+                     "total_active": vt["active"], "total_all": vt["all"], "total_passive": vt["passive"]},
+        "evidence_kind": kind,
         "certs": {k: _int(cert[k]) for k in ("total", "expired", "d7", "d30", "d90", "later", "unknown")},
         "since": since,
         "last_scan": last_scan,
@@ -213,4 +231,4 @@ def exposure(request: Request):
             raise HTTPException(400, "target_id must be a number")
         if not db.one("SELECT 1 FROM targets WHERE id=?", (tid,)):
             raise HTTPException(404, "No such seed")
-    return build(tid)
+    return build(tid, vulnview.kind(dict(request.query_params)))

@@ -141,7 +141,7 @@ class OverviewInsightsTests(unittest.TestCase):
         d = self.get("/overview/insights")
         self.assertEqual(d["insights"], [])
         self.assertEqual(d["trend"]["points"], [])
-        self.assertEqual(d["trend"]["now"], {"hosts": 0, "ports": 0, "findings": 0})
+        self.assertEqual(d["trend"]["now"], {"hosts": 0, "ports": 0, "findings": 0, "findings_active": 0, "findings_all": 0})
         self.assertIsNone(d["since"]["last_scan"])
         self.assertEqual(d["since"]["total"], 0)
         self.assertEqual(d["inventory"]["hosts"], 0)
@@ -152,10 +152,10 @@ class OverviewInsightsTests(unittest.TestCase):
         ins = {r["key"]: r for r in self.get("/overview/insights")["insights"]}
         # KEV: open, non-telco rows only (the fixed CVE-3 and the telco roll-up are left out)
         self.assertEqual((ins["kev"]["count"], ins["kev"]["assets"]), (2, 1))
-        self.assertEqual(ins["kev"]["href"], "#vulns?kev=1&evidence=all")
+        self.assertEqual(ins["kev"]["href"], "#vulns?kev=1&evidence=active")   # active by default (easm/vulnview.py)
         self.assertIn("1 CVE on", ins["kev"]["detail"])
         self.assertEqual((ins["critical"]["count"], ins["critical"]["assets"]), (3, 2))
-        self.assertEqual(ins["critical"]["href"], "#vulns?severity=critical&evidence=all")
+        self.assertEqual(ins["critical"]["href"], "#vulns?severity=critical&evidence=active")
         # risky services: link names only the ports that are actually open
         self.assertEqual((ins["svc-telnet"]["count"], ins["svc-telnet"]["href"]), (1, "#qservices?port=23"))
         self.assertEqual((ins["svc-remote"]["count"], ins["svc-remote"]["href"]), (1, "#qservices?port=3389"))
@@ -193,7 +193,7 @@ class OverviewInsightsTests(unittest.TestCase):
         self.assertEqual((pts[0]["hosts"], pts[0]["ports"], pts[0]["findings"]), (2, 3, 2))   # CVE-1 on .1:23 + the since-fixed CVE-3
         # scan #3 (an hour ago): .4 is down, .3 not yet seen; the fixed CVE-3 was last seen a day ago
         self.assertEqual((pts[2]["hosts"], pts[2]["ports"], pts[2]["findings"]), (2, 5, 3))
-        self.assertEqual(T["now"], {"hosts": 3, "ports": 5, "findings": 3})
+        self.assertEqual(T["now"], {"hosts": 3, "ports": 5, "findings": 3, "findings_active": 3, "findings_all": 3})
         self.assertEqual(pts[0]["target_label"], "Core")
 
     def test_since_last_scan(self):
@@ -218,7 +218,7 @@ class OverviewInsightsTests(unittest.TestCase):
         self.assertEqual((inv["identities"], inv["privileged_identities"]), (2, 1))   # admin@ counted once
         seeds = {s["id"]: s for s in d["seeds"]}
         self.assertEqual((seeds[1]["hosts"], seeds[1]["services"], seeds[1]["findings"], seeds[1]["critical"], seeds[1]["kev"]),
-                         (2, 5, 3, 3, 2))
+                         (3, 5, 3, 3, 2))   # .3 was scanned under seed 2 but lies in seed 1's range: both lists hold it
         self.assertEqual(seeds[2]["hosts"], 1)
 
     def test_fast_on_many_rows(self):
@@ -231,7 +231,7 @@ class OverviewInsightsTests(unittest.TestCase):
             for port in (443, 22, 3389):
                 c.execute("INSERT INTO ports(ip,port,proto,service,state,tls,source,first_seen,last_seen) VALUES (?,?,'tcp','x','open',?,'nmap',?,?)",
                           (ip, port, _tls(i % 90 - 10) if port == 443 else None, _ago(5), _ago(0)))
-            c.execute("INSERT INTO vulns(ip,port,vuln_id,name,severity,status,kev,first_seen,last_seen) VALUES (?,443,'CVE-9','n','high','open',?,?,?)",
+            c.execute("INSERT INTO vulns(ip,port,vuln_id,name,severity,status,kev,first_seen,last_seen,source) VALUES (?,443,'CVE-9','n','high','open',?,?,?,'nuclei')",
                       (ip, i % 2, _ago(5), _ago(0)))
         c.commit()
         cl = self.login()

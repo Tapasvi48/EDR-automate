@@ -52,13 +52,9 @@ class NseParsing(unittest.TestCase):
     def test_vulners_heartbleed_smbv1(self):
         rec = scanner._parse_nmap(NMAP_XML)["198.51.100.7"]
         ids = [v["vuln_id"] for v in rec["vulns"]]
-        # only CVE-typed vulners entries; the public exploit ranks first even with the lower score
-        self.assertEqual(ids[:2], ["CVE-2021-41773", "CVE-2021-42013"])
-        self.assertNotIn("PACKETSTORM:164418", ids)
-        v = rec["vulns"][0]
-        self.assertEqual((v["port"], v["cvss"], v["severity"], v["source"]), (443, 7.5, "high", "nmap-vulners"))
-        self.assertTrue(v["info"]["exploit_public"])
-        self.assertIn("Apache httpd 2.4.49", v["name"])
+        # vulners lists CVEs for the version: not findings (a version does not prove a vulnerability)
+        self.assertFalse({"CVE-2021-41773", "CVE-2021-42013", "PACKETSTORM:164418"} & set(ids))
+        self.assertFalse(any(v["source"] == "nmap-vulners" for v in rec["vulns"]))
         self.assertIn("CVE-2014-0160", ids)
         self.assertIn("smbv1-enabled", ids)
         self.assertEqual(next(x for x in rec["vulns"] if x["vuln_id"] == "smbv1-enabled")["port"], 445)
@@ -69,8 +65,9 @@ class NseParsing(unittest.TestCase):
         self.assertEqual(cmd.count("--script"), 1)   # one list: the command shows every script
         scripts = cmd[cmd.index("--script") + 1].split(",")
         self.assertEqual(scripts[0], "(default and not external)")   # no script that makes the target fetch an outside site
-        self.assertTrue({"vulners", "ssl-heartbleed", "smb-protocols"} <= set(scripts))
-        self.assertEqual(cmd[cmd.index("--script-args") + 1], "vulners.mincvss=5")
+        self.assertTrue({"ssl-heartbleed", "smb-protocols"} <= set(scripts))
+        self.assertNotIn("vulners", scripts)
+        self.assertNotIn("--script-args", cmd)
         self.assertNotIn("-sC", cmd)
         off = scanner._nmap_detail_cmd("198.51.100.7", [443], "standard", {**s, "nmap_vuln_scripts": "0"})
         self.assertNotIn("vulners", off[off.index("--script") + 1])
@@ -81,11 +78,11 @@ class MergeRecords(unittest.TestCase):
     def test_a_confirming_engine_is_kept_on_a_passive_cve(self):
         dst = {"ports": [], "vulns": [{"vuln_id": "CVE-2022-22720", "port": 0, "severity": "critical", "cvss": 9.8, "source": "internetdb", "epss": 0.28}]}
         scanner._merge_rec(dst, {"ports": [], "vulns": [{"vuln_id": "CVE-2022-22720", "port": 80, "severity": "critical", "cvss": 9.8,
-                                                        "source": "nmap-vulners", "kev": 0, "epss": 0}]})
+                                                        "source": "nuclei", "kev": 0, "epss": 0}]})
         self.assertEqual(len(dst["vulns"]), 1)
         v = dst["vulns"][0]
         self.assertEqual(v["port"], 80)
-        self.assertEqual(set(v["source"].split("+")), {"internetdb", "nmap-vulners"})
+        self.assertEqual(set(v["source"].split("+")), {"internetdb", "nuclei"})
         self.assertEqual(v["epss"], 0.28)
 
     def test_the_more_severe_report_wins_but_keeps_both_sources(self):
@@ -98,11 +95,11 @@ class MergeRecords(unittest.TestCase):
 
 class MergePortless(unittest.TestCase):
     def test_a_portless_claim_after_placement_is_the_same_finding(self):
-        dst = {"ports": [], "vulns": [{"vuln_id": "CVE-2017-9798", "port": 80, "severity": "high", "cvss": 7.5, "source": "nmap-vulners"}]}
+        dst = {"ports": [], "vulns": [{"vuln_id": "CVE-2017-9798", "port": 80, "severity": "high", "cvss": 7.5, "source": "nuclei"}]}
         scanner._merge_rec(dst, {"ports": [], "vulns": [{"vuln_id": "CVE-2017-9798", "port": 0, "severity": "high", "cvss": 7.5, "source": "internetdb"}]})
         self.assertEqual(len(dst["vulns"]), 1)
         self.assertEqual(dst["vulns"][0]["port"], 80)
-        self.assertEqual(set(dst["vulns"][0]["source"].split("+")), {"internetdb", "nmap-vulners"})
+        self.assertEqual(set(dst["vulns"][0]["source"].split("+")), {"internetdb", "nuclei"})
 
 
 class ArtifactText(unittest.TestCase):
@@ -210,13 +207,13 @@ class FindingsDB(unittest.TestCase):
         self.assertIsNone(db.one("SELECT 1 FROM changes WHERE kind='vuln_fixed'"))
 
     def test_portless_duplicate_of_a_placed_finding_folds_into_it(self):
-        self.vuln("CVE-2017-9798", "internetdb+nmap-vulners", "high", port=80)
+        self.vuln("CVE-2017-9798", "internetdb+nuclei", "high", port=80)
         self.vuln("CVE-2017-9798", "internetdb", "high", port=0)
         self.assertEqual(scanner.merge_duplicate_findings(), 1)
         rows = db.rows("SELECT port, source FROM vulns WHERE vuln_id='CVE-2017-9798'")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["port"], 80)
-        self.assertEqual(set(rows[0]["source"].split("+")), {"internetdb", "nmap-vulners"})
+        self.assertEqual(set(rows[0]["source"].split("+")), {"internetdb", "nuclei"})
 
     def test_backfill_scores_unscored_cves(self):
         self.vuln("CVE-2021-41773", "internetdb", "unknown", port=0)
@@ -245,7 +242,8 @@ class FindingsDB(unittest.TestCase):
         clean = {"malicious": 0, "suspicious": 0, "harmless": 70, "undetected": 20, "reputation": 0, "flagged": [], "tags": []}
         with mock.patch.object(sources, "virustotal_ip", return_value=(clean, None)), \
              mock.patch.object(sources, "cached_call", side_effect=lambda ns, k, ttl, fn, *a, **kw: fn()):
-            out = sources.passive_lookup("198.51.100.7", {"vt_key": "test", "passive_sources": "virustotal"}, sources=["virustotal"])
+            # a globally routable address: a documentation address (198.51.100.0/24) is never sent to an outside service
+            out = sources.passive_lookup("1.1.1.1", {"vt_key": "test", "passive_sources": "virustotal"}, sources=["virustotal"])
         self.assertEqual(out["intel"]["virustotal"]["harmless"], 70)
         self.assertFalse([v for v in out["vulns"] if v["source"] == "virustotal"])   # no finding when nobody flags it
 

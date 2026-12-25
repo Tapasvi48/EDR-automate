@@ -138,6 +138,95 @@ class EngineFailureAccountingTests(unittest.TestCase):
         self.assertEqual(out["failed"], set())
 
 
+class NiktoProbeTests(unittest.TestCase):
+    STDOUT = ("- Nikto v2.6.1\n+ Target IP:          10.0.0.5\n+ Server: No banner retrieved\n"
+              "+ [000287] /: Retrieved x-powered-by header: PHP/7.4.3.\n"
+              "+ [013587] /: Suggested security header missing: referrer-policy. See: https://developer.mozilla.org/x\n"
+              "+ [006609] /.git/HEAD: Git HEAD file found. Full repo details may be present.\n")
+
+    def setUp(self):
+        self.sink, self.notes = set(), []
+        self.t1, self.t2 = enrich._engine_sink.set(self.sink), enrich._note_sink.set(self.notes)
+
+    def tearDown(self):
+        enrich._engine_sink.reset(self.t1)
+        enrich._note_sink.reset(self.t2)
+
+    def _probe(self, fake_run, scheme="http", maxtime=40):
+        with mock.patch.object(enrich.sources, "tool_exe", return_value="/usr/local/bin/nikto"), \
+             mock.patch.object(enrich, "_run", side_effect=fake_run):
+            return enrich.nikto_probe("10.0.0.5", 8443 if scheme == "https" else 80, scheme, maxtime=maxtime)
+
+    def test_the_command_is_bounded_and_names_the_scheme(self):
+        cmd = enrich.nikto_command("nikto", "10.0.0.5", 8443, "https", 40, "/tmp/r.json")
+        self.assertEqual(cmd[1:4], ["-h", "https://10.0.0.5:8443", "-ssl"])
+        for a, b in (("-maxtime", "40s"), ("-timeout", "5"), ("-Tuning", "123bde"), ("-ask", "no"), ("-o", "/tmp/r.json")):
+            self.assertEqual(cmd[cmd.index(a) + 1], b)
+        for flag in ("-nointeractive", "-nocheck", "-nolookup"):
+            self.assertIn(flag, cmd)
+        self.assertNotIn("-port", cmd)   # nikto refuses -port beside a full URI
+        self.assertIn("-nossl", enrich.nikto_command("nikto", "10.0.0.5", 80, "http", 40, "/tmp/r.json"))
+        self.assertEqual(enrich.nikto_command("nikto", "2001:db8::5", 80, "http", 40, "x")[2], "http://[2001:db8::5]:80")
+
+    def test_a_run_that_was_ended_keeps_what_it_printed(self):
+        def ended(cmd, timeout=None, engine=None, partial=False, **kw):
+            self.assertTrue(partial)
+            self.assertEqual(timeout, 40 + 25)
+            enrich._engine_sink.get().add("nikto")   # what _run records on a timeout
+            return self.STDOUT
+        rows = self._probe(ended)
+        self.assertEqual(len(rows), 2)   # the missing-header note is dropped as before
+        self.assertTrue(all(r["vuln_id"].startswith(("nikto-000287-", "nikto-006609-")) for r in rows))
+        self.assertEqual(self.sink, {"nikto"})
+        self.assertIn("2 item(s) kept from its output", self.notes[0]["text"])
+
+    def test_stdout_and_json_give_the_same_ids(self):
+        msgs = [v for h in enrich.nikto_stdout_items(self.STDOUT) for v in h["vulnerabilities"]]
+        self.assertEqual(msgs[1], {"id": "013587", "url": "/", "msg": "Suggested security header missing: referrer-policy.",
+                                   "references": "https://developer.mozilla.org/x"})
+        js = [{"vulnerabilities": [{"id": "000287", "url": "/", "msg": "Retrieved x-powered-by header: PHP/7.4.3."}]}]
+
+        def finished(cmd, timeout=None, engine=None, partial=False, **kw):
+            with open(cmd[cmd.index("-o") + 1], "w") as fh:
+                json.dump(js, fh)
+            return "+ [000287] /: Retrieved x-powered-by header: PHP/7.4.3.\n"
+        from_json = self._probe(finished)
+        self.assertEqual(self.notes, [])
+        self.assertEqual(self.sink, set())
+        from_stdout = self._probe(lambda cmd, **kw: self.STDOUT)   # no report written: read from stdout
+        self.assertEqual(from_json[0]["vuln_id"], from_stdout[0]["vuln_id"])
+
+    def test_a_port_nikto_could_not_connect_to_proves_nothing(self):
+        def failed(cmd, timeout=None, engine=None, partial=False, **kw):
+            with open(cmd[cmd.index("-o") + 1], "w") as fh:
+                json.dump([{"vulnerabilities": [{"id": "FAIL", "msg": "Unable to connect to 10.0.0.5:80."}]}], fh)
+            return "+ [FAIL] Unable to connect to 10.0.0.5:80.\n"
+        self.assertEqual(self._probe(failed), [])
+        self.assertEqual(self.sink, {"nikto"})
+        self.assertIn("could not connect", self.notes[0]["text"])
+
+    def test_a_run_that_used_its_maxtime_says_so(self):
+        def capped(cmd, timeout=None, engine=None, partial=False, **kw):
+            with open(cmd[cmd.index("-o") + 1], "w") as fh:
+                json.dump([{"vulnerabilities": [{"id": "000287", "msg": "Retrieved x-powered-by header: PHP/7.4.3."}]}], fh)
+            return "+ [000287] /: Retrieved x-powered-by header: PHP/7.4.3.\n+ Scan terminated: 0 errors and 1 item reported\n"
+        self.assertEqual(len(self._probe(capped)), 1)
+        self.assertEqual(self.sink, set())   # a bounded run is a measurement, as before
+        self.assertIn("used its full 40 s", self.notes[0]["text"])
+
+    def test_an_option_error_is_a_failure(self):
+        self.assertEqual(self._probe(lambda cmd, **kw: "- ERROR: The -port option cannot be used with a full URI\n"), [])
+        self.assertEqual(self.sink, {"nikto"})
+        self.assertIn("nikto failed on http://10.0.0.5:80: The -port option", self.notes[0]["text"])
+
+
+class ToolNotesTests(unittest.TestCase):
+    def test_one_note_per_engine(self):
+        got = scanner.tool_notes_summary({"testssl": ["testssl stopped on a", "testssl stopped on b", "testssl stopped on a"],
+                                          "zap": ["ZAP spider could not reach x"], "nikto": []})
+        self.assertEqual(got, ["testssl stopped on a (+1 more)", "ZAP spider could not reach x"])
+
+
 class TestsslParsingTests(unittest.TestCase):
     """testssl.sh writes its own failures into the same JSON array as its findings, and grades them with its own
     words rather than low/medium/high/critical."""
@@ -219,9 +308,78 @@ class TestsslShapesTests(unittest.TestCase):
         cmd = seen["cmd"]
         self.assertNotIn("--fast", cmd)
         self.assertNotIn("--jsonfile-pretty", cmd)
-        for flag in ("-p", "-s", "-f", "-S", "-U", "--overwrite"):
+        for flag in ("-p", "-s", "-S", "-H", "-I", "-T", "-W", "-L", "--overwrite", "--sneaky"):
             self.assertIn(flag, cmd)
-        self.assertNotIn("-c", cmd)   # client simulation: half the run, read by nothing
+        for slow in ("-c", "-f", "-U", "--BB", "--robot", "--WS"):   # client simulation, FS sig-algs, ROBOT: read by nothing
+            self.assertNotIn(slow, cmd)
+        self.assertEqual(cmd[cmd.index("--nodns") + 1], "none")
+        self.assertEqual(cmd[-1], "127.0.77.11:8443")
+        self.assertNotIn("--ip", cmd)
+
+    def test_a_given_name_is_sent_as_sni_pinned_to_the_address(self):
+        seen = {}
+
+        def fake_run(cmd, timeout=None, engine=None, **kw):
+            seen["cmd"] = cmd
+            return ""
+        with mock.patch.object(enrich.sources, "tool_exe", return_value="/usr/bin/testssl"), \
+             mock.patch.object(enrich, "_run", side_effect=fake_run):
+            enrich.testssl_probe("127.0.77.11", 8443, sni="shop.example.com")
+            self.assertEqual(seen["cmd"][-1], "shop.example.com:8443")
+            self.assertEqual(seen["cmd"][seen["cmd"].index("--ip") + 1], "127.0.77.11")
+            enrich.testssl_probe("127.0.77.11", 8443, sni="127.0.77.11")   # an address is no name
+            self.assertNotIn("--ip", seen["cmd"])
+
+    def _cut_run(self, body):
+        """A testssl run the time limit ended: `body` is what it had written to its --jsonfile by then."""
+        def fake_run(cmd, timeout=None, engine=None, **kw):
+            with open(cmd[cmd.index("--jsonfile") + 1], "w") as fh:
+                fh.write(body)
+            sink = enrich._engine_sink.get()
+            sink.add("testssl")   # what _run records on a timeout
+            return ""
+        sink, notes = set(), []
+        enrich._engine_sink.set(sink)
+        enrich._note_sink.set(notes)
+        try:
+            with mock.patch.object(enrich.sources, "tool_exe", return_value="/usr/bin/testssl"), \
+                 mock.patch.object(enrich, "_run", side_effect=fake_run):
+                rows = enrich.testssl_probe("127.0.77.11", 8443, timeout=90)
+        finally:
+            enrich._engine_sink.set(None)
+            enrich._note_sink.set(None)
+        return rows, sink, notes
+
+    ROWS = [{"id": "TLS1", "severity": "LOW", "finding": "offered (deprecated)"},
+            {"id": "cert_keySize", "severity": "MEDIUM", "finding": "RSA 1024 bits"},
+            {"id": "heartbleed", "severity": "OK", "finding": "not vulnerable"},
+            {"id": "CCS", "severity": "OK", "finding": "not vulnerable"}]
+
+    def test_a_run_stopped_by_sigterm_keeps_its_findings_and_says_where_it_stopped(self):
+        body = json.dumps(self.ROWS + [{"id": "scanTime", "severity": "WARN", "finding": "Scan interrupted"}])
+        rows, sink, notes = self._cut_run(body)
+        self.assertEqual([r["vuln_id"] for r in rows], ["ssl-proto-tls10", "tls-weak-key"])   # no "Scan interrupted" finding
+        self.assertEqual(sink, {"testssl"})   # the checks it never reached prove nothing
+        self.assertEqual(len(notes), 1)
+        self.assertIn("vulnerability checks (last finished check: CCS)", notes[0]["text"])
+        self.assertIn("4 check(s) kept", notes[0]["text"])
+
+    def test_a_run_killed_mid_write_keeps_every_complete_row(self):
+        body = "[\n" + ",\n".join(json.dumps(r) for r in self.ROWS[:2]) + ',\n{"id": "cipherlist_NULL", "sever'
+        rows, sink, notes = self._cut_run(body)
+        self.assertEqual([r["vuln_id"] for r in rows], ["ssl-proto-tls10", "tls-weak-key"])
+        self.assertIn("server defaults / certificate (last finished check: cert_keySize)", notes[0]["text"])
+
+    def test_a_finished_run_leaves_no_note(self):
+        rows, _sink, notes = self._cut_run(json.dumps(self.ROWS + [{"id": "scanTime", "severity": "INFO", "finding": "62"}]))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(notes, [])
+
+    def test_partial_json_reader(self):
+        self.assertEqual(enrich.read_partial_json_array('[{"a": 1}, {"b": 2}]'), ([{"a": 1}, {"b": 2}], True))
+        self.assertEqual(enrich.read_partial_json_array('[\n {"a": 1}\n,  {"b": {"c": 2}}\n, {"d"'), ([{"a": 1}, {"b": {"c": 2}}], False))
+        self.assertEqual(enrich.read_partial_json_array(""), ([], False))
+        self.assertEqual(enrich.read_partial_json_array("garbage"), ([], False))
 
 
 class LeakIXParsingTests(unittest.TestCase):

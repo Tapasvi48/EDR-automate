@@ -25,34 +25,38 @@ docker compose -f easm/docker-compose.yml up -d        # then start with the pre
 
 ### Where the scanners come from (and why)
 
-The ProjectDiscovery chain is installed in a first build stage **from the Kali Linux APT mirror**
-(`kalilinux/kali-rolling`), then the binaries are copied into the slim Python runtime. Kali ships these tools
-as prebuilt `.deb`s served at several MB/s, whereas GitHub's release CDN is throttled to ~40 KB/s on some
-networks; Kali is Debian-based (glibc), so the binaries run unmodified in the `python:3.12-slim` runtime.
+The ProjectDiscovery tools (`nuclei`, `httpx`, `tlsx`, `dnsx`, `subfinder`, `katana`, pinned versions) are compiled in
+the `golang` build stage from the Go module proxy and copied into the slim Python runtime; the build fails if one does
+not compile. None of them can call back: see "Tools" in `laptop-scanner.md` (nuclei `-ni -duc`, callback templates
+deleted, `-duc` everywhere, the DNS filter). No naabu (masscan + nmap are the port engines), no interactsh client.
 
 Bundled: `nmap`, `masscan`, `whatweb`, `testssl.sh`, `sslscan`, `nikto` (+ the Perl modules `libxml-writer-perl`
 and `libjson-perl` — without them Nikto starts and then dies on every scan), `ca-certificates`, `git`, `perl` (apt),
-the ProjectDiscovery chain `nuclei, subfinder, httpx, dnsx, naabu, katana` (Kali), `wafw00f` + `python-gvm` (pip).
-`httpx` is ProjectDiscovery's prober — the Kali package names the binary `httpx-toolkit`; the build installs it as
-`httpx` **after** pip so it wins over the python-httpx CLI.
+the ProjectDiscovery tools above, `assetfinder`, `hakrawler`, `gospider`, `gau` (Go stage), `wafw00f` (pip).
 
 **OWASP ZAP (best-effort layer).** `openjdk-21-jre-headless` (17 as a fallback) and ZAP's cross-platform release
-tarball (`ZAP_<v>_Linux.tar.gz` from GitHub, versions tried in order from the `ZAP_VERSIONS` build arg) go to
+tarball (`ZAP_<v>_Linux.tar.gz` from GitHub, versions tried in order from the `ZAP_VERSIONS` build arg: 2.17.1,
+the newest stable release, then 2.16.1) go to
 `/opt/zap`, linked as `/usr/local/bin/zap.sh`. A failed download prints `WARN` and the build goes on; scans then skip
-the `zap` web tool. The install deletes the OAST add-on (interactsh / BOAST callbacks), the call-home add-on (update
-checks, news, telemetry) and the active-scan rule add-ons. Scans run it as `java -Xmx512m -jar zap-<v>.jar -cmd
--silent -autorun <plan>` with a spider + passive-scan plan only (Complete profile, `zap_timeout` per web port), and the
-DNS filter blocks `zaproxy.org` and the BOAST host as well.
+the `zap` web tool. The install deletes the OAST add-on (interactsh / BOAST callbacks) and the active-scan rule
+add-ons. The call-home add-on is kept: ZAP 2.16 and 2.17 will not start without it ("The mandatory add-on was not found:
+callhome"); its calls are switched off instead (`-silent`, `-notel`, `-config callhome.tel.enabled=false`, the
+`start.checkForUpdates` / add-on update options false, `ZAP_SILENT=1`) and the DNS filter blocks `zaproxy.org`. The
+build starts ZAP once (`-cmd -version`) and fails if it does not start or prints another version than the one it
+installed (written to `/opt/zap/VERSION`; the CI smoke test warns when that is the fallback). Scans run it as `java
+-Xmx512m -jar zap-<v>.jar -cmd -silent -notel -autorun <plan>` with a spider + passive-scan plan only (Complete profile,
+`zap_timeout` per web port, at least 120 s: JVM start, a one-minute spider, a report, at most a minute of passive wait,
+the final report; a run cut in the passive wait keeps the spider-phase report's alerts).
 
-**nuclei template content is fetched at build time.** The nuclei binary ships without its detection templates (they
-are a separate download); with none on disk it exits rc=1 having sent nothing, and a web scan then reads as "0
-findings". The Dockerfile runs `nuclei -update-templates` with three retries and fails the log with a warning if the
-directory is still absent. At runtime `sources.nuclei_templates()` locates it (`NUCLEI_TEMPLATES_DIR` overrides),
-the pipeline logs `nuclei skipped · no templates on this scanner` instead of a false clean, and the nuclei connector
-Test reports the template count.
+**nuclei template content is fetched at build time, pinned.** The `templates` stage downloads one release
+(`NUCLEI_TEMPLATES_VERSION`, default v10.5.0) from the Go module proxy (GitHub's archive as the fallback), deletes
+every template that calls out (`python -m easm.egress strip-templates`) and fails the build if one is left
+(`check-templates`). Scans never update templates (`-duc`); `nuclei_template_update` = 1 re-enables a weekly refresh,
+which is stripped again at once. At runtime `sources.nuclei_templates()` locates the tree (`NUCLEI_TEMPLATES_DIR`),
+the scanner passes it with `-t`, and the nuclei connector Test reports the template count and how many were deleted.
 
-`tlsx`, `asnmap`, `mapcidr`, `gau` and OWASP `amass` are not packaged by Kali. The Dockerfile compiles them in a
-`golang:1.24` stage and copies the static binaries into the runtime image. To add them on a **host** install instead
+On a **host** install (no image), `go install` the same pinned versions (see the Go stage of `easm/Dockerfile`), or,
+for tlsx,
 (Homebrew / a bare venv), fetch the release zips and rebuild — the helper resumes and retries so a slow/flaky link
 still completes:
 

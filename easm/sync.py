@@ -126,7 +126,7 @@ def pending(include_old=False, limit=50):
     one row per seed: `id` is that seed's push id, `local_scan_id` the scan."""
     since = "" if include_old else (db.get_settings().get("sync_since") or "")
     rows = db.rows("""SELECT s.id, s.target_id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
-                             t.value, t.label, t.max_ips, COALESCE(st.attempts, 0) attempts
+                             s.scan_profile, s.profile_source, t.value, t.label, t.max_ips, COALESCE(st.attempts, 0) attempts
                       FROM scans s JOIN targets t ON t.id = s.target_id
                       LEFT JOIN sync_state st ON st.scan_id = s.id
                       WHERE s.status IN ('ok', 'cancelled') AND s.finished_at IS NOT NULL
@@ -141,7 +141,7 @@ def pending(include_old=False, limit=50):
     batch_rows, after = [], 0
     while len(batch_rows) < int(limit):
         page = db.rows("""SELECT s.id, s.kind, s.status, s.started_at, s.finished_at, s.message, s.policy, s.asset_ips,
-                                 s.target_ids
+                                 s.target_ids, s.scan_profile, s.profile_source
                           FROM scans s LEFT JOIN sync_state bd ON bd.scan_id = s.id
                           WHERE s.target_id IS NULL AND COALESCE(s.target_ids, '') NOT IN ('', '[]')
                             AND s.status IN ('ok', 'cancelled') AND s.finished_at IS NOT NULL
@@ -176,7 +176,7 @@ def _batch_seed_rows(batches):
                 continue   # the seed was deleted since
             open_seeds += 1
             rows.append({**{k: b[k] for k in ("kind", "status", "started_at", "finished_at", "message", "policy",
-                                              "asset_ips")},
+                                              "asset_ips", "scan_profile", "profile_source")},
                          **t, "id": pid, "local_scan_id": b["id"], "target_id": tid,
                          "attempts": int(st.get("attempts") or 0)})
         if not open_seeds:
@@ -187,11 +187,13 @@ def _batch_seed_rows(batches):
 
 
 def _settings_for(row):
-    """The settings the scan ran with: today's settings narrowed by the policy it ran (if any)."""
+    """The settings the scan ran with: today's settings narrowed by the policy it ran (if any), or by the profile
+    chosen for that run (scans.scan_profile)."""
     s = db.get_settings()
-    if row.get("policy"):
+    if row.get("policy") or row.get("scan_profile"):
         from . import policy as _policy
-        s = _policy.effective_settings(s, _policy.get(row["policy"]))
+        prof = row.get("scan_profile") or None
+        s = _policy.run_settings(s, row.get("policy") or "ondemand", prof)
     return s
 
 
@@ -202,7 +204,11 @@ def build(row):
     if row.get("local_scan_id"):
         # one seed of a batch scan: only its own hosts go up under it
         payload = agent._collect(tid, sid, with_media=False)
-        mine = {r["ip"] for r in db.rows("SELECT ip FROM hosts WHERE target_id=?", (tid,))}
+        # the seed's hosts: those it found first (target_id) and every host inside its range or under its domain. A
+        # host keeps the seed that found it first, so a host another seed had found was left out of this seed's push,
+        # and the central console counted it as a miss and took it offline after a few batches.
+        msql, mprm = db.seed_match_sql([{"id": tid, "value": row.get("value")}], "h")
+        mine = {r["ip"] for r in db.rows(f"SELECT h.ip FROM hosts h WHERE {msql}", mprm)}
         for key, val in list(payload.items()):
             if isinstance(val, list) and val and isinstance(val[0], dict) and "ip" in val[0]:
                 payload[key] = [r for r in val if r.get("ip") in mine]
@@ -225,6 +231,7 @@ def build(row):
     })
     meta = agent._meta()
     return {"source_scan_id": int(row["id"]), "started_at": row.get("started_at") or "", "mode": mode, "policy": row.get("policy") or "",
+            "scan_profile": row.get("scan_profile") or "", "profile_source": row.get("profile_source") or "",
             "cancelled": row.get("status") == "cancelled", "message": row.get("message") or "",
             "target": {"value": row["value"], "label": row.get("label") or row["value"], "max_ips": row.get("max_ips") or 1024},
             "payload": payload, "version": meta.get("version"), "hostname": socket.gethostname(), "tools": meta.get("tools")}

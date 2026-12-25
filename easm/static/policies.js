@@ -1,12 +1,11 @@
-/* policies.js — Scan Policies profile comparison + command preview, and the Settings page search / defaults.
-   Loads after policy.js. Backend: GET /api/easm/policies/preview and GET /api/easm/settings/catalog
-   (easm/ui_policies.py, read-only). policy.js calls window.POLUI to draw the comparison and each stage's commands;
-   the Settings view from app.js is wrapped (not replaced) to add search, groups and default-vs-changed marks. */
+/* policies.js — the command preview blocks of Scan Policies, and the Settings page search / defaults / scan speed.
+   Loads after policy.js. Backend: GET /api/easm/policies/preview, GET /api/easm/settings/catalog and
+   GET / PUT /api/easm/scan-rate (easm/ui_policies.py). policy.js calls window.POLUI to draw each step's commands;
+   the Settings view from app.js is wrapped (not replaced) to add search, groups, default-vs-changed marks and the
+   Scan speed card (packet rates with presets). */
 (function () {
   const STAGE_CMD = { passive: ["passive"], ports: ["ports"], engines: ["ports"], verify: ["verify"], nmap_mode: ["verify"],
     udp: ["udp"], katana: ["katana"], web: ["web"], screenshots: ["screenshots"], mirror: ["mirror"], identity: ["identity"], deep: ["deep"] };
-  const STAGE_LABEL = { passive: "Passive recon", ports: "Port discovery", verify: "Nmap verification", udp: "UDP services",
-    katana: "Crawl (hakrawler)", web: "Web / TLS", screenshots: "Landing-page screenshots", mirror: "Site mirror", identity: "Ownership", deep: "Deep scan" };
   const LIMIT_NAME = { host_timeout: "per host", nmap_script_timeout: "per script", udp_host_timeout: "per host", curl_timeout: "curl", whatweb_timeout: "whatweb" };
   const secs = (v) => (v === "" || v == null ? "by mode" : `${v} s`);
   const DOC = () => window.TOOLDOC || { tools: {}, parse: () => ({ items: [] }) };
@@ -61,93 +60,7 @@
     return head + `<div class="space-y-2.5">${blocks.map(cmdBlock).join("")}</div>`;
   }
 
-  /* ---------------------------------------------------------------- Basic / Standard / Complete side by side */
-  function compareCard(pv, ctx) {
-    if (!pv || !pv.profiles) return "";
-    const P = pv.profiles;
-    const now = ctx.now;
-    const hl = (p) => p.key === now ? "bg-accent/[.05]" : "";
-    const head = (p) => {
-      const isCur = p.key === now;
-      return `<th scope="col" class="px-4 pt-4 pb-3 align-top text-left font-normal ${hl(p)} ${isCur ? "border-t-2 border-accent" : "border-t-2 border-transparent"}">
-        <div class="flex flex-wrap items-center gap-2"><span class="text-[15px] font-semibold text-fg">${esc(p.label)}</span>
-          ${isCur ? `<span class="inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-white">${ph("check", "text-[11px]")}Current</span>` : ""}</div>
-        <div class="text-[12px] text-muted mt-0.5">${esc(p.speed)}${p.designed_for ? ` · made for ${esc(p.designed_for)}` : ""}</div>
-        <div class="mt-3 flex flex-wrap gap-1.5">
-          ${isCur ? `<span class="inline-flex items-center h-8 px-3 rounded-lg bg-surface2 text-[12.5px] font-medium text-muted">In use</span>`
-            : ctx.canEdit ? `<button type="button" data-switchprofile="${esc(p.key)}" class="btn btn-accent h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5" title="Save the ${esc(p.label)} profile to the ${esc(ctx.curLabel)}">${ph("arrows-left-right", "text-[13px]")}Use ${esc(p.label)}</button>`
-            : ""}
-          <button type="button" data-pvprofile="${esc(p.key)}" class="btn btn-ghost h-8 px-2.5 text-[12.5px] inline-flex items-center gap-1.5 border border-border" title="Every command this profile runs">${ph("terminal-window", "text-[14px]")}Commands</button></div></th>`;
-    };
-    const cell = (p, st) => {
-      const c = (p.cells || {})[st.key] || { on: false, text: "Off" };
-      const count = c.of ? `<span class="ml-1 rounded bg-surface2 px-1 text-[10.5px] text-muted tnum">${c.n}/${c.of}</span>` : "";
-      return `<td class="px-4 py-2.5 align-top ${hl(p)}"><div class="flex items-start gap-1.5">${c.on ? ph("check-circle-fill", "text-[14px] text-good mt-px shrink-0") : ph("minus-circle", "text-[14px] text-muted/60 mt-px shrink-0")}
-        <span class="min-w-0 break-words whitespace-normal ${c.on ? "text-fg2" : "text-muted"}">${esc(c.text)}${c.on ? count : ""}</span></div></td>`;
-    };
-    const extra = [
-      ["Time for ~1,000 IPs", (p) => `<span class="text-muted italic" title="${esc(pv.timing_note || "")}">${esc(p.time_1000_ips)}</span>`],
-    ];
-    const custom = now === "custom";
-    /* phones: one collapsible block per profile, the current one open */
-    const mobileProfile = (p) => {
-      const isCur = p.key === now;
-      const rows = (pv.stages || []).map((st) => { const c = (p.cells || {})[st.key] || { on: false, text: "Off" };
-        return `<div class="flex items-start gap-3 py-2 border-t border-border/50"><span class="w-[118px] shrink-0 text-[12px] font-medium text-fg2">${esc(st.label)}</span><span class="min-w-0 flex-1 flex items-start gap-1.5 text-[12px] ${c.on ? "text-fg2" : "text-muted"}">${c.on ? ph("check-circle-fill", "text-[13px] text-good mt-px shrink-0") : ph("minus-circle", "text-[13px] text-muted/60 mt-px shrink-0")}<span class="min-w-0 break-words">${esc(c.text)}</span></span></div>`; }).join("");
-      return `<details class="group/p px-4 py-3 ${isCur ? "bg-accent/[.04]" : ""}" ${isCur ? "open" : ""}><summary class="list-none cursor-pointer flex items-center gap-2">
-          ${ph("caret-right", "text-[12px] text-muted transition-transform group-open/p:rotate-90")}<span class="text-[14px] font-semibold text-fg">${esc(p.label)}</span>
-          ${isCur ? `<span class="rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-white">Current</span>` : ""}<span class="ml-auto text-[11.5px] text-muted truncate">${esc(p.speed)}</span></summary>
-        <div class="mt-2">${p.designed_for ? `<div class="text-[12px] text-muted mb-2">Made for ${esc(p.designed_for)}</div>` : ""}${rows}
-          <div class="flex items-start gap-3 py-2 border-t border-border/50"><span class="w-[118px] shrink-0 text-[12px] font-medium text-fg2">Time for ~1,000 IPs</span><span class="text-[12px] italic text-muted">${esc(p.time_1000_ips)}</span></div>
-          <div class="flex flex-wrap gap-2 pt-2">${!isCur && ctx.canEdit ? `<button type="button" data-switchprofile="${esc(p.key)}" class="btn btn-accent h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5">${ph("arrows-left-right", "text-[13px]")}Use ${esc(p.label)}</button>` : ""}
-            <button type="button" data-pvprofile="${esc(p.key)}" class="btn btn-ghost h-8 px-2.5 text-[12.5px] inline-flex items-center gap-1.5 border border-border">${ph("terminal-window", "text-[14px]")}Commands</button></div></div></details>`;
-    };
-    return `<section class="card overflow-hidden" id="pol-compare">
-      <div class="px-5 py-4 flex flex-wrap items-start gap-3 border-b border-border">
-        <div class="min-w-0 flex-1 basis-[300px]"><h2 class="text-[14.5px] font-semibold text-fg">Scan profiles</h2>
-          <p class="text-[12.5px] text-muted mt-0.5">${custom ? `The ${esc(ctx.curLabel)} matches no profile (edited by hand). ` : ""}Stage by stage, what each profile runs. “Use” saves that profile to the ${esc(ctx.curLabel)}.</p></div>
-        <span class="inline-flex items-center gap-1.5 text-[11.5px] text-muted">${ph("info", "text-[13px]")}Scan times for ~1,000 IPs are not measured, so none is shown</span></div>
-      <div class="md:hidden divide-y divide-border">${P.map((p) => mobileProfile(p)).join("")}</div>
-      <div class="hidden md:block overflow-x-auto"><table data-native-filters="1" class="w-full min-w-[820px] table-fixed text-[12.5px]">
-        <colgroup><col style="width:190px">${P.map(() => "<col>").join("")}</colgroup>
-        <thead><tr><th class="px-4 pt-4 pb-3 text-left align-bottom text-[11px] font-semibold uppercase tracking-[.06em] text-muted border-t-2 border-transparent">Stage</th>${P.map(head).join("")}</tr></thead>
-        <tbody>${(pv.stages || []).map((st) => `<tr class="border-t border-border/60"><th scope="row" class="px-4 py-2.5 text-left align-top font-medium text-fg2">${esc(st.label)}</th>${P.map((p) => cell(p, st)).join("")}</tr>`).join("")}
-          ${extra.map(([l, f]) => `<tr class="border-t border-border/60"><th scope="row" class="px-4 py-2.5 text-left align-top font-medium text-fg2">${l}</th>${P.map((p) => `<td class="px-4 py-2.5 ${hl(p)}">${f(p)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></section>`;
-  }
-
-  /* ---------------------------------------------------------------- every command of one profile, in a drawer */
-  function openProfileCommands(prof, pv) {
-    document.querySelectorAll(".pol-cmd-drawer").forEach((e) => e.remove());
-    const order = ["passive", "ports", "verify", "udp", "katana", "web", "screenshots", "mirror", "identity", "deep"];
-    const sections = order.filter((s) => (prof.commands[s] || []).length).map((s) => `<section><h3 class="text-[12.5px] font-semibold text-fg mb-2">${esc(STAGE_LABEL[s] || s)}</h3><div class="space-y-2">${prof.commands[s].map(cmdBlock).join("")}</div></section>`).join("");
-    const lims = (pv.time_limits || []);
-    const dr = document.createElement("div");
-    dr.className = "pol-cmd-drawer fixed inset-0 z-[80] flex justify-end";
-    dr.innerHTML = `<div data-x class="absolute inset-0 bg-black/30"></div>
-      <aside class="relative h-full w-full max-w-[860px] bg-surface shadow-2xl overflow-y-auto" role="dialog" aria-label="${esc(prof.label)} profile commands">
-        <div class="sticky top-0 z-[1] bg-surface border-b border-border px-5 py-4 flex items-start gap-3">
-          <span class="size-10 rounded-xl grid place-items-center shrink-0 bg-accent/10 text-accent">${ph("terminal-window", "text-[20px]")}</span>
-          <div class="flex-1 min-w-0"><div class="text-[16px] font-semibold text-fg">${esc(prof.label)} profile <span class="ml-1 rounded-full bg-surface2 px-2 py-0.5 text-[11px] font-medium text-muted align-middle">preview</span></div>
-            <div class="text-[12px] text-fg2 mt-0.5">${esc(prof.port_range)}${prof.nmap_mode ? ` · nmap ${esc(prof.nmap_mode)} mode` : ""}</div></div>
-          <button type="button" data-x class="size-8 grid place-items-center rounded-lg hover:bg-surface2" aria-label="Close">${ph("x", "text-[15px]")}</button></div>
-        <div class="p-5 space-y-6">
-          <p class="text-[12px] text-muted">${Object.entries(pv.placeholders || {}).map(([k, v]) => `<span class="font-mono text-fg2">${esc(k)}</span> ${esc(v)}`).join(" · ")}</p>
-          ${sections}
-          ${nmapModes(pv.nmap_modes, prof.nmap_mode)}
-          <section class="pt-2"><h3 class="text-[12.5px] font-semibold text-fg mb-2">Per-tool time limits</h3>
-            <div class="overflow-x-auto rounded-lg border border-border"><table data-native-filters="1" class="w-full text-[12px]"><thead><tr class="text-left text-muted"><th class="px-3 py-2 font-medium">Tool</th><th class="px-3 py-2 font-medium">Limit</th><th class="px-3 py-2 font-medium">Setting</th><th class="px-3 py-2 font-medium">What it bounds</th></tr></thead>
-              <tbody>${lims.map((l) => `<tr class="border-t border-border/60"><td class="px-3 py-1.5 text-fg">${esc(l.tool)}</td><td class="px-3 py-1.5 tnum ${l.changed ? "text-warn font-medium" : "text-fg2"}">${esc(secs(l.value))}${l.changed ? ` <span class="text-muted font-normal">(default ${esc(secs(l.default))})</span>` : ""}</td><td class="px-3 py-1.5 font-mono text-[11px] text-muted">${esc(l.key)}</td><td class="px-3 py-1.5 text-fg2 whitespace-normal">${esc(l.what)}</td></tr>`).join("")}</tbody></table></div>
-            <p class="text-[11.5px] text-muted mt-2">Edited on the <a href="#connectors" class="text-accent hover:underline">Connectors</a> page.</p></section></div></aside>`;
-    document.body.appendChild(dr);
-    const close = () => { dr.remove(); document.removeEventListener("keydown", onKey); };
-    const onKey = (e) => { if (e.key === "Escape") close(); };
-    dr.querySelectorAll("[data-x]").forEach((x) => x.onclick = close);
-    document.addEventListener("keydown", onKey);
-    window.addEventListener("hashchange", close, { once: true });
-    bindCopy(dr);
-  }
-
-  window.POLUI = { compareCard, stageCommands, nmapModes, openProfileCommands, bindCopy, cmdBlock };
+  window.POLUI = { stageCommands, nmapModes, bindCopy, cmdBlock };
 
   /* ================================================================ Settings: search, groups, defaults vs changed */
   const show = (v) => (v === "1" ? "On" : v === "0" ? "Off" : v === "" ? "empty" : v);
@@ -244,14 +157,63 @@
     paintDefaults();
   }
 
+  /* ================================================================ Settings: Scan speed (packet budget) */
+  /* scan_rate_pps (easm/ratebudget.py) is the one ceiling every scanner shares; the other rates are advanced. Read with
+     GET /scan-rate, saved with PUT /settings. */
+  function scanSpeedCard(v, R) {
+    const root = v.querySelector(".anim > .space-y-5") || v.querySelector(".anim");
+    if (!root || !R || v.querySelector("#st-speed")) return;
+    const admin = typeof AUTH === "undefined" || !AUTH.user || AUTH.user.role === "admin";
+    const saved = () => ({ scan_rate_pps: String(R.scan_rate_pps), ...Object.fromEntries((R.advanced || []).map((a) => [a.key, String(a.value || "")])) });
+    let val = saved(), adv = false;
+    const host = document.createElement("section");
+    host.id = "st-speed"; host.className = "card p-5 scroll-mt-24"; host.dataset.ssec = "1";
+    const paint = () => {
+      const rate = val.scan_rate_pps, n = +rate || 0, isPreset = (R.presets || []).some((x) => String(x.value) === rate);
+      const S0 = saved(), changed = Object.keys(val).some((k) => val[k] !== S0[k]), E = R.effective || {};
+      host.innerHTML = `<div class="flex items-start gap-3 mb-3"><span class="size-9 rounded-xl grid place-items-center shrink-0 bg-accent/10 text-accent">${ph("gauge", "text-[18px]")}</span>
+          <div class="min-w-0"><div class="text-[15px] font-semibold text-fg">Scan speed</div><div class="text-[12px] text-muted mt-0.5 leading-snug">One packet budget for every scanner running at once (masscan, nmap verify, UDP). Lower it if your laptop, Wi-Fi or router struggles during a scan. A saved profile on <a href="#policies" class="text-accent hover:underline">Scan Policies</a> can sweep slower, never faster.</div></div></div>
+        <div data-srow="scan_rate_pps" data-stext="scan speed packet budget rate pps scan_rate_pps masscan fast_rate rate_limit nmap min-rate router wi-fi throttle slow" class="rounded-xl border border-border px-4 py-3 space-y-2.5">
+          <div class="flex flex-wrap items-center gap-1.5"><span class="text-[12.5px] font-medium text-fg2 w-[170px] shrink-0">Packet budget <span class="font-mono text-[10.5px] font-normal text-muted">scan_rate_pps</span></span>
+            ${(R.presets || []).map((x) => `<button type="button" data-sp="${x.value}" ${admin ? "" : "disabled"} title="${esc(x.hint)}" class="h-8 px-2.5 rounded-md border text-[12.5px] tnum whitespace-nowrap ${String(x.value) === rate ? "border-accent/40 bg-accent/10 text-accent font-semibold" : "border-border text-fg2 hover:border-borderStrong"}">${fmt(x.value)}<span class="hidden 2xl:inline text-[11px] font-normal ${String(x.value) === rate ? "" : "text-muted"}"> · ${esc(x.hint)}</span></button>`).join("")}
+            <label class="inline-flex items-center gap-1 h-8 pl-2.5 pr-1.5 rounded-md border ${!isPreset ? "border-accent/40 bg-accent/10" : "border-border"}"><span class="text-[12px] text-muted">Custom</span><input data-spc type="number" min="${R.min}" max="${R.max}" step="10" value="${isPreset ? "" : esc(rate)}" ${admin ? "" : "disabled"} class="w-[74px] bg-transparent text-right text-[12.5px] tnum outline-none"/></label>
+            <span class="text-[12px] text-muted">packets / sec</span></div>
+          <p class="text-[11.5px] text-muted leading-snug">Home laptop behind a consumer router: 100–500 · office or VPN: 1,000 · data centre: 3,000+. Default ${fmt(+R.default)}, lowest ${fmt(R.min)}.
+            Saved now: sweeps at ${fmt(E.discovery || 0)} pps, each nmap run up to ${fmt(E.probe || 0)} pps, all together at most ${fmt(E.total || 0)} pps.${n > 1000 ? ` <span class="text-warn font-medium">Above 1,000 pps can overload a home router or Wi-Fi.</span>` : ""}</p>
+          <details data-spadv class="group/spa pt-1 border-t border-border/60" ${adv ? "open" : ""}><summary class="list-none cursor-pointer inline-flex items-center gap-1.5 pt-1.5 text-[12px] font-medium text-fg2">${ph("caret-right", "text-[11px] text-muted transition-transform group-open/spa:rotate-90")}Advanced rates</summary>
+            <div class="grid sm:grid-cols-2 gap-2 pt-2">${(R.advanced || []).map((a) => `<label class="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2"><span class="min-w-0"><span class="block text-[12.5px] text-fg2">${esc(a.label)} <span class="font-mono text-[10.5px] text-muted">${esc(a.key)}</span></span><span class="block text-[11px] text-muted leading-snug">${esc(a.what)} Default ${esc(a.default)}.</span></span>
+              <input data-spa="${esc(a.key)}" type="number" min="${a.min}" max="${a.max}" value="${esc(val[a.key])}" ${admin ? "" : "disabled"} class="w-[90px] h-8 shrink-0 rounded-md border border-border bg-surface px-2 text-right text-[12.5px] tnum outline-none focus:border-accent"/></label>`).join("")}</div></details>
+          ${admin ? `<div class="flex items-center gap-2 pt-1"><button type="button" data-spsave ${changed ? "" : "disabled"} class="btn btn-accent h-8 px-3.5 text-[12.5px] disabled:opacity-50">Apply scan speed</button>${changed ? `<button type="button" data-sprevert class="btn btn-ghost h-8 px-3 text-[12.5px]">Revert</button>` : `<span class="text-[11.5px] text-muted">Saved: ${fmt(+R.scan_rate_pps || 0)} pps budget</span>`}</div>` : ""}</div>`;
+      host.querySelectorAll("[data-sp]").forEach((b) => b.onclick = () => { val.scan_rate_pps = b.dataset.sp; paint(); });
+      const c = host.querySelector("[data-spc]"); if (c) c.onchange = () => { if (c.value) val.scan_rate_pps = String(parseInt(c.value, 10)); paint(); };
+      host.querySelectorAll("[data-spa]").forEach((i) => i.onchange = () => { val[i.dataset.spa] = i.value === "" ? "" : String(parseInt(i.value, 10)); paint(); });
+      const ad = host.querySelector("[data-spadv]"); if (ad) ad.ontoggle = () => { adv = ad.open; };
+      const rv = host.querySelector("[data-sprevert]"); if (rv) rv.onclick = () => { val = saved(); paint(); };
+      const sv = host.querySelector("[data-spsave]"); if (sv) sv.onclick = async () => {
+        sv.disabled = true;
+        const S0 = saved(), body = Object.fromEntries(Object.entries(val).filter(([k, x]) => x !== S0[k] && x !== ""));
+        try { if (Object.keys(body).length) await api("/settings", { method: "PUT", body }); R = await api("/scan-rate"); val = saved(); toast("Scan speed saved"); paint(); }
+        catch (e) { toast(e.message, true); sv.disabled = false; }
+      };
+    };
+    // stop app.js's save bar from counting these inputs (they save on their own)
+    host.addEventListener("input", (e) => e.stopPropagation()); host.addEventListener("change", (e) => e.stopPropagation());
+    paint();
+    const first = root.querySelector(":scope > section");
+    if (first) first.insertAdjacentElement("afterend", host); else root.prepend(host);
+  }
+
   if (typeof VIEWS !== "undefined" && VIEWS.settings) {
     const original = VIEWS.settings;
     VIEWS.settings = async function (v) {
       const catP = api("/settings/catalog").catch(() => null);
+      const rateP = api("/scan-rate").catch(() => null);
       await original.call(this, v);
-      const cat = await catP;
+      const [cat, rate] = await Promise.all([catP, rateP]);
       if (typeof viewStale === "function" && viewStale(v)) return;
-      if (state.route === "settings") enhanceSettings(v, cat);
+      if (state.route !== "settings") return;
+      scanSpeedCard(v, rate);
+      enhanceSettings(v, cat);
     };
   }
 })();

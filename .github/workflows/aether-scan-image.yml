@@ -11,8 +11,10 @@
 #   DOCKERHUB_TOKEN      a Docker Hub access token with Read & Write (DOCKER_TOKEN works too)
 #                        (Docker Hub -> Account settings -> Personal access tokens)
 #
-# Pushes <user>/aether-scan:latest and <user>/aether-scan:<tag or short commit>. The image holds no ProjectDiscovery
-# tool and no tool that can call OAST / webhook / paste services (easm/egress.py).
+# Pushes <user>/aether-scan:latest and <user>/aether-scan:<tag or short commit>. The image holds the ProjectDiscovery
+# fast stack (nuclei, httpx, tlsx, dnsx, subfinder, katana) with every callback path closed, and no interactsh client
+# or other tool that can call OAST / webhook / paste services (easm/egress.py). The smoke test below fails the run if a
+# callback template, the interactsh client or a ZAP that does not start is found.
 name: aether-scan image
 
 on:
@@ -20,7 +22,7 @@ on:
   push:
     branches:
       - easm-laptop-scanner-fast
-      - easm-overhaul          # published as :overhaul and :overhaul-<version>, never :latest
+      - easm-overhaul          # published as :overhaul-<version>, then promoted to :latest once the smoke test passes
       - main
     tags:
       - "aether-scan-*"
@@ -61,6 +63,7 @@ jobs:
           if [ "$GITHUB_REF_NAME" = "easm-overhaul" ]; then
             echo "tags=$U/aether-scan:overhaul,$U/aether-scan:overhaul-$ref" >> "$GITHUB_OUTPUT"
             echo "smoke=$U/aether-scan:overhaul" >> "$GITHUB_OUTPUT"
+            echo "promote=$U/aether-scan:overhaul-$ref" >> "$GITHUB_OUTPUT"
           else
             echo "tags=$U/aether-scan:latest,$U/aether-scan:$ref" >> "$GITHUB_OUTPUT"
             echo "smoke=$U/aether-scan:latest" >> "$GITHUB_OUTPUT"
@@ -87,9 +90,13 @@ jobs:
         env:
           U: ${{ env.HUB_USER }}
         run: |
-          docker run --rm --entrypoint sh "${{ steps.meta.outputs.smoke }}" -c '
+          # the ZAP version the image should carry: the first of the Dockerfile's ZAP_VERSIONS
+          ZAP_WANT=$(sed -n 's/^ARG ZAP_VERSIONS="\([^ "]*\).*/\1/p' easm/Dockerfile)
+          echo "expected ZAP ${ZAP_WANT:?no ZAP_VERSIONS in easm/Dockerfile}"
+          docker run --rm -e ZAP_WANT="$ZAP_WANT" --entrypoint sh "${{ steps.meta.outputs.smoke }}" -c '
             set -e
-            for t in nmap masscan curl whatweb openssl sslscan testssl nikto dig assetfinder hakrawler gospider gau chromium dnsmasq; do
+            for t in nmap masscan curl whatweb openssl sslscan testssl nikto dig assetfinder hakrawler gospider gau chromium dnsmasq \
+                     nuclei httpx tlsx dnsx subfinder katana; do
               command -v "$t" >/dev/null && echo "ok   $t" || { echo "MISSING $t"; exit 1; }
             done
             # best effort (downloaded from GitHub releases / PyPI): reported, never fails the build
@@ -97,17 +104,47 @@ jobs:
               command -v "$t" >/dev/null && echo "ok   $t" || echo "WARN missing (optional) $t"
             done
             python -c "from easm import cdnranges as c; assert len(c.summary()) >= 5" && echo "ok   CDN range lists" || { echo "MISSING CDN range lists"; exit 1; }
-            for t in nuclei naabu httpx subfinder dnsx katana tlsx asnmap mapcidr cdncheck bbot amass interactsh-client; do
+            # tools that can call back (or are not used) must not be in the image
+            for t in interactsh-client interactsh-server naabu rustscan bbot amass notify pdtm; do
               command -v "$t" >/dev/null && { echo "PRESENT (should be gone) $t"; exit 1; } || echo "gone $t"
             done
-            # OWASP ZAP is best-effort (its download may fail on a build link): reported, never a failure. Its
-            # call-out add-ons must be gone whenever ZAP is there.
-            for t in zap.sh java; do
-              command -v "$t" >/dev/null && echo "ok   $t" || echo "WARN missing $t (best-effort, ZAP step skipped)"
-            done
-            ls /opt/zap/zap-*.jar 2>/dev/null || true
-            if ls /opt/zap/plugin/oast-*.zap /opt/zap/plugin/callhome-*.zap /opt/zap/plugin/ascanrules*.zap >/dev/null 2>&1; then
-              echo "PRESENT (should be gone) ZAP oast / callhome / active-rule add-ons"; exit 1
+            # the ProjectDiscovery tools answer without an update check (-duc)
+            nuclei -version -duc 2>&1 | grep -i "engine version"
+            httpx -version -duc 2>&1 | grep -i "current version"
+            # nuclei templates: present, and none that names interactsh / an OAST host / a blocked domain, none self-contained
+            n=$(find /root/nuclei-templates -name "*.yaml" | wc -l); [ "$n" -gt 5000 ] || { echo "only $n nuclei templates"; exit 1; }
+            echo "ok   $n nuclei templates, $(wc -l < /root/nuclei-templates/.easm-stripped.txt) callback templates deleted"
+            python -m easm.egress check-templates /root/nuclei-templates
+            if grep -rliE "interactsh|interact\.sh|\{\{oast|self-contained: *true" /root/nuclei-templates --include=*.yaml; then
+              echo "CALLBACK TEMPLATES LEFT"; exit 1
+            fi
+            # the runner adds -ni / -duc, refuses interactsh / update / cloud switches; the DNS block list covers the
+            # interactsh servers and the tools call-home hosts
+            python -m easm.egress selftest
+            # OWASP ZAP is best-effort (its download may fail on a build link): reported, never a failure when absent.
+            # When it is there it must START (its call-home add-on is mandatory), with the OAST and active-rule add-ons gone.
+            if [ -f /opt/zap/zap.sh ]; then
+              ls /opt/zap/plugin/callhome-*.zap >/dev/null || { echo "ZAP callhome add-on missing: ZAP cannot start"; exit 1; }
+              if ls /opt/zap/plugin/oast-*.zap /opt/zap/plugin/ascanrules*.zap >/dev/null 2>&1; then
+                echo "PRESENT (should be gone) ZAP oast / active-rule add-ons"; exit 1
+              fi
+              # the newest release comes first in the Dockerfile ZAP_VERSIONS: a fallback install is reported, an
+              # unexpected version or a ZAP that does not print its version fails the run
+              want="$ZAP_WANT"
+              got=$(java -Xmx512m -jar "$(ls /opt/zap/zap-*.jar | tail -1)" -installdir /opt/zap -dir /tmp/zap-smoke -cmd -silent -notel \
+                -config callhome.tel.enabled=false -config start.checkForUpdates=false -version 2>/dev/null \
+                | grep -E "^[0-9]+\.[0-9]+\.[0-9]+$" | tail -1)
+              [ -n "$got" ] || { echo "ZAP did not print its version"; exit 1; }
+              [ "$got" = "$(cat /opt/zap/VERSION)" ] || { echo "ZAP $got but /opt/zap/VERSION says $(cat /opt/zap/VERSION)"; exit 1; }
+              if [ "$got" = "$want" ]; then echo "ok   ZAP $got starts"; else echo "WARN ZAP $got starts (fallback; expected $want)"; fi
             else
-              echo "gone ZAP oast / callhome / active-rule add-ons"
+              echo "WARN ZAP not installed (best-effort, ZAP step skipped)"
             fi'
+
+      - name: Promote the tested overhaul image to latest
+        if: steps.meta.outputs.promote != ''
+        env:
+          U: ${{ env.HUB_USER }}
+        run: |
+          docker buildx imagetools create -t "$U/aether-scan:latest" "${{ steps.meta.outputs.promote }}"
+          echo "latest -> ${{ steps.meta.outputs.promote }}"

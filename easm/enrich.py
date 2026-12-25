@@ -1,19 +1,22 @@
 """Web, TLS and recon enrichment — the engines that run after port discovery finds something to look at.
 
-  curl + whatweb   web probe: status, title, server and the response headers (curl), from which the missing security
-            headers (HSTS / CSP / X-Frame-Options) are derived, and the technologies (whatweb). Replaced ProjectDiscovery
-            httpx; Chromium (headless, background services off) takes the screenshots httpx -ss took.
-  openssl   certificate facts (expiry, self-signed, SANs, TLS version, cipher) for every TLS port. Replaced tlsx.
+  httpx     ProjectDiscovery web probe, one concurrent run per host: status, title, server, technologies (Wappalyzer),
+            CDN / WAF and the response headers + landing page, from which the missing security headers (HSTS / CSP /
+            X-Frame-Options) and the page findings are derived. curl + whatweb probe any port httpx is missing for or did
+            not answer. Chromium (headless, background services off) takes the screenshots.
+  tlsx      certificate facts (expiry, self-signed, SANs, TLS version, cipher) for every TLS port; openssl is the
+            fallback and reads the key size / signature from tlsx's PEM locally.
   sslscan   protocol and cipher audit: SSLv2/3 and TLS 1.0/1.1, weak ciphers, Heartbleed.
   nikto     web-server misconfiguration scan — bounded in the standard pipeline, with the DoS / injection /
             command-execution tuning classes left out.
   zap       OWASP ZAP passive baseline (Complete profile): a one-minute same-site spider and ZAP's passive rules, no
-            active scanner, no forms submitted, the OAST and call-home add-ons removed from the image, -silent.
-  assetfinder + dig  passive sub-domain discovery and DNS records for domain targets (recorded as intelligence; never
-            scanned automatically, because a discovered name is not an authorised target). Replaced subfinder + dnsx.
-  hakrawler  crawler for extra same-site pages. Replaced katana.
+            active scanner, no forms submitted, the OAST add-on removed, update checks / news / telemetry off.
+  subfinder + assetfinder, dnsx (dig fallback)  passive sub-domain discovery and DNS records for domain targets
+            (recorded as intelligence; never scanned automatically, because a discovered name is not an authorised target).
+  katana    crawler for extra same-site pages (hakrawler fallback).
 
-No ProjectDiscovery tool is used, and no tool that can call an OAST / webhook / paste service (egress.py).
+Every ProjectDiscovery tool runs with -duc and through this machine's own DNS resolvers, and no tool that can call an
+OAST / webhook / paste service runs at all (egress.py).
 
 Everything here is discovery / assessment only and fail-soft: a missing binary, a timeout or an unparsable answer yields an
 empty result and the scan carries on. Findings use the same record shape as the scanner so they flow through the baseline
@@ -38,6 +41,16 @@ from .cache import cached_call
 # ContextVar (not a module global) because the engines run in a thread pool per host, and two hosts are enriched
 # at once — the set object is shared into the pool's threads, so each host collects only its own failures.
 _engine_sink = contextvars.ContextVar("easm_engine_sink", default=None)
+# Set alongside it: a list of {"engine", "text"} scan notes a probe leaves for the operator ("testssl stopped in
+# vulnerabilities after 90 s, 61 checks kept", "ZAP spider could not reach ..."). enrich_host returns them as
+# `tool_notes` and the scanner folds them into one short note per engine.
+_note_sink = contextvars.ContextVar("easm_note_sink", default=None)
+
+
+def _note(engine, text):
+    sink = _note_sink.get()
+    if sink is not None:
+        sink.append({"engine": engine, "text": str(text)[:200]})
 
 SEC_HEADERS = [  # httpx key (snake_case), display name, finding id, https only
     ("strict_transport_security", "Strict-Transport-Security", "http-missing-hsts", True),
@@ -151,7 +164,7 @@ def tls_ports(ports, web):
 # The engine tokens the scanner tracks per host (evidence's ran/failed sets). An installed binary is named after its
 # token — `testssl.sh`, `nikto.pl` — so matching on the prefix maps the file back to the engine it stands for.
 # Anything else (a curl fallback, a helper script) is not an engine and is not recorded.
-_ENGINE_TOKENS = ("curl", "openssl", "sslscan", "testssl", "nikto", "zap", "wafw00f", "whatweb", "hakrawler", "assetfinder", "dig",
+_ENGINE_TOKENS = ("httpx", "tlsx", "dnsx", "subfinder", "katana", "curl", "openssl", "sslscan", "testssl", "nikto", "zap", "wafw00f", "whatweb", "hakrawler", "assetfinder", "dig",
                   "findomain", "gospider", "xnlinkfinder")
 
 
@@ -171,7 +184,9 @@ def _artifact(cmd, started, code, out="", err="", **kw):
     if jobctx.current() is None:
         return
     def _s(x):
-        return x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else (x or "")
+        x = x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else (x or "")
+        # ZAP's "installation is over a year old" warning is noise once every update check is off (see ZAP_CONFIG)
+        return _ZAP_STALE_LINE.sub("", x) if "over a year old" in x else x
     scanner._record_artifact([str(c) for c in cmd], started, code, _s(out), _s(err), **kw)
 
 
@@ -247,8 +262,7 @@ _CDN_SERVERS = (("cloudflare", "Cloudflare", True), ("akamaighost", "Akamai", Tr
 
 
 _CURL_EXIT = {6: "could not resolve the name", 7: "connection refused", 28: "timed out",
-              35: "TLS handshake failed (the port answered but spoke no TLS: a plain-HTTP port, or a proxy such as "
-                  "Zscaler answering for the host)",
+              35: "TLS handshake failed (the port answered but spoke no TLS)",
               52: "empty reply", 56: "connection reset while reading"}
 
 
@@ -392,7 +406,7 @@ def _cookie_problems(set_cookie, https):
     return bad
 
 
-def web_findings(port, scheme, status, headers, body, title, final_url=""):
+def web_findings(port, scheme, status, headers, body, title, final_url="", engine="curl"):
     """Findings one web answer shows by itself (headers, landing page, title): no extra request. Pure, so the unit
     tests drive it with recorded curl output."""
     h = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -401,38 +415,38 @@ def web_findings(port, scheme, status, headers, body, title, final_url=""):
     out, url = [], final_url or f"{scheme}://host:{port}/"
     leaks = {k: h[k][:120] for k in _VERSION_HEADERS if h.get(k) and re.search(r"\d+\.\d+", h[k])}
     if leaks:
-        out.append(_rec("http-server-version", port, "curl", name="Server version disclosed: " + "; ".join(leaks.values())[:120],
+        out.append(_rec("http-server-version", port, engine, name="Server version disclosed: " + "; ".join(leaks.values())[:120],
                         info={"headers": leaks, "url": url}))
     if re.search(r"<title>\s*(Index of /|Directory listing for /)|<h1>\s*Index of /|\[To Parent Directory\]", text, re.I):
-        out.append(_rec("http-directory-listing", port, "curl", info={"url": url, "title": title}))
+        out.append(_rec("http-directory-listing", port, engine, info={"url": url, "title": title}))
     for rx, prod in _DEFAULT_PAGES:
         if re.search(rx, text, re.I):
-            out.append(_rec("http-default-page", port, "curl", name=f"{prod} default page", info={"url": url, "product": prod}))
+            out.append(_rec("http-default-page", port, engine, name=f"{prod} default page", info={"url": url, "product": prod}))
             break
     pw_form = bool(re.search(r"<input[^>]+type\s*=\s*[\"']?password", text, re.I))
     m = _ADMIN_TITLES.search(title or "") or (
         (_ADMIN_VENDOR.search(title or "") if (pw_form or _LOGIN_HINT.search(title or "")) else None))
     if m:
-        out.append(_rec("http-admin-interface", port, "curl", name=f"Administrative interface exposed: {m.group(0)}",
+        out.append(_rec("http-admin-interface", port, engine, name=f"Administrative interface exposed: {m.group(0)}",
                         info={"url": url, "title": title[:120]}))
     elif title and _ADMIN_GENERIC.search(title):
-        out.append(_rec("http-admin-interface", port, "curl", severity="low", name=f"Admin page exposed: {title[:80]}",
+        out.append(_rec("http-admin-interface", port, engine, severity="low", name=f"Admin page exposed: {title[:80]}",
                         info={"url": url, "title": title[:120]}))
     final_scheme = (final_url.split(":", 1)[0] if "://" in final_url else scheme).lower()
     if final_scheme == "http" and pw_form:
-        out.append(_rec("http-cleartext-password", port, "curl", info={"url": url}))
+        out.append(_rec("http-cleartext-password", port, engine, info={"url": url}))
     bad = _cookie_problems(h.get("set-cookie"), final_scheme == "https")
     if bad:
-        out.append(_rec("http-cookie-flags", port, "curl", info={"cookies": [f"{n}: no {' / '.join(m)}" for n, m in bad][:8]}))
+        out.append(_rec("http-cookie-flags", port, engine, info={"cookies": [f"{n}: no {' / '.join(m)}" for n, m in bad][:8]}))
     acao, acac = h.get("access-control-allow-origin", "").strip(), h.get("access-control-allow-credentials", "").strip().lower()
     if acac == "true" and acao in ("*", "null"):
-        out.append(_rec("http-cors-misconfig", port, "curl", severity="medium" if acao == "null" else "low",
+        out.append(_rec("http-cors-misconfig", port, engine, severity="medium" if acao == "null" else "low",
                         name=f"CORS allows origin '{acao}' with credentials", info={"url": url, "allow_origin": acao}))
     if re.search(r'"tagline"\s*:\s*"You Know, for Search"', text):
-        out.append(_rec("elasticsearch-unauthenticated", port, "curl",
+        out.append(_rec("elasticsearch-unauthenticated", port, engine,
                         info={"url": url, "cluster": (re.search(r'"cluster_name"\s*:\s*"([^"]{0,80})"', text) or [None, ""])[1]}))
     if re.match(r"docker/", h.get("server", ""), re.I) and h.get("api-version"):
-        out.append(_rec("docker-api-unauthenticated", port, "curl", info={"url": url, "server": h.get("server"),
+        out.append(_rec("docker-api-unauthenticated", port, engine, info={"url": url, "server": h.get("server"),
                                                                         "api_version": h.get("api-version")}))
     return out
 
@@ -489,31 +503,102 @@ def exposure_findings(base_url, port, paths, timeout=None):
         return [x for x in ex.map(one, paths) if x]
 
 
+def httpx_cmd(exe="httpx", s=None):
+    """ProjectDiscovery httpx over a URL list on stdin: status, title, server, technologies (Wappalyzer), CDN, the
+    response headers and the landing page (-irr: headers + body, read up to 512 KB), same-host redirects followed.
+    -duc: no update check (egress.py)."""
+    t = str(_tset("curl_timeout", 8) if s is None else int((s or {}).get("curl_timeout") or 8))
+    return [exe, "-silent", "-json", "-duc", "-nc", "-irh", "-irr", "-title", "-sc", "-server", "-td", "-cdn", "-fhr",
+            "-maxr", "3", "-timeout", t, "-retries", "1", "-rl", "40", "-t", "25", "-rstr", "524288"] + _res_args()
+
+
+def _res_args():
+    res = pd_resolvers()
+    return ["-r", res] if res else []
+
+
+def _raw_headers(raw):
+    """{header: value} (lower-case names) of the last HTTP answer in a raw header block; Set-Cookie kept one per line."""
+    block = [b for b in re.split(r"\r?\n\r?\n", raw or "") if b.strip().upper().startswith("HTTP/")]
+    headers = {}
+    for line in (block[-1].splitlines()[1:] if block else []):
+        k, sep, v = line.partition(":")
+        if sep and k.strip():
+            k = k.strip().lower()
+            headers[k] = (headers[k] + "\n" + v.strip()) if k == "set-cookie" and k in headers else v.strip()
+    return headers
+
+
+def _httpx_answers(ip, targets, s):
+    """{port: answer} from ONE httpx run over the host's web ports (concurrent inside httpx). An answer is
+    (scheme, status, headers, body bytes, title, final url, server, tech, cdn, waf). Ports httpx did not answer are
+    left out: the curl path probes them next and records why they stayed silent."""
+    exe = sources.tool_exe("httpx")
+    if not exe or not targets:
+        return {}
+    urls = "\n".join(f"{sch}://{ip}:{port}" for port, sch in targets)
+    out = _run(httpx_cmd(exe, s), stdin=urls, timeout=40 + 12 * len(targets), engine="httpx")
+    got = {}
+    for line in (out or "").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or d.get("failed"):
+            continue
+        try:
+            port = int(d.get("port"))
+        except (TypeError, ValueError):
+            continue
+        if port in got or not d.get("status_code"):
+            continue
+        h = _raw_headers(d.get("raw_header") or "")
+        if not h:   # older httpx: the header map has snake_case names
+            h = {str(k).replace("_", "-").lower(): ("\n".join(map(str, v)) if isinstance(v, list) else str(v))
+                 for k, v in (d.get("header") or {}).items()}
+        body = str(d.get("body") or "").encode("utf-8", "replace")[:524288]
+        cdn = d.get("cdn_name") or ""
+        waf = cdn if (d.get("cdn_type") or "").lower() == "waf" else ""
+        got[port] = (d.get("scheme") or "http", int(d["status_code"]), h, body, (d.get("title") or "").strip(),
+                     d.get("final_url") or d.get("url") or f"{d.get('scheme') or 'http'}://{ip}:{port}",
+                     d.get("webserver") or h.get("server", ""), [str(x) for x in (d.get("tech") or [])][:12],
+                     str(cdn)[:60], str(waf)[:60])
+    return got
+
+
 def httpx_probe(ip, targets, hostname=None, s=None):
-    """Probe each web port with curl (status, title, server, headers) and whatweb (technologies). Returns
-    ([web rows], [findings]) in the shape the ProjectDiscovery httpx probe had; the name is kept for its callers."""
+    """Probe each web port: ProjectDiscovery httpx first (one concurrent run: status, title, server, Wappalyzer
+    technologies, CDN / WAF, headers, landing page), then curl (+ whatweb for the technologies) for any port httpx is
+    missing for or did not answer. Returns ([web rows], [findings])."""
     import html as _html
     if not targets:
         return [], []
     s = s or {}
     web, vulns, urls, finals = [], [], {}, {}
     paths = exposure_paths(s)
+    pd = _httpx_answers(ip, targets, s) if str(s.get("httpx_pd", "1")) == "1" else {}
     for port, scheme in targets:
         url = f"{scheme}://{ip}:{port}"
-        r = _curl_one(url + "/")
-        if r is None and scheme == "http":
-            # a TLS-only port answered nothing to plain http: try https once, as httpx did
-            url = f"https://{ip}:{port}"
+        tech, cdn, waf, server = [], "", "", None
+        if port in pd:
+            scheme, status, h, body, title, final, server, tech, cdn, waf = pd[port]
+            url, engine = f"{scheme}://{ip}:{port}", "httpx"
+        else:
             r = _curl_one(url + "/")
-            scheme = "https" if r is not None else scheme
-        if r is None:
-            why = _CURL_FAIL.pop(url + "/", "")   # read once: the dict would otherwise keep every failed URL forever
-            if why.startswith("timed out") or why.startswith("TLS handshake failed") or why.startswith("empty reply"):
-                _silent(ip, port, f"curl: {why.split(' (')[0]}")
-            continue
-        status, h, body, final = r
-        m = re.search(rb"(?is)<title[^>]*>(.*?)</title>", body or b"")
-        title = re.sub(r"\s+", " ", _html.unescape(m.group(1).decode("utf-8", "replace"))).strip() if m else ""
+            if r is None and scheme == "http":
+                # a TLS-only port answered nothing to plain http: try https once, as httpx does
+                url = f"https://{ip}:{port}"
+                r = _curl_one(url + "/")
+                scheme = "https" if r is not None else scheme
+            if r is None:
+                why = _CURL_FAIL.pop(url + "/", "")   # read once: the dict would otherwise keep every failed URL forever
+                if why.startswith("timed out") or why.startswith("TLS handshake failed") or why.startswith("empty reply"):
+                    _silent(ip, port, f"curl: {why.split(' (')[0]}")
+                continue
+            status, h, body, final = r
+            m = re.search(rb"(?is)<title[^>]*>(.*?)</title>", body or b"")
+            title = re.sub(r"\s+", " ", _html.unescape(m.group(1).decode("utf-8", "replace"))).strip() if m else ""
+            engine = "curl"
         hdr = {k.replace("-", "_"): str(v)[:140] for k, v in list(h.items())[:24]}
         missing = []
         if status and 200 <= int(status) < 400:
@@ -522,32 +607,34 @@ def httpx_probe(ip, targets, hostname=None, s=None):
                     continue
                 if key.replace("_", "-") not in h:
                     missing.append(label)
-                    vulns.append(_rec(vid, port, "curl", info={"url": url}))
-        vulns += web_findings(port, scheme, status, h, body, title, final)
-        finals[port] = (scheme, status, final)
+                    vulns.append(_rec(vid, port, engine, info={"url": url}))
+        vulns += web_findings(port, scheme, status, h, body, title, final, engine=engine)
+        finals[port] = (scheme, status, final, engine)
         if status and 100 <= int(status) < 600 and paths:
             vulns += exposure_findings(url, port, paths)
-        cdn, waf = "", ""
-        for name, label, is_waf in _CDN_HEADERS:
-            if name in h:
-                cdn, waf = label, (label if is_waf else "")
-                break
+        if not cdn:
+            for name, label, is_waf in _CDN_HEADERS:
+                if name in h:
+                    cdn, waf = label, (label if is_waf else "")
+                    break
         if not cdn:
             srv = (h.get("server") or "").lower()
             for needle, label, is_waf in _CDN_SERVERS:
                 if needle in srv:
                     cdn, waf = label, (label if is_waf else "")
                     break
-        urls[url] = len(web)
-        web.append({"port": port, "scheme": scheme, "status": status, "title": title[:120], "server": h.get("server", ""),
-                    "tech": [], "headers": hdr, "missing_headers": missing, "tls_grade": None,
-                    "cdn": cdn, "waf": waf, "source": "curl"})
+        if engine == "curl":
+            urls[url] = len(web)
+        web.append({"port": port, "scheme": scheme, "status": status, "title": title[:120],
+                    "server": server if server is not None else h.get("server", ""),
+                    "tech": tech, "headers": hdr, "missing_headers": missing, "tls_grade": None,
+                    "cdn": cdn, "waf": waf, "source": engine, "_final": final or url})
     # a plain-HTTP site that serves its page instead of redirecting, while the same host does answer over HTTPS
-    if any(sch == "https" for sch, _st, _f in finals.values()):
-        for port, (sch, st, fin) in finals.items():
+    if any(sch == "https" for sch, _st, _f, _e in finals.values()):
+        for port, (sch, st, fin, eng) in finals.items():
             if sch == "http" and st and 200 <= int(st) < 300 and not str(fin).lower().startswith("https://"):
-                vulns.append(_rec("http-no-https-redirect", port, "curl", info={"url": fin or f"http://{ip}:{port}/"}))
-    if web and s.get("whatweb_tech", "1") == "1":
+                vulns.append(_rec("http-no-https-redirect", port, eng, info={"url": fin or f"http://{ip}:{port}/"}))
+    if urls and s.get("whatweb_tech", "1") == "1":   # httpx -td already named the technologies of its own rows
         tech = _whatweb_tech(list(urls))
         for url, i in urls.items():
             t = tech.get(url) or tech.get(url + "/") or []
@@ -569,22 +656,27 @@ def _shot_record(cmd, started, code, out="", err="", **kw):
     _artifact(cmd, started, code, out, err, **kw)
 
 
-def screenshot_probe(ip, targets, hostname=None, timeout=None):
+def screenshot_probe(ip, targets, hostname=None, timeout=None, why=None):
     """Capture a page screenshot of each web service with the local Chromium, run headless with its background services
     off (browsershot.py; replaced httpx -ss). Best-effort: any failure just yields no image. Returns {port: filename}.
 
     When a hostname is known it is used in the URL instead of the bare IP, so TLS SNI and name-based virtual hosts
     resolve to the real site — screenshotting https://<ip> otherwise yields a cert error or a default/blank page."""
     from . import browsershot, db
-    if not targets or not browsershot.chrome_exe():
+    if not targets:
+        return {}
+    if not browsershot.chrome_exe():
+        if why is not None:
+            why.update({f"{sch}://{ip}:{port}/": "chromium is not installed" for port, sch in targets})
         return {}
     host = hostname if (hostname and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", hostname) and hostname != ip) else ip
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     by_url = {f"{sch}://{host}:{port}/": port for port, sch in targets}
     ext = db.get_settings().get("screenshot_external_assets", "0") == "1"
+    # the host name only sets SNI / the virtual host: Chromium connects to the address the scan measured (pin_ip)
     got = browsershot.shoot_many(list(by_url), _shots_dir(), lambda u: f"{ip.replace(':', '_')}_{by_url[u]}.png",
-                                 allow_external=ext, record=_shot_record)
+                                 allow_external=ext, record=_shot_record, pin_ip=ip, why=why)
     return {by_url[u]: name for u, name in got.items()}
 
 
@@ -608,7 +700,7 @@ def page_screenshots(ip, urls, timeout=None):
             return 0
     got = browsershot.shoot_many(urls, _shots_dir(),
                                  lambda u: f"{ip.replace(':', '_')}_{_port(u)}_{_hl.sha1(u.encode()).hexdigest()[:12]}.png",
-                                 workers=2, allow_external=ext, record=_shot_record)
+                                 workers=2, allow_external=ext, record=_shot_record, pin_ip=ip)
     out = []
     for u in urls:
         if u not in got:
@@ -632,9 +724,67 @@ def _dn_part(dn, key):
     return [v.replace("\\,", ",") for v in re.findall(r"(?:^|(?<!\\),)\s*" + key + r"=((?:\\,|[^,])+)", dn or "")]
 
 
+def tlsx_cmd(exe, ip, port, hostname=None):
+    """ProjectDiscovery tlsx for one TLS port: version, cipher, certificate facts and the certificate itself (PEM, read
+    locally for the key size and signature). -duc: no update check; no -re (revocation lookups go to the CAs' servers)
+    and no -ctl (certificate-transparency streaming)."""
+    cmd = [exe, "-u", f"{ip}:{port}", "-json", "-silent", "-duc", "-nc", "-tv", "-cipher", "-cert", "-timeout", "8",
+           "-retry", "1"]
+    if hostname and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", hostname):
+        cmd += ["-sni", hostname]
+    return cmd
+
+
 def tlsx_probe(ip, port, hostname=None):
-    """Certificate and session facts for one TLS port from `openssl s_client` + `openssl x509`, in the shape the
-    ProjectDiscovery tlsx JSON had (the name is kept for its callers). None when the handshake failed."""
+    """Certificate and session facts for one TLS port: ProjectDiscovery tlsx when installed (the key size, signature
+    and IP SANs read from its PEM with a local `openssl x509`, no second connection), else `openssl s_client` +
+    `openssl x509`. Same dict shape either way. None when the handshake failed."""
+    exe = sources.tool_exe("tlsx")
+    if exe:
+        out = _run(tlsx_cmd(exe, ip, port, hostname), timeout=40, engine="tlsx")
+        for line in (out or "").splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("probe_status") is False or not (d.get("tls_version") or d.get("subject_dn")):
+                continue
+            pem = d.pop("certificate", "") or ""
+            d.pop("fingerprint_hash", None)
+            na = d.get("not_after") or ""
+            if na and "expired" not in d:
+                try:
+                    d["expired"] = datetime.fromisoformat(na.replace("Z", "+00:00")) < datetime.now(timezone.utc)
+                except ValueError:
+                    pass
+            d.setdefault("self_signed", bool(d.get("subject_dn")) and d.get("subject_dn") == d.get("issuer_dn"))
+            d["port"] = str(port)
+            d.update(_x509_extra(pem))
+            d.setdefault("sig_algo", d.get("signature_algorithm") or "")
+            return d
+    return _openssl_probe(ip, port, hostname)
+
+
+def _x509_extra(pem):
+    """sig_algo / key_type / key_bits / ip_sans of a PEM certificate, read locally with `openssl x509 -text`."""
+    import shutil as _sh
+    exe = _sh.which("openssl")
+    if not exe or "BEGIN CERTIFICATE" not in (pem or ""):
+        return {}
+    info = _run([exe, "x509", "-noout", "-text"], stdin=pem, timeout=10, engine="openssl")
+    if not info:
+        return {}
+    ips = list(dict.fromkeys(x.strip() for x in re.findall(r"IP Address:([0-9A-Fa-f:.]+)", info)))[:20]
+    sig = (re.search(r"(?m)^\s*Signature Algorithm:\s*(\S+)", info) or [None, ""])[1]
+    kalgo = (re.search(r"(?m)^\s*Public Key Algorithm:\s*(\S+)", info) or [None, ""])[1]
+    kbits = int((re.search(r"Public-Key:\s*\((\d+) bit\)", info) or [None, 0])[1] or 0)
+    ktype = "RSA" if "rsa" in kalgo.lower() else "EC" if ("ec" in kalgo.lower() or "ecPublicKey" in kalgo) else \
+        "DSA" if "dsa" in kalgo.lower() else ("ED25519" if "25519" in kalgo else kalgo.upper())
+    return {"sig_algo": sig, "key_type": ktype if kbits else "", "key_bits": kbits, "ip_sans": ips}
+
+
+def _openssl_probe(ip, port, hostname=None):
+    """tlsx_probe's fallback: `openssl s_client` + `openssl x509`, in the same dict shape."""
     import shutil as _sh
     exe = _sh.which("openssl")
     if not exe:
@@ -725,24 +875,76 @@ def sslscan_probe(ip, port):
 
 
 TESTSSL_TIMEOUT = 90
-# testssl.sh sections: protocols, cipher categories, forward secrecy, server defaults (certificate) and every
-# vulnerability check. Not client simulation (-c), server cipher order (-P), HTTP headers (-h, the curl probe reads
-# them) or the rating: those took more than half of a run (60-70 s on one port, measured) and no finding reads them.
-# --fast is gone: testssl.sh itself warns it "can have some undesired side effects". --nodns min: no rDNS / MX
-# lookups that wait out a resolver on a network without outside DNS. The flat --jsonfile is one row per check
-# (id / severity / finding), the shape testssl_items reads.
-TESTSSL_ARGS = ["--quiet", "--warnings", "off", "--nodns", "min", "--connect-timeout", "5", "--openssl-timeout", "5",
-                "-p", "-s", "-f", "-S", "-U", "--overwrite"]
+# testssl.sh sections, chosen for what the findings read: protocols (-p), cipher categories (-s), server defaults /
+# certificate (-S) and the vulnerability checks one by one instead of -U. Measured on the lab TLS server behind a
+# 250 ms-per-connection delay (a slow WAN host), the old `-p -s -f -S -U` took 99 s, past the 90 s limit, and was
+# killed in the vulnerability checks; this set takes ~62 s there. Left out:
+#   -f        forward secrecy: 46 of the 99 s (30 s of it enumerating TLS 1.2 / 1.3 signature algorithms, which no
+#             finding reads). sslscan (or the openssl probe) already reports forward secrecy and the key-exchange groups.
+#   --BB      ROBOT: dozens of malformed RSA key exchanges, each waiting out its socket timeout on a server that
+#             answers slowly or not at all; the check the owner's laptop runs were killed in. No finding maps it.
+#   --WS      Winshock (experimental, one Windows-only 2014 bug), -c client simulation, -P server cipher order,
+#             -h HTTP headers (the curl probe reads them), the rating: read by nothing here.
+# --fast is not used: testssl.sh itself warns it "can have some undesired side effects". --nodns none: the target is an
+# address (or a name pinned to it with --ip), so no rDNS / MX / CAA lookup waits out a resolver on a network without
+# outside DNS. --sneaky: a plain user agent and no referer. --connect-timeout / --openssl-timeout: each connect and each
+# openssl call gives up after 5 s instead of waiting forever. The flat --jsonfile is one row per check
+# (id / severity / finding), the shape testssl_items reads, and testssl.sh appends each row as the check finishes and
+# closes the array when it is stopped (SIGTERM writes a "scanTime: Scan interrupted" row), so a run cut short by the
+# time limit still leaves every check it finished.
+TESTSSL_VULN_FLAGS = ["-H", "-I", "-T", "-R", "-C", "-B", "-O", "-Z", "-W", "-F", "-D", "-J", "-A", "-L", "-4"]
+TESTSSL_ARGS = ["--quiet", "--warnings", "off", "--nodns", "none", "--sneaky", "--connect-timeout", "5",
+                "--openssl-timeout", "5", "-p", "-s", "-S", *TESTSSL_VULN_FLAGS, "--overwrite"]
+# where a row id comes in a run, to say where a run that was cut short stopped
+_TESTSSL_STAGES = (
+    ("protocols", re.compile(r"(?i)^(service|pre_128cipher|sslv2|sslv3|tls1(_\d)?|npn|alpn)$")),
+    ("cipher categories", re.compile(r"(?i)^cipherlist_")),
+    ("forward secrecy", re.compile(r"(?i)^(fs|fs_.*|dh_groups)$")),
+    ("server defaults / certificate", re.compile(
+        r"(?i)^(tls_extensions|tls_session_ticket|ssl_sessionid_support|sessionresumption_.*|tls_timestamp|"
+        r"certificate_compression|clientauth|cert.*|ocsp_.*|dns_caarecord|intermediate_.*|.*_cert_.*)$")),
+)
 
 
-def testssl_probe(ip, port, timeout=None):
-    """Run testssl.sh's fast checks for one TLS endpoint and retain actionable results.
+def _testssl_stage(test_id):
+    for name, rx in _TESTSSL_STAGES:
+        if rx.match(test_id or ""):
+            return name
+    return "vulnerability checks"
 
-    testssl.sh runs one `openssl s_client` after another and, by default, lets each one wait for an answer forever.
-    Through a proxy that accepts the connection and then says nothing (Zscaler on a laptop), every one of those waited,
-    the step hit its limit with nothing to show, and the old 45 s limit was shorter than a normal fast run anyway, so the
-    engine ended as "no answer" on nearly every host. Now each connect and each openssl call has its own 5 s limit,
-    the run as a whole gets `testssl_timeout` (90 s), and the process group is ended when it runs out."""
+
+def read_partial_json_array(text):
+    """The rows of a JSON array that may have been cut off mid-write (a tool killed while it appended to its report):
+    every complete object up to the cut. -> (rows, complete)."""
+    text = (text or "").strip()
+    if not text:
+        return [], False
+    try:
+        data = json.loads(text)
+        return (data if isinstance(data, list) else [data]), True
+    except ValueError:
+        pass
+    end = len(text)
+    for _ in range(200):   # back off one closing brace at a time until the prefix parses
+        end = text.rfind("}", 0, end)
+        if end < 0:
+            break
+        try:
+            data = json.loads(text[:end + 1].rstrip().rstrip(",") + "]")
+            return (data if isinstance(data, list) else [data]), False
+        except ValueError:
+            continue
+    return [], False
+
+
+def testssl_probe(ip, port, timeout=None, sni=None):
+    """Run testssl.sh's finding-bearing checks for one TLS endpoint and retain actionable results.
+
+    testssl.sh runs one `openssl s_client` after another; each connect and each openssl call has its own 5 s limit, and
+    the run as a whole gets `testssl_timeout` (90 s), after which its process group is ended. The JSON rows written up
+    to then are still read (a cut run keeps every check it finished) and a scan note says where it stopped; the engine
+    is still recorded as not having answered, so last scan's testssl findings are not closed by checks that never ran.
+    `sni`: a name the scan was given for this host, sent as SNI with the connection pinned to `ip` (--ip)."""
     exe = sources.tool_exe("testssl")
     if not exe:
         return []
@@ -750,21 +952,40 @@ def testssl_probe(ip, port, timeout=None):
         timeout = TESTSSL_TIMEOUT
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
+    name = sni if (sni and re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", sni) and sni != ip) else None
+    target = f"{name}:{port}" if name else (f"[{ip}]:{port}" if ":" in str(ip) else f"{ip}:{port}")
+    started = time.time()
     try:
         # through `_run` rather than a bare subprocess.run: a testssl that timed out must be named as an engine that
         # did not answer, or its silence reads as a completed measurement and last scan's finding on this port is closed
-        _run([exe, *TESTSSL_ARGS, "--jsonfile", path, f"{ip}:{port}"], timeout=timeout, engine="testssl")
+        _run([exe, *TESTSSL_ARGS, *(["--ip", str(ip)] if name else []), "--jsonfile", path, target],
+             timeout=timeout, engine="testssl")
         try:
-            with open(path) as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            return []
+            with open(path, errors="replace") as fh:
+                rows, closed = read_partial_json_array(fh.read())
+        except OSError:
+            rows, closed = [], False
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
-    return testssl_items(data, ip, port)
+    checks = [r for r in rows if isinstance(r, dict) and str(r.get("id") or "").lower() not in ("scantime", "scanproblem")]
+    interrupted = (not closed and bool(rows)) or any(
+        isinstance(r, dict) and str(r.get("id") or "").lower() == "scantime"
+        and re.search(r"interrupt", str(r.get("finding") or ""), re.I) for r in rows)
+    if interrupted:
+        last = str((checks[-1] if checks else {}).get("id") or "")
+        sink = _engine_sink.get()
+        if sink is not None:   # a run cut short proves nothing about the checks it never reached
+            sink.add("testssl")
+        _note("testssl", f"testssl stopped on {ip}:{port} after {int(time.time() - started)} s in "
+                         f"{_testssl_stage(last) if last else 'its start'}"
+                         + (f" (last finished check: {last})" if last else "")
+                         + f" · {len(checks)} check(s) kept")
+    elif not rows and time.time() - started >= timeout - 1:
+        _note("testssl", f"testssl gave no result on {ip}:{port} within its {int(timeout)} s limit")
+    return testssl_items(checks, ip, port)
 
 
 def testssl_rows(data):
@@ -828,7 +1049,8 @@ def testssl_items(data, ip, port):
         # grades that mean "this is worth looking at, possibly not" are FPR and WARN. So: the engine's own failure
         # and its meta rows never become a finding, a graded row keeps the grade the tool gave it, and an FPR/WARN
         # is stored as informational under the tool's own words instead of inventing a severity for it.
-        if not test_id or not finding or severity in ("fatal", "error", "ok", "info", "none", "na", "n/a"):
+        if not test_id or not finding or severity in ("fatal", "error", "ok", "info", "none", "na", "n/a") \
+                or test_id.lower() in ("scantime", "scanproblem"):   # the run's own bookkeeping ("Scan interrupted")
             continue
         if severity not in ("low", "medium", "high", "critical"):
             if severity not in ("fpr", "warn"):
@@ -947,6 +1169,7 @@ def _sig_weakness(sig_algo):
 def tls_findings(port, t, ss, legacy=None, verify_name=None, warn_days=30, now=None):
     """Every TLS finding one port earns from what openssl / sslscan (and the legacy handshakes) measured. Pure: the
     unit tests drive it with recorded tool output. -> ([findings], facts) where facts feeds the port's tls record."""
+    cert_eng = "tlsx" if "probe_status" in (t or {}) else "openssl"   # which tool read the certificate
     t, ss, legacy = t or {}, ss or {}, legacy or {}
     now = now or datetime.now(timezone.utc)
     vulns, days = [], None
@@ -971,27 +1194,27 @@ def tls_findings(port, t, ss, legacy=None, verify_name=None, warn_days=30, now=N
         weak.append(legacy["weak_cipher"])
     heart = bool(ss.get("heartbleed"))
     if expired:
-        vulns.append(_rec("tls-expired-cert", port, "openssl", info={"not_after": na, "days_left": days}))
+        vulns.append(_rec("tls-expired-cert", port, cert_eng, info={"not_after": na, "days_left": days}))
     elif days is not None and days <= int(warn_days or 30):
-        vulns.append(_rec("tls-cert-expiring", port, "openssl", severity="medium" if days <= 7 else "low",
+        vulns.append(_rec("tls-cert-expiring", port, cert_eng, severity="medium" if days <= 7 else "low",
                           name=f"TLS certificate expires in {days} day(s)", info={"not_after": na, "days_left": days}))
     if self_signed:
-        vulns.append(_rec("tls-self-signed", port, "openssl" if t.get("self_signed") else "sslscan",
+        vulns.append(_rec("tls-self-signed", port, cert_eng if t.get("self_signed") else "sslscan",
                           info={"subject": t.get("subject_cn") or ss.get("subject") or ""}))
     if verify_name and (t.get("subject_an") or t.get("subject_cn")) and not _cert_name_matches(
             verify_name, t.get("subject_an"), t.get("subject_cn"), t.get("ip_sans")):
-        vulns.append(_rec("tls-hostname-mismatch", port, "openssl",
+        vulns.append(_rec("tls-hostname-mismatch", port, cert_eng,
                           info={"host": verify_name, "subject": t.get("subject_cn") or "", "sans": (t.get("subject_an") or [])[:10]}))
     sig = ss.get("sig_algo") or t.get("sig_algo") or ""
     sig_sev = _sig_weakness(sig)
     if sig_sev and not self_signed or sig_sev == "high":
         # a self-signed certificate is already a finding, and nobody validates its signature: only MD5 adds to it
-        vulns.append(_rec("tls-weak-signature", port, "sslscan" if ss.get("sig_algo") else "openssl", severity=sig_sev,
+        vulns.append(_rec("tls-weak-signature", port, "sslscan" if ss.get("sig_algo") else cert_eng, severity=sig_sev,
                           info={"signature_algorithm": sig}))
     ktype = str(ss.get("key_type") or t.get("key_type") or "").upper()
     kbits = int(ss.get("key_bits") or t.get("key_bits") or 0)
     if kbits and ((ktype in ("RSA", "DSA", "DH") and kbits < 2048) or (ktype in ("EC", "ECDSA") and kbits < 224)):
-        vulns.append(_rec("tls-weak-key", port, "sslscan" if ss.get("key_bits") else "openssl",
+        vulns.append(_rec("tls-weak-key", port, "sslscan" if ss.get("key_bits") else cert_eng,
                           severity="high" if ktype in ("RSA", "DSA", "DH") and kbits < 1024 else "medium",
                           name=f"TLS certificate key is too short ({kbits}-bit {ktype})", info={"key_type": ktype, "key_bits": kbits}))
     if ssl23:
@@ -1028,8 +1251,8 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, 
     (None, []). `legacy_probe` adds the three openssl handshakes of legacy_tls_probe (for policies without sslscan);
     `verify_name` is a name the scan was given for this host, checked against the certificate."""
     t = tlsx_probe(ip, port, hostname=hostname) if use_tlsx else None
-    if use_tlsx and t is None and _which_openssl():
-        _silent(ip, port, "openssl: no TLS certificate")
+    if use_tlsx and t is None and (_which_openssl() or sources.tool_exe("tlsx")):
+        _silent(ip, port, "tlsx / openssl: no TLS certificate")
         # openssl got no certificate: the port answered but spoke no TLS (a plain-HTTP port, or a proxy such as Zscaler
         # answering for the host and closing the handshake). sslscan and testssl would only spend their full time
         # limits on the same silence, so they are skipped for this port.
@@ -1044,7 +1267,7 @@ def tls_probe(ip, port, use_tlsx=True, use_sslscan=True, include_testssl=False, 
         if sink is not None:
             sink.update({"openssl", "tlsx", "sslscan", "testssl"})
         return {"intercepted": proxy, "grade": "", "issuer": _issuer_text(t, ss)[:200], "subject": "", "protocols": []}, []
-    testssl_vulns = testssl_probe(ip, port, timeout=testssl_timeout) if include_testssl else []
+    testssl_vulns = testssl_probe(ip, port, timeout=testssl_timeout, sni=verify_name) if include_testssl else []
     if not t and not ss and not testssl_vulns:
         return None, []
     legacy = legacy_tls_probe(ip, port, hostname=hostname) if (legacy_probe and t and not ss) else None
@@ -1106,28 +1329,87 @@ def nikto_items(data):
     return out
 
 
+NIKTO_REQUEST_TIMEOUT = 5
+# A finding line on nikto's stdout: "+ [000287] /: Retrieved x-powered-by header: PHP/7.4.3." (its JSON report is
+# written only when the run ends; stdout is flushed line by line, so a run the time limit ended is read from it)
+_NIKTO_LINE = re.compile(r"^\+ \[(\d+)\] (\S*?): (.+)$")
+
+
+def nikto_stdout_items(text):
+    """Nikto's finding lines from its stdout, shaped like its JSON entries ({id, url, msg, references})."""
+    out = []
+    for line in (text or "").splitlines():
+        m = _NIKTO_LINE.match(line.strip())
+        if not m:
+            continue
+        msg, refs = m.group(3).strip(), ""
+        if " See: " in msg:   # stdout appends the reference the JSON keeps apart
+            msg, _, refs = msg.partition(" See: ")
+            refs = refs.strip().rstrip(":").strip()
+        out.append({"id": m.group(1), "url": m.group(2), "msg": msg.strip(), "references": refs})
+    return [{"vulnerabilities": out}]
+
+
+def nikto_command(exe, ip, port, scheme, maxtime, report_path):
+    """Nikto, bounded: -maxtime ends the host's tests (checked before every request), -timeout bounds each request,
+    -ssl / -nossl names the scheme the web probe got an answer with (without it nikto tries plain HTTP and then HTTPS
+    on the port, and its HTTPS handshake has no time limit of its own, which is where a port that holds connections hung
+    it past every limit), -nocheck skips the update check (a call out to the internet), -nolookup any DNS lookup.
+    Tuning 1 interesting files, 2 misconfiguration, 3 info disclosure, b software id, d web-service, e admin console.
+    Left out on purpose: 4 injection, 5 remote retrieval, 6 DoS, 7 retrieval, 8 command exec, 9 SQLi, 0 upload,
+    a auth bypass, c source inclusion."""
+    host = f"[{ip}]" if ":" in str(ip) else str(ip)
+    return [exe, "-h", f"{scheme}://{host}:{port}", "-ssl" if scheme == "https" else "-nossl",
+            "-maxtime", f"{int(maxtime)}s", "-timeout", str(NIKTO_REQUEST_TIMEOUT), "-Tuning", "123bde",
+            "-nointeractive", "-ask", "no", "-nocheck", "-nolookup", "-Format", "json", "-o", report_path]
+
+
 def nikto_probe(ip, port, scheme, maxtime=None):
+    """Nikto's bounded checks on one web service -> finding records. The run gets -maxtime `nikto_timeout` (40 s) and
+    is ended 25 s after that if it is still in a request. A run that was ended leaves no JSON report; what it found
+    up to then is read from its stdout, kept, and the engine is recorded as not having answered (the tests it never
+    reached prove nothing). A run that used up its -maxtime is a bounded measurement and says so in a scan note."""
     maxtime = maxtime or _tset("nikto_timeout", 40)
     exe = sources.tool_exe("nikto")
     if not exe:
         return []
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
+    started = time.time()
     try:
-        # Tuning 1 interesting files, 2 misconfiguration, 3 info disclosure, b software id, d web-service, e admin console.
-        # Left out on purpose: 4 injection, 5 remote retrieval, 6 DoS, 7 retrieval, 8 command exec, 9 SQLi, a auth bypass, c source inclusion.
-        _run([exe, "-h", f"{scheme}://{ip}:{port}", "-maxtime", f"{maxtime}s", "-Tuning", "123bde", "-nointeractive", "-ask", "no",
-              "-Format", "json", "-o", path], timeout=maxtime + 20)   # -maxtime overruns by seconds, not by 45
+        stdout = _run(nikto_command(exe, ip, port, scheme, maxtime, path), timeout=maxtime + 25, engine="nikto",
+                      partial=True)
         try:
             with open(path) as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
-            return []
+            data = None
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
+    took = int(time.time() - started)
+    if data is None:
+        data = nikto_stdout_items(stdout)
+        kept = len(nikto_items(data))
+        err = re.search(r"(?m)^[-+] ERROR: (?!Host maximum execution time)(.+)$", stdout or "")
+        if kept or took >= maxtime or err:
+            sink = _engine_sink.get()
+            if sink is not None:
+                sink.add("nikto")
+            _note("nikto", f"nikto failed on {scheme}://{ip}:{port}: {err.group(1).strip()[:120]}" if err and not kept else
+                           f"nikto was ended on {scheme}://{ip}:{port} after {took} s · {kept} item(s) kept from its output")
+    elif any(str(v.get("id") or "").upper() == "FAIL" for h in (data if isinstance(data, list) else [data])
+             for v in ((h or {}).get("vulnerabilities") or []) if isinstance(v, dict)):
+        # {"id": "FAIL", "msg": "Unable to connect to 1.2.3.4:80."}: nikto never got an answer, so it measured nothing
+        sink = _engine_sink.get()
+        if sink is not None:
+            sink.add("nikto")
+        _note("nikto", f"nikto could not connect to {scheme}://{ip}:{port} within its {NIKTO_REQUEST_TIMEOUT} s request limit")
+    elif re.search(r"(?m)^\+ Scan terminated:|maximum execution time of \d+ seconds reached", stdout or ""):
+        _note("nikto", f"nikto used its full {int(maxtime)} s on {scheme}://{ip}:{port} (Connectors: nikto time limit) "
+                       f"· {len(nikto_items(data))} item(s)")
     out, seen = [], set()
     for v in nikto_items(data):
         msg = (v.get("msg") or "").strip()
@@ -1159,16 +1441,45 @@ ZAP_HEAP = "-Xmx512m"
 ZAP_SPIDER_MINUTES = 1
 ZAP_PASSIVE_WAIT_MINUTES = 1
 ZAP_MAX_FINDINGS = 25
+# Time budget of one run (seconds). JVM start + add-on load is ~13 s on a lab box with ZAP 2.17.1 and slower on a busy
+# laptop; the spider's maxDuration is checked between requests, so one more request timeout can pass before it stops;
+# the report and the JVM exit take a few seconds. The spider phase and its report must fit in the time limit (else a
+# run can never give anything), so a shorter `zap_timeout` is raised to ZAP_MIN_TIMEOUT. The passive wait is the part
+# the limit may cut: the report written right after the spider keeps what was found by then.
+ZAP_STARTUP_SECS = 30
+ZAP_REQUEST_TIMEOUT = 10
+ZAP_EXIT_SECS = 20
+ZAP_MIN_TIMEOUT = ZAP_STARTUP_SECS + ZAP_SPIDER_MINUTES * 60 + ZAP_REQUEST_TIMEOUT + ZAP_EXIT_SECS   # 120 s
 # ZAP plugins whose alert the web probe already reports on every host (http-missing-csp / -hsts / clickjacking):
 # kept out so one missing header is not two findings.
 ZAP_DUPLICATE_PLUGINS = {"10038", "10035", "10020"}
+# ZAP plugins that match a banner's version number against a CVE list ("Apache HTTP Server Version with Known
+# Vulnerabilities", pscanrules 20020, new in ZAP 2.17): a version-only CVE match, which this tool does not report as
+# a finding (the owner's rule; nmap vulners and cvematch were retired for the same reason).
+ZAP_VERSION_ONLY_PLUGINS = {"20020"}
 # Options set on every run. Unknown keys are ignored by ZAP; the add-on removal in the image does not depend on them.
+# ZAP's own call-outs, all off (the egress DNS filter also blocks zaproxy.org): -silent (no unsolicited request at all,
+# ZAP_SILENT=1 in the environment too), -notel + callhome.tel.enabled=false (the call-home add-on's telemetry; the add-on
+# itself is mandatory in ZAP 2.16 and 2.17, deleting it stops ZAP from starting), and the update / news checks of the core
+# (start.*, names from ZAP's OptionsParamCheckForUpdates).
 ZAP_CONFIG = (
     "start.checkForUpdates=false", "start.checkAddonUpdates=false", "start.installAddonUpdates=false",
     "start.installScannerRules=false", "start.downloadNewRelease=false",
+    "start.reportReleaseAddons=false", "start.reportBetaAddons=false", "start.reportAlphaAddons=false",
     "start.reportReleases=false", "start.reportAddons=false", "start.reportScanRules=false",
+    "callhome.tel.enabled=false",
     "database.recoverylog=false", "database.compact=false",
+    # each connection / read gives up after 10 s instead of ZAP's 20 s default (network add-on key; the core's
+    # legacy key is set too for a ZAP without that add-on)
+    f"network.connection.timeoutInSecs={ZAP_REQUEST_TIMEOUT}", f"connection.timeoutInSecs={ZAP_REQUEST_TIMEOUT}",
 )
+# ZAP prints "This ZAP installation is over a year old - its probably very out of date" on stderr when its release
+# date is more than a year back (ExtensionAutoUpdate, command-line mode). It is a warning only, no option turns it off,
+# and with every update check off it changes nothing. The image carries the newest ZAP (Dockerfile ZAP_VERSIONS), and
+# the line is dropped from what the owner sees (_artifact, Scan Artifacts) so an image that ages past a year does not
+# read as a scan problem.
+_ZAP_STALE_LINE = re.compile(r"^[^\n]*This ZAP installation is over a year old[^\n]*(?:\n|$)", re.M)
+_ZAP_SPIDER_FAIL = re.compile(r"Job spider failed to access URL (\S+) : (.+)")
 _ZAP_SEM = {"sem": None}
 _ZAP_SEM_LOCK = threading.Lock()
 
@@ -1187,10 +1498,27 @@ def _yaml_str(v):
     return json.dumps(str(v))
 
 
+def _zap_report_job(report_dir, report_file, risks):
+    return [
+        "  - type: report",
+        "    parameters:",
+        "      template: \"traditional-json\"",
+        f"      reportDir: {_yaml_str(report_dir)}",
+        f"      reportFile: {_yaml_str(report_file)}",
+        "      displayReport: false",
+        "    risks:",
+        *[f"      - {r}" for r in risks],
+        "    confidences:",
+        *[f"      - {c}" for c in ("low", "medium", "high", "confirmed")],
+    ]
+
+
 def zap_plan(url, report_dir, report_file, spider_minutes=ZAP_SPIDER_MINUTES, wait_minutes=ZAP_PASSIVE_WAIT_MINUTES,
-             include_info=False):
-    """The automation-framework plan (YAML) for one web service: spider (same site, bounded, no form posts),
-    passiveScan-wait, report (traditional-json). No activeScan job."""
+             include_info=False, partial_file=None):
+    """The automation-framework plan (YAML) for one web service: spider (same site, bounded, no form posts, no ajax
+    spider), passiveScan-wait, report (traditional-json). No activeScan job. With `partial_file`, a first report is
+    written right after the spider too, so a run stopped by its time limit during the passive wait keeps what the
+    passive rules had found by then."""
     scope = re.escape(url.rstrip("/")) + ".*"
     risks = (["info"] if include_info else []) + ["low", "medium", "high"]
     lines = [
@@ -1210,6 +1538,7 @@ def zap_plan(url, report_dir, report_file, spider_minutes=ZAP_SPIDER_MINUTES, wa
         "    parameters:",
         "      maxAlertsPerRule: 10",
         "      scanOnlyInScope: true",
+        "      maxBodySizeInBytesToScan: 1048576",
         "      enableTags: false",
         "  - type: spider",
         "    parameters:",
@@ -1224,19 +1553,12 @@ def zap_plan(url, report_dir, report_file, spider_minutes=ZAP_SPIDER_MINUTES, wa
         "      parseComments: true",
         "      parseRobotsTxt: true",
         "      parseSitemapXml: true",
+        "      maxParseSizeBytes: 1048576",
+        *(_zap_report_job(report_dir, partial_file, risks) if partial_file else []),
         "  - type: passiveScan-wait",
         "    parameters:",
         f"      maxDuration: {max(1, int(wait_minutes))}",
-        "  - type: report",
-        "    parameters:",
-        "      template: \"traditional-json\"",
-        f"      reportDir: {_yaml_str(report_dir)}",
-        f"      reportFile: {_yaml_str(report_file)}",
-        "      displayReport: false",
-        "    risks:",
-        *[f"      - {r}" for r in risks],
-        "    confidences:",
-        *[f"      - {c}" for c in ("low", "medium", "high", "confirmed")],
+        *_zap_report_job(report_dir, report_file, risks),
     ]
     return "\n".join(lines) + "\n"
 
@@ -1265,7 +1587,7 @@ def zap_items(report, port, include_info=False):
                 risk = int(str(a.get("riskcode", "")).strip())
             except ValueError:
                 continue
-            if not pid or risk not in ZAP_RISK or pid in ZAP_DUPLICATE_PLUGINS:
+            if not pid or risk not in ZAP_RISK or pid in ZAP_DUPLICATE_PLUGINS or pid in ZAP_VERSION_ONLY_PLUGINS:
                 continue
             if risk == 0 and not include_info:
                 continue
@@ -1309,8 +1631,8 @@ def _zap_launcher(exe):
     jars = sorted(glob.glob(os.path.join(home, "zap-*.jar")))
     java = _sh.which("java")
     if jars and java:
-        return [java, ZAP_HEAP, "-jar", jars[-1], "-installdir", home], home, None
-    return [exe], home, dict(os.environ, _JAVA_OPTIONS=ZAP_HEAP)
+        return [java, ZAP_HEAP, "-jar", jars[-1], "-installdir", home], home, dict(os.environ, ZAP_SILENT="1")
+    return [exe], home, dict(os.environ, _JAVA_OPTIONS=ZAP_HEAP, ZAP_SILENT="1")
 
 
 def _free_port():
@@ -1324,48 +1646,71 @@ def zap_command(exe, plan_path, home_dir, port=None):
     """(argv, cwd, env) of one ZAP run: command line, no GUI, no unsolicited requests, its own home directory and
     proxy port (two runs at once must not share either), then the plan."""
     prefix, cwd, env = _zap_launcher(exe)
-    cmd = prefix + ["-cmd", "-silent", "-dir", home_dir, "-host", "127.0.0.1", "-port", str(port or _free_port())]
+    cmd = prefix + ["-cmd", "-silent", "-notel", "-dir", home_dir, "-host", "127.0.0.1", "-port", str(port or _free_port())]
     for c in ZAP_CONFIG:
         cmd += ["-config", c]
     return cmd + ["-autorun", plan_path], cwd, env
 
 
 def zap_probe(ip, port, scheme, timeout=None, include_info=None):
-    """OWASP ZAP passive baseline of one web service -> finding records. Bounded by `zap_timeout` (default 180 s):
-    a run that runs out, or never reached the site (no report, or the spider found no URL), marks the engine as not
-    having answered, so last scan's ZAP findings on this host are not closed by its silence."""
+    """OWASP ZAP passive baseline of one web service -> finding records. Bounded by `zap_timeout` (default 180 s,
+    at least ZAP_MIN_TIMEOUT): the plan's one-minute spider, a report right after it, a passive wait of at most a
+    minute and the final report fit inside it. A run that runs out keeps the alerts of the report written after the
+    spider (a scan note says so); it, a run that never reached the site (no report, the spider found no URL, or the
+    spider could not fetch its start URL) marks the engine as not having answered, so last scan's ZAP findings on this
+    host are not closed by its silence. A spider that could not reach the site is a scan note, not a failed step."""
     exe = sources.tool_exe("zap")
     if not exe:
         return []
-    timeout = timeout or _tset("zap_timeout", 180)   # also refreshes the settings read below
+    timeout = max(ZAP_MIN_TIMEOUT, int(timeout or _tset("zap_timeout", 180)))   # also refreshes the settings below
     if include_info is None:
         include_info = str((_TSET["s"] or {}).get("zap_include_info") or "0") == "1"
     url = f"{scheme}://{ip}:{port}"
     work = tempfile.mkdtemp(prefix="easm-zap-")
+    final_path = os.path.join(work, "zap-report.json")
+    partial_path = os.path.join(work, "zap-report-spider.json")
     try:
         plan = os.path.join(work, "plan.yaml")
         with open(plan, "w") as fh:
-            fh.write(zap_plan(url, work, "zap-report.json", include_info=include_info))
+            fh.write(zap_plan(url, work, os.path.basename(final_path), include_info=include_info,
+                              partial_file=os.path.basename(partial_path)))
         cmd, cwd, env = zap_command(exe, plan, os.path.join(work, "home"))
         with _zap_semaphore():
-            out = _run(cmd, timeout=timeout, engine="zap", cwd=cwd, env=env)
-        import glob
-        try:
-            path = (sorted(glob.glob(os.path.join(work, "zap-report*.json"))) or [os.path.join(work, "zap-report.json")])[0]
-            with open(path) as fh:
-                report = json.load(fh)
-        except (OSError, ValueError):
-            sink = _engine_sink.get()
+            started = time.time()
+            # partial=True: a run ended by its limit still hands back what it printed (the spider's lines)
+            out = _run(cmd, timeout=timeout, engine="zap", cwd=cwd, env=env, partial=True)
+        report, complete = None, False
+        for path, whole in ((final_path, True), (partial_path, False)):
+            try:
+                with open(path) as fh:
+                    report, complete = json.load(fh), whole
+                break
+            except (OSError, ValueError):
+                continue
+        sink = _engine_sink.get()
+        if report is None:
             if sink is not None:
                 sink.add("zap")
+            if time.time() - started >= timeout - 1:
+                _note("zap", f"ZAP stopped at its {timeout} s limit on {url} before the spider finished: no alerts kept")
             return []
         found = [int(n) for n in re.findall(r"(?i)job spider found (\d+) urls", out or "")]
-        if found and max(found) == 0:   # the site never answered: an empty report proves nothing
-            sink = _engine_sink.get()
+        failed = _ZAP_SPIDER_FAIL.search(out or "")
+        if failed:
+            # "Job spider failed to access URL http://h:80 : Connect to https://h:443 [/h] failed: Connect timed out"
+            # — the start URL (or the page it redirected to) never answered ZAP: nothing was spidered
+            _note("zap", f"ZAP spider could not reach {url}: {failed.group(2).strip()[:120]}")
+        if (found and max(found) == 0) or failed or not complete:
+            # the site never answered (an empty report proves nothing), or the run was cut before its final report
             if sink is not None:
                 sink.add("zap")
-            return []
-        return zap_items(report, port, include_info=include_info)
+            if (found and max(found) == 0) and not failed:
+                return []
+        items = zap_items(report, port, include_info=include_info)
+        if not complete:
+            _note("zap", f"ZAP stopped at its {timeout} s limit on {url} during the passive wait: "
+                         f"{len(items)} alert{'s' if len(items) != 1 else ''} kept from the spider phase")
+        return items
     finally:
         import shutil as _sh
         _sh.rmtree(work, ignore_errors=True)
@@ -1374,9 +1719,40 @@ def zap_probe(ip, port, scheme, timeout=None, include_info=None):
 def _zap_host(ip, web_t, include_info=False):
     """ZAP on a host's first two web services, one after another (one JVM per host at a time)."""
     out = []
-    for port, scheme in web_t[:2]:
+    for port, scheme, *_ in web_t[:2]:
         out += zap_probe(ip, port, scheme, include_info=include_info)
     return out
+
+
+def _origin(url):
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(str(url or ""))
+        sch = (u.scheme or "").lower()
+        return sch, (u.hostname or "").lower(), u.port or {"https": 443, "http": 80}.get(sch)
+    except ValueError:
+        return None
+
+
+def deep_web_targets(ip, web_rows, web_t, probed):
+    """[(port, scheme, moved_to)] for nikto and ZAP: the web services the web probe got an HTTP answer from, with the
+    scheme that answered (not the one guessed from the port), services whose landing page stays on the same origin
+    first. `moved_to` is the final URL of a landing page that redirects to another origin (http://h:80 -> https://h:443),
+    else None. Without a web probe (`probed` False) the guessed list is all there is."""
+    if not probed:
+        return [(p, sch, None) for p, sch in web_t]
+    stay, moved = [], []
+    for w in web_rows:
+        port, sch = w.get("port"), w.get("scheme") or "http"
+        if not port or not w.get("status"):
+            continue
+        start = _origin(f"{sch}://{ip}:{port}/")
+        fin = _origin(w.get("_final"))
+        if fin and start and fin[0] and fin != start:
+            moved.append((port, sch, str(w.get("_final"))))
+        else:
+            stay.append((port, sch, None))
+    return stay + moved
 
 
 # ------------------------------------------------------------------ per-host entry point
@@ -1390,14 +1766,22 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
     silent_ports(ip)   # start clean for this host
     bad = set()
     _engine_sink.set(bad)
+    tool_notes = []
+    _note_sink.set(tool_notes)
     name = rec.get("hostname") or ""
-    if web_t and s.get("httpx_enabled", "1") == "1":
-        phase(f"web probe (curl + whatweb) {ip}")
+    probed = bool(web_t and s.get("httpx_enabled", "1") == "1")
+    if probed:
+        phase(f"web probe ({'httpx' if sources.tool_exe('httpx') else 'curl + whatweb'}) {ip}")
         out["web"], hv = httpx_probe(ip, web_t, hostname=name, s=s)
         out["vulns"] += hv
     if web_t and out["web"] and allow_shot and s.get("screenshot_enabled", "1") == "1":
         phase(f"screenshot {ip}")
-        shots = screenshot_probe(ip, web_t, hostname=name)
+        # only the services that answered HTTP: a port curl got nothing from has no page to render
+        live = {w["port"] for w in out["web"]}
+        shot_why = {}
+        shots = screenshot_probe(ip, [(p_, sch) for p_, sch in web_t if p_ in live], hostname=name, why=shot_why)
+        if shot_why:
+            out["shot_errors"] = shot_why
         for w in out["web"]:
             if w["port"] in shots:
                 w["screenshot"] = shots[w["port"]]
@@ -1430,6 +1814,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         # failure accounting per host even though pool threads are reused across hosts.
         def _task():
             _engine_sink.set(bad)
+            _note_sink.set(tool_notes)
             return fn(*args)
         return ex.submit(_task)
 
@@ -1437,12 +1822,34 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
         if tls_on:
             phase(f"tls {ip} · {len(tl[:6])} port(s)")
             jobs += [("tls", _submit(ex, _one_tls, i, p)) for i, p in enumerate(tl[:6])]
-        if s.get("nikto_enabled", "1") == "1" and web_t:
+        # nikto and ZAP go to what answered HTTP, with the scheme it answered with: a guessed http://ip:443, or a port
+        # that accepts connections and then says nothing, only ran them into their time limits (nikto's HTTPS
+        # handshake has no limit of its own; ZAP's spider waited out a redirect to an https port that never answered).
+        deep_t = deep_web_targets(ip, out["web"], web_t, probed)
+        if probed and len(deep_t) < len(web_t):
+            # a web port the probe got nothing from: nikto / ZAP were not run there, so they prove nothing about it
+            bad.update(e for e, on in (("nikto", s.get("nikto_enabled", "1") == "1"),
+                                       ("zap", s.get("zap_enabled", "0") == "1" and sources.tool_exe("zap"))) if on)
+        if s.get("nikto_enabled", "1") == "1" and deep_t:
             phase(f"nikto {ip}")
-            jobs += [("nikto", _submit(ex, nikto_probe, ip, port, scheme)) for port, scheme in web_t[:2]]
-        if s.get("zap_enabled", "0") == "1" and web_t and sources.tool_exe("zap"):
-            phase(f"zap {ip}")
-            jobs.append(("zap", _submit(ex, _zap_host, ip, web_t, s.get("zap_include_info") == "1")))
+            jobs += [("nikto", _submit(ex, nikto_probe, ip, port, scheme)) for port, scheme, _m in deep_t[:2]]
+        if s.get("zap_enabled", "0") == "1" and deep_t and sources.tool_exe("zap"):
+            answered = {p_ for p_, _s, _m in deep_t}
+            zap_t = []
+            for port, scheme, moved in deep_t:
+                if not moved:
+                    zap_t.append((port, scheme))
+                    continue
+                # a landing page that only redirects: its target is spidered on its own when it is one of this host's
+                # answering services; anywhere else (another host, or a port that did not answer) ZAP would only
+                # wait on it, so it is skipped and said so
+                fin = _origin(moved)
+                if not (fin and fin[1] == str(ip).lower() and fin[2] in answered):
+                    tool_notes.append({"engine": "zap", "text": f"ZAP skipped {scheme}://{ip}:{port}: it only redirects to "
+                                                                f"{moved[:120]}, which the web probe did not reach on this host"})
+            if zap_t:
+                phase(f"zap {ip}")
+                jobs.append(("zap", _submit(ex, _zap_host, ip, zap_t, s.get("zap_include_info") == "1")))
         if out["web"]:
             # works on the httpx rows in place (waf / tech fields only); the TLS merge below touches other fields
             jobs.append(("fp", _submit(ex, _augment_web_fingerprint, ip, out["web"], s, phase)))
@@ -1463,7 +1870,7 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                     continue
                 if tls:
                     out["ports"].append({"port": port, "proto": "tcp", "service": "", "product": "", "version": "", "tls": tls,
-                                         "source": "openssl"})
+                                         "source": "tlsx" if sources.tool_exe("tlsx") else "openssl"})
                     out["vulns"] += tv
                     for w in out["web"]:
                         if w["port"] == port:
@@ -1471,8 +1878,12 @@ def enrich_host(ip, rec, s, profile, phase=lambda m: None, allow_shot=True):
                             w["tls"] = tls
             elif kind in ("nikto", "zap"):
                 out["vulns"] += res or []
+    for w in out["web"]:
+        w.pop("_final", None)   # only for picking nikto / ZAP targets above; not stored
     out["failed"] = bad
     out["silent"] = silent_ports(ip)
+    if tool_notes:
+        out["tool_notes"] = tool_notes
     return out
 
 
@@ -1536,9 +1947,19 @@ def subdomains(domain, s, phase=lambda m: None, emails=None, records=None):
         return []
     found = {}  # host -> source
     af = sources.tool_exe("assetfinder")
-    sf_on = bool(af) and s.get("subfinder_enabled", "1") == "1"   # the setting kept its name; assetfinder runs it now
+    sfx = sources.tool_exe("subfinder")
+    names_on = s.get("subfinder_enabled", "1") == "1"   # the policy's "subfinder" step: subfinder + assetfinder
+    sf_on = bool(af) and names_on
     passive_sources = {x.strip().lower() for x in (s.get("passive_sources") or "").split(",")}
     ct_on = "crtsh" in passive_sources
+
+    def _pdsf():
+        acc = {}
+        for l in _run(subfinder_cmd(sfx, domain, s), timeout=_tset("subfinder_timeout", 150), engine="subfinder").splitlines():
+            n = l.strip().lower().lstrip("*.")
+            if n == domain or n.endswith("." + domain):
+                acc[n] = "subfinder"
+        return acc
 
     def _sf():
         acc = {}
@@ -1555,6 +1976,8 @@ def subdomains(domain, s, phase=lambda m: None, emails=None, records=None):
     # afterwards, and serialising them stacked 84 s (subfinder + crt.sh) on top of 57 s (the free OSINT chain) for the
     # same answer. The nested OSINT gather keeps its own pool, so the wall clock is the slowest group, not the sum.
     jobs = []
+    if sfx and names_on:
+        jobs.append(("subfinder", _pdsf))
     if sf_on:
         jobs.append(("assetfinder", _sf))
     if ct_on:
@@ -1601,14 +2024,69 @@ def subdomains(domain, s, phase=lambda m: None, emails=None, records=None):
             for n in sorted(names, key=lambda n: (not ips.get(n), n))]
 
 
+def pd_resolvers():
+    """This machine's own DNS servers as a resolver file for the ProjectDiscovery tools (-r), or None. They default to
+    public resolvers (1.1.1.1, 8.8.8.8 ...); asking the machine's own keeps the container's DNS filter (egress.py,
+    dnsmasq on 127.0.0.1) in the path of every lookup they make."""
+    from . import scanner   # lazy: scanner imports this module
+    return scanner.system_resolvers_file()
+
+
+def subfinder_cmd(exe, domain, s=None):
+    """ProjectDiscovery subfinder, passive sources only (no resolution), chaos (ProjectDiscovery's cloud) excluded,
+    -duc: no update check."""
+    cmd = [exe, "-d", domain, "-silent", "-duc", "-nc", "-timeout", "20", "-max-time", "2", "-es", "chaos"]
+    return cmd
+
+
+def dnsx_cmd(exe, s=None):
+    """ProjectDiscovery dnsx over names on stdin: A / AAAA / CNAME / MX / NS / TXT, JSON, through this machine's own
+    resolvers. -duc: no update check."""
+    cmd = [exe, "-silent", "-json", "-duc", "-nc", "-a", "-aaaa", "-cname", "-mx", "-ns", "-txt", "-resp", "-retry", "2",
+           "-t", "50"]
+    res = pd_resolvers()
+    if res:
+        cmd += ["-r", res]
+    return cmd
+
+
+def _dnsx_records(exe, hosts, s, phase):
+    phase(f"dnsx records · {len(hosts)} names")
+    raw = _run(dnsx_cmd(exe, s), stdin="\n".join(hosts), timeout=_tset("dnsx_timeout", 300), engine="dnsx")
+    want, seen, out = set(hosts), set(), []
+    for line in (raw or "").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        host = str((d or {}).get("host") or "").lower().rstrip(".")
+        if host not in want:
+            continue
+        for typ, key in (("A", "a"), ("AAAA", "aaaa"), ("CNAME", "cname"), ("MX", "mx"), ("NS", "ns"), ("TXT", "txt")):
+            for val in (d.get(key) or []):
+                val = str(val).strip()
+                if typ in ("MX", "NS", "CNAME"):
+                    val = val.rstrip(".").lower()
+                k = (host, typ, val)
+                if val and k not in seen:
+                    seen.add(k)
+                    out.append({"host": host, "type": typ, "value": val[:300]})
+    return out
+
+
 def dns_records(hosts, s, phase=lambda m: None, cap=2001):
-    """Resolve A / AAAA / CNAME / MX / NS / TXT for a set of host names with dig, through this machine's own resolver
-    (replaced ProjectDiscovery dnsx). The queries go out as a few parallel `dig -f` batches. Returns
+    """Resolve A / AAAA / CNAME / MX / NS / TXT for a set of host names: ProjectDiscovery dnsx when installed (one
+    concurrent run), else dig in a few parallel `dig -f` batches; both through this machine's own resolver. Returns
     [{host, type, value}]."""
     import shutil as _sh
-    exe = _sh.which("dig")
     hosts = [h.strip().lower().rstrip(".") for h in dict.fromkeys(hosts) if h and h.strip()][:cap]
-    if not exe or not hosts:
+    if not hosts:
+        return []
+    dx = sources.tool_exe("dnsx")
+    if dx:
+        return _dnsx_records(dx, hosts, s, phase)
+    exe = _sh.which("dig")
+    if not exe:
         return []
     phase(f"dig records · {len(hosts)} names")
     types = ("A", "AAAA", "CNAME", "MX", "NS", "TXT")
@@ -1661,6 +2139,9 @@ def _ripestat_prefixes(asn):
 
 
 def _asn_of_ip(ip):
+    from . import intel
+    if not intel.may_lookup(ip)[0]:
+        return None   # no routing record outside the public address space (or an offline install)
     data, _ = sources._get(f"https://stat.ripe.net/data/prefix-overview/data.json?resource={ip}", timeout=20, retries=2)
     asns = ((data or {}).get("data") or {}).get("asns") or []
     return str(asns[0]["asn"]) if asns else None
@@ -1725,6 +2206,32 @@ def _http_urls(text):
         if hits:
             out.append(hits[-1].rstrip(".,;)]"))
     return out
+
+
+def katana_cmd(exe, listfile, timeout):
+    """ProjectDiscovery katana, standard (non-headless) mode: same host only (-fs fqdn), 2 levels, JavaScript files
+    parsed for endpoints, no form filling, stops by itself after `timeout` - 15 s (-ct) and prints what it found.
+    -duc: no update check; DNS through this machine's own resolvers."""
+    cmd = [exe, "-list", listfile, "-silent", "-duc", "-nc", "-jc", "-d", "2", "-c", "10", "-timeout", "10", "-rl", "80",
+           "-fs", "fqdn", "-ct", f"{max(10, int(timeout) - 15)}s"]
+    res = pd_resolvers()
+    if res:
+        cmd += ["-r", res]
+    return cmd
+
+
+def _katana(exe, base_urls, timeout):
+    tf = tempfile.NamedTemporaryFile("w", suffix=".txt", prefix="katana-", delete=False)
+    try:
+        tf.write("\n".join(base_urls) + "\n")
+        tf.close()
+        out = _run(katana_cmd(exe, tf.name, timeout), timeout=timeout, engine="katana")
+        return [l.strip() for l in (out or "").splitlines() if l.strip().lower().startswith("http")]
+    finally:
+        try:
+            os.unlink(tf.name)
+        except OSError:
+            pass
 
 
 def _hakrawler(exe, base_urls, timeout):
@@ -1845,23 +2352,26 @@ def xnlinkfinder_links(page_urls, timeout=None, max_pages=None):
 
 
 def katana_crawl(base_urls, s, timeout=None, cap=1000):
-    """Crawl live web services for extra same-site pages (replaced ProjectDiscovery katana; the name is kept for its
-    callers). hakrawler always (when installed); gospider beside it when `gospider_enabled` is 1, both at once; then,
+    """Crawl live web services for extra same-site pages. ProjectDiscovery katana (hakrawler when katana is
+    missing); gospider beside it when `gospider_enabled` is 1, both at once; then,
     when `xnlinkfinder_enabled` is 1, xnLinkFinder pulls the endpoints out of the start pages and the crawled HTML /
     JavaScript. Returns a de-duped list of discovered URLs on the start URLs' own hosts."""
     if not base_urls or not _on(s, "katana_enabled", "1"):
         return []
     if timeout is None:
         timeout = _int(s.get("katana_timeout"), 90)
-    hak = sources.tool_exe("hakrawler")
+    kat = sources.tool_exe("katana")
+    hak = None if kat else sources.tool_exe("hakrawler")   # hakrawler is katana's fallback
     gos = _on(s, "gospider_enabled") and sources.tool_exe("gospider")
     xnl = _on(s, "xnlinkfinder_enabled") and sources.tool_exe("xnlinkfinder")
-    if not (hak or gos or xnl):
+    if not (kat or hak or gos or xnl):
         return []
     hosts = {_url_host(u) for u in base_urls}
     urls = []
     with ThreadPoolExecutor(max_workers=2) as ex:
         futs = []
+        if kat:
+            futs.append(ex.submit(_katana, kat, base_urls, timeout))
         if hak:
             futs.append(ex.submit(_hakrawler, hak, base_urls, timeout))
         if gos:

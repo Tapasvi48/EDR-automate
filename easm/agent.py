@@ -226,13 +226,14 @@ def _overall(phase, done, total):
 def _live(sid):
     if not sid:
         return {"hosts": 0, "ports": [], "vulns": []}
+    from . import vulnview   # the live feed lists the scan's active findings (easm/vulnview.py)
     try:
         return {
             "hosts": db.one("SELECT COUNT(*) n FROM hosts WHERE last_scan_id=? AND up=1", (sid,))["n"],
             "ports": db.rows("""SELECT ip, port, proto, service, product, version, risk FROM ports
                                  WHERE last_scan_id=? AND state='open' ORDER BY risk DESC, last_seen DESC LIMIT 10""", (sid,)),
-            "vulns": db.rows("""SELECT ip, port, vuln_id, name, severity, kev FROM vulns WHERE last_scan_id=?
-                                 ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3
+            "vulns": db.rows(f"""SELECT ip, port, vuln_id, name, severity, kev FROM vulns v WHERE last_scan_id=?
+                                 AND {vulnview.sql('active', 'v')} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3
                                          WHEN 'low' THEN 2 ELSE 1 END DESC, id DESC LIMIT 10""", (sid,)),
         }
     except Exception:  # noqa: BLE001
@@ -262,7 +263,7 @@ def _ran_engines(settings, mode):
         ran.add("passive")
         ran |= {x.strip().lower() for x in str(s.get("passive_sources") or "").split(",") if x.strip()}
         for key, tool in (("subfinder", "assetfinder"), ("dnsx", "dig"), ("takeover", "takeover")):
-            if s.get(f"{key}_enabled") == "1" and _installed(tool):
+            if s.get(f"{key}_enabled") == "1" and (_installed(key) or _installed(tool)):
                 ran.update({key, tool})
     if "fast" in phases and s.get("fast_enabled") == "1":
         choice = str(s.get("tcp_discovery_engine") or "masscan").lower()
@@ -273,8 +274,6 @@ def _ran_engines(settings, mode):
             ran.add("discovery")
     if "active" in phases and s.get("active_enabled") == "1" and _installed("nmap"):
         ran |= {"nmap", "discovery", "active", "telecom"}
-        if s.get("nmap_vuln_scripts", "1") == "1":
-            ran.add("nmap-vulners")
         if (s.get("nuclei_enabled", "1") == "1" and _installed("nuclei") and sources.nuclei_templates()):
             ran.add("nuclei")
         if s.get("enrich_enabled", "1") == "1":
@@ -283,9 +282,9 @@ def _ran_engines(settings, mode):
                     ran.add(tool)
             if s.get("zap_enabled", "0") == "1" and _installed("zap"):   # Complete profile only: off unless the policy runs it
                 ran.add("zap")
-            # the standard tools that replaced httpx / tlsx / katana (egress.py); the old names are credited too
+            # httpx / tlsx / katana, or the standard tool each falls back to; both names are credited
             for old, tool in (("httpx", "curl"), ("tlsx", "openssl"), ("katana", "hakrawler")):
-                if s.get(f"{old}_enabled", "1") == "1" and _installed(tool):
+                if s.get(f"{old}_enabled", "1") == "1" and (_installed(old) or _installed(tool)):
                     ran.update({old, tool})
             if s.get("screenshot_enabled", "1") == "1":
                 ran.add("screenshot")
@@ -349,8 +348,11 @@ def _collect(tid, sid, with_media=True):
                      FROM web WHERE last_scan_id=? AND status>0""", (sid,))
     page_shots = db.rows("""SELECT url, ip, port, file, title, status, html_path, body_hash, size, content_type
                             FROM page_shots WHERE last_scan_id=? LIMIT 5000""", (sid,))
-    ports = db.rows("""SELECT ip, port, proto, service, product, version, extrainfo, tls, http, source
-                       FROM ports WHERE last_scan_id=? AND state IN ('open','unverified','claimed')""", (sid,))
+    # a port a passive source / masscan reported that nmap then found closed or filtered rides along with its
+    # check_note, so the console lists it the same way (not open) instead of re-deriving "open" from its source
+    ports = db.rows("""SELECT ip, port, proto, service, product, version, extrainfo, tls, http, source, service_hint, check_note
+                       FROM ports WHERE last_scan_id=? AND (state IN ('open','unverified','claimed')
+                                                            OR COALESCE(check_note,'')<>'')""", (sid,))
     ips = sorted({h["ip"] for h in hosts} | {p["ip"] for p in ports})
     intel_rows = []
     for i in range(0, len(ips), 500):

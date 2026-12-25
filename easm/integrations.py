@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 from datetime import timedelta
 
-from . import db, evidence, notify
+from . import db, evidence, notify, vulnview
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tickets (
@@ -413,6 +413,7 @@ def _events_since(change_cursor, vuln_cursor, limit):
                        remediation FROM vulns WHERE id>? AND vuln_id NOT LIKE 'telco-exposure-%' ORDER BY id LIMIT ?""", (vuln_cursor, limit))
     for v in vulns:
         v["evidence"] = evidence.classify(v["source"])
+        v["vuln_kind"] = "retired" if v.get("status") == "retired" else vulnview.row_kind(v)
     return changes, vulns
 
 
@@ -505,18 +506,20 @@ def export_dir():
     return os.environ.get("EASM_EXPORT_DIR") or os.path.join(os.path.dirname(db.DB_PATH), "exports")
 
 
-_HOST_COLS = ["ip", "hostname", "seed", "up", "os_guess", "open_ports", "services", "open_vulns", "worst_severity", "risk",
+_HOST_COLS = ["ip", "hostname", "seed", "up", "os_guess", "open_ports", "services", "open_vulns", "open_vulns_all", "worst_severity", "risk",
               "attribution", "owner", "lob", "tags", "asn", "asn_holder", "org", "country", "cdn", "ticketed", "first_seen", "last_seen"]
 _DOMAIN_COLS = ["name", "type", "seed", "ips", "attribution", "source", "first_seen", "last_seen"]
 
 
 def inventory():
-    hosts = db.rows("""SELECT h.ip, h.hostname, t.value seed, h.up, h.os_guess, h.open_ports, h.risk, h.attribution, h.owner, h.lob,
+    # open_vulns / worst_severity: the active findings (easm/vulnview.py); open_vulns_all: every open finding
+    hosts = db.rows(f"""SELECT h.ip, h.hostname, t.value seed, h.up, h.os_guess, h.open_ports, h.risk, h.attribution, h.owner, h.lob,
                        h.tags, h.asn, h.asn_holder, h.org, h.country, h.cdn, h.first_seen, h.last_seen,
                        (SELECT GROUP_CONCAT(p.port || '/' || p.proto || COALESCE(' ' || NULLIF(p.service,''), ''), '; ')
                           FROM ports p WHERE p.ip=h.ip AND p.state='open') services,
-                       (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.status='open') open_vulns,
-                       (SELECT v.severity FROM vulns v WHERE v.ip=h.ip AND v.status='open' ORDER BY CASE v.severity
+                       (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vulnview.sql('active', 'v')}) open_vulns,
+                       (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vulnview.sql('all', 'v')}) open_vulns_all,
+                       (SELECT v.severity FROM vulns v WHERE v.ip=h.ip AND {vulnview.sql('active', 'v')} ORDER BY CASE v.severity
                           WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC LIMIT 1) worst_severity,
                        (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND COALESCE(v.ticket_key,'')!='') ticketed
                        FROM hosts h LEFT JOIN targets t ON t.id=h.target_id ORDER BY h.risk DESC, h.ip""")
@@ -613,9 +616,11 @@ def build_report(hours=168):
     since = db.iso(db.now() - timedelta(hours=hours))
     one = lambda sql, p=(): (db.one(sql, p) or {}).get("n") or 0  # noqa: E731
     sev = {r["severity"]: r["n"] for r in db.rows(
-        f"SELECT lower(severity) severity, COUNT(*) n FROM vulns WHERE status='open' AND vuln_id NOT LIKE 'telco-exposure-%' AND {evidence.counted_sql('source', with_likely=True)} GROUP BY 1")}
+        f"SELECT lower(severity) severity, COUNT(*) n FROM vulns WHERE {vulnview.sql('active', '')} GROUP BY 1")}
+    # new findings: the active ones (easm/vulnview.py), at any status, never a retired version-only CVE
     new_sev = {r["severity"]: r["n"] for r in db.rows(
-        "SELECT lower(severity) severity, COUNT(*) n FROM vulns WHERE first_seen>=? AND vuln_id NOT LIKE 'telco-exposure-%' GROUP BY 1", (since,))}
+        f"SELECT lower(severity) severity, COUNT(*) n FROM vulns WHERE first_seen>=? AND vuln_id NOT LIKE 'telco-exposure-%' "
+        f"AND status<>'retired' AND {vulnview.active_evidence_sql('')} GROUP BY 1", (since,))}
     changes = {r["kind"]: r["n"] for r in db.rows("SELECT kind, COUNT(*) n FROM changes WHERE at>=? GROUP BY kind ORDER BY n DESC", (since,))}
     rep = {
         "period_hours": hours, "since": since, "generated": db.iso(),

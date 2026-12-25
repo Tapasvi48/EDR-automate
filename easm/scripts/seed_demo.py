@@ -303,6 +303,204 @@ def seed_risk_extras(c, rnd, now, s2):
                                                      conf, state, ev, iso(first), iso(s2)))
 
 
+def seed_asset_extras(c, rnd, now):
+    """What the asset side panel shows per source (own RNG, every other demo row stays as it was): registry (RDAP)
+    and BGP records in hosts.whois and VirusTotal verdicts for a share of the hosts."""
+    rows = c.execute("SELECT ip, asn, asn_holder, netname, country, org FROM hosts ORDER BY ip_num").fetchall()
+    for ip, asn, holder, netname, country, org in rows:
+        if rnd.random() < .7:
+            net = ipaddress.ip_network(f"{ip}/22", strict=False)
+            whois = {"rdap": {"handle": f"NET-{str(net.network_address).replace('.', '-')}-1", "name": (netname or "demo-net").upper(),
+                              "org": org or "", "description": [f"{org or 'Demo'} customer and infrastructure block"],
+                              "range": f"{net.network_address} – {net.broadcast_address}", "cidr": str(net), "country": country or "",
+                              "type": "ASSIGNED PA", "registry": "APNIC", "abuse": "IRT-DEMO", "abuse_email": "abuse@demo.example",
+                              "registered": "2014-03-11", "last_changed": "2025-08-02"},
+                     "routing": {"prefix": str(ipaddress.ip_network(f"{ip}/20", strict=False)), "announced": True,
+                                 "asns": [{"asn": asn, "holder": holder}], "origin": asn, "holder": holder, "rir_block": "APNIC"}}
+            c.execute("UPDATE hosts SET whois=?, identity_at=? WHERE ip=?", (json.dumps(whois), iso(now - timedelta(hours=rnd.randint(4, 60))), ip))
+        if rnd.random() < .35:
+            mal = rnd.choice([0, 0, 0, 0, 1, 2, 5])
+            data = {"malicious": mal, "suspicious": rnd.choice([0, 0, 1]), "harmless": rnd.randint(55, 70), "undetected": rnd.randint(20, 30),
+                    "reputation": -mal * 3, "as_owner": holder or "", "country": country or "", "network": str(ipaddress.ip_network(f"{ip}/20", strict=False))}
+            c.execute("INSERT OR REPLACE INTO threat_intel(ip, source, malicious, suspicious, harmless, undetected, reputation, data, fetched_at) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)", (ip, "virustotal", mal, data["suspicious"], data["harmless"], data["undetected"], data["reputation"],
+                                                    json.dumps(data), iso(now - timedelta(hours=rnd.randint(1, 72)))))
+DEMO_QUERIES = [
+    ("RDP open on high-risk hosts", "type:hosts risk>=80 has:services(port:3389)", 1),
+    ("Critical findings known to be exploited", "type:findings severity:critical kev:true status:open", 1),
+    ("Certificates expiring within 30 days", "type:certificates days_left<=30 days_left>=0", 1),
+    ("Web entities running PHP with a high finding", "type:web tech~php has:findings(severity:[critical,high] status:open)", 0),
+    ("Telnet or FTP exposed", "type:services (port:23 OR port:21)", 1),
+    ("Hosts with no open finding", "type:hosts has_no:findings(status:open)", 0),
+]
+DEMO_WIDGETS = [  # title, chart, saved query index or None, text, group, width
+    ("Open findings by severity", "donut", None, "type:findings status:open", "severity", 1),
+    ("Critical findings, known exploited", "number", 1, None, None, 1),
+    ("Hosts by country", "bar", None, "type:hosts", "country", 1),
+    ("Exposed services by port", "hbar", None, "type:services", "port", 1),
+    ("RDP on high-risk hosts — daily count", "trend", 0, None, None, 2),
+    ("SLA compliance", "table", "sla", None, None, 3),
+    ("Data hygiene summary", "table", "hygiene", None, None, 3),
+]
+
+
+def seed_queries(c, rnd, now):
+    """Saved queries (some tracked, with 60 days of daily counts ending at today's real count) and a "My dashboard"
+    for the Queries area. Own RNG, so every other demo row stays as it was."""
+    from easm import ui_query
+    if c.execute("SELECT COUNT(*) FROM saved_queries").fetchone()[0]:
+        return
+    ids = []
+    for i, (name, text, tracked) in enumerate(DEMO_QUERIES):
+        q = ui_query.parse_text(text)
+        cur = c.execute("INSERT INTO saved_queries(name, description, entity, query, tracked, created_by, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (name, "", q["entity"], json.dumps(q), tracked, "secops", iso(now - timedelta(days=61)), iso(now - timedelta(days=rnd.randint(0, 20)))))
+        ids.append(cur.lastrowid)
+        if tracked:
+            n = ui_query.count(q)
+            for d in range(0, 61):     # today first, walking back in time
+                c.execute("INSERT OR IGNORE INTO query_trend(query_id, day, count) VALUES(?,?,?)",
+                          (cur.lastrowid, (now - timedelta(days=d)).strftime("%Y-%m-%d"), max(0, n)))
+                n = max(0, n + rnd.choice([0, 0, 0, 1, -1, 2, -2, 3]) * (1 if rnd.random() < .5 else -1))
+    for pos, (title, chart, src, text, group, width) in enumerate(DEMO_WIDGETS, 1):
+        builtin = src if isinstance(src, str) else None
+        saved = ids[src] if isinstance(src, int) else None
+        cfg = json.dumps({"query": ui_query.parse_text(text)}) if text else "{}"
+        c.execute("INSERT INTO dash_widgets(title, chart, saved_id, builtin, group_by, config, width, position, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                  (title, chart, saved, builtin, group, cfg, width, pos, iso(now)))
+# ------------------------------------------------------------------ ops pages: scan records, logbook, rules, domain security
+OPS_DNS = {
+    # demo.example: SPF soft-fail, DMARC monitoring only, two MX, no CAA -> a mix of passes and warnings
+    "demo.example": [("A", "198.18.0.10"), ("MX", "10 mx1.demo.example"), ("MX", "20 mx2.demo.example"),
+                     ("NS", "ns1.demo.example"), ("NS", "ns2.demo.example"),
+                     ("TXT", "v=spf1 include:_spf.mailhost.example include:spf.protection.example ip4:198.18.0.0/22 ~all"),
+                     ("TXT", "demo-site-verification=4f1c2a9e")],
+    "_dmarc.demo.example": [("TXT", "v=DMARC1; p=none; rua=mailto:dmarc-reports@demo.example; pct=100")],
+    "mail.demo.example": [("A", "198.18.0.25"), ("MX", "10 mail.demo.example"), ("TXT", "v=spf1 +all")],
+    "billing.demo.example": [("A", "198.18.1.40"), ("MX", "10 mx1.demo.example")],
+    "partners.demo.example": [("CNAME", "partners.saas-portal.example"), ("TXT", "v=spf1 a mx ?all")],
+    "www.demo.example": [("CNAME", "demo.example")],
+    "vpn.demo.example": [("A", "198.18.2.7")],
+    # demo-shop.example: a parked brand domain done right (null MX, SPF -all, DMARC reject, CAA)
+    "demo-shop.example": [("A", "198.18.4.50"), ("NS", "ns1.dnshost.example"), ("NS", "ns2.dnshost.example"),
+                          ("MX", "0 ."), ("TXT", "v=spf1 -all"), ("CAA", '0 issue "letsencrypt.org"'),
+                          ("CAA", '0 iodef "mailto:security@demo-shop.example"')],
+    "_dmarc.demo-shop.example": [("TXT", "v=DMARC1; p=reject; rua=mailto:dmarc@demo-shop.example")],
+    "www.demo-shop.example": [("A", "198.18.4.50")],
+}
+
+
+def _demo_png(path, title, host, rnd):
+    """A small fake web-page screenshot (header bar, title, a few text lines), so the screenshot viewer has pictures."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return False
+    w, h = 960, 600
+    bg = rnd.choice([(246, 247, 249), (255, 255, 255), (243, 240, 233)])
+    accent = rnd.choice([(47, 88, 240), (22, 101, 52), (180, 40, 30), (40, 40, 48), (199, 119, 0)])
+    im = Image.new("RGB", (w, h), bg)
+    d = ImageDraw.Draw(im)
+    d.rectangle([0, 0, w, 64], fill=accent)
+    d.text((28, 24), host, fill=(255, 255, 255))
+    d.text((60, 120), title, fill=(30, 30, 36))
+    d.rectangle([60, 150, 60 + rnd.randint(220, 520), 158], fill=(205, 208, 214))
+    y = 200
+    for _ in range(rnd.randint(4, 8)):
+        d.rectangle([60, y, 60 + rnd.randint(380, 820), y + 8], fill=(222, 225, 230))
+        y += 26
+    if "Login" in title or "admin" in title.lower():
+        d.rectangle([330, 300, 630, 340], outline=(170, 175, 185))
+        d.rectangle([330, 356, 630, 396], outline=(170, 175, 185))
+        d.rectangle([330, 414, 630, 450], fill=accent)
+    im.save(path, "PNG", optimize=True)
+    return True
+
+
+def seed_ops_extras(c, rnd, now, s2, sid=2):
+    """What Scan Records, the Logbook, Rules & alerts and Domain security need on top of the rows above (own RNG, so
+    every other demo row stays as it was): two domain seeds with their DNS records, alerts with delivery results,
+    engine failures and unanswered hosts in the latest scan, and landing-page screenshots."""
+    for tid, label, value in ((5, "Corporate domain", "demo.example"), (6, "Brand shop", "demo-shop.example")):
+        c.execute("INSERT OR IGNORE INTO targets(id,label,kind,value,owner,authorized,enabled,profile,created_at,last_scan_at,last_scan_id) "
+                  "VALUES(?,?,'host',?,'secops',1,1,'standard',?,?,?)", (tid, label, value, iso(now - timedelta(days=60)), iso(s2), sid))
+    for host, recs in OPS_DNS.items():
+        tid = 6 if host.endswith("demo-shop.example") else 5
+        for typ, val in recs:
+            first = now - timedelta(days=rnd.randint(1, 90), hours=rnd.randint(0, 23))
+            c.execute("INSERT OR IGNORE INTO dns_records(target_id,host,type,value,first_seen,last_seen) VALUES(?,?,?,?,?,?)",
+                      (tid, host, typ, val, iso(first), iso(s2)))
+    # a cancelled run of the Enterprise block and a quick scan of the domain seeds that found nothing
+    c.execute("INSERT OR IGNORE INTO scans(id,target_id,scope,kind,profile,status,started_at,finished_at,ips_total,ips_up,ports_found,vulns_found,changes,tool,message,trigger,scan_profile) "
+              "VALUES(5,3,'198.18.8.0/22','full','standard','cancelled',?,?,1022,212,388,0,0,'masscan+nmap','Cancelled by admin during the service scan','manual','medium')",
+              (iso(now - timedelta(days=3, hours=2)), iso(now - timedelta(days=3, hours=1, minutes=38))))
+    c.execute("INSERT OR IGNORE INTO scans(id,target_id,scope,kind,profile,status,started_at,finished_at,ips_total,ips_up,ports_found,vulns_found,changes,tool,trigger,scan_profile,target_ids) "
+              "VALUES(6,5,'demo.example, demo-shop.example','full','standard','ok',?,?,3,3,4,0,0,'masscan+nmap','seed-added','fast','[5, 6]')",
+              (iso(now - timedelta(days=5)), iso(now - timedelta(days=5) + timedelta(minutes=4, seconds=12))))
+    # the latest scan: a few hosts that answered before and not now, and engines that failed on some addresses
+    ips = [r[0] for r in c.execute("SELECT ip FROM hosts ORDER BY ip_num")]
+    for ip in rnd.sample(ips, 6):
+        c.execute("INSERT INTO changes(at,ip,port,kind,severity,detail,scan_id) VALUES(?,?,NULL,'host_down','low',?,?)",
+                  (iso(s2 + timedelta(minutes=rnd.randint(30, 40))), ip, f"Host {ip} was reachable before but did not answer in 2 consecutive scans", sid))
+    for ip, eng, err in [(rnd.choice(ips), "internetdb", "HTTP 429 Too Many Requests"), (rnd.choice(ips), "nuclei", "timed out after 300 s"),
+                         (rnd.choice(ips), "testssl", "handshake aborted by peer"), (rnd.choice(ips), "crtsh", "HTTP 502 Bad Gateway")]:
+        tid = c.execute("SELECT target_id FROM hosts WHERE ip=?", (ip,)).fetchone()[0]
+        c.execute("INSERT OR IGNORE INTO scan_engine_failures(scan_id,target_id,ip,engine,error,status,attempts,created_at,updated_at) "
+                  "VALUES(?,?,?,?,?,'failed',2,?,?)", (sid, tid, ip, eng, err, iso(s2 + timedelta(minutes=12)), iso(s2 + timedelta(minutes=20))))
+    # alerts over the last two weeks, each with what every channel did with it
+    ports = c.execute("SELECT ip, port FROM ports WHERE state='open' ORDER BY ip, port").fetchall()
+    cves = ["CVE-2024-6387", "CVE-2023-44487", "CVE-2021-41773", "CVE-2023-20198", "CVE-2022-0778"]
+    for i in range(46):
+        kind = rnd.choice(["new_port"] * 5 + ["new_vuln"] * 4 + ["vuln_reopened", "host_down", "cert_expiring", "cert_expiring"])
+        ip, port = rnd.choice(ports)
+        at = now - timedelta(days=rnd.random() * 13.5, hours=rnd.randint(0, 3))
+        if kind == "new_port":
+            sev, title, detail = rnd.choice(["high", "medium", "low"]), f"Port {port} opened on {ip}", f"{port}/tcp open"
+        elif kind in ("new_vuln", "vuln_reopened"):
+            cve = rnd.choice(cves)
+            sev = rnd.choice(["critical", "high", "medium"])
+            title = f"{cve} {'came back' if kind == 'vuln_reopened' else 'found'} on {ip}"
+            detail = f"{cve}: confirmed by nmap-vulners on {ip}:{port}"
+        elif kind == "host_down":
+            sev, port, title, detail = "low", None, f"Host offline: {ip}", "Reachable before, unreachable now"
+        else:
+            dl = rnd.choice([3, 9, 14, 21, -2])
+            sev = "high" if dl <= 7 else "medium"
+            title = f"TLS certificate {'expired' if dl < 0 else f'expires in {dl} days'} on {ip}:{port}"
+            detail = f"portal.demo.example: certificate {'expired' if dl < 0 else f'expires in {dl} days'}; issuer R11 (Let's Encrypt)"
+        status = rnd.choice(["open"] * 5 + ["ack", "closed"])
+        aid = c.execute("INSERT INTO alerts(at,kind,severity,ip,port,title,detail,status,acked_at,remark) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (iso(at), kind, sev, ip, port, title, detail, status, iso(at + timedelta(hours=2)) if status != "open" else None,
+                         "Expected change: new load balancer" if status == "closed" else None)).lastrowid
+        # no channel is configured in the demo (a demo console must never post anywhere), so nothing was delivered
+        for ch, st, dt in (("webhook", "not_configured", "Not configured"), ("teams", "not_configured", "Not configured"),
+                           ("splunk", "not_configured", "Not configured")):
+            c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)",
+                      (aid, ch, st, dt, iso(at + timedelta(seconds=2))))
+    # the alerts the latest scan itself raised, tied to the change rows they came from
+    for cid, at, ip, port, kind, sev in c.execute("""SELECT id, at, ip, port, kind, severity FROM changes WHERE scan_id=? AND kind IN ('new_port','new_vuln')
+                                                    ORDER BY id LIMIT 12""", (sid,)).fetchall():
+        title = f"Port {port} opened on {ip}" if kind == "new_port" else f"New vulnerability found on {ip}"
+        aid = c.execute("INSERT INTO alerts(at,kind,severity,ip,port,title,detail,status,change_id) VALUES(?,?,?,?,?,?,?,'open',?)",
+                        (at, kind, sev, ip, port, title, f"{kind.replace('_', ' ')} on {ip}:{port}", cid)).lastrowid
+        for ch, st, dt in (("webhook", "not_configured", "Not configured"), ("teams", "not_configured", "Not configured"), ("splunk", "not_configured", "Not configured")):
+            c.execute("INSERT OR REPLACE INTO alert_delivery(alert_id,channel,status,detail,updated_at) VALUES(?,?,?,?,?)", (aid, ch, st, dt, at))
+    c.execute("UPDATE scans SET changes=(SELECT COUNT(*) FROM changes WHERE scan_id=?) WHERE id=?", (sid, sid))   # the run's own total
+    # landing-page screenshots of the latest scan (PNG files beside the database, like the real screenshot step)
+    shots = os.path.join(os.path.dirname(db.DB_PATH), "screenshots")
+    os.makedirs(shots, exist_ok=True)
+    web = c.execute("SELECT ip, port, scheme, url, title FROM web WHERE status IN (200, 403) ORDER BY ip, port").fetchall()
+    for n, (ip, port, scheme, url, title) in enumerate(rnd.sample(web, min(24, len(web)))):
+        name = f"demo-shot-{n:02d}.png"
+        host = c.execute("SELECT hostname FROM hosts WHERE ip=?", (ip,)).fetchone()[0] or ip
+        if not _demo_png(os.path.join(shots, name), title or "Untitled", host, rnd):
+            break
+        at = iso(s2 + timedelta(minutes=rnd.randint(20, 38)))
+        c.execute("UPDATE web SET screenshot=? WHERE ip=? AND port=?", (name, ip, port))
+        c.execute("INSERT OR REPLACE INTO page_shots(url,ip,port,file,title,status,first_seen,last_seen,last_scan_id) VALUES(?,?,?,?,?,200,?,?,?)",
+                  (url, ip, port, name, title, at, at, sid))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--hosts", type=int, default=1500)
@@ -366,7 +564,7 @@ def main(argv=None):
             if rnd.random() < .22:
                 vid, name, sev, cvss, kev = rnd.choice(VULNS)
                 c.execute("INSERT OR IGNORE INTO vulns(ip,port,vuln_id,name,severity,cvss,source,status,first_seen,last_seen,last_scan_id,category,kev,epss) "
-                          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (ip, port, vid, name, sev, cvss, rnd.choice(["nmap-vulners", "sslscan", "whatweb", "zap"]),
+                          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (ip, port, vid, name, sev, cvss, rnd.choice(["nuclei", "sslscan", "whatweb", "zap"]),
                                                                  rnd.choice(["open"] * 6 + ["fixed", "accepted"]), iso(first), iso(s2), 2, "network", kev, round(rnd.random() * .9, 3)))
                 nvulns += 1
         if rnd.random() < .08:
@@ -396,6 +594,9 @@ def main(argv=None):
                   (iso(now - timedelta(days=2)), iso(now - timedelta(days=2) + timedelta(minutes=26)), len(infra), len(infra) * 2))
         seed_artifacts(c, random.Random(a.seed + 3), 4, s3, infra, "198.18.12.0/22", until=now)
     seed_risk_extras(c, random.Random(a.seed + 4), now, s2)
+    seed_asset_extras(c, random.Random(a.seed + 5), now)
+    seed_queries(c, random.Random(a.seed + 5), now)
+    seed_ops_extras(c, random.Random(a.seed + 5), now, s2)
     c.commit()
     print(f"demo data: {a.hosts} hosts, {nports} open ports, {nvulns} findings in {db.DB_PATH}")
 

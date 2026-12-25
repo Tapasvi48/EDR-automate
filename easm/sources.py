@@ -40,7 +40,7 @@ TOOLS = [
     {"key": "nmap", "label": "nmap", "bins": ["nmap"], "cat": "discovery", "what": "Port scan, service/version, safe scripts", "wired": "Active phase"},
     {"key": "naabu", "label": "naabu", "bins": ["naabu"], "cat": "discovery", "what": "Very fast port discovery (ProjectDiscovery)", "wired": "Fast phase"},
     {"key": "masscan", "label": "masscan", "bins": ["masscan"], "cat": "discovery", "what": "Large-range fast port scan (needs root)", "wired": "Fast phase"},
-    {"key": "nuclei", "label": "nuclei", "bins": ["nuclei"], "cat": "active", "what": "Template web-vuln scan (non-intrusive only)", "wired": "Active phase"},
+    {"key": "nuclei", "label": "nuclei", "bins": ["nuclei"], "cat": "active", "what": "Template vulnerability scan (non-intrusive only; -ni, no OAST templates)", "wired": "Active phase"},
     {"key": "httpx", "label": "httpx", "bins": ["httpx"], "cat": "web", "what": "Web probe, tech and header fingerprinting", "must_match": "current version", "wired": "Web apps"},
     {"key": "amass", "label": "OWASP Amass", "bins": ["amass"], "cat": "recon", "what": "Passive subdomain enumeration (OWASP)", "wired": "Domain targets"},
     {"key": "bbot", "label": "BBOT", "bins": ["bbot"], "cat": "recon", "what": "Recursive OSINT/recon engine (blacklanternsecurity); passive modules unless active modules are enabled", "wired": "Passive / recon phase"},
@@ -61,12 +61,12 @@ TOOLS = [
     {"key": "cdncheck", "label": "cdncheck", "bins": ["cdncheck"], "cat": "recon", "what": "CDN / WAF / cloud classification", "wired": "Web enrich (if installed)"},
     {"key": "gau", "label": "gau", "bins": ["gau"], "cat": "recon", "what": "Known-URL archive lookup (Wayback, CommonCrawl, OTX, urlscan)", "wired": "Domain targets"},
     {"key": "mapcidr", "label": "mapcidr", "bins": ["mapcidr"], "cat": "discovery", "what": "Slice a large CIDR/range into shards so discovery parallelises", "wired": "Fast phase (large ranges)"},
-    # the established tools that replaced the ProjectDiscovery ones (egress.py): none of them can call back
-    {"key": "curl", "label": "curl", "bins": ["curl"], "cat": "web", "what": "Web probe: status, title, server and response headers (replaced httpx)", "wired": "Web apps"},
-    {"key": "openssl", "label": "OpenSSL", "bins": ["openssl"], "cat": "web", "what": "Certificate, TLS version and cipher of each TLS port (replaced tlsx)", "wired": "TLS grade"},
-    {"key": "dig", "label": "dig", "bins": ["dig"], "cat": "recon", "what": "DNS records of each name, system resolver (replaced dnsx)", "wired": "Domain targets"},
-    {"key": "assetfinder", "label": "assetfinder", "bins": ["assetfinder"], "cat": "recon", "what": "Passive sub-domain discovery (replaced subfinder)", "wired": "Domain targets"},
-    {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (replaced katana)", "wired": "Crawl phase"},
+    # the standard tools each ProjectDiscovery step falls back to when its tool is missing (none can call back)
+    {"key": "curl", "label": "curl", "bins": ["curl"], "cat": "web", "what": "Web probe: status, title, server and response headers (fallback for httpx)", "wired": "Web apps"},
+    {"key": "openssl", "label": "OpenSSL", "bins": ["openssl"], "cat": "web", "what": "Certificate, TLS version and cipher of each TLS port (fallback for tlsx)", "wired": "TLS grade"},
+    {"key": "dig", "label": "dig", "bins": ["dig"], "cat": "recon", "what": "DNS records of each name, system resolver (fallback for dnsx)", "wired": "Domain targets"},
+    {"key": "assetfinder", "label": "assetfinder", "bins": ["assetfinder"], "cat": "recon", "what": "Passive sub-domain discovery (runs beside subfinder)", "wired": "Domain targets"},
+    {"key": "hakrawler", "label": "hakrawler", "bins": ["hakrawler"], "cat": "web", "what": "Web crawler, same site only (fallback for katana)", "wired": "Crawl phase"},
     # added Dec 2026: established tools with no callback code, each switchable and time-limited (Connectors page)
     {"key": "findomain", "label": "Findomain", "bins": ["findomain"], "cat": "recon", "what": "Passive sub-domain finder: certificate-transparency logs and passive DNS APIs (no monitoring webhooks)", "wired": "Domain targets (OSINT sources)"},
     {"key": "gospider", "label": "gospider", "bins": ["gospider"], "cat": "web", "what": "Web spider: links, forms, JS files and robots.txt, same site only (no archive sources)", "wired": "Crawl phase (gospider_enabled)"},
@@ -100,7 +100,10 @@ def _version_banner(path):
             # stdin=DEVNULL: several scanners (naabu -v, httpx, dnsx) read targets from stdin when given no target, so an
             # inherited stdin made the probe sit until its timeout — five flags x 8s per tool, under the global tool lock,
             # which is what left Settings blank for minutes after a restart while a scan was running.
-            p = subprocess.run([path, flag], capture_output=True, text=True, timeout=4, stdin=subprocess.DEVNULL)
+            # a ProjectDiscovery tool asks its update server at start-up unless -duc; never let a version probe do it
+            argv = [path, flag] + (["-duc"] if os.path.basename(path).lower() in egress.PD_TOOLS else [])
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=4, stdin=subprocess.DEVNULL,
+                               env=egress.tool_env())
         except subprocess.TimeoutExpired:
             continue
         except (OSError, subprocess.SubprocessError):
@@ -142,7 +145,8 @@ def _candidates(bins):
 
 def _resolve(t):
     """(path, version) of the first candidate that really is this tool, else ('', ''). A tool that can call OAST /
-    webhook / paste services (egress.BANNED_TOOLS: nuclei, BBOT, amass ...) is never resolved, even when installed."""
+    webhook / paste services or is not used (egress.BANNED_TOOLS: interactsh, BBOT, amass, naabu ...) is never resolved,
+    even when installed."""
     from . import egress
     if egress.banned(t["key"]) or any(egress.banned(b) for b in t["bins"]):
         return "", ""
@@ -169,7 +173,7 @@ def tool_status(force=False):
             out[t["key"]] = {"label": t["label"], "cat": t["cat"], "what": t["what"], "wired": t.get("wired", ""),
                              "found": bool(path), "path": path, "version": ver}
             if egress.banned(t["key"]):
-                out[t["key"]].update(removed=True, wired=egress.BANNED_REASON)
+                out[t["key"]].update(removed=True, wired=egress.banned_reason(t["key"]) or egress.BANNED_REASON)
         _TOOL_CACHE.update(at=time.time(), data=out)
         return out
 
@@ -335,7 +339,12 @@ _IDB_COOLDOWN = {"until": 0.0}
 
 def internetdb(ip):
     """Shodan InternetDB — keyless. Returns ({ports, vulns, cpes, hostnames, tags}, err). {} means 'not seen'.
-    A 403/429 means we are rate-limited: back off for 6 h instead of hammering the endpoint on every scan."""
+    A 403/429 means we are rate-limited: back off for 6 h instead of hammering the endpoint on every scan.
+    Never asked about an address that is not globally routable, nor from an offline install."""
+    from . import intel
+    ok, why = intel.may_lookup(ip)
+    if not ok or not intel.is_ip(ip):
+        return None, why or "not an IP address"
     if time.time() < _IDB_COOLDOWN["until"]:
         return None, "InternetDB rate-limited — backing off, using cached data only"
     try:
@@ -372,6 +381,10 @@ def crtsh_names(host, limit=5):
 def virustotal_ip(ip, key):
     """VirusTotal IP report (v3 API, needs a free key). Returns ({verdict counts, reputation, flagging engines, network,
     owner, tags, community votes}, err) — passive only: VirusTotal is asked about the address, the address is never touched."""
+    from . import intel
+    ok, why = intel.may_lookup(ip)
+    if not ok:
+        return None, why
     data, err = _get(f"https://www.virustotal.com/api/v3/ip_addresses/{ip}", timeout=15, retries=2,
                      headers={"x-apikey": key})
     if err or not isinstance(data, dict):
@@ -436,8 +449,9 @@ def passive_lookup(ip, s, sources=None):
            {x.strip().lower() for x in (s.get("passive_sources") or "internetdb").split(",") if x.strip()}
     out = {"ports": [], "vulns": [], "hostnames": [], "source": "passive", "errors": {}}
     from . import intel
-    if intel.is_ip(ip) and not intel.is_public(ip):
-        return out   # a private / loopback / reserved address has no internet-database record: nothing is asked
+    if not intel.may_lookup(ip)[0]:
+        return out   # a private / loopback / reserved address has no internet-database record (or the install is
+        #              offline): nothing is asked
     seen_ports, seen_cves = set(), set()
 
     def add_ports(plist, via):
@@ -703,11 +717,12 @@ def _epss_batch(cves):
     answered for without a record scores 0 (and is cached like the others, instead of asked again on every host).
 
     No answer (blocked, timed out, an error status) stops the batch and pauses EPSS requests for 10 minutes, as the KEV
-    download does: cvematch calls this once per host on every verify thread, and on a network that drops first.org
+    download does: a scan calls this for its CVE findings on every verify thread, and on a network that drops first.org
     each host waited out the 20 s timeout again (2,000 hosts / 16 threads: ~40 minutes of a scan)."""
     import requests
+    from . import outside
     got = {}
-    if time.time() < _EPSS_DOWN["until"]:
+    if time.time() < _EPSS_DOWN["until"] or outside.offline():
         return got
     for i in range(0, len(cves), 100):
         chunk = cves[i:i + 100]
@@ -748,7 +763,7 @@ def backfill_kev_epss(s=None, limit=2000):
     s = s or db.get_settings()
     c = db.get_conn()
     cves = [r[0] for r in c.execute("""SELECT DISTINCT vuln_id FROM vulns WHERE vuln_id LIKE 'CVE-%' AND COALESCE(kev,0)=0
-                                        AND COALESCE(epss,0)=0 AND status<>'fixed' LIMIT ?""", (limit,))]
+                                        AND COALESCE(epss,0)=0 AND status NOT IN ('fixed','retired') LIMIT ?""", (limit,))]
     n = 0
     for cve, e in kev_epss(cves, s).items():
         if e["kev"] or e["epss"]:

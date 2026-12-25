@@ -5,6 +5,13 @@
                                    nmap modes with the flags that differ, and every per-tool time limit
   GET /api/easm/settings/catalog   every setting with its default, whether it was changed, its group and the comment
                                    db.py keeps beside it (credentials are reported as set / not set, never their value)
+  GET /api/easm/policies/seeds     every seed with the profile it names and what its Scan now / next scheduled run uses
+                                   (policy.seed_schedule) — the Scan Policies seed table and the Seeds page column
+  GET /api/easm/scan-rate          the packet budget (scan_rate_pps) with presets and the rates it gives each tool
+                                   (easm/ratebudget.py), plus the advanced rate settings; saved through PUT /settings
+
+Saved profiles themselves are easm/ui_profiles.py (/api/easm/profiles…); a cadence follows a profile through
+PUT /policies {cadence_profiles}; a seed's profile through PUT /targets/{id} {scan_profile}.
 
 Nothing here writes. The commands are a PREVIEW: example addresses are replaced with placeholders (<range>, <host>,
 <domain>, <url>) and the runtime port lists with <ports …>.
@@ -15,7 +22,7 @@ import re
 
 from fastapi import APIRouter, HTTPException
 
-from . import db, policy, scanner
+from . import db, policy, ratebudget, scanner
 
 router = APIRouter()
 
@@ -33,7 +40,7 @@ TIME_LIMITS = (
     ("dig_timeout", "dig", "passive", "dig batch, plus 1 s per 4 names"),
     ("gau_timeout", "osint", "passive", "gau URL archives per domain"),
     ("findomain_timeout", "osint", "passive", "findomain per domain"),
-    ("katana_timeout", "hakrawler", "katana", "crawl per host"),
+    ("katana_timeout", "katana", "katana", "crawl per host"),
     ("curl_timeout", "curl + whatweb", "web", "curl probe per URL"),
     ("whatweb_timeout", "curl + whatweb", "web", "whatweb run, plus 10 s per URL"),
     ("openssl_timeout", "openssl", "web", "openssl s_client certificate read per port"),
@@ -46,7 +53,8 @@ TIME_LIMITS = (
     ("screenshot_timeout", "chromium", "screenshots", "Chromium per page"),
 )
 # other settings the comparison reads (port range wording, throughput)
-READ_KEYS = ("warm_top_ports", "full_sweep_days", "full_sweep_one_stage_max", "fast_rate", "rate_limit", "verify_workers",
+READ_KEYS = ("warm_top_ports", "full_sweep_days", "full_sweep_one_stage_max", "scan_rate_pps", "fast_rate", "rate_limit",
+             "masscan_wait", "full_sweep_one_stage_secs", "full_sweep_max_minutes", "verify_workers",
              "enrich_workers", "os_detect_enabled", "nmap_version_intensity", "nmap_vuln_scripts", "mirror_pages_per_host")
 
 # the stages of the comparison, in pipeline order: (key, label, step keys it covers)
@@ -57,8 +65,9 @@ STAGES = (
     ("ports", "Port discovery", ("ports", "engines")),
     ("verify", "Nmap verification", ("verify", "nmap_mode")),
     ("udp", "UDP services", ("udp",)),
-    ("katana", "Crawl (hakrawler)", ("katana",)),
+    ("katana", "Crawl (katana, hakrawler fallback)", ("katana",)),
     ("web", "Web / TLS", ("web",)),
+    ("nuclei", "Vulnerability templates (nuclei)", ("nuclei",)),
     ("screenshots", "Landing-page screenshots", ("screenshots",)),
     ("mirror", "Site mirror", ("mirror",)),
     ("identity", "Ownership (RDAP)", ("identity",)),
@@ -66,7 +75,7 @@ STAGES = (
 )
 
 # what the profile notes in policy.py say about speed; there are no measured whole-scan timings in the code or docs
-SPEED = {"basic": "Fastest", "standard": "Fast", "complete": "Several times slower than Standard"}
+SPEED = {"fast": "Fastest", "basic": "Very fast", "medium": "Fast", "standard": "Moderate", "complete": "Several times slower than Standard"}
 DESIGNED_FOR = {"basic": "1,000-2,000 addresses a day"}
 NOT_MEASURED = "not measured"
 
@@ -88,11 +97,11 @@ def _limits(s):
     return out
 
 
-def _commands(pol, s, limits):
+def _commands(pol, s, limits, profile=None):
     by_tool = {}
     for lim in limits:
         by_tool.setdefault((lim["step"], lim["tool"]), []).append(lim)
-    raw = scanner.command_preview(pol, s)
+    raw = scanner.command_preview(pol, s, profile=profile)
     out = {}
     for step, cmds in raw.items():
         if step in ("engines", "nmap_mode"):   # duplicates of ports / verify
@@ -145,7 +154,7 @@ def _cells(pol, s):
         c["reputation_feeds"] = {**c["reputation_feeds"], "on": False, "text": "Off (source not included)"}
     if "osint" not in (pol.get("passive") or []):
         c["osint_sources"] = {**c["osint_sources"], "on": False, "text": "Off (source not included)"}
-    for k in ("udp", "katana", "screenshots", "mirror", "identity"):
+    for k in ("udp", "katana", "nuclei", "screenshots", "mirror", "identity"):
         c[k] = {"on": bool(pol.get(k)), "text": "On" if pol.get(k) else "Off"}
     return c
 
@@ -175,25 +184,32 @@ def _nmap_modes(s):
 
 
 def _profile_matches(pols):
-    return {k: policy.profile_of(pols[k]) for k in policy.CADENCES}
+    return {k: policy.cadence_profiles().get(k) or policy.profile_of(pols[k]) for k in policy.CADENCES}
 
 
-def preview(which="all", steps=None):
+def preview(which="all", steps=None, tuning_profile=None):
     base = db.get_settings()
     limits = _limits(base)
     pols = policy.get_all()
     current = _profile_matches(pols)
     items = []
+    notes = {}
     if steps is not None:
         targets = [("custom", "Edited policy", steps)]
     elif which in policy.CADENCES:
         targets = [(which, policy.CADENCE_LABEL[which], pols[which])]
-    else:
+    elif which in ("all", "", None) or which in policy.PROFILES:
         names = list(policy.PROFILES) if which in ("all", "", None) else [which]
         targets = [(n, policy.PROFILE_LABEL[n], policy.PROFILES[n]) for n in names]
+    else:   # a saved profile
+        prof = policy.get_profile(which)
+        targets = [(prof["key"], prof["name"], prof["steps"])]
+        notes[prof["key"]] = prof["description"]
     for key, label, pol in targets:
+        tune = tuning_profile if steps is not None else (key if policy.is_profile(key) else
+                                                         policy.cadence_profiles().get(key))
         items.append({
-            "key": key, "label": label, "note": policy.PROFILE_NOTE.get(key, ""),
+            "key": key, "label": label, "note": notes.get(key) or policy.PROFILE_NOTE.get(key, ""),
             "steps": json.loads(json.dumps(pol)),
             "current_for": [c for c, p in current.items() if p == key],
             "cells": _cells(pol, base),
@@ -202,7 +218,7 @@ def preview(which="all", steps=None):
             "speed": SPEED.get(key, ""),
             "designed_for": DESIGNED_FOR.get(key, ""),
             "time_1000_ips": NOT_MEASURED,
-            "commands": _commands(pol, base, limits),
+            "commands": _commands(pol, base, limits, tune),
         })
     return {
         "preview": True,
@@ -220,8 +236,8 @@ def preview(which="all", steps=None):
 
 @router.get("/api/easm/policies/preview")
 def get_policy_preview(profile: str = "all", steps: str = ""):
-    """Read-only. profile = all | basic | standard | complete | ondemand | weekly; or steps = a policy as JSON (an
-    unsaved edit) — validated, never stored."""
+    """Read-only. profile = all | a built-in (fast, basic, medium, standard, complete) | a saved profile's key |
+    ondemand | weekly; or steps = a policy as JSON (an unsaved edit) — validated, never stored."""
     if steps:
         try:
             raw = json.loads(steps)
@@ -231,8 +247,9 @@ def get_policy_preview(profile: str = "all", steps: str = ""):
         if errs:
             raise HTTPException(400, errs[0])
         return preview(steps=clean)
-    if profile not in ("all", *policy.PROFILES, *policy.CADENCES):
-        raise HTTPException(400, "profile must be all, " + ", ".join([*policy.PROFILES, *policy.CADENCES]))
+    if profile not in ("all", *policy.PROFILES, *policy.CADENCES) and not policy.is_profile(profile):
+        raise HTTPException(400, "profile must be all, " + ", ".join([*policy.PROFILES, *policy.CADENCES])
+                            + " or a saved profile's key")
     return preview(profile)
 
 
@@ -300,3 +317,51 @@ def catalog():
 def get_settings_catalog():
     """Read-only: every setting with its default and description; credentials only as set / not set."""
     return catalog()
+
+
+# ------------------------------------------------------------------ seeds and the profile each runs
+@router.get("/api/easm/policies/seeds")
+def seed_profiles():
+    """Read-only. {seeds: [{id, value, label, enabled, schedule_minutes, scan_profile, scan_profile_name,
+    scan_profile_missing, ondemand_profile(_name), scheduled_profile(_name), scheduled_source, next_scan_at}],
+    weekly_enabled}. One pass for the whole list (policy.seed_schedule)."""
+    rows = db.rows("""SELECT id, value, label, enabled, schedule_minutes, last_scan_at, last_attempt_at,
+                             COALESCE(scan_profile, '') scan_profile FROM targets ORDER BY id""")
+    s = db.get_settings()
+    policy.seed_schedule(rows, s)
+    for r in rows:
+        r.pop("last_attempt_at", None)
+    return {"seeds": rows, "weekly_enabled": s.get("weekly_scan_enabled") == "1"}
+
+
+# ------------------------------------------------------------------ packet budget (Settings → Scan speed)
+RATE_PRESETS = (50, 100, 300, 500, 1000)
+RATE_HINTS = {50: "Very gentle: hotspot, weak Wi-Fi", 100: "Gentle home router", 300: "Home router",
+              500: "Home / small office", 1000: "Office or VPN (default)"}
+# the other rate settings, shown as advanced: (key, label, (min, max) as PUT /settings accepts them, what it does)
+RATE_ADVANCED = (
+    ("fast_rate", "Port sweep rate", (10, 100000),
+     "masscan --rate (or nmap's sweep) in packets/s, never above the packet budget."),
+    ("rate_limit", "nmap minimum rate", (1, 100000),
+     "nmap --min-rate floor, lowered to each nmap's share of the packet budget."),
+    ("verify_workers", "nmap runs at once", (1, 64),
+     "Live hosts verified in parallel; they share the packet budget, so more runs means less each."),
+    ("masscan_wait", "masscan wait (s)", (1, 60), "Seconds masscan waits for late answers after its last probe."),
+)
+
+
+@router.get("/api/easm/scan-rate")
+def get_scan_rate():
+    """Read-only. The packet budget every scanner shares (scan_rate_pps), its presets, and what it gives each tool
+    now: {scan_rate_pps, default, min, max, presets: [{value, hint}], effective: {total, discovery, probe},
+    advanced: [{key, label, value, default, min, max, what}]}."""
+    s = db.get_settings()
+    return {
+        "scan_rate_pps": s.get("scan_rate_pps") or db.DEFAULT_SETTINGS["scan_rate_pps"],
+        "default": db.DEFAULT_SETTINGS["scan_rate_pps"], "min": ratebudget.MIN_PPS, "max": ratebudget.MAX_PPS,
+        "presets": [{"value": v, "hint": RATE_HINTS[v]} for v in RATE_PRESETS],
+        "effective": {"total": ratebudget.total(s), "discovery": ratebudget.discovery_rate(s),
+                      "probe": ratebudget.probe_rate(s)},
+        "advanced": [{"key": k, "label": label, "value": s.get(k) or "", "default": db.DEFAULT_SETTINGS.get(k, ""),
+                      "min": lo, "max": hi, "what": what} for k, label, (lo, hi), what in RATE_ADVANCED],
+    }

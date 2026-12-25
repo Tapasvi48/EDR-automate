@@ -114,18 +114,18 @@
       ${tile({ label: "Open ports", value: T.open_ports, href: "#qservices", icon: "plugs-connected", sub: `${plural(T.services, "service")} · ${fmt(T.risky_ports)} risky ·`, d: n0(S.new_ports) - n0(S.closed_ports) })}
       ${tile({ label: "Critical + high findings", value: ch, href: sevLink("critical|high"), icon: "warning", tone: ch ? "text-crit" : "text-muted", sub: `<a href="${sevLink("critical")}" class="hover:text-crit">${fmt(F.critical)} crit</a> · <a href="${sevLink("high")}" class="hover:text-serious">${fmt(F.high)} high</a> ·`, d: S.new_findings, dlabel: "new" })}
       ${tile({ label: "Known exploited (KEV)", value: F.kev, href: "#vulns?kev=1&status=open", icon: "skull", tone: F.kev ? "text-crit" : "text-muted", sub: F.kev ? "CISA KEV — fix these first" : "none open" })}
-      ${tile({ label: "Certificates < 30 days", value: certSoon, href: "#certificates", icon: "certificate", tone: certSoon ? "text-serious" : "text-muted", sub: `${fmt(C.expired)} already expired · ${fmt(C.total)} in use`, cls: "col-span-2 sm:col-span-1" })}
+      ${tile({ label: "Certificates < 30 days", value: certSoon, href: "#certificates?bucket=expired|d7|d30", icon: "certificate", tone: certSoon ? "text-serious" : "text-muted", sub: `${fmt(C.expired)} already expired · ${fmt(C.total)} in use`, cls: "col-span-2 sm:col-span-1" })}
     </div>`;
 
     // ---- severity + certificate bars
     const sevParts = SEVS.map(([k, label, bg, text]) => ({ k, label, bg, text, n: n0(F[k]) }));
     const sevCard = card("Open findings by severity", "warning-diamond",
-      `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(F.total, "#vulns?status=open")}</span><span class="text-[12.5px] text-muted">open on ${plural(F.hosts, "host")}${F.kev ? ` · <a href="#vulns?kev=1&status=open" class="text-crit font-medium hover:underline">${fmt(F.kev)} KEV</a>` : ""}</span></div>`
+      `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(F.total, "#vulns?status=open")}</span><span class="text-[12.5px] text-muted">${F.total_all != null && F.kind !== "all" ? `${F.kind === "passive" ? "passive" : "active"} of ${fmt(F.total_all)} total · ` : ""}open on ${plural(F.hosts, "host")}${F.kev ? ` · <a href="#vulns?kev=1&status=open" class="text-crit font-medium hover:underline">${fmt(F.kev)} KEV</a>` : ""}</span></div>`
       + stackBar(sevParts, F.total, (p) => sevLink(p.k)), more("#vulns?status=open", "All findings"));
     const certParts = CERTS.map(([k, label, bg, text]) => ({ k, label, bg, text, n: n0(C[k]) }));
     const certCard = card("Certificate expiry", "certificate",
       `<div class="flex items-baseline gap-2 mb-3"><span class="text-[24px] font-semibold leading-none">${num(C.total, "#certificates")}</span><span class="text-[12.5px] text-muted">TLS services · days left counted from today</span></div>`
-      + stackBar(certParts, C.total, () => "#certificates"), more("#certificates", "Certificates"));
+      + stackBar(certParts, C.total, (p) => "#certificates?bucket=" + encodeURIComponent(p.k)), more("#certificates", "Certificates"));
 
     // ---- since last scan
     const ST = [
@@ -134,7 +134,9 @@
       ["new_findings", "New findings", "warning", "text-crit"], ["fixed_findings", "Findings fixed", "check-circle", "text-good"],
       ["cert_changes", "Certificate changes", "certificate", "text-serious"], ["service_changes", "Service changes", "swap", "text-info"],
     ];
-    const stats = ST.map(([k, label, icon, tone]) => { const n = n0(S[k]); return `<a href="#changes" class="rounded-xl border border-border px-3 py-2.5 flex items-center gap-2.5 hover:border-borderStrong hover:bg-surface2/60 transition-colors min-w-0">
+    // each tile opens exactly the changes it counts (the scans it summed and its change kinds); it opened every change
+    const chHref = (kinds) => { const q = []; if (seedSel) q.push("target=" + n0(seedSel.id)); if ((S.scan_ids || []).length) q.push("scan=" + S.scan_ids.map(n0).join("|")); if (kinds && kinds.length) q.push("kind=" + kinds.map((x) => String(x).replace(/[^a-z_]/g, "")).join("|")); return "#changes" + (q.length ? "?" + q.join("&") : ""); };
+    const stats = ST.map(([k, label, icon, tone]) => { const n = n0(S[k]); return `<a href="${chHref((S.kinds || {})[k])}" class="rounded-xl border border-border px-3 py-2.5 flex items-center gap-2.5 hover:border-borderStrong hover:bg-surface2/60 transition-colors min-w-0">
         <span class="${n ? tone : "text-muted"}">${ph(icon, "text-[18px]")}</span>
         <span class="min-w-0"><span class="block text-[18px] font-semibold leading-tight tnum ${n ? "text-fg" : "text-muted"}">${n ? "+" : ""}${fmt(n)}</span><span class="block text-[11.5px] text-muted truncate">${label}</span></span></a>`; }).join("");
     const recent = (S.recent || []).map((r) => { const m = devStyle(r.kind === "cert_change" ? "cert_expiring" : r.kind); return `<li class="flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-0.5 py-2 border-b border-border/50 last:border-0 min-w-0">
@@ -148,7 +150,7 @@
        <div class="grid grid-cols-2 sm:grid-cols-4 2xl:grid-cols-8 gap-2">${stats}</div>
        ${recent ? `<div class="mt-4"><div class="text-[12px] font-medium text-fg2 mb-1">Most important changes</div><ul class="grid lg:grid-cols-2 lg:gap-x-6">${recent}</ul></div>`
                 : `<div class="mt-4 rounded-xl bg-surface2 px-4 py-5 text-center text-[12.5px] text-muted">${ls ? "The last scan found nothing new — the surface matches the scan before it." : "Changes appear after the first scan finishes."}</div>`}`,
-      more("#changes", "All changes"));
+      more(chHref(), "All changes"));
 
     // ---- top exposed services
     const riskTone = (r) => r >= 80 ? "text-crit" : r >= 60 ? "text-serious" : r >= 40 ? "text-warn" : "text-muted";
@@ -201,7 +203,7 @@
       <div class="flex items-center gap-2 px-4 sm:px-5 pt-4 pb-3"><span class="text-accent">${ph("crosshair", "text-[16px]")}</span><h2 class="text-[14px] font-semibold flex-1">By seed</h2>${tid ? `<a href="#exposure" class="text-[12px] font-medium text-accent hover:underline">Show all seeds</a>` : ""}</div>
       <div class="overflow-x-auto"><table class="w-full" data-native-filters="1"><thead><tr class="border-y border-border">
         <th class="pl-4 pr-2 py-2">Seed</th><th class="px-2 py-2 text-right">Live hosts</th><th class="px-2 py-2 text-right hidden sm:table-cell">Open ports</th><th class="px-2 py-2 text-right">Critical</th><th class="px-2 py-2 text-right">High</th><th class="px-2 py-2 text-right hidden md:table-cell">KEV</th><th class="px-2 py-2 hidden sm:table-cell">Last scan</th><th class="pl-2 pr-4 py-2 hidden md:table-cell"></th></tr></thead>
-        <tbody>${seedRows || emptyRow(8, "No seeds yet.", ["Add seeds", "#attacksurface?tab=seeds"])}</tbody></table></div>
+        <tbody>${seedRows || emptyRow(8, "No seeds yet.", ["Add seeds", "#seeds"])}</tbody></table></div>
       <div class="px-4 sm:px-5 py-2.5 text-[11.5px] text-muted border-t border-border">Hosts belong to the seed whose scan found them. Click a seed to see its exposure.</div></section>`;
 
     v.innerHTML = `<div class="space-y-4 anim">

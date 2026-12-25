@@ -13,8 +13,8 @@ Everything here is pure (records in, records out) so the unit tests drive it wit
 import re
 
 # ------------------------------------------------------------------ service exposure
-# (id, services (nmap service names, exact), product regex, fallback ports (used only when nmap named no service),
-#  name, severity, cvss, remediation)
+# (id, services (nmap service names, exact), product regex, usual ports (documentation only: a finding needs the
+#  service identified), name, severity, cvss, remediation)
 _DB_FIX = "Keep the database on a private network; allow only the application servers (firewall / security group)."
 EXPOSURE_RULES = (
     ("exposed-docker-api", {"docker"}, r"\bDocker\b", {2375}, "Docker Engine API exposed to the internet", "critical", 9.8,
@@ -109,8 +109,9 @@ def exposure_findings(ports, have=()):
         svc = svc.split("/", 1)[1] if svc.startswith("ssl/") else svc
         prod = " ".join(str(p.get(k) or "") for k in ("product", "extrainfo"))
         for vid, names, prx, fports, name, sev, cvss, fix in EXPOSURE_RULES:
-            hit = svc in {n.lower() for n in names} or (prod.strip() and re.search(prx, prod, re.I)) \
-                or (svc in _UNKNOWN_SVC and p["port"] in fports)
+            # the service nmap (or a banner we read) identified — never the port number: an unidentified 3389 is an
+            # open port, not "RDP exposed" (user rule, Dec 24). `fports` stays only as documentation of the usual port.
+            hit = svc in {n.lower() for n in names} or (prod.strip() and re.search(prx, prod, re.I))
             if not hit:
                 continue
             if vid == "exposed-docker-api" and (p["port"] == 2376 or svc.startswith("docker-s")):
