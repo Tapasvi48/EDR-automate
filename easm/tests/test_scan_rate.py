@@ -234,13 +234,15 @@ class SilentHostSweep(Base):
         self.assertEqual(full, [])
         self.assertIn("two stages", msg)
 
-    def test_one_address_at_the_default_rate_is_two_stage(self):
-        """1 address x 65,535 ports at 1,000 pps is ~66 s, over full_sweep_one_stage_secs (30): a silent address costs
-        a top-port sweep only; one that answers gets every port."""
+    def test_one_address_at_the_default_rate_is_one_pass(self):
+        """1 address x 65,535 ports at 1,000 pps is ~66 s, within full_sweep_one_stage_secs (180): a single address is
+        swept in one masscan pass, with no top-port liveness pre-pass — there is nothing to narrow down on one host,
+        so the pre-pass was a second, redundant masscan. A low rate, where the full sweep is slow, still goes two
+        stages (test_silent_address_at_a_low_rate_gets_top_ports_only)."""
         top, full, _msg = self._scan("45.33.32.9", {})
-        self.assertEqual((top, full), (["45.33.32.9"], []))
+        self.assertEqual((top, full), ([], ["45.33.32.9"]))
         top, full, _msg = self._scan("45.33.32.10", {}, answer={"45.33.32.10": {80: {"masscan"}}})
-        self.assertEqual((top, full), (["45.33.32.10"], ["45.33.32.10"]))
+        self.assertEqual((top, full), ([], ["45.33.32.10"]))
 
     def test_one_address_with_a_generous_time_rule_keeps_one_pass(self):
         top, full, _msg = self._scan("45.33.32.9", {"full_sweep_one_stage_secs": "90"})
