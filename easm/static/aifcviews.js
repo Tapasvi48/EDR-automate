@@ -39,6 +39,8 @@
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const score = sum.score || 0, col = scoreColor(score), lvl = sum.risk_level || "Low";
     const mix = an.severity_mix || {};
+    // the exploitability-ranked queue is vulnerability prioritisation: shown only while vuln_priority_enabled is on
+    const queue = pr.enabled !== false && !(window.prioOn && !prioOn());
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="r7card relative overflow-hidden">
         <div class="absolute inset-0 pointer-events-none" style="background:linear-gradient(105deg,#ffffff 0%,#fdf1ea 55%,rgba(245,198,165,.28) 100%)"></div>
@@ -59,8 +61,8 @@
               <span class="inline-flex items-center gap-1.5">${ph("broadcast", "text-[15px] text-muted")}<b class="tnum">${fmt(sum.exposed_assets || 0)}</b> exposed assets</span>
               <span class="inline-flex items-center gap-1.5 ${sum.trending_up ? "text-crit" : "text-good"}">${ph(sum.trending_up ? "trend-up" : "trend-down", "text-[15px]")}${sum.trending_up ? "Trending up" : "Stable / improving"}</span></div></div></div></div>
 
-      <div class="grid lg:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
-        <div class="r7card overflow-hidden">
+      <div class="grid ${queue ? "lg:grid-cols-[minmax(0,1fr)_360px]" : ""} gap-4 items-start">
+        ${queue ? `<div class="r7card overflow-hidden">
           <div class="px-5 py-4 flex items-center gap-2.5" style="border-bottom:1px solid ${HAIR}">
             <span style="color:${ORANGE}">${ph("list-checks", "text-[18px]")}</span>
             <span class="text-[15px] font-semibold" style="color:${INK}">Prioritised remediation queue</span>
@@ -79,9 +81,9 @@
               <div class="grid place-items-center w-14 h-14 rounded-2xl" style="background:#fdf1ea;color:${ORANGE}">${ph("sparkle", "text-[26px]")}</div>
               <div><div class="text-[14px] font-semibold" style="color:${INK}">No scored assets yet</div>
                 <div class="text-[12.5px] mt-1 max-w-[320px]" style="color:${GRAY}">Run a scan and the ML engine will rank what to fix first.</div></div>
-              <button data-aiscan class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5">${ph("magnifying-glass", "text-[14px]")}Go to scan console</button></div>`}</div>
+              <button data-aiscan class="btn btn-ghost h-9 px-3.5 inline-flex items-center gap-1.5">${ph("magnifying-glass", "text-[14px]")}Go to scan console</button></div>`}</div>` : ""}
 
-        <div class="space-y-4">
+        <div class="${queue ? "space-y-4" : "grid lg:grid-cols-2 gap-4 items-start"}">
           <div class="r7card p-5"><div class="text-[15px] font-semibold mb-3 flex items-center gap-2" style="color:${INK}">${ph("sparkle", "text-[16px]" )}AI insights</div>
             <div class="space-y-2.5">${(ins.rows || []).map((it) => `<button data-aiins="${esc(aiHref(it.href))}" class="w-full text-left rounded-xl border p-3 hover:shadow-sm transition-shadow" style="border-color:${HAIR}">
               <div class="flex items-center gap-2 flex-wrap">${badge(it.severity || "info")}<span class="text-[13.5px] font-medium" style="color:${INK}">${esc(it.title)}</span>${it.metric ? `<span class="ml-auto text-[12px] tnum font-semibold" style="color:${ORANGE}">${fmt(it.metric)}</span>` : ""}</div>

@@ -43,12 +43,20 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import Response
 
-from . import db, ui_risks
+from . import db, priority, ui_risks
 
-router = APIRouter()
+
+def _prio_gate():
+    """Every route here ranks or plans findings by risk: vulnerability prioritisation, which the owner keeps in their
+    VulnManagement product (Dec 24). Off by default (setting vuln_priority_enabled): the routes answer 404."""
+    if not priority.enabled():
+        raise HTTPException(404, "Vulnerability prioritisation is off (setting vuln_priority_enabled)")
+
+
+router = APIRouter(dependencies=[Depends(_prio_gate)])
 
 SEV_RANK = ui_risks.SEV_RANK
 SEV_ORDER = ui_risks.SEV_ORDER

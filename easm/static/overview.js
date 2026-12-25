@@ -1,7 +1,7 @@
 /* overview.js — the Overview (landing page, route `overview`), laid out like an attack-surface command home:
    page title "Attack Surface"; an Emergent threats banner when known-exploited findings appeared since the last scan;
    the "Your Attack Surface" hero (on-premises / cloud split, Total Assets, Total Identities, Admin Identities, since the
-   last scan); Priority Actions; "Your Security Program" ring gauges; the Coverage grid (every scan-tool category with
+   last scan); Top actions (KEV findings, high-risk services, expired certificates); "Your Security Program" ring gauges; the Coverage grid (every scan-tool category with
    its n/m ready ring and a status chip per tool); External Attack Surface tiles; then the insights below (top
    observations, by seed, top ports, trend, evidence source).
    Three API calls: /overview (shared with the shell's status poll, cached on the server), /overview/insights
@@ -325,7 +325,7 @@
     v.innerHTML = `<div class="space-y-4 anim ov-page">
       ${emergentBanner(HM.emergent)}
       ${hero(inv, X.since)}
-      ${secHead("Priority Actions", "#dashboards", "View Dashboards")}
+      ${secHead("Top actions", "#dashboards", "View Dashboards")}
       <div class="grid grid-cols-1 md:grid-cols-3 ${edrCard ? "xl:grid-cols-4" : ""} gap-4 sm:gap-5">
         ${actionCard("shield-warning", kev, "Known-exploited vulnerabilities", "Remediate the CISA KEV findings on your surface first", href("vulns", { kev: 1, evidence: "all" }), kev ? "text-crit" : "text-fg")}
         ${actionCard("plugs-connected", n0(ov.risky_ports), "High-risk services exposed", "Restrict remote desktop, databases and cleartext logins scoring 80 or more", href("qservices", { risky: 1 }))}
