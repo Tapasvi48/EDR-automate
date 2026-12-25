@@ -465,7 +465,7 @@
         <td class="px-2 py-2.5 text-center"><button data-dqdl="${esc(r.key)}" class="size-8 inline-grid place-items-center rounded-md text-fg2 hover:bg-surface2 hover:text-accent" aria-label="Download ${esc(r.name)}">${ph("download-simple", "text-[17px]")}</button></td>
         <td class="pl-2 pr-4 py-2.5 text-right"><button data-dqmenu="${esc(r.key)}" class="size-8 inline-grid place-items-center rounded-md text-fg2 hover:bg-surface2" aria-label="Actions">${ph("dots-three-vertical", "text-[18px]")}</button></td></tr>`).join("")
         : `<tr><td colspan="8" class="px-4 py-10 text-center text-muted">No seed queries match these filters.</td></tr>`;
-      $("#dq-foot", b).textContent = `1 – ${fmt(rows.length)} of ${fmt(rows.length)}`;
+      $("#dq-foot", b).textContent = rows.length ? `1 – ${fmt(rows.length)} of ${fmt(rows.length)}` : "0 of 0";
       const byKey = (k2) => all.find((x) => x.key === k2);
       $("#dq-rows", b).querySelectorAll("[data-dqdl]").forEach((x) => x.onclick = () => download(`/discovery/queries/${x.dataset.dqdl}/download`, byKey(x.dataset.dqdl).name));
       $("#dq-rows", b).querySelectorAll("[data-dqview]").forEach((x) => x.onclick = () => openQueryValues(byKey(x.dataset.dqview)));

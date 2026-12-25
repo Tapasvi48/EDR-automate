@@ -34,7 +34,10 @@
       <span class="flex gap-1.5"><button data-${attr}="${Math.max(0, offset - limit)}" ${offset ? "" : "disabled"} class="btn btn-ghost h-8 px-2.5 disabled:opacity-40">${ph("caret-left", "text-[13px]")}</button>
       <button data-${attr}="${offset + limit}" ${offset + limit < total ? "" : "disabled"} class="btn btn-ghost h-8 px-2.5 disabled:opacity-40">${ph("caret-right", "text-[13px]")}</button></span></div>`;
   const loading = () => `<div class="py-12 grid place-items-center text-muted">${ph("circle-notch", "spin text-[22px]")}</div>`;
-  const debounce = (fn, ms = 280) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+  // a search typed just before leaving the page is dropped: it used to fire on the next page (Scan Records pulled the
+  // reader back to the list, Logbook / Domain security rewrote the new page's address)
+  const debounce = (fn, ms = 280) => { let t; return (...a) => { clearTimeout(t); const r = state.route, src = a[0] && a[0].target;
+    t = setTimeout(() => { if (state.route !== r || (src && src.isConnected === false)) return; fn(...a); }, ms); }; };
   const copyText = async (t) => { try { await navigator.clipboard.writeText(t); toast("Copied"); } catch { toast("Copy is not allowed here", true); } };
   const download = (name, text) => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
 
@@ -493,6 +496,7 @@
       const more = $("#lb-more", list); if (more) more.onclick = async () => { more.disabled = true; offset += 50; const d = await api(`/ops/logbook?${qs({ ...f, offset, limit: 50 })}`).catch(() => null); if (d) { rows = rows.concat(d.rows); total = d.total; } paintList(); };
     };
     const reload = async () => {
+      if (viewStale(v)) return;
       url(); offset = 0; exp.clear();
       $("#lb-list", v).innerHTML = loading();
       let d;
@@ -771,6 +775,7 @@
         <div class="card overflow-hidden"><div class="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2" id="ds-head"></div><div id="ds-body">${loading()}</div></div>
         <div id="ds-note" class="text-[11.5px] text-muted px-1"></div></div></div>`;
     const load = async () => {
+      if (!v.isConnected) return;   // a debounced search after leaving the page must not rewrite the new page's address
       url();
       try { d = await api(`/ops/domain-security?${qs({ q: f.q, check: f.check, status: f.status, severity: f.severity, limit: 200 })}`); }
       catch (e) { $("#ds-body", v).innerHTML = `<div class="p-4 text-crit text-[12.5px]">${esc(e.message)}</div>`; return; }

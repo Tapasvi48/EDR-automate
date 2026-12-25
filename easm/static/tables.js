@@ -526,7 +526,7 @@
       });
     };
     const load = async () => {
-      const bodyEl = $("#q-body", v); if (!bodyEl) return;
+      const bodyEl = $("#q-body", v); if (!bodyEl || !v.isConnected) return;   // a search typed just before leaving the page
       syncUrl();
       const my = ++seq;
       if (allBuilt.length) bodyEl.style.opacity = ".55";
