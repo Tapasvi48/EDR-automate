@@ -157,3 +157,36 @@ class ImportKeepsTriage(ApiBase):
         rows = db.rows("SELECT status, miss_count FROM vulns WHERE ip='198.18.0.9'")
         self.assertEqual({(r["status"], r["miss_count"]) for r in rows}, {("open", 0)})
         self.assertGreater(db.one("SELECT risk FROM hosts WHERE ip='198.18.0.9'")["risk"], 0)
+
+
+class SettingsThatBrokeScans(ApiBase):
+    """Settings the scan code reads with int() / float() or hands to nmap were stored unchecked: "abc" in
+    ident_host_timeout or identity_wait ended every scan with an error, and nmap refuses a version intensity above 9.
+    "inf" in any numeric setting answered 500."""
+
+    def put(self, **kw):
+        return self.client().put("/api/easm/settings", json=kw)
+
+    def test_bad_numbers_are_refused(self):
+        for k, v in (("ident_host_timeout", "abc"), ("identity_wait", "x"), ("ident_max_ports", "-1"),
+                     ("ident_version_intensity", "12"), ("nuclei_template_days", "0"), ("nmap_script_timeout", "abc"),
+                     ("nmap_version_intensity", "12"), ("nmap_version_intensity", "fast"), ("fast_rate", "inf"),
+                     ("outside_connect_timeout", "soon")):
+            with self.subTest(k=k, v=v):
+                self.assertEqual(self.put(**{k: v}).status_code, 400)
+        self.assertEqual(db.get_settings()["identity_wait"], db.DEFAULT_SETTINGS["identity_wait"])
+
+    def test_good_values_still_save(self):
+        r = self.put(ident_host_timeout="90", identity_wait="0", nmap_script_timeout="", nmap_version_intensity="light")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.put(nmap_version_intensity="7", nmap_script_timeout="30").status_code, 200)
+        s = db.get_settings()
+        self.assertEqual((s["ident_host_timeout"], s["nmap_version_intensity"], s["nmap_script_timeout"]), ("90", "7", "30"))
+
+    def test_profile_tuning_checks_the_version_intensity(self):
+        from easm import policy
+        self.assertEqual(policy.validate_tuning({"nmap_version_intensity": "light"}), ({"nmap_version_intensity": "light"}, []))
+        self.assertEqual(policy.validate_tuning({"nmap_version_intensity": 7}), ({"nmap_version_intensity": "7"}, []))
+        clean, errs = policy.validate_tuning({"nmap_version_intensity": 50})
+        self.assertIsNone(clean)
+        self.assertTrue(errs)

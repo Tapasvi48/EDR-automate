@@ -711,6 +711,15 @@ def validate_tuning(tuning):
                 continue
             out[k] = ",".join(str(int(x)) for x in dict.fromkeys(parts))
             continue
+        if k == "nmap_version_intensity":
+            # nmap -sV takes --version-light, its full default, or --version-intensity 0-9; a larger number made nmap
+            # refuse to start, so every host's verification failed on that profile's runs
+            iv = str(v).strip().lower()
+            if isinstance(v, bool) or not (iv in ("light", "full") or (iv.isdigit() and int(iv) <= 9)):
+                errs.append(f"tuning: {k} must be light, full or a number 0-9")
+                continue
+            out[k] = iv
+            continue
         if isinstance(v, bool):
             errs.append(f"tuning: {k} must be a whole number")
             continue

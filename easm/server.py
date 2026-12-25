@@ -4092,18 +4092,27 @@ _ENUM_SETTINGS = {
 _URL_SETTINGS = ("webhook_url", "teams_webhook_url", "splunk_hec_url", "nessus_url", "jira_url", "servicenow_url", "siem_webhook_url")
 
 
+def _validate_setting_num(k, sv, lo, hi):
+    try:
+        n = int(float(sv))
+    except (ValueError, OverflowError):
+        raise HTTPException(400, f"{k} must be a number")
+    if not lo <= n <= hi:
+        raise HTTPException(400, f"{k} must be between {lo} and {hi}")
+    return str(n)
+
+
 def _validate_setting(k, v):
     """Normalised string value for one setting, or HTTPException(400)."""
     sv = str(v if v is not None else "").strip()
     if k in _NUM_SETTINGS:
-        lo, hi = _NUM_SETTINGS[k]
-        try:
-            n = int(float(sv))
-        except ValueError:
-            raise HTTPException(400, f"{k} must be a number")
-        if not lo <= n <= hi:
-            raise HTTPException(400, f"{k} must be between {lo} and {hi}")
-        return str(n)
+        return _validate_setting_num(k, sv, *_NUM_SETTINGS[k])
+    if k in _OPT_NUM_SETTINGS:
+        return _validate_setting_num(k, sv, *_OPT_NUM_SETTINGS[k]) if sv else ""
+    if k == "nmap_version_intensity":   # light | full | 0-9; empty = by nmap mode
+        if sv.lower() in ("", "light", "full") or (sv.isdigit() and int(sv) <= 9):
+            return sv.lower()
+        raise HTTPException(400, "nmap_version_intensity must be light, full or a number 0-9 (empty = by nmap mode)")
     if k in _ENUM_SETTINGS:
         if sv.lower() not in _ENUM_SETTINGS[k]:
             raise HTTPException(400, f"{k} must be one of {', '.join(_ENUM_SETTINGS[k])}")
@@ -5004,6 +5013,18 @@ from . import opsapi, reports as _reports, workflow as _wf  # noqa: E402
 app.include_router(opsapi.router)
 _NUM_SETTINGS.update(opsapi.NUM_SETTINGS)
 _NUM_SETTINGS.update(priority.NUM_SETTINGS)
+# Numbers the scan code reads with int() / float() and passes to a tool. Stored unchecked, "abc" ended every scan at
+# that step (ident_host_timeout, identity_wait), the nuclei template refresh (nuclei_template_days), and an intensity of
+# 12 made nmap refuse to start (it takes 0-9).
+_NUM_SETTINGS.update({
+    "ident_host_timeout": (10, 7200), "ident_max_ports": (0, 1000), "ident_version_intensity": (0, 9),
+    "identity_wait": (0, 3600), "nuclei_template_days": (1, 365), "outside_connect_timeout": (1, 120),
+    "outside_backoff_seconds": (0, 86400), "assetfinder_timeout": (1, 3600), "curl_timeout": (1, 600),
+    "dig_timeout": (1, 3600), "gau_timeout": (1, 3600), "nikto_timeout": (5, 3600), "openssl_timeout": (1, 600),
+    "screenshot_timeout": (1, 600), "sslscan_timeout": (5, 3600), "wafw00f_timeout": (5, 3600),
+    "whatweb_timeout": (5, 3600)})
+# settings whose empty value means "by nmap mode": empty, or a number in range
+_OPT_NUM_SETTINGS = {"nmap_script_timeout": (1, 3600)}
 
 
 @app.on_event("startup")
