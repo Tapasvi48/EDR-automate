@@ -3726,8 +3726,8 @@ const VIEWS = {
       <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-colkey="vulns-v3" data-native-filters="1" class="vuln-table w-full min-w-[1080px] table-fixed text-[13px]"><thead><tr class="border-b border-border bg-[#fafbfc] text-left">
         <th style="width:3.5%" class="pl-4 pr-1 py-3"><input id="v-all" type="checkbox" class="size-4 accent-[#2b4bf2]"/></th>
         ${th("Severity", "severity", "pl-2 pr-2", "width:7.5%")}${th("CVE", "cve", "px-2", "width:10.5%")}${th("Finding", "finding", "px-2")}${th("Asset", "asset", "px-2", "width:13%")}
-        ${th("Exploit", "exploit", "px-2", "width:6.5%")}${th("Tags", "category", "px-2", "width:8%")}${th("First seen", "first", "px-2", "width:6.5%")}${th("Last seen", "last", "px-2", "width:6.5%")}
-        ${th("Source", "source", "px-2", "width:6.5%")}${th("Status", "status", "pl-2 pr-3", "width:10%")}</tr></thead><tbody id="v-body"></tbody></table></div>
+        ${th("Exploit", "exploit", "px-2", "width:6.5%")}${th("Tags", "category", "px-2", "width:8%")}${th("First seen", "first", "px-2", "width:6%")}${th("Last seen", "last", "px-2", "width:6%")}
+        ${th("Source", "source", "px-2", "width:8%")}${th("Status", "status", "pl-2 pr-3", "width:9.5%")}</tr></thead><tbody id="v-body"></tbody></table></div>
         <div id="v-pager" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
     if (window.REMED) REMED.vulnHeader(v);   // remed.js: risk header, funnel and the Unified / Prioritized / Plans tabs
     let timer, vFacets = {}, vSig = null, vLast = null, vReplace = false;
@@ -3844,7 +3844,9 @@ const VIEWS = {
         ...Object.entries(F.cf || {}).filter(([, x]) => x).map(([p, x]) => { const c = p.slice(3), nm = { name: "Finding", asset: "Asset", cve: "CVE" }[c] || c, vs = String(x).split("|").map((y) => (y === "__empty__" ? "(blank)" : y));
           return chipB(p.startsWith("cq_") ? `${nm} contains “${x}”` : `${nm}: ${vs.slice(0, 2).join(", ")}${vs.length > 2 ? ` +${vs.length - 2}` : ""}`, () => { delete F.cf[p]; }); }),
       ];
-      $("#v-chips").innerHTML = chips.length ? chips.map((ch, i) => `<button data-chip="${i}" class="inline-flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-full border border-accent/30 bg-accent/[.07] text-[12px] text-accent hover:bg-accent/15 transition-colors">${esc(ch.label)}${ph("x", "text-[11px]")}</button>`).join("")
+      // the same pill as every other table (tables.js .aq-pill): muted key, value cut with "…", a remove button
+      const kv = (l) => { const m = /^(.+?) contains (“.*”)$/.exec(l) || /^([^:]{1,40}): (.*)$/.exec(l); return m ? [m[1] + (/ contains /.test(l) && !l.includes(": ") ? " contains" : ""), m[2]] : ["", l]; };
+      $("#v-chips").innerHTML = chips.length ? chips.map((ch, i) => { const [k, val] = kv(ch.label); return `<span class="aq-pill" title="${esc(ch.label)}">${k ? `<span class="k">${esc(k)}</span>` : ""}<span class="v">${esc(val)}</span><button type="button" class="x" data-chip="${i}" aria-label="Remove filter ${esc(ch.label)}">${ph("x-circle", "text-[14px]")}</button></span>`; }).join("")
         + `<button id="v-clear" class="h-7 px-2 text-[12px] text-muted hover:text-fg">Clear all</button>` : "";
       $("#v-chips").querySelectorAll("[data-chip]").forEach((b) => b.onclick = () => { chips[+b.dataset.chip].clear(); F.page = 1; refresh(); });
       const clr = $("#v-clear"); if (clr) clr.onclick = () => { Object.assign(F, { ...DEF, evidence: F.evidence, status: ["open"], severity: [], engines: [], category: [], exploit: [], ex: {}, cf: {} }); $("#v-q").value = ""; refresh(); };
@@ -3868,7 +3870,7 @@ const VIEWS = {
           <td data-open="${r.id}" class="cell-wrap px-2 py-3.5 cursor-pointer group"><div class="flex items-start gap-x-1 min-w-0">${r.kev ? `<span class="shrink-0 mt-0.5">${kev()}</span>` : ""}<span class="text-[13.5px] font-medium leading-snug whitespace-normal break-words line-clamp-2 group-hover:text-accent transition-colors" title="${esc(r.name)}">${esc(r.name)}</span></div>
             <div class="text-[12px] text-muted mt-1 leading-snug whitespace-normal break-words line-clamp-1" title="${esc(r.remediation || "")}">${esc(r.remediation || (cve ? "" : r.vuln_id))}</div>
             ${String(r.name || "").length > 110 || String(r.remediation || "").length > 90 ? `<span class="inline-block mt-0.5 text-[12px] font-medium text-accent group-hover:underline">See more</span>` : ""}</td>
-          <td class="px-2 py-3.5"><div class="whitespace-nowrap truncate" title="${esc(r.ip + (r.port ? ":" + r.port : ""))}">${ipLink(r.ip, r.port ? `<span class="font-mono text-[12px] text-muted">:${r.port}</span>` : "")}</div><div class="text-[11.5px] text-muted mt-0.5 truncate" title="${esc(r.hostname || r.asn || "")}">${esc(r.hostname || r.asn || "")}</div></td>
+          <td class="px-2 py-3.5"><div class="whitespace-nowrap truncate" title="${esc(r.ip + (r.port ? ":" + r.port : ""))}">${ipLink(r.ip)}</div><div class="text-[11.5px] text-muted mt-0.5 truncate" title="${esc((r.port ? "port " + r.port + " · " : "") + (r.hostname || r.asn || ""))}">${r.port ? `<span class="font-mono">:${r.port}</span>${r.hostname || r.asn ? " · " : ""}` : ""}${esc(r.hostname || r.asn || "")}</div></td>
           <td class="px-2 py-3.5 whitespace-nowrap">${exploitCell}</td>
           <td class="px-2 py-3.5"><div class="flex flex-wrap items-center gap-1">${tags}</div></td>
           <td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.first_seen)}</td><td class="px-2 py-3.5 text-fg2 tnum whitespace-nowrap">${dshort(r.last_seen)}</td>

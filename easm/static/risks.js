@@ -164,9 +164,9 @@
     // fixed layout: the Risk column takes what is left, so an expanded row never pushes the table wider than the card
     const COLS = [
       ["", "", "w-[34px] pl-3 pr-0"], ["severity", "Severity", "pl-1 pr-2 w-[92px] hidden sm:table-cell"], ["name", "Risk", "px-2"],
-      ["category", "Category", "px-2 w-[124px] hidden lg:table-cell"], ["affected", "Affected", "px-2 w-[78px] text-right"],
-      ["open", "Open", "px-2 w-[70px] text-right hidden md:table-cell"], ["accepted", "Accepted", "px-2 w-[80px] text-right hidden xl:table-cell"],
-      ["fixed", "Fixed", "px-2 w-[62px] text-right hidden xl:table-cell"], ["epss", "EPSS", "px-2 w-[70px] text-right hidden lg:table-cell"],
+      ["category", "Category", "px-2 w-[122px] hidden lg:table-cell"], ["affected", "Affected", "px-2 w-[92px] text-right"],
+      ["open", "Open", "px-2 w-[74px] text-right hidden md:table-cell"], ["accepted", "Accepted", "px-2 w-[96px] text-right hidden xl:table-cell"],
+      ["fixed", "Fixed", "px-2 w-[70px] text-right hidden xl:table-cell"], ["epss", "EPSS", "px-2 w-[72px] text-right hidden lg:table-cell"],
       ["first_seen", "First seen", "px-2 w-[110px] hidden 2xl:table-cell"], ["last_seen", "Last seen", "px-2 w-[96px] hidden md:table-cell"],
       ["sla", "SLA", "pl-2 pr-4 w-[104px] hidden lg:table-cell"],
     ];

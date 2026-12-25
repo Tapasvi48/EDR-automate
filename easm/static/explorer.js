@@ -116,9 +116,8 @@
     sel.forEach((v) => { if (!list.some((e) => String(e.value) === v)) list.push({ value: v, n: 0 }); });   // a picked value the slice no longer has
     const max = Math.max(1, ...list.map((e) => e.n || 0));
     const rows = (flt) => list.filter((e) => !flt || fmtVal(key, e).toLowerCase().includes(flt)).map((e) => `<label class="relative flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-surface2 cursor-pointer">
-        <span class="absolute left-0 bottom-0.5 h-[2px] rounded-full bg-accent/25" style="width:${Math.round(((e.n || 0) / max) * 100)}%"></span>
         <input type="${d.single ? "radio" : "checkbox"}" name="exf-${key}" value="${esc(e.value)}" ${sel.has(String(e.value)) ? "checked" : ""} class="size-4 accent-[#2b4bf2] shrink-0"/>
-        <span class="truncate flex-1 ${d.mono ? "font-mono text-[12px]" : ""}" title="${esc(fmtVal(key, e))}">${esc(fmtVal(key, e))}</span><span class="tnum text-[12px] text-muted">${fmt(e.n || 0)}</span></label>`).join("")
+        <span class="truncate flex-1 ${d.mono ? "font-mono text-[12px]" : ""}" title="${esc(fmtVal(key, e))}">${esc(fmtVal(key, e))}</span><span class="aq-meter" aria-hidden="true"><i style="width:${Math.max(4, Math.round(((e.n || 0) / max) * 100))}%"></i></span><span class="aq-cnt">${fmt(e.n || 0)}</span></label>`).join("")
       || `<div class="px-2 py-3 text-[12px] text-muted">No values in this result.</div>`;
     const pop = qsMenu(anchor, `<div class="px-2 pt-1.5 pb-1 flex items-center justify-between"><span class="text-[11px] font-semibold uppercase tracking-wide text-muted">${esc(d.label)}</span><span class="text-[11px] text-muted">count in the current result</span></div>
       ${list.length > 8 ? `<div class="px-1.5 pb-1"><input data-exfq placeholder="Find a value" class="h-8 w-full rounded-md border border-border px-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></div>` : ""}

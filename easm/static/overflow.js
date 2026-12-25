@@ -235,7 +235,7 @@
         // the widest text columns (water-filling) until the excess is gone; no column goes below its header
         ths.forEach((h) => h.classList.add("ovf-thwrap"));
         // a column whose usual value is short (addresses, dates) keeps that value whole; only the long tail is cut.
-        // When that is still too wide (a dozen columns), a second pass keeps only values up to ~120 px (an IPv4 address) whole.
+        // When that is still too wide (a dozen columns), a second pass keeps only values up to ~132 px (an IPv4 address with its status dot) whole.
         const level = (keep) => {
           const floor = {}; text.forEach((i) => { floor[i] = Math.max(FLOOR, thMin(ths[i]), Math.min(MED[i], keep)); });
           const out = Object.assign({}, caps);
@@ -253,7 +253,7 @@
           return { out, left };
         };
         let r = level(220);
-        if (r.left > 1) r = level(120);
+        if (r.left > 1) r = level(132);
         if (r.left > 1 && !wide) r = level(0);       // a small card (a widget, a panel): cut values rather than scroll
         Object.assign(caps, r.out);
       }

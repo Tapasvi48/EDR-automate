@@ -235,7 +235,10 @@
     .ovf-plus:hover { background: rgb(var(--c-accent) / .16); }
     .ovf-hid { display: none !important; }
     /* table cells cut by the fitter: ellipsis + tooltip + an expand button */
-    html body table td.ovf-cut { overflow: hidden; text-overflow: ellipsis; padding-right: 26px !important; }
+    html body table td.ovf-cut { overflow: hidden; text-overflow: ellipsis; }
+    /* the expand button floats over the cell end on row hover (no room reserved, so a cut IP keeps its last octet);
+       on touch screens, where it is always shown, the cell keeps room for it */
+    @media (hover: none) { html body table td.ovf-cut { padding-right: 26px !important; } }
     /* :where() keeps these at zero specificity, so a cell's own Tailwind classes (block, max-w-…) still win */
     :where(td.ovf-cut) > :where(:not(.ovf-more):not(input):not(select):not(button):not(.ph):not(i):not(svg)) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
     :where(td.ovf-cut) > :where(span:not(.ph), a, code, b, strong) { display: inline-block; vertical-align: middle; }
@@ -252,7 +255,7 @@
     th.ovf-thwrap .aq-fbtn { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); margin: 0; }
     th.ovf-thwrap .srt:not(.on) { position: absolute; right: 27px; top: 50%; transform: translateY(-50%); margin: 0; display: none; background: rgb(var(--c-thead, var(--c-surface2))); border-radius: 4px; }
     th.ovf-thwrap:hover .srt:not(.on) { display: inline-flex; }
-    .ovf-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); opacity: 0; transition: opacity .12s; z-index: 2; }
+    .ovf-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; color: rgb(var(--c-fg2)); background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); box-shadow: -6px 0 6px -2px rgb(var(--c-surface)); opacity: 0; transition: opacity .12s; z-index: 2; }
     tr:hover .ovf-more, .ovf-more:focus-visible, td:focus-within > .ovf-more { opacity: 1; }
     .ovf-more:hover { color: rgb(var(--c-accent)); border-color: rgb(var(--c-accent) / .5); }
     @media (hover: none) { .ovf-more { opacity: .9; } }

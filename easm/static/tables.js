@@ -40,10 +40,10 @@
       .aq-ico:hover { background: rgb(var(--c-surface2)); color: rgb(var(--c-fg)); }
       .aq-ico[aria-pressed="true"] { color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .1); }
       .aq-sep { width: 1px; height: 18px; background: rgb(var(--c-border)); margin: 0 4px; flex-shrink: 0; }
-      .aq-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 4px 0 10px; border-radius: 999px; font-size: 12px; background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg)); max-width: 420px; }
+      .aq-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 4px 0 10px; border-radius: 999px; font-size: 12px; background: rgb(var(--c-surface2)); border: 1px solid rgb(var(--c-border)); color: rgb(var(--c-fg)); max-width: min(420px, 100%); min-width: 0; }
       .aq-pill:hover { border-color: rgb(var(--c-borderStrong)); }
       .aq-pill .k { color: rgb(var(--c-muted)); white-space: nowrap; }
-      .aq-pill .v { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+      .aq-pill .v { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; min-width: 0; }
       .aq-pill .not { color: rgb(var(--c-crit)); font-weight: 600; }
       .aq-pill button.x { width: 18px; height: 18px; display: grid; place-items: center; border-radius: 999px; color: rgb(var(--c-muted)); }
       .aq-pill button.x:hover { background: rgb(var(--c-border)); color: rgb(var(--c-fg)); }
@@ -96,8 +96,13 @@
       .aq-pop { position: fixed; z-index: 96; width: 320px; background: rgb(var(--c-surface)); border: 1px solid rgb(var(--c-border)); border-radius: 10px; box-shadow: 0 12px 32px -8px rgba(16,24,40,.28); font-size: 13px; color: rgb(var(--c-fg)); }
       .aq-pop .row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
       .aq-pop .row:hover { background: rgb(var(--c-surface2)); }
+      /* the share of a value in a filter list: a small meter beside its count (it used to be a 2 px bar under every
+         row, which read as an underline) */
+      .aq-meter { width: 30px; height: 4px; border-radius: 999px; background: rgb(var(--c-border) / .8); overflow: hidden; flex-shrink: 0; display: inline-block; }
+      .aq-meter > i { display: block; height: 100%; border-radius: 999px; background: rgb(var(--c-accent) / .55); }
+      .aq-cnt { min-width: 28px; text-align: right; font-size: 11.5px; color: rgb(var(--c-muted)); font-variant-numeric: tabular-nums; flex-shrink: 0; }
       .aq-only { opacity: 0; font-size: 11px; font-weight: 600; color: rgb(var(--c-accent)); padding: 0 4px; border-radius: 4px; }
-      .aq-pop .row:hover .aq-only, .aq-only:focus-visible { opacity: 1; } .aq-only:hover { text-decoration: underline; }
+      .aq-pop .row:hover .aq-only, .aq-only:focus-visible { opacity: 1; } .aq-only:hover { background: rgb(var(--c-accent) / .1); }
       .aq-fbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
       .aq-qchip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px 0 9px; border-radius: 6px; font-size: 12.5px; font-weight: 500; color: rgb(var(--c-fg2)); border: 1px solid rgb(var(--c-border)); background: rgb(var(--c-surface)); white-space: nowrap; }
       .aq-qchip:hover { border-color: rgb(var(--c-borderStrong)); color: rgb(var(--c-fg)); }
@@ -184,8 +189,7 @@
           ${o.gap && on && not ? `<span class="text-crit -ml-1">${ph("x-square", "text-[14px]")}</span>` : ""}
           <span class="flex-1 min-w-0 truncate ${o.mono ? "font-mono text-[12px]" : ""} ${String(e.value) === "__empty__" ? "text-muted italic" : ""}" title="${esc(lab(e))}">${esc(lab(e))}</span>
           ${o.single ? "" : `<button type="button" data-only="${esc(e.value)}" class="aq-only" title="Show only this value">Only</button>`}
-          ${e.n != null ? `<span class="tnum text-[11.5px] text-muted">${fmt(e.n)}</span>` : ""}
-          ${e.n != null ? `<span class="absolute left-2.5 right-2.5 bottom-0.5 h-[2px] rounded-full bg-accent/15"><span class="block h-full rounded-full bg-accent/40" style="width:${Math.round((+e.n || 0) / max * 100)}%"></span></span>` : ""}</label>`; }).join("")
+          ${e.n != null ? `<span class="aq-meter" aria-hidden="true"><i style="width:${Math.max(4, Math.round((+e.n || 0) / max * 100))}%"></i></span><span class="aq-cnt">${fmt(e.n)}</span>` : ""}</label>`; }).join("")
         || `<div class="px-3 py-4 text-[12.5px] text-muted">No values${flt ? " match" : " in this result"}.${flt && canContains ? " Use the text match above." : ""}</div>`;
       note.textContent = meta && meta.truncated ? `Showing ${fmt(vals.length)} of ${fmt(meta.distinct)} values — type to narrow.` : (meta && meta.distinct > 8 ? `${fmt(meta.distinct)} values` : "");
       pop.querySelector("[data-pc]").textContent = sel.size ? `${fmt(sel.size)} selected` : "";
