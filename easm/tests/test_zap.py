@@ -57,6 +57,31 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(ctx["includePaths"], [r"https://10\.0\.0\.5:443.*"])   # same site only
         self.assertFalse(plan["env"]["parameters"]["failOnError"])
 
+    def test_a_partial_report_follows_the_spider_when_asked(self):
+        plan = yaml.safe_load(enrich.zap_plan("http://10.0.0.5:80", "/tmp/w", "zap-report.json",
+                                              partial_file="zap-report-spider.json"))
+        kinds = [j["type"] for j in plan["jobs"]]
+        self.assertEqual(kinds, ["passiveScan-config", "spider", "report", "passiveScan-wait", "report"])
+        self.assertEqual(plan["jobs"][2]["parameters"]["reportFile"], "zap-report-spider.json")
+        self.assertEqual(plan["jobs"][-1]["parameters"]["reportFile"], "zap-report.json")
+        self.assertEqual(plan["jobs"][2]["risks"], plan["jobs"][-1]["risks"])
+        self.assertNotIn("spiderAjax", kinds)
+        self.assertNotIn("activeScan", kinds)
+
+    def test_bounded_page_sizes_and_request_timeout(self):
+        plan = yaml.safe_load(enrich.zap_plan("http://10.0.0.5:80", "/tmp/w", "r.json"))
+        self.assertEqual(plan["jobs"][0]["parameters"]["maxBodySizeInBytesToScan"], 1048576)
+        spider = plan["jobs"][1]["parameters"]
+        self.assertEqual(spider["maxParseSizeBytes"], 1048576)
+        self.assertEqual((spider["maxDepth"], spider["maxChildren"], spider["threadCount"]), (3, 50, 4))
+        self.assertIn(f"network.connection.timeoutInSecs={enrich.ZAP_REQUEST_TIMEOUT}", enrich.ZAP_CONFIG)
+
+    def test_the_minimum_time_limit_holds_the_spider_phase(self):
+        """JVM start + the one-minute spider + one request timeout + the report and exit fit in the floor."""
+        self.assertGreaterEqual(enrich.ZAP_MIN_TIMEOUT, enrich.ZAP_STARTUP_SECS + enrich.ZAP_SPIDER_MINUTES * 60
+                                + enrich.ZAP_REQUEST_TIMEOUT)
+        self.assertLessEqual(enrich.ZAP_MIN_TIMEOUT, 180)   # the default zap_timeout stays valid
+
     def test_info_alerts_are_reported_only_when_asked(self):
         plan = yaml.safe_load(enrich.zap_plan("http://10.0.0.5:80", "/tmp/w", "r.json", include_info=True))
         self.assertIn("info", plan["jobs"][-1]["risks"])
@@ -98,6 +123,12 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(enrich.zap_items(None, 80), [])
         self.assertEqual(enrich.zap_items([], 80), [])
         self.assertEqual(len(enrich.zap_items({"site": {"alerts": [{"pluginid": "1", "riskcode": "3"}]}}, 80)), 1)
+
+    def test_version_only_cve_alerts_are_not_findings(self):
+        rep = {"site": [{"alerts": [
+            {"pluginid": "20020", "alert": "Apache HTTP Server Version with Known Vulnerabilities", "riskcode": "3"},
+            {"pluginid": "10036", "alert": "Server Leaks Version Information", "riskcode": "1"}]}]}
+        self.assertEqual([v["vuln_id"] for v in enrich.zap_items(rep, 80)], ["zap-10036"])
 
     def test_long_solution_is_cut(self):
         rep = {"site": [{"alerts": [{"pluginid": "7", "alert": "x", "riskcode": "3", "solution": "<p>" + "word " * 200 + "</p>"}]}]}
@@ -142,6 +173,17 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(scanner._artifact_tool(["/usr/local/bin/zap.sh", "-cmd"]), "zap")
         self.assertEqual(scanner._artifact_tool(["/usr/bin/java", "-version"]), "java")
         self.assertEqual(scanner._artifact_ip(cmd), "")   # ZAP's own listen address is not the target
+
+    def test_the_stale_install_warning_is_not_shown(self):
+        err = ("Found Java version 21.0.5\nThis ZAP installation is over a year old - its probably very out of date\n"
+               "Job spider found 6 URLs\n")
+        with mock.patch("easm.jobctx.current", return_value={"phase": "web"}), \
+                mock.patch.object(scanner, "_record_artifact") as rec:
+            enrich._artifact(["/usr/bin/java", "-jar", "/opt/zap/zap-2.17.1.jar"], 0.0, 0, "out\n", err)
+        _cmd, _started, _code, out, kept = rec.call_args.args[:5]
+        self.assertEqual(out, "out\n")
+        self.assertNotIn("over a year old", kept)
+        self.assertIn("Found Java version 21.0.5\nJob spider found 6 URLs", kept)
 
     def test_version_is_read_from_the_jar(self):
         with tempfile.TemporaryDirectory() as d:
@@ -211,6 +253,54 @@ class ProbeTests(unittest.TestCase):
         with mock.patch.object(enrich, "_run", side_effect=fake):
             self.assertEqual(enrich.zap_probe("10.0.0.5", 80, "http", timeout=5, include_info=False), [])
         self.assertEqual(self.sink, {"zap"})
+
+    def test_a_short_time_limit_is_raised_to_the_floor(self):
+        fake = self._writes_report(REPORT)
+        with mock.patch.object(enrich, "_run", side_effect=fake):
+            enrich.zap_probe("10.0.0.5", 443, "https", timeout=30, include_info=False)
+        self.assertEqual(fake.calls[0]["timeout"], enrich.ZAP_MIN_TIMEOUT)
+        self.assertEqual([j["type"] for j in fake.calls[0]["plan"]["jobs"]].count("report"), 2)
+
+    def test_a_run_cut_during_the_passive_wait_keeps_the_spider_report(self):
+        """Only the report after the spider exists (the limit ended ZAP in the passive wait): its alerts are kept,
+        the engine counts as not having answered (nothing is closed by it) and a note says so."""
+        def cut(cmd, timeout=120, engine=None, cwd=None, env=None, **_):
+            plan = yaml.safe_load(open(cmd[-1]))
+            rep = plan["jobs"][2]["parameters"]
+            with open(os.path.join(rep["reportDir"], rep["reportFile"]), "w") as fh:
+                json.dump(REPORT, fh)
+            self.sink.add("zap")   # what _run does on a timeout
+            return "Job spider found 9 URLs\n"
+        notes = []
+        tok = enrich._note_sink.set(notes)
+        try:
+            with mock.patch.object(enrich, "_run", side_effect=cut):
+                got = enrich.zap_probe("10.0.0.5", 443, "https", timeout=150, include_info=False)
+        finally:
+            enrich._note_sink.reset(tok)
+        self.assertEqual({v["vuln_id"] for v in got}, {"zap-10202", "zap-10054"})
+        self.assertEqual(self.sink, {"zap"})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("during the passive wait: 2 alerts kept", notes[0]["text"])
+
+    def test_the_final_report_wins_over_the_spider_report(self):
+        def both(cmd, timeout=120, engine=None, cwd=None, env=None, **_):
+            plan = yaml.safe_load(open(cmd[-1]))
+            for job, rep in ((plan["jobs"][2], {"site": []}), (plan["jobs"][-1], REPORT)):
+                p = job["parameters"]
+                with open(os.path.join(p["reportDir"], p["reportFile"]), "w") as fh:
+                    json.dump(rep, fh)
+            return "Job spider found 9 URLs\n"
+        with mock.patch.object(enrich, "_run", side_effect=both):
+            got = enrich.zap_probe("10.0.0.5", 443, "https", timeout=150, include_info=False)
+        self.assertEqual({v["vuln_id"] for v in got}, {"zap-10202", "zap-10054"})
+        self.assertEqual(self.sink, set())
+
+    def test_run_asks_for_partial_output(self):
+        fake = self._writes_report(REPORT)
+        with mock.patch.object(enrich, "_run", side_effect=fake) as run:
+            enrich.zap_probe("10.0.0.5", 443, "https", timeout=150, include_info=False)
+        self.assertTrue(run.call_args.kwargs.get("partial"))
 
     def test_not_installed_runs_nothing(self):
         with mock.patch.object(sources, "tool_exe", return_value=None), mock.patch.object(enrich, "_run") as run:

@@ -184,7 +184,9 @@ def _artifact(cmd, started, code, out="", err="", **kw):
     if jobctx.current() is None:
         return
     def _s(x):
-        return x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else (x or "")
+        x = x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else (x or "")
+        # ZAP's "installation is over a year old" warning is noise once every update check is off (see ZAP_CONFIG)
+        return _ZAP_STALE_LINE.sub("", x) if "over a year old" in x else x
     scanner._record_artifact([str(c) for c in cmd], started, code, _s(out), _s(err), **kw)
 
 
@@ -1439,9 +1441,22 @@ ZAP_HEAP = "-Xmx512m"
 ZAP_SPIDER_MINUTES = 1
 ZAP_PASSIVE_WAIT_MINUTES = 1
 ZAP_MAX_FINDINGS = 25
+# Time budget of one run (seconds). JVM start + add-on load is ~13 s on a lab box with ZAP 2.17.1 and slower on a busy
+# laptop; the spider's maxDuration is checked between requests, so one more request timeout can pass before it stops;
+# the report and the JVM exit take a few seconds. The spider phase and its report must fit in the time limit (else a
+# run can never give anything), so a shorter `zap_timeout` is raised to ZAP_MIN_TIMEOUT. The passive wait is the part
+# the limit may cut: the report written right after the spider keeps what was found by then.
+ZAP_STARTUP_SECS = 30
+ZAP_REQUEST_TIMEOUT = 10
+ZAP_EXIT_SECS = 20
+ZAP_MIN_TIMEOUT = ZAP_STARTUP_SECS + ZAP_SPIDER_MINUTES * 60 + ZAP_REQUEST_TIMEOUT + ZAP_EXIT_SECS   # 120 s
 # ZAP plugins whose alert the web probe already reports on every host (http-missing-csp / -hsts / clickjacking):
 # kept out so one missing header is not two findings.
 ZAP_DUPLICATE_PLUGINS = {"10038", "10035", "10020"}
+# ZAP plugins that match a banner's version number against a CVE list ("Apache HTTP Server Version with Known
+# Vulnerabilities", pscanrules 20020, new in ZAP 2.17): a version-only CVE match, which this tool does not report as
+# a finding (the owner's rule; nmap vulners and cvematch were retired for the same reason).
+ZAP_VERSION_ONLY_PLUGINS = {"20020"}
 # Options set on every run. Unknown keys are ignored by ZAP; the add-on removal in the image does not depend on them.
 # ZAP's own call-outs, all off (the egress DNS filter also blocks zaproxy.org): -silent (no unsolicited request at all,
 # ZAP_SILENT=1 in the environment too), -notel + callhome.tel.enabled=false (the call-home add-on's telemetry; the add-on
@@ -1456,11 +1471,14 @@ ZAP_CONFIG = (
     "database.recoverylog=false", "database.compact=false",
     # each connection / read gives up after 10 s instead of ZAP's 20 s default (network add-on key; the core's
     # legacy key is set too for a ZAP without that add-on)
-    "network.connection.timeoutInSecs=10", "connection.timeoutInSecs=10",
+    f"network.connection.timeoutInSecs={ZAP_REQUEST_TIMEOUT}", f"connection.timeoutInSecs={ZAP_REQUEST_TIMEOUT}",
 )
-# ZAP 2.16 prints "This ZAP installation is over a year old - its probably very out of date" on stderr when its release
+# ZAP prints "This ZAP installation is over a year old - its probably very out of date" on stderr when its release
 # date is more than a year back (ExtensionAutoUpdate, command-line mode). It is a warning only, no option turns it off,
-# and with every update check off it changes nothing: the fix is a newer ZAP in the image (Dockerfile ZAP_VERSIONS).
+# and with every update check off it changes nothing. The image carries the newest ZAP (Dockerfile ZAP_VERSIONS), and
+# the line is dropped from what the owner sees (_artifact, Scan Artifacts) so an image that ages past a year does not
+# read as a scan problem.
+_ZAP_STALE_LINE = re.compile(r"^[^\n]*This ZAP installation is over a year old[^\n]*(?:\n|$)", re.M)
 _ZAP_SPIDER_FAIL = re.compile(r"Job spider failed to access URL (\S+) : (.+)")
 _ZAP_SEM = {"sem": None}
 _ZAP_SEM_LOCK = threading.Lock()
@@ -1480,10 +1498,27 @@ def _yaml_str(v):
     return json.dumps(str(v))
 
 
+def _zap_report_job(report_dir, report_file, risks):
+    return [
+        "  - type: report",
+        "    parameters:",
+        "      template: \"traditional-json\"",
+        f"      reportDir: {_yaml_str(report_dir)}",
+        f"      reportFile: {_yaml_str(report_file)}",
+        "      displayReport: false",
+        "    risks:",
+        *[f"      - {r}" for r in risks],
+        "    confidences:",
+        *[f"      - {c}" for c in ("low", "medium", "high", "confirmed")],
+    ]
+
+
 def zap_plan(url, report_dir, report_file, spider_minutes=ZAP_SPIDER_MINUTES, wait_minutes=ZAP_PASSIVE_WAIT_MINUTES,
-             include_info=False):
-    """The automation-framework plan (YAML) for one web service: spider (same site, bounded, no form posts),
-    passiveScan-wait, report (traditional-json). No activeScan job."""
+             include_info=False, partial_file=None):
+    """The automation-framework plan (YAML) for one web service: spider (same site, bounded, no form posts, no ajax
+    spider), passiveScan-wait, report (traditional-json). No activeScan job. With `partial_file`, a first report is
+    written right after the spider too, so a run stopped by its time limit during the passive wait keeps what the
+    passive rules had found by then."""
     scope = re.escape(url.rstrip("/")) + ".*"
     risks = (["info"] if include_info else []) + ["low", "medium", "high"]
     lines = [
@@ -1503,6 +1538,7 @@ def zap_plan(url, report_dir, report_file, spider_minutes=ZAP_SPIDER_MINUTES, wa
         "    parameters:",
         "      maxAlertsPerRule: 10",
         "      scanOnlyInScope: true",
+        "      maxBodySizeInBytesToScan: 1048576",
         "      enableTags: false",
         "  - type: spider",
         "    parameters:",
@@ -1517,19 +1553,12 @@ def zap_plan(url, report_dir, report_file, spider_minutes=ZAP_SPIDER_MINUTES, wa
         "      parseComments: true",
         "      parseRobotsTxt: true",
         "      parseSitemapXml: true",
+        "      maxParseSizeBytes: 1048576",
+        *(_zap_report_job(report_dir, partial_file, risks) if partial_file else []),
         "  - type: passiveScan-wait",
         "    parameters:",
         f"      maxDuration: {max(1, int(wait_minutes))}",
-        "  - type: report",
-        "    parameters:",
-        "      template: \"traditional-json\"",
-        f"      reportDir: {_yaml_str(report_dir)}",
-        f"      reportFile: {_yaml_str(report_file)}",
-        "      displayReport: false",
-        "    risks:",
-        *[f"      - {r}" for r in risks],
-        "    confidences:",
-        *[f"      - {c}" for c in ("low", "medium", "high", "confirmed")],
+        *_zap_report_job(report_dir, report_file, risks),
     ]
     return "\n".join(lines) + "\n"
 
@@ -1558,7 +1587,7 @@ def zap_items(report, port, include_info=False):
                 risk = int(str(a.get("riskcode", "")).strip())
             except ValueError:
                 continue
-            if not pid or risk not in ZAP_RISK or pid in ZAP_DUPLICATE_PLUGINS:
+            if not pid or risk not in ZAP_RISK or pid in ZAP_DUPLICATE_PLUGINS or pid in ZAP_VERSION_ONLY_PLUGINS:
                 continue
             if risk == 0 and not include_info:
                 continue
@@ -1624,34 +1653,46 @@ def zap_command(exe, plan_path, home_dir, port=None):
 
 
 def zap_probe(ip, port, scheme, timeout=None, include_info=None):
-    """OWASP ZAP passive baseline of one web service -> finding records. Bounded by `zap_timeout` (default 180 s):
-    a run that runs out, or never reached the site (no report, the spider found no URL, or the spider could not
-    fetch its start URL), marks the engine as not having answered, so last scan's ZAP findings on this host are not
-    closed by its silence. A spider that could not reach the site is a scan note, not a failed step."""
+    """OWASP ZAP passive baseline of one web service -> finding records. Bounded by `zap_timeout` (default 180 s,
+    at least ZAP_MIN_TIMEOUT): the plan's one-minute spider, a report right after it, a passive wait of at most a
+    minute and the final report fit inside it. A run that runs out keeps the alerts of the report written after the
+    spider (a scan note says so); it, a run that never reached the site (no report, the spider found no URL, or the
+    spider could not fetch its start URL) marks the engine as not having answered, so last scan's ZAP findings on this
+    host are not closed by its silence. A spider that could not reach the site is a scan note, not a failed step."""
     exe = sources.tool_exe("zap")
     if not exe:
         return []
-    timeout = timeout or _tset("zap_timeout", 180)   # also refreshes the settings read below
+    timeout = max(ZAP_MIN_TIMEOUT, int(timeout or _tset("zap_timeout", 180)))   # also refreshes the settings below
     if include_info is None:
         include_info = str((_TSET["s"] or {}).get("zap_include_info") or "0") == "1"
     url = f"{scheme}://{ip}:{port}"
     work = tempfile.mkdtemp(prefix="easm-zap-")
+    final_path = os.path.join(work, "zap-report.json")
+    partial_path = os.path.join(work, "zap-report-spider.json")
     try:
         plan = os.path.join(work, "plan.yaml")
         with open(plan, "w") as fh:
-            fh.write(zap_plan(url, work, "zap-report.json", include_info=include_info))
+            fh.write(zap_plan(url, work, os.path.basename(final_path), include_info=include_info,
+                              partial_file=os.path.basename(partial_path)))
         cmd, cwd, env = zap_command(exe, plan, os.path.join(work, "home"))
         with _zap_semaphore():
-            out = _run(cmd, timeout=timeout, engine="zap", cwd=cwd, env=env)
-        import glob
-        try:
-            path = (sorted(glob.glob(os.path.join(work, "zap-report*.json"))) or [os.path.join(work, "zap-report.json")])[0]
-            with open(path) as fh:
-                report = json.load(fh)
-        except (OSError, ValueError):
-            sink = _engine_sink.get()
+            started = time.time()
+            # partial=True: a run ended by its limit still hands back what it printed (the spider's lines)
+            out = _run(cmd, timeout=timeout, engine="zap", cwd=cwd, env=env, partial=True)
+        report, complete = None, False
+        for path, whole in ((final_path, True), (partial_path, False)):
+            try:
+                with open(path) as fh:
+                    report, complete = json.load(fh), whole
+                break
+            except (OSError, ValueError):
+                continue
+        sink = _engine_sink.get()
+        if report is None:
             if sink is not None:
                 sink.add("zap")
+            if time.time() - started >= timeout - 1:
+                _note("zap", f"ZAP stopped at its {timeout} s limit on {url} before the spider finished: no alerts kept")
             return []
         found = [int(n) for n in re.findall(r"(?i)job spider found (\d+) urls", out or "")]
         failed = _ZAP_SPIDER_FAIL.search(out or "")
@@ -1659,12 +1700,17 @@ def zap_probe(ip, port, scheme, timeout=None, include_info=None):
             # "Job spider failed to access URL http://h:80 : Connect to https://h:443 [/h] failed: Connect timed out"
             # — the start URL (or the page it redirected to) never answered ZAP: nothing was spidered
             _note("zap", f"ZAP spider could not reach {url}: {failed.group(2).strip()[:120]}")
-        if (found and max(found) == 0) or failed:   # the site never answered: an empty report proves nothing
-            sink = _engine_sink.get()
+        if (found and max(found) == 0) or failed or not complete:
+            # the site never answered (an empty report proves nothing), or the run was cut before its final report
             if sink is not None:
                 sink.add("zap")
-            return [] if not failed else zap_items(report, port, include_info=include_info)
-        return zap_items(report, port, include_info=include_info)
+            if (found and max(found) == 0) and not failed:
+                return []
+        items = zap_items(report, port, include_info=include_info)
+        if not complete:
+            _note("zap", f"ZAP stopped at its {timeout} s limit on {url} during the passive wait: "
+                         f"{len(items)} alert{'s' if len(items) != 1 else ''} kept from the spider phase")
+        return items
     finally:
         import shutil as _sh
         _sh.rmtree(work, ignore_errors=True)
