@@ -173,7 +173,7 @@
     box.innerHTML = `<div class="card overflow-hidden"><div class="flex items-center justify-between px-5 h-[42px] bg-surface2/60"><span class="text-[13.5px] font-semibold text-fg">Seeds you provided</span><span class="tnum text-[14px] font-semibold text-fg">${fmt(p.total)}</span></div>
         ${row("IP addresses", p.ips)}${row("Domains", p.domains)}${row("CIDRs", p.cidrs)}${row("IP ranges", p.ranges)}${row("ASNs", p.asns)}</div>
       <div class="card overflow-hidden"><div class="flex items-center justify-between px-5 h-[42px] bg-accent/10"><span class="text-[13.5px] font-semibold text-accent">Total discovered assets</span><span class="tnum text-[14px] font-semibold text-accent">${fmt(d.total)}</span></div>
-        ${row("IP addresses", d.ips, "#assets")}${row("Domains", d.domains, "#domains")}${row("Subdomains", d.subdomains, "#domains")}${row("Certificates", d.certificates, "#certificates")}${row("Open services", d.services, "#qservices")}</div>`;
+        ${row("IP addresses", d.ips, "#qips")}${row("Domains", d.domains, "#domains")}${row("Subdomains", d.subdomains, "#domains")}${row("Certificates", d.certificates, "#certificates")}${row("Open services", d.services, "#qservices")}</div>`;
   }
 
   /* ------------------------------------------------------------------ row actions */

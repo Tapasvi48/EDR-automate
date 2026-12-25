@@ -128,19 +128,11 @@ def seed_source(t, synced):
 
 
 def _host_match_sql(t):
-    """(where, params) for the live hosts that belong to a seed: inside its address span, or named by its domain, or
-    resolved from its sub-domains, or last scanned under it."""
-    sp = seed_span(t["value"])
-    if sp:
-        return "h.up=1 AND ((h.ip_num BETWEEN ? AND ?) OR h.target_id=?)", [sp[0], sp[1], t["id"]]
-    kind, _, _ = db.parse_scope(t["value"])
-    if kind == "host":
-        v = str(t["value"]).strip().lower()
-        return ("""h.up=1 AND (h.target_id=? OR LOWER(COALESCE(h.hostname,''))=? OR LOWER(COALESCE(h.hostname,'')) LIKE ?
-                   OR h.ip IN (SELECT j.value FROM subdomains s, json_each(CASE WHEN json_valid(s.ips) THEN s.ips ELSE '[]' END) j
-                               WHERE s.host=? OR s.host LIKE ?))""",
-                [t["id"], v, "%." + v, v, "%." + v])
-    return "h.up=1 AND h.target_id=?", [t["id"]]
+    """(where, params) for the live hosts that belong to a seed: inside its address span, named by its domain,
+    resolved from its sub-domains, or last scanned under it — db.seed_match_sql, the same rule every list uses, so
+    a seed's asset count equals the list its number opens."""
+    sql, prm = db.seed_match_sql([t], "h")
+    return f"h.up=1 AND {sql}", prm
 
 
 def _synced_values():
@@ -202,8 +194,10 @@ def seed_data_summary(seeds):
     domains = {registrable(n) for n in names if n and not re.fullmatch(r"[\d.]+", n)}
     domains.discard(None)
     domains.discard("")
-    certs = db.one("""SELECT COUNT(DISTINCT COALESCE(json_extract(tls,'$.serial'), json_extract(tls,'$.subject'))) n
-                      FROM ports WHERE state='open' AND tls IS NOT NULL AND json_valid(tls)""")["n"]
+    # the Certificates list's own count (one row per certificate on an open TLS port, as the Overview counts them);
+    # a distinct-serial count said 409 next to a link that opened 449 rows
+    from . import ui_certweb
+    certs = len(ui_certweb._load_certs()[0])
     disc = {"ips": db.one("SELECT COUNT(*) n FROM hosts WHERE up=1")["n"], "domains": len(domains),
             "subdomains": len({n for n in names if n not in domains}), "certificates": certs,
             "services": db.one("SELECT COUNT(*) n FROM ports WHERE state='open'")["n"]}

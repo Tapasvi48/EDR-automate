@@ -1031,8 +1031,12 @@ def seed_match_sql(seeds, alias="h"):
             sp += [span[0], span[1]]
         elif parse_scope(sd.get("value"))[0] == "host":
             v = str(sd["value"]).strip().lower()
-            sub.append(f"(LOWER(COALESCE({alias}.hostname,''))=? OR LOWER(COALESCE({alias}.hostname,'')) LIKE ?)")
-            sp += [v, "%." + v]
+            # ... or an address one of its sub-domains resolves to (the Discovery Seeds page counted these, the lists
+            # did not: 689 assets on the seed, 662 in the list it opened)
+            sub.append(f"""(LOWER(COALESCE({alias}.hostname,''))=? OR LOWER(COALESCE({alias}.hostname,'')) LIKE ?
+                       OR {alias}.ip IN (SELECT j.value FROM subdomains s, json_each(CASE WHEN json_valid(s.ips) THEN s.ips ELSE '[]' END) j
+                                        WHERE LOWER(s.host)=? OR LOWER(s.host) LIKE ?))""")
+            sp += [v, "%." + v, v, "%." + v]
         parts.append("(" + " OR ".join(sub) + ")")
         prm += sp
     if not parts:

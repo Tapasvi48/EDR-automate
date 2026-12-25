@@ -131,6 +131,29 @@ class BugSweepTests(unittest.TestCase):
         self.assertEqual(inv["dns_names"], tabs["domain"])
         self.assertEqual(inv["dns_names"], 3)   # demo.example (seed + host name, merged), a.demo.example, other.test
 
+    def test_seeds_summary_certificates_match_the_certificates_list(self):
+        """Discovery Seeds counted certificates by distinct serial (409 on the demo) next to a link to the
+        Certificates list, which holds one row per certificate on an open TLS port (449)."""
+        import json as _j
+        c = db.get_conn()
+        tls = _j.dumps({"subject": "CN=a.demo.example", "issuer": "CA", "serial": "same", "expires": "2030-01-01T00:00:00Z"})
+        c.execute("UPDATE ports SET tls=? WHERE port=443", (tls,))   # one certificate served on three hosts
+        c.commit()
+        disc = self.get("/discovery/seeds")["summary"]["discovered"]
+        self.assertEqual(disc["certificates"], self.get("/certificates?size=1")["total"])
+        self.assertEqual(disc["certificates"], 3)
+
+    def test_seed_asset_count_matches_its_list_with_resolved_subdomains(self):
+        """Discovery Seeds also counted hosts a sub-domain of the seed resolves to; the lists (and the Overview) did
+        not, so the seed said 689 assets and its list opened 662."""
+        c = db.get_conn()
+        c.execute("INSERT INTO subdomains(target_id,host,ips,source) VALUES (2,'cdn.demo.example','[\"10.0.0.3\"]','crtsh')")
+        c.commit()
+        row = next(r for r in self.get("/discovery/seeds")["rows"] if r["id"] == 2)
+        lst = self.get("/explore/hosts?size=1&target=2")["total"]
+        ov = next(s for s in self.get("/overview/insights")["seeds"] if s["id"] == 2)
+        self.assertEqual((row["assets"], lst, ov["hosts"]), (3, 3, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
