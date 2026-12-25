@@ -5194,10 +5194,34 @@ def index():
     return FileResponse(os.path.join(STATIC, "index.html"))
 
 
+# a 404 detail that could expose the server's insides is replaced by the generic one: a traceback, a source file or
+# an absolute file-system path
+_UNSAFE_DETAIL = re.compile(r"""Traceback|File "|\.py\b|(?:^|[\s"'(=:])(?:/[\w.@~-]+){2,}|[A-Za-z]:\\""")
+
+
+def _own_404_detail(request: Request, exc):
+    """The detail an endpoint of ours gave its 404 ("Unknown seed", "Profile not found", the prioritisation-disabled
+    message …), or None for an unknown route / a static file that is not there, which keep the generic message with
+    no path echo. A route matched only when the router put its endpoint into the request scope."""
+    if request.scope.get("endpoint") is None:
+        return None
+    detail = getattr(exc, "detail", None)
+    if not isinstance(detail, str):
+        return None
+    detail = detail.strip()
+    if not detail or detail.lower() in ("not found", "not found."):
+        return None
+    if _UNSAFE_DETAIL.search(detail):
+        return None
+    return detail[:300]
+
+
 @app.exception_handler(404)
 def spa_fallback(request: Request, exc):
     if request.url.path.startswith("/api/"):
-        return JSONResponse({"detail": "Not found"}, status_code=404)
+        detail = _own_404_detail(request, exc)
+        headers = getattr(exc, "headers", None) if detail else None
+        return JSONResponse({"detail": detail or "Not found"}, status_code=404, headers=headers)
     return FileResponse(os.path.join(STATIC, "index.html"))
 
 
