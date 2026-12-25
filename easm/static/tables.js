@@ -56,6 +56,9 @@
       table.aqt { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; }
       table.aqt thead th { position: sticky; top: 0; z-index: 3; background: rgb(var(--c-thead, var(--c-surface2))); color: rgb(var(--c-fg2)); font-weight: 600; font-size: 12.5px;
         height: 38px; padding: 0 8px; border-bottom: 1px solid rgb(var(--c-border)); text-align: left; white-space: nowrap; letter-spacing: 0; }
+      /* app.js's column-resize CSS sets "#view table th { position: relative }" (an id selector), which beat the sticky
+         rule above, so the header scrolled away with the rows; the same id weight keeps it pinned */
+      #view table.aqt thead th, #app table.aqt thead th { position: sticky; }
       table.aqt thead th + th { box-shadow: inset 1px 0 0 rgb(var(--c-border) / .7); }
       table.aqt thead th.aq-chk, table.aqt thead th.aq-chk + th { box-shadow: none; }
       table.aqt thead th:first-child { padding-left: 14px; }
