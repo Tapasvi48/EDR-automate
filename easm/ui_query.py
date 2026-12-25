@@ -725,11 +725,14 @@ def _actor(request):
 # ------------------------------------------------------------------ endpoints: builder
 @router.get("/api/easm/query/schema")
 def query_schema():
+    from . import priority
+    prio = priority.enabled()   # the finding Priority field only while prioritisation is on (owner, Dec 24)
     ents = []
     for k, e in ENTITIES.items():
         ents.append({"key": k, "label": e["label"], "one": e["one"], "icon": e["icon"], "columns": e["columns"],
                      "fields": [{"key": f, "label": s[0], "type": s[2], "options": s[3] if len(s) > 3 else None,
-                                 "ops": OPS_BY_TYPE[s[2]]} for f, s in e["fields"].items()]})
+                                 "ops": OPS_BY_TYPE[s[2]]} for f, s in e["fields"].items()
+                                if prio or not (k == "findings" and f == "priority")]})
     return {"entities": ents, "ops": [{"key": k, "label": v, "no_value": k in NO_VALUE} for k, v in OPS.items()]}
 
 

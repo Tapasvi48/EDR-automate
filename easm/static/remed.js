@@ -460,6 +460,7 @@
   async function vulnHeader(v) {
     const host = v.querySelector("#remed-vhead");
     if (!host) return;
+    if (window.prioOn && !prioOn()) { host.remove(); return; }   // prio.js: vulnerability prioritisation is off
     const rq = state.routeQuery || {};
     let tab = VTABS.includes(rq.rtab) ? rq.rtab : "vulns", S = null;
     host.innerHTML = `<div class="space-y-4">

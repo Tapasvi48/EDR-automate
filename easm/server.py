@@ -260,14 +260,19 @@ def _vuln_evidence_clause(p):
     return vulnview.evidence_sql(kind, "v"), []
 
 
-def _annotate_confidence(rows):
+def _annotate_confidence(rows, prio=None):
     """confidence / confidence_why / priority (+ band) on finding rows; assessed on the fly for a row stored before
-    the confidence columns existed."""
+    the confidence columns existed. The priority keys only while vuln_priority_enabled is on (owner, Dec 24:
+    prioritisation lives in VulnManagement); otherwise the stored column is dropped from the row."""
+    prio = priority.enabled() if prio is None else prio
     for r in rows:
         if r.get("confidence") not in confidence.LEVELS:
             r["confidence"], r["confidence_why"] = confidence.assess(r)
         r["shown_by_default"] = r["confidence"] in confidence.SHOWN_BY_DEFAULT \
             or evidence.classify(r.get("source")) == "active"
+        if not prio:
+            r.pop("priority", None)
+            continue
         r["priority"] = int(r.get("priority") or 0)
         r["priority_band"] = priority.band(r["priority"])
     return rows
@@ -1999,7 +2004,8 @@ def vulns(request: Request):
     if confs:   # confirmed | likely | possible, several separated by |
         w.append(f"COALESCE(v.confidence,'possible') IN ({','.join('?' * len(confs))})")
         prm += confs
-    if str(p.get("priority_min") or "").isdigit():
+    prio_on = priority.enabled()
+    if prio_on and str(p.get("priority_min") or "").isdigit():
         w.append("COALESCE(v.priority,0)>=?")
         prm.append(int(p["priority_min"]))
     # counts on the same slice without the evidence filter, so the filter chips show real totals
@@ -2014,7 +2020,7 @@ def vulns(request: Request):
         w.append(f"v.severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
     sev_order = "CASE v.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC, v.cvss DESC"
-    order = f"COALESCE(v.priority,0) DESC, {sev_order}" if str(p.get("sort") or "") == "priority" else sev_order
+    order = f"COALESCE(v.priority,0) DESC, {sev_order}" if prio_on and str(p.get("sort") or "") == "priority" else sev_order
     out = _paged(f"""SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org FROM vulns v LEFT JOIN hosts h ON h.ip=v.ip WHERE {' AND '.join(w)}""", prm, p,
                  order)
     ctx = _console_assets({r["ip"] for r in out["rows"]})
@@ -2119,7 +2125,10 @@ _HOST_SORTS = {"ip": "h.ip_num", "ip_num": "h.ip_num", "risk": "h.risk", "asn": 
 def _host_order(p):
     """Whitelisted ORDER BY for the asset table. A million-row table must sort in SQLite against an index, not by
     shipping every row to the browser; the secondary ip_num key keeps pages stable."""
-    col = _HOST_SORTS.get(str(p.get("sort") or ""), "h.risk")
+    sort = str(p.get("sort") or "")
+    if sort == "priority" and not priority.enabled():   # prioritisation off: no priority_max column to sort on
+        sort = ""
+    col = _HOST_SORTS.get(sort, "h.risk")
     direction = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
     return f"{col} {direction}, h.ip_num ASC"
 
@@ -2220,6 +2229,8 @@ def hosts(request: Request):
             pass
     week_ago = db.iso(db.now() - timedelta(days=7))
     vw = vulnview.sql(vk, "v")
+    prio_on = priority.enabled()   # the per-asset finding priority only while prioritisation is on (owner, Dec 24)
+    prio_col = f",\n                        (SELECT MAX(COALESCE(v.priority,0)) FROM vulns v WHERE v.ip=h.ip AND {vw}) priority_max" if prio_on else ""
     out = _paged(f"""SELECT h.*,
                         (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vw}) vulns,
                         {vulnview.correlated_counts("vv.ip=h.ip", alias="vv", prefix="vulns")},
@@ -2227,8 +2238,7 @@ def hosts(request: Request):
                         (SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND v.severity='high' AND {vw}) vulns_high,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.risk>=80) critical_ports,
                         (SELECT COUNT(*) FROM ports p WHERE p.ip=h.ip AND p.state='open' AND p.first_seen>=?) new_ports_7d,
-                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at,
-                        (SELECT MAX(COALESCE(v.priority,0)) FROM vulns v WHERE v.ip=h.ip AND {vw}) priority_max
+                        (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at{prio_col}
                      FROM hosts h WHERE {' AND '.join(w)}""",
                  [week_ago] + prm, p, _host_order(p),
                  count=f"SELECT COUNT(*) FROM hosts h WHERE {' AND '.join(w)}", count_params=prm)
@@ -2242,8 +2252,9 @@ def hosts(request: Request):
         r["vt"] = {k: vt.get(k) for k in ("malicious", "suspicious", "harmless", "undetected", "reputation", "fetched_at", "link")} if vt else None
         r["ports"] = db.rows("SELECT port, proto, service, risk FROM ports WHERE ip=? AND state='open' ORDER BY port", (r["ip"],))
         r["nessus_status"] = _nessus_match(nessus, r["ip"], r.get("target_id"))
-        r["priority_max"] = int(r.get("priority_max") or 0)
-        r["priority_band"] = priority.band(r["priority_max"])
+        if prio_on:
+            r["priority_max"] = int(r.get("priority_max") or 0)
+            r["priority_band"] = priority.band(r["priority_max"])
         r["attribution_detail"] = _attr_detail(r)
     out["evidence_kind"] = vk
     return out
@@ -2443,7 +2454,8 @@ def host_detail(ip: str, request: Request):
     _annotate_confidence(h["vulns"])
     h["vulns"].sort(key=lambda r: (r.get("status") not in ("open", "in-progress"), -(r.get("priority") or 0)))
     _annotate_evidence(h["web"])
-    h["priority"] = priority.host_rollups([ip], include_possible=kind != "active").get(ip) or priority.rollup([])
+    if priority.enabled():   # the asset's finding-priority rollup only while prioritisation is on (owner, Dec 24)
+        h["priority"] = priority.host_rollups([ip], include_possible=kind != "active").get(ip) or priority.rollup([])
     h["criticality_effective"] = priority.criticality_of(h.get("criticality"), (h.get("seed") or {}).get("criticality"))
     h["attribution_detail"] = _attr_detail(h)
     h["evidence"] = {
@@ -4162,7 +4174,7 @@ def put_settings(data: dict = Body(...)):
     clean = {k: _validate_setting(k, v) for k, v in kept.items()}
     before = db.get_settings()
     db.set_settings(clean)
-    if any(k.startswith("prio_") and str(before.get(k)) != str(v) for k, v in clean.items()):
+    if any((k.startswith("prio_") or k == "vuln_priority_enabled") and str(before.get(k)) != str(v) for k, v in clean.items()):
         # the weights changed: every stored priority is re-scored (in the background on a large inventory)
         threading.Thread(target=lambda: _quiet(priority.refresh), daemon=True, name="priority-refresh").start()
     return get_settings()
@@ -4946,7 +4958,10 @@ def pentest_del(cid: int):
 @app.get("/api/easm/ai/summary")
 def ai_summary():
     try:
-        return ml.summary()
+        out = ml.summary()
+        if not priority.enabled():   # the ranked queue is prioritisation (owner, Dec 24): left out while it is off
+            out["top_priorities"] = []
+        return out
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"headline": "AI summary unavailable", "risk_level": "Moderate", "score": 0,
                              "top_priorities": [], "insight_count": 0, "open_vulns": 0, "kev_count": 0,
@@ -4956,7 +4971,9 @@ def ai_summary():
 @app.get("/api/easm/ai/priorities")
 def ai_priorities(limit: int = 25):
     try:
-        return {"rows": ml.asset_priority(limit=limit)}
+        if not priority.enabled():   # exploitability ranking = prioritisation: off unless vuln_priority_enabled
+            return {"rows": [], "enabled": False, "note": "Vulnerability prioritisation is off (setting vuln_priority_enabled)"}
+        return {"rows": ml.asset_priority(limit=limit), "enabled": True}
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"rows": [], "error": str(e)})
 

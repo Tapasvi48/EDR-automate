@@ -33,6 +33,7 @@ async function authBoot(start) {
   if (AUTH.user.must_change) return renderPasswordScreen(true);
   document.body.dataset.role = AUTH.user.role || "";
   if (typeof hideModules === "function") hideModules(AUTH.user.hidden_modules);
+  if (typeof prioGate === "function") prioGate(!!AUTH.user.vuln_priority);   // prio.js: prioritisation is off by default
   addAdminPages();
   start();
   paintUserMenu();

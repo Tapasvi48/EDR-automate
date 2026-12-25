@@ -113,6 +113,7 @@ class RemedApiTests(unittest.TestCase):
         _close_conn()
         db.DB_PATH = os.path.join(_TMP, f"easm-{time.time_ns()}.db")
         db.init_db()
+        db.set_settings({"vuln_priority_enabled": "1"})   # prioritisation is off by default; these tests exercise it
         ui_remed._CACHE.clear()
         self.c = db.get_conn()
         self.scan_start = _iso(hours=-3)
