@@ -35,15 +35,18 @@ and `libjson-perl` — without them Nikto starts and then dies on every scan), `
 the ProjectDiscovery tools above, `assetfinder`, `hakrawler`, `gospider`, `gau` (Go stage), `wafw00f` (pip).
 
 **OWASP ZAP (best-effort layer).** `openjdk-21-jre-headless` (17 as a fallback) and ZAP's cross-platform release
-tarball (`ZAP_<v>_Linux.tar.gz` from GitHub, versions tried in order from the `ZAP_VERSIONS` build arg) go to
+tarball (`ZAP_<v>_Linux.tar.gz` from GitHub, versions tried in order from the `ZAP_VERSIONS` build arg: 2.17.1,
+the newest stable release, then 2.16.1) go to
 `/opt/zap`, linked as `/usr/local/bin/zap.sh`. A failed download prints `WARN` and the build goes on; scans then skip
 the `zap` web tool. The install deletes the OAST add-on (interactsh / BOAST callbacks) and the active-scan rule
-add-ons. The call-home add-on is kept: ZAP 2.16 will not start without it ("The mandatory add-on was not found:
+add-ons. The call-home add-on is kept: ZAP 2.16 and 2.17 will not start without it ("The mandatory add-on was not found:
 callhome"); its calls are switched off instead (`-silent`, `-notel`, `-config callhome.tel.enabled=false`, the
 `start.checkForUpdates` / add-on update options false, `ZAP_SILENT=1`) and the DNS filter blocks `zaproxy.org`. The
-build starts ZAP once (`-cmd -version`) and fails if it does not start. Scans run it as `java -Xmx512m -jar
-zap-<v>.jar -cmd -silent -notel -autorun <plan>` with a spider + passive-scan plan only (Complete profile,
-`zap_timeout` per web port).
+build starts ZAP once (`-cmd -version`) and fails if it does not start or prints another version than the one it
+installed (written to `/opt/zap/VERSION`; the CI smoke test warns when that is the fallback). Scans run it as `java
+-Xmx512m -jar zap-<v>.jar -cmd -silent -notel -autorun <plan>` with a spider + passive-scan plan only (Complete profile,
+`zap_timeout` per web port, at least 120 s: JVM start, a one-minute spider, a report, at most a minute of passive wait,
+the final report; a run cut in the passive wait keeps the spider-phase report's alerts).
 
 **nuclei template content is fetched at build time, pinned.** The `templates` stage downloads one release
 (`NUCLEI_TEMPLATES_VERSION`, default v10.5.0) from the Go module proxy (GitHub's archive as the fallback), deletes
