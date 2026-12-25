@@ -117,10 +117,31 @@ def _scope_ips(sc):
     return [r["ip"] for r in db.rows(f"SELECT ip FROM hosts WHERE {s}", prm)]
 
 
+def _seed_counts(where, prm):
+    """Hosts per seed under `where` (a hosts-table condition on alias h), counted by the one seed rule every list uses
+    (db.seed_match_sql: scanned under it, inside its range, or a name under its domain), so a bar equals the
+    #qips?target= list it opens. Grouping by hosts.target_id used to show a domain seed with 17 hosts while its list,
+    and the Overview's By seed card, held 689. A host can belong to several seeds; hosts under none count as "No seed"."""
+    seeds = db.rows("SELECT id, COALESCE(NULLIF(label,''), value) label, value FROM targets ORDER BY id")
+    out = []
+    for t in seeds:
+        ms, mp = db.seed_match_sql([t], "h")
+        out.append({"id": t["id"], "label": t["label"], "value": t["value"],
+                    "n": _n(f"SELECT COUNT(*) FROM hosts h WHERE {where} AND {ms}", list(prm) + mp)})
+    if seeds:
+        ms, mp = db.seed_match_sql(seeds, "h")
+        none = _n(f"SELECT COUNT(*) FROM hosts h WHERE {where} AND NOT ({ms})", list(prm) + mp)
+    else:
+        none = _n(f"SELECT COUNT(*) FROM hosts h WHERE {where}", list(prm))
+    if none:
+        out.append({"id": None, "label": "No seed", "value": "", "n": none})
+    out.sort(key=lambda x: (-x["n"], x["id"] is None, x["id"] or 0))
+    return out
+
+
 def _options():
     """Choices for the scope filter bar, with host counts."""
-    seeds = db.rows("""SELECT t.id, COALESCE(NULLIF(t.label,''), t.value) label, t.value, COUNT(h.ip) n FROM targets t
-                       LEFT JOIN hosts h ON h.target_id=t.id AND h.up=1 GROUP BY t.id ORDER BY n DESC, t.id""")
+    seeds = [x for x in _seed_counts("h.up=1", []) if x["id"] is not None]
     asns = db.rows("""SELECT asn value, MAX(asn_holder) label, COUNT(*) n FROM hosts WHERE up=1 AND COALESCE(asn,'')<>''
                       GROUP BY asn ORDER BY n DESC, asn LIMIT 60""")
     ccs = db.rows("""SELECT UPPER(country) value, COUNT(*) n FROM hosts WHERE up=1 AND COALESCE(country,'')<>''
@@ -215,9 +236,7 @@ def tab_summary(sc, kind="active"):
     kpis["domains"] = len(dom["registered"])
     kpis["hostnames"] = dom["hostnames"]
 
-    by_seed = db.rows(f"""SELECT h.target_id id, COALESCE(NULLIF(t.label,''), t.value, 'No seed') label, COUNT(*) n
-                          FROM hosts h LEFT JOIN targets t ON t.id=h.target_id WHERE {hs} GROUP BY h.target_id
-                          ORDER BY n DESC LIMIT 12""", hp)
+    by_seed = [x for x in _seed_counts(hs, hp) if x["n"]][:12]
     by_asn = db.rows(f"""SELECT h.asn asn, MAX(h.asn_holder) holder, COUNT(*) n FROM hosts h WHERE {hs} AND COALESCE(h.asn,'')<>''
                          GROUP BY h.asn ORDER BY n DESC, h.asn LIMIT 10""", hp)
     by_country = db.rows(f"""SELECT UPPER(h.country) country, COUNT(*) n FROM hosts h WHERE {hs} AND COALESCE(h.country,'')<>''

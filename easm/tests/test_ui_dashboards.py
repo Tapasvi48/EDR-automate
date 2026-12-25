@@ -178,6 +178,21 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(self.tab("certs")["kpis"]["certs"], 0)
         self.assertIsNone(self.tab("changes")["latest"])
 
+    def test_seed_bars_use_the_seed_rule(self):
+        """A domain seed owns the hosts named under it though another seed scanned them: its bar and the scope picker's
+        count equal its #qips?target= list (both used to group by hosts.target_id and showed 0 here)."""
+        self.build()
+        self.seed(4, "Demo domain", kind="domain", value="demo.example")
+        self.c.commit()
+        d = self.tab("summary")
+        seeds = {x["label"]: x for x in d["assets_by_seed"]}
+        self.assertEqual(seeds["Demo domain"]["n"], 5)
+        self.assertEqual(seeds["Demo domain"]["n"], self.total("/api/easm/explore/hosts?target=4&facets=0"))
+        self.assertEqual(seeds["Mobile"]["n"], 5)                       # a host may belong to two seeds
+        opts = {x["label"]: x["n"] for x in d["options"]["seeds"]}
+        self.assertEqual(opts["Demo domain"], 5)
+        self.assertEqual(opts["Shop"], 0)                                 # the picker still lists an empty seed
+
     def test_summary_matches_the_lists(self):
         self.build()
         d = self.tab("summary")
