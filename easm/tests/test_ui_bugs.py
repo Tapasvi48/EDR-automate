@@ -154,6 +154,33 @@ class BugSweepTests(unittest.TestCase):
         ov = next(s for s in self.get("/overview/insights")["seeds"] if s["id"] == 2)
         self.assertEqual((row["assets"], lst, ov["hosts"]), (3, 3, 3))
 
+    def test_program_rings_link_to_lists_holding_their_numbers(self):
+        """Overview "Your Security Program": the verified-hosts ring counted hosts but linked to service lists, and
+        "untriaged" counted retired (version-only) rows, so 671 untriaged opened a list of 495 open findings."""
+        c = db.get_conn()
+        c.execute("UPDATE ports SET source='internetdb' WHERE ip='10.0.0.3'")      # .3 known only from a database
+        c.execute("""INSERT INTO vulns(ip,port,vuln_id,name,severity,status,kev,source,first_seen,last_seen)
+                     VALUES ('10.0.0.1',443,'CVE-OLD','old','high','retired',0,'nmap-vulners',?,?)""", (db.iso(), db.iso()))
+        c.commit()
+        p = self.get("/overview/home")["program"]
+        hv = p["hosts_verified"]
+        self.assertEqual(hv["rest_href"], "#qips?verified=0")
+        self.assertEqual(self.get("/explore/hosts?size=1&verified=1")["total"], hv["n"])
+        self.assertEqual(self.get("/explore/hosts?size=1&verified=0")["total"], hv["rest"])
+        self.assertEqual((hv["n"], hv["rest"]), (2, 1))
+        ft = p["findings_triaged"]
+        self.assertEqual(ft["untriaged"], self.get("/explore/findings?size=1&status=open&evidence=all")["total"])
+
+    def test_exposure_seed_scope_matches_the_seed_list(self):
+        """Exposure's per-seed table and ?target_id= scope counted target_id only (17 hosts on a domain seed whose
+        list holds 689)."""
+        d = self.get("/exposure")
+        s2 = next(s for s in d["seeds"] if s["id"] == 2)
+        self.assertEqual(s2["hosts"], self.get("/explore/hosts?size=1&target=2")["total"])
+        self.assertEqual(s2["hosts"], 2)
+        scoped = self.get("/exposure?target_id=2")
+        self.assertEqual(scoped["totals"]["hosts"] if "totals" in scoped else scoped["hosts"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -188,19 +188,23 @@ def program(c):
     has_wf = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finding_workflow'").fetchone()
     wf = ("OR id IN (SELECT vid FROM finding_workflow WHERE COALESCE(assignee,'')<>'' OR resolution IN "
           "('accepted_risk','false_positive'))") if has_wf else ""
+    # unresolved = open / in progress / accepted; retired rows (version-only CVE guesses) and fixed ones are not
+    # findings any more — counting them made "671 untriaged" next to a list of 495 open findings
     f = c.execute(f"""SELECT COUNT(*), SUM(CASE WHEN status IN ('accepted','in-progress') {wf} THEN 1 ELSE 0 END),
                              SUM(status='open')
-                      FROM vulns WHERE status<>'fixed' AND {_NOT_TELCO}""").fetchone()
+                      FROM vulns WHERE status IN ('open','in-progress','accepted') AND {_NOT_TELCO}""").fetchone()
     ftot, ftri = _int(f[0]), _int(f[1])
     return {
+        # the ring counts hosts, so its links open host lists (they opened service lists: 16 hosts → 113 services)
         "hosts_verified": {"pct": _pct(active, up), "n": active, "of": up, "rest": up - active,
-                           "href": _q("qservices", evidence="active"), "rest_href": _q("qservices", evidence="unverified"),
+                           "href": _q("qips", verified=1), "rest_href": _q("qips", verified=0),
                            "title": "Live hosts verified by an active scan",
                            "detail": f"{active:,} of {up:,} live hosts have a port an engine we ran measured"},
         "certs_valid": {"pct": _pct(valid, len(certs)), "n": valid, "of": len(certs), "expired": expired,
                         "self_signed": selfs, "href": "#certificates",
                         "expired_href": _q("certificates", bucket="expired"),
-                        "self_href": _q("certificates", self_signed=1),
+                        # self-signed and not expired (expired ones are counted, and linked, as expired)
+                        "self_href": _q("certificates", self_signed=1, bucket="d7|d30|d90|later|unknown"),
                         "title": "HTTPS with a valid certificate",
                         "detail": f"{valid:,} of {len(certs):,} TLS endpoints · {expired:,} expired · {selfs:,} self-signed"},
         "findings_triaged": {"pct": _pct(ftri, ftot), "n": ftri, "of": ftot, "untriaged": ftot - ftri,

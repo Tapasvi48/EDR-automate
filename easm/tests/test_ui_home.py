@@ -97,7 +97,7 @@ class OverviewHomeTests(unittest.TestCase):
         p = self.get()["program"]
         # live hosts .1 .2 .3: .1 and .2 have an nmap-measured port; .3 only a passive claim
         self.assertEqual((p["hosts_verified"]["n"], p["hosts_verified"]["of"], p["hosts_verified"]["pct"]), (2, 3, 67))
-        self.assertEqual(p["hosts_verified"]["href"], "#qservices?evidence=active")
+        self.assertEqual(p["hosts_verified"]["href"], "#qips?verified=1")   # the ring counts hosts: it opens a host list
         # two TLS endpoints: one expired, one valid for 10 more days
         cv = p["certs_valid"]
         self.assertEqual((cv["n"], cv["of"], cv["expired"], cv["self_signed"], cv["pct"]), (1, 2, 1, 0, 50))

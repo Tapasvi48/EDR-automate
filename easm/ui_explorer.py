@@ -327,6 +327,13 @@ def _host_filters(w, p, level):
     if _multi(p, "country"):
         s, prm = _in("h.country", _multi(p, "country"))
         w.add("country", s, prm)
+    vf = str(p.get("verified") or "").strip()
+    if vf in ("0", "1") and level == "host":
+        # proved live by an engine we ran (an open port with an active source) — the Overview's "Live hosts verified
+        # by an active scan" ring and its "not verified" link (server._evidence_rollup counts the same way)
+        es, ep = _evidence({"evidence": "active"}, "p3.source", "ports")
+        ex = f"EXISTS (SELECT 1 FROM ports p3 WHERE p3.ip=h.ip AND p3.state='open' AND {es or '0'})"
+        w.add("verified", ex if vf == "1" else f"NOT {ex}", ep)
     cl = str(p.get("cloud") or "").strip()
     if cl in ("0", "1"):
         # the Overview's On-Premises / Cloud split (ui_overview._inventory): a network owner that is a cloud or

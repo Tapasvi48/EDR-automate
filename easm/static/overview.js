@@ -156,7 +156,7 @@
           <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-x-4 sm:gap-x-6 gap-y-3 lg:pl-8">
             ${cnt(inv.hosts, "Live hosts", "Hosts", "#qips")}
             ${cnt(inv.services, "Services", "Services", "#qservices")}
-            ${cnt(inv.subdomains, "External Discoveries", "Discoveries", "#domains")}
+            ${cnt(inv.dns_names != null ? inv.dns_names : inv.subdomains, "External Discoveries", "Discoveries", "#domains")}
             ${cnt(inv.cloud, "Cloud Assets", "Cloud", "#qips?cloud=1")}</div></div>
         <div class="grid grid-cols-3 gap-1.5 sm:gap-6">
           ${gauge(H, "hard-drives", sub(H.rest, "not verified", H.rest_href, "text-warn"))}
