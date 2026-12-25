@@ -224,3 +224,23 @@ class ViewerWriteWalkTests(ApiBase):
         self.assertEqual(bad, [])
         # nothing a viewer sent changed a finding
         self.assertEqual(db.one("SELECT COUNT(*) n FROM vulns WHERE status='open'")["n"], 2)
+
+
+class InputValidationTests(ApiBase):
+    def test_out_of_range_numbers_are_400_not_500(self):
+        """Ids and day counts past SQLite / datetime limits raised OverflowError: a 500 on ~20 endpoints."""
+        big = "99999999999999999999"
+        for path in (f"/targets/{big}", f"/targets/{big}/assets", f"/scan/{big}/targets",
+                     f"/workflow/findings/{big}/history", f"/vulns?first_days={big}", f"/explore/findings?last_days={big}",
+                     f"/workflow/findings?since_days={big}", f"/ports?target={big}&port={big}"):
+            r = self.c.get("/api/easm" + path)
+            self.assertLess(r.status_code, 500, path)
+
+    def test_non_numeric_port_filter_is_400(self):
+        self.assertEqual(self.c.get("/api/easm/vulns?port=abc").status_code, 400)
+
+    def test_host_tags_reject_a_non_list(self):
+        r = self.c.put("/api/easm/host/10.0.0.1/tags", json={"tags": 5})
+        self.assertEqual(r.status_code, 400)
+        r = self.c.put("/api/easm/host/10.0.0.1/tags", json={"tags": ["a", "b", "a"]})
+        self.assertEqual(r.json()["tags"], "a,b")

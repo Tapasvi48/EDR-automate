@@ -2735,6 +2735,8 @@ def host_tags(ip: str, data: dict = Body(...)):
     tags = data.get("tags")
     if isinstance(tags, str):
         tags = tags.split(",")
+    if tags is not None and not isinstance(tags, list):   # a number here was a 500 (iterating an int)
+        raise HTTPException(400, "tags must be a list or a comma-separated text")
     joined = ",".join(dict.fromkeys(str(t).strip()[:40] for t in (tags or []) if str(t).strip()))
     conn = db.get_conn()
     changed = conn.execute("UPDATE hosts SET tags=? WHERE ip=?", (joined, ip)).rowcount
