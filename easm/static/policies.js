@@ -188,25 +188,34 @@
       });
     };
 
-    /* the reference: every setting, grouped, read-only */
-    const groups = cat.groups.map((g) => {
-      const rows = cat.settings.filter((r) => r.group === g);
-      const nCh = rows.filter((r) => r.changed).length;
-      return `<details data-sgroup class="group/g border-b border-border/60 last:border-0"><summary class="list-none cursor-pointer flex items-center gap-2 px-4 py-2.5 hover:bg-surface2/60">${ph("caret-right", "text-[12px] text-muted transition-transform group-open/g:rotate-90")}<span class="text-[13px] font-medium text-fg">${esc(g)}</span><span class="text-[11.5px] text-muted">${rows.length}</span>${nCh ? `<span class="rounded-full bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">${nCh} changed</span>` : ""}</summary>
-        <div class="overflow-x-auto"><table data-native-filters="1" class="w-full min-w-[640px] table-fixed text-[12px]"><colgroup><col style="width:30%"><col style="width:17%"><col style="width:17%"><col></colgroup>
-          <thead><tr class="text-left text-[11px] text-muted"><th class="px-4 py-1.5 font-medium">Setting</th><th class="px-2 py-1.5 font-medium">Value</th><th class="px-2 py-1.5 font-medium">Default</th><th class="px-2 pr-4 py-1.5 font-medium">What it does</th></tr></thead>
-          <tbody>${rows.map((r) => `<tr data-sref="${esc(r.key)}" data-stext="${esc((r.key + " " + r.what + " " + r.group).toLowerCase())}" data-schanged="${r.changed ? "1" : ""}" class="border-t border-border/50 align-top">
-            <td class="px-4 py-1.5 font-mono text-[11.5px] text-fg break-all whitespace-normal">${esc(r.key)}</td>
-            <td class="px-2 py-1.5 font-mono text-[11.5px] break-all whitespace-normal ${r.changed ? "text-warn font-medium" : "text-fg2"}">${r.secret ? (r.changed ? "set" : `<span class="text-muted">not set</span>`) : esc(show(r.value))}</td>
-            <td class="px-2 py-1.5 font-mono text-[11.5px] text-muted break-all whitespace-normal">${r.secret ? "—" : esc(show(r.default))}</td>
-            <td class="px-2 pr-4 py-1.5 text-fg2 whitespace-normal break-words">${esc(r.what || "—")}</td></tr>`).join("")}</tbody></table></div></details>`;
-    }).join("");
+    /* the reference: every setting with its group, value and default, read-only, on the shared table */
+    const valText = (r) => (r.secret ? (r.changed ? "set" : "not set") : show(r.value));
     const ref = `<section class="card p-5 scroll-mt-24" id="st-sec-all" data-ssec="1" data-sall="1">
       <div class="flex items-start gap-3 mb-4"><span class="size-9 rounded-xl grid place-items-center shrink-0 bg-accent/10 text-accent">${ph("list-magnifying-glass", "text-[18px]")}</span>
         <div><div class="text-[15px] font-semibold text-fg">All settings</div><div class="text-[12px] text-muted mt-0.5 leading-snug">Every stored setting with its value and default, read-only. Tools and time limits are edited on <a href="#policies" class="text-accent hover:underline">Scan Policies</a> and <a href="#connectors" class="text-accent hover:underline">Connectors</a>; credentials only show whether they are set.</div></div></div>
-      <div class="rounded-xl border border-border overflow-hidden">${groups}</div></section>`;
+      <div class="rounded-xl border border-border overflow-hidden"><div id="st-ref-table"></div></div></section>`;
     const danger = sections.find((s) => s.querySelector("#st-wipe"));
     if (danger) danger.insertAdjacentHTML("beforebegin", ref); else root.querySelector(":scope > .space-y-5")?.insertAdjacentHTML("beforeend", ref);
+    const refTable = root.querySelector("#st-ref-table") ? easmTable(root.querySelector("#st-ref-table"), {
+      key: "settings.all", data: cat.settings, exportName: "settings", search: false, maxHeight: "560px", empty: "No setting matches.",
+      // a chip removed on the table (search or "Changed") clears the page's own search box / "Changed only" too
+      onChange: (st) => { const q_ = root.querySelector("#st-q"), o_ = root.querySelector("#st-only"); if (!q_ || !o_) return;
+        let moved = false;
+        if (!st.q && q_.value.trim()) { q_.value = ""; moved = true; }
+        if (o_.checked && !(st.filters.changed && st.filters.changed.values && st.filters.changed.values.length)) { o_.checked = false; moved = true; }
+        if (moved) q_.dispatchEvent(new Event("input")); },
+      searchText: (r) => `${r.key} ${r.what || ""} ${r.group}`,
+      columns: [
+        { field: "group", title: "Group", width: 170 },
+        { field: "key", title: "Setting", filter: "text", width: 240, render: (r) => `<span class="font-mono text-[11.5px] text-fg">${esc(r.key)}</span>` },
+        { field: "value", title: "Value", filter: "text", width: 170, value: valText,
+          render: (r) => `<span class="font-mono text-[11.5px] ${r.changed ? "text-warn font-medium" : "text-fg2"}">${r.secret && !r.changed ? `<span class="text-muted">not set</span>` : esc(valText(r))}</span>` },
+        { field: "default", title: "Default", filter: "text", width: 150, value: (r) => (r.secret ? "" : show(r.default)), render: (r) => `<span class="font-mono text-[11.5px] text-muted">${r.secret ? "—" : esc(show(r.default))}</span>` },
+        { field: "changed", title: "Changed", width: 120, value: (r) => (r.changed ? "1" : "0"), labels: { 1: "Changed", 0: "Default" },
+          render: (r) => (r.changed ? `<span class="rounded-full bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">Changed</span>` : `<span class="text-[11.5px] text-muted">Default</span>`) },
+        { field: "what", title: "What it does", filter: "text", widthGrow: 3, minWidth: 260, render: (r) => `<span class="text-fg2">${esc(r.what || "—")}</span>` },
+      ],
+    }) : null;
 
     /* the toolbar: search, changed only, jump to a group */
     const secs_ = [...root.querySelectorAll("[data-ssec]")];
@@ -224,14 +233,13 @@
     function filter() {
       const t = q.value.trim().toLowerCase(), ch = only.checked, active = !!t || ch;
       const hit = (n) => (!t || t.split(/\s+/).every((w) => (n.dataset.stext || "").includes(w))) && (!ch || n.dataset.schanged === "1");
+      const refHit = (r) => (!t || t.split(/\s+/).every((w) => `${r.key} ${r.what || ""} ${r.group}`.toLowerCase().includes(w))) && (!ch || r.changed);
+      if (refTable) { refTable.setFilter("changed", ch ? { values: ["1"] } : null, true); refTable.setSearch(t); }
       let any = 0;
       secs_.forEach((s) => {
-        const rows = [...s.querySelectorAll("[data-srow], [data-sref]")];
         let n = 0;
-        rows.forEach((r) => { const ok = !active || hit(r); r.classList.toggle("hidden", !ok); if (ok) n++; });
-        if (s.dataset.sall) s.querySelectorAll("[data-sgroup]").forEach((g) => {
-          const m = g.querySelectorAll("[data-sref]:not(.hidden)").length;
-          g.classList.toggle("hidden", active && !m); if (active) g.open = m > 0 && (!!t || ch); });
+        if (s.dataset.sall) n = cat.settings.filter(refHit).length;
+        else [...s.querySelectorAll("[data-srow]")].forEach((r) => { const ok = !active || hit(r); r.classList.toggle("hidden", !ok); if (ok) n++; });
         const keep = !active || n > 0;
         s.classList.toggle("hidden", !keep);
         if (keep && active) any++;

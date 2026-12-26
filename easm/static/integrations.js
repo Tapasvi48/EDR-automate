@@ -57,73 +57,70 @@
     dns_resolution: "tree-structure", email_domain: "at", brand: "tag" };
   const CONF = { high: ["#dcefe4", "#1e7f4f"], medium: ["#fdf1e7", "#9a5b00"], low: ["#f1f2f4", "#5a6273"] };
   const STATUS_LABEL = { pending: "Pending review", owned: "Owned", "third-party": "Third-party", "out-of-scope": "Out of scope", all: "All" };
-  const st = { status: "pending", seed: "", kind: "", open: new Set() };
+  const st = { status: "pending", seed: "", kind: "" };
 
   async function attributionView(v) {
     const [q, tg] = await Promise.all([
-      api(`/attribution/candidates?status=${st.status}${st.seed ? "&seed_id=" + st.seed : ""}${st.kind ? "&kind=" + st.kind : ""}`),
+      api("/attribution/candidates?status=all&page=1&size=1"),
       api("/targets").catch(() => ({ rows: [] })),
     ]);
     if (typeof viewStale === "function" && viewStale(v)) return;
     const seeds = tg.rows || [];
-    const counts = q.counts || {};
-    const pill = (c) => { const k = CONF[c.confidence] || CONF.low; return `<span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium tnum" style="background:${k[0]};color:${k[1]}">${c.score}<span class="capitalize">· ${esc(c.confidence)}</span></span>`; };
+    let counts = q.counts || {};
+    const pill = (c) => { const k = CONF[c.confidence] || CONF.low; return `<span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-px text-[12px] font-medium tnum" style="background:${k[0]};color:${k[1]}">${c.score}<span class="capitalize">· ${esc(c.confidence)}</span></span>`; };
     const reasonList = (c) => (c.reasons || []).map((r) => `<li class="flex items-start gap-2 py-1"><span class="text-muted mt-0.5">${ph(PIVOT_ICON[r.pivot] || "dot", "text-[13px]")}</span>
         <span class="min-w-0"><span class="font-medium text-[#17181c]">${esc(r.label)}</span> <span class="text-[11.5px] text-muted tnum">+${Math.round(r.weight * 100)}</span><br><span class="text-[12.5px] text-[#3c4048]">${esc(r.detail)}</span></span></li>`).join("");
     const actions = (c) => c.status === "pending"
-      ? `<div class="flex items-center gap-1.5 justify-end flex-wrap">
-          <button data-at-own="${c.id}" class="h-8 px-3 rounded-md text-[12.5px] font-medium text-white inline-flex items-center gap-1.5" style="background:#2b4bf2">${ph("seal-check", "text-[13px]")}Owned</button>
-          <button data-at-set="third-party" data-id="${c.id}" class="btn btn-ghost h-8 px-2.5 text-[12.5px]">Third-party</button>
-          <button data-at-set="out-of-scope" data-id="${c.id}" class="btn btn-ghost h-8 px-2.5 text-[12.5px]">Out of scope</button></div>`
-      : `<div class="flex items-center gap-1.5 justify-end flex-wrap"><span class="text-[12px] text-muted">${esc(STATUS_LABEL[c.status] || c.status)}${c.reviewed_by ? " by " + esc(c.reviewed_by) : ""}</span>
+      ? `<div class="flex items-center gap-1.5 justify-end">
+          <button data-at-own="${c.id}" class="h-7 px-2.5 rounded-md text-[12.5px] font-medium text-white inline-flex items-center gap-1.5" style="background:#2b4bf2">${ph("seal-check", "text-[13px]")}Owned</button>
+          <button data-at-set="third-party" data-id="${c.id}" class="btn btn-ghost h-7 px-2 text-[12.5px]">Third-party</button>
+          <button data-at-set="out-of-scope" data-id="${c.id}" class="btn btn-ghost h-7 px-2 text-[12.5px]">Out of scope</button></div>`
+      : `<div class="flex items-center gap-1.5 justify-end"><span class="text-[12px] text-muted truncate">${esc(STATUS_LABEL[c.status] || c.status)}${c.reviewed_by ? " by " + esc(c.reviewed_by) : ""}</span>
           ${c.created_target_id ? `<span class="inline-flex items-center rounded-md px-2 py-0.5 text-[11.5px] font-medium bg-[#dcefe4] text-[#1e7f4f]">Seed #${c.created_target_id}</span>`
-            : c.status === "owned" ? `<button data-at-seed="${c.id}" class="btn btn-ghost h-8 px-2.5 text-[12.5px] inline-flex items-center gap-1">${ph("plus", "text-[12px]")}Add as seed</button>` : ""}
-          <button data-at-set="pending" data-id="${c.id}" class="btn btn-ghost h-8 px-2.5 text-[12.5px]" title="Move back to the review queue">Undo</button></div>`;
-    const rows = (q.rows || []).map((c) => {
-      const open = st.open.has(c.id);
-      return `<tr class="border-b border-border/50 align-top">
-        <td class="pl-5 pr-2 py-3"><button data-at-toggle="${c.id}" class="text-left"><span class="font-mono text-[13px] text-[#17181c]">${esc(c.value)}</span>
-          <span class="block text-[11.5px] text-muted mt-0.5">${(c.reasons || []).length} reason${(c.reasons || []).length === 1 ? "" : "s"} · ${open ? "hide" : "show"}</span></button>
-          ${open ? `<ul class="mt-2 max-w-[640px]">${reasonList(c)}</ul>` : ""}</td>
-        <td class="px-2 py-3 text-fg2 capitalize">${c.kind === "ip" ? "IP address" : "Domain"}</td>
-        <td class="px-2 py-3 font-mono text-[12.5px] text-fg2">${esc(c.seed_value || "#" + c.seed_id)}</td>
-        <td class="px-2 py-3">${pill(c)}</td>
-        <td class="px-2 py-3 text-fg2">${(c.reasons || []).slice(0, 3).map((r) => `<span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] bg-[#eef1f6] text-[#3c4048] mr-1 mb-1">${esc(r.label)}</span>`).join("")}</td>
-        <td class="px-2 py-3 text-fg2 whitespace-nowrap">${dshort(c.last_seen)}</td>
-        <td class="pl-2 pr-5 py-3">${actions(c)}</td></tr>`;
-    }).join("");
-    const tabs = ["pending", "owned", "third-party", "out-of-scope", "all"].map((k) => {
+            : c.status === "owned" ? `<button data-at-seed="${c.id}" class="btn btn-ghost h-7 px-2 text-[12.5px] inline-flex items-center gap-1">${ph("plus", "text-[12px]")}Add as seed</button>` : ""}
+          <button data-at-set="pending" data-id="${c.id}" class="btn btn-ghost h-7 px-2 text-[12.5px]" title="Move back to the review queue">Undo</button></div>`;
+    const tabs = () => ["pending", "owned", "third-party", "out-of-scope", "all"].map((k) => {
       const n = k === "all" ? Object.values(counts).reduce((a, b) => a + b, 0) : counts[k] || 0;
       return `<button data-at-tab="${k}" class="r7tab !text-[13.5px] !px-1 shrink-0 ${st.status === k ? "on" : ""}">${STATUS_LABEL[k]} <span class="tnum text-muted">${n}</span></button>`;
     }).join("");
+    const COLS = [
+      { field: "value", title: "Candidate", filter: "text", widthGrow: 2, minWidth: 220,
+        render: (c) => `<button data-at-open="${c.id}" class="text-left max-w-full truncate"><span class="font-mono text-[13px] text-[#17181c] hover:underline">${esc(c.value)}</span> <span class="text-[11.5px] text-muted">${(c.reasons || []).length} reason${(c.reasons || []).length === 1 ? "" : "s"}</span></button>`, tooltip: (c) => c.value },
+      { field: "kind", title: "Type", width: 120, filterParam: "kind", labels: { ip: "IP address", domain: "Domain" }, render: (c) => (c.kind === "ip" ? "IP address" : "Domain") },
+      { field: "seed", title: "Related seed", width: 190, value: (c) => c.seed_value || "#" + c.seed_id, render: (c) => `<span class="font-mono text-[12.5px] text-fg2">${esc(c.seed_value || "#" + c.seed_id)}</span>` },
+      { field: "score", title: "Confidence", filter: "number", width: 140, render: pill, csv: (c) => c.score },
+      { field: "confidence", title: "Level", width: 110, hidden: true, labels: { high: "High", medium: "Medium", low: "Low" } },
+      { field: "reasons", title: "Top reasons", widthGrow: 2, minWidth: 220, sortable: false, values: (c) => (c.reasons || []).map((r) => r.pivot),
+        csv: (c) => (c.reasons || []).map((r) => r.label).join("; "), tooltip: (c) => (c.reasons || []).map((r) => r.label).join(" · "),
+        render: (c) => (c.reasons || []).slice(0, 3).map((r) => `<span class="inline-flex items-center rounded-md px-1.5 py-px text-[11px] bg-[#eef1f6] text-[#3c4048] mr-1">${esc(r.label)}</span>`).join("") || `<span class="text-muted">—</span>` },
+      { field: "status", title: "Status", width: 140, filterParam: "status", labels: STATUS_LABEL, render: (c) => esc(STATUS_LABEL[c.status] || c.status) },
+      { field: "first_seen", title: "First proposed", filter: "date", width: 140, hidden: true, render: (c) => `<span class="whitespace-nowrap">${dshort(c.first_seen)}</span>` },
+      { field: "last_seen", title: "Last proposed", filter: "date", width: 140, render: (c) => `<span class="whitespace-nowrap text-fg2">${dshort(c.last_seen)}</span>` },
+      { field: "act", title: "Actions", filter: false, sortable: false, csv: false, width: 300, align: "right", render: actions },
+    ];
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="card p-5"><div class="flex items-start gap-3 flex-wrap">
         <div class="min-w-0 flex-1"><div class="text-[17px] font-semibold text-[#17181c]">Attribution review</div>
           <p class="text-[13px] text-muted mt-1 max-w-[95ch]">Assets that probably belong to the same organisation as a seed, proposed from its certificates (SANs and organisation), registrant data, shared self-managed name and mail servers, reverse DNS, favicon hash and DNS resolution. Nothing here is scanned. Accepting a candidate as owned adds it as a seed only when you choose “Add as seed”, and that seed has no repeat schedule.</p></div>
         <div class="flex items-center gap-2 flex-wrap">
           <select id="at-seed" class="h-9 rounded-lg border border-border bg-white px-2.5 text-[13px]"><option value="">All seeds</option>${seeds.map((s) => `<option value="${s.id}" ${String(st.seed) === String(s.id) ? "selected" : ""}>${esc(s.value)}</option>`).join("")}</select>
-          <select id="at-kind" class="h-9 rounded-lg border border-border bg-white px-2.5 text-[13px]"><option value="">Domains and IPs</option><option value="domain" ${st.kind === "domain" ? "selected" : ""}>Domains</option><option value="ip" ${st.kind === "ip" ? "selected" : ""}>IP addresses</option></select>
           <label class="inline-flex items-center gap-1.5 text-[12.5px] text-fg2" title="Also ask the RDAP registry and reverse DNS. These lookups are passive and send nothing to the candidate's own servers."><input id="at-lookup" type="checkbox"/>Registry lookups</label>
           <button id="at-run" class="h-9 px-4 rounded-md text-[13.5px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("magnifying-glass-plus", "text-[14px]")}Find candidates</button></div></div>
-        <div class="flex gap-6 mt-4 -mb-5 border-t border-border/60 pt-2 overflow-x-auto">${tabs}</div></div>
-      <div class="card !p-0 overflow-x-auto"><table class="w-full text-[13px]"><thead><tr class="text-left text-[12px] text-muted border-b border-border">
-        <th class="pl-5 pr-2 py-2.5 font-medium">Candidate</th><th class="px-2 py-2.5 font-medium">Type</th><th class="px-2 py-2.5 font-medium">Related seed</th>
-        <th class="px-2 py-2.5 font-medium">Confidence</th><th class="px-2 py-2.5 font-medium">Top reasons</th><th class="px-2 py-2.5 font-medium">Last proposed</th><th class="pl-2 pr-5 py-2.5"></th></tr></thead>
-        <tbody>${rows || emptyRow(7, st.status === "pending" ? "No candidates waiting. Run “Find candidates” after a seed has been scanned." : "Nothing in this list.")}</tbody></table></div></div>`;
+        <div id="at-tabs" class="flex gap-6 mt-4 -mb-5 border-t border-border/60 pt-2 overflow-x-auto">${tabs()}</div></div>
+      <div class="card overflow-hidden"><div id="at-table"></div></div></div>`;
 
-    const reload = () => attributionView(v);
-    $("#at-seed", v).onchange = (e) => { st.seed = e.target.value; reload(); };
-    $("#at-kind", v).onchange = (e) => { st.kind = e.target.value; reload(); };
-    v.querySelectorAll("[data-at-tab]").forEach((b) => b.onclick = () => { st.status = b.dataset.atTab; reload(); });
-    v.querySelectorAll("[data-at-toggle]").forEach((b) => b.onclick = () => { const id = Number(b.dataset.atToggle); st.open.has(id) ? st.open.delete(id) : st.open.add(id); reload(); });
-    $("#at-run", v).onclick = async (e) => {
-      const btn = e.currentTarget; btn.disabled = true;
-      try {
-        const r = await api("/attribution/run", { method: "POST", body: { seed_id: st.seed ? Number(st.seed) : undefined, lookup: $("#at-lookup", v).checked } });
-        toast(`${fmt(r.proposed)} candidates from ${fmt(r.seeds)} seed${r.seeds === 1 ? "" : "s"} (${fmt(r.new)} new)`);
-      } catch (x) { toast(x.message, true); }
-      reload();
+    const initial = { filters: {} };
+    if (st.status && st.status !== "all") initial.filters.status = { values: [st.status] };
+    if (st.kind) initial.filters.kind = { values: [st.kind] };
+    const paintTabs = () => {
+      const f = t ? t.getFilter("status") : initial.filters.status;
+      const vals = (f && f.values) || [];
+      st.status = vals.length === 1 ? vals[0] : vals.length ? "" : "all";
+      const host = $("#at-tabs", v); if (!host) return;
+      host.innerHTML = tabs();
+      host.querySelectorAll("[data-at-tab]").forEach((b) => b.onclick = () => { st.status = b.dataset.atTab; t.setFilter("status", st.status === "all" ? null : { values: [st.status] }); });
     };
+    const reload = () => t.reload();
     const decide = async (id, status, createSeed) => {
       try {
         const r = await api(`/attribution/candidates/${id}`, { method: "POST", body: createSeed ? { status, create_seed: true, confirm: true } : { status } });
@@ -131,14 +128,49 @@
       } catch (x) { toast(x.message, true); }
       reload();
     };
-    const find = (id) => (q.rows || []).find((c) => String(c.id) === String(id)) || {};
-    v.querySelectorAll("[data-at-own]").forEach((b) => b.onclick = () => decide(b.dataset.atOwn, "owned", false));
-    v.querySelectorAll("[data-at-seed]").forEach((b) => b.onclick = async () => {
-      const c = find(b.dataset.atSeed);
-      if (await askConfirm({ title: `Add ${c.value} as a seed?`, verb: "Add as seed", icon: "seal-check",
-        body: "It is added with no repeat schedule and no scan is started." })) decide(b.dataset.atSeed, "owned", true);
+    const find = (id) => t.rows().find((c) => String(c.id) === String(id)) || {};
+    const bindActions = (root, after) => {
+      root.querySelectorAll("[data-at-own]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); if (after) after(); decide(b.dataset.atOwn, "owned", false); });
+      root.querySelectorAll("[data-at-seed]").forEach((b) => b.onclick = async (e) => {
+        e.stopPropagation();
+        const c = find(b.dataset.atSeed);
+        if (await askConfirm({ title: `Add ${c.value} as a seed?`, verb: "Add as seed", icon: "seal-check",
+          body: "It is added with no repeat schedule and no scan is started." })) { if (after) after(); decide(b.dataset.atSeed, "owned", true); }
+      });
+      root.querySelectorAll("[data-at-set]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); if (after) after(); decide(b.dataset.id, b.dataset.atSet, false); });
+    };
+    // the reasons behind one candidate (what the row used to expand in place), with the same decisions
+    const openCandidate = (c) => {
+      if (!c || !c.id) return;
+      const d = slideOver({ eyebrow: `${c.kind === "ip" ? "IP address" : "Domain"} candidate`, icon: "seal-question", title: c.value,
+        body: `<div class="flex items-center gap-2 flex-wrap mb-3">${pill(c)}<span class="text-[12.5px] text-muted">related to <span class="font-mono">${esc(c.seed_value || "#" + c.seed_id)}</span> · last proposed ${esc(dshort(c.last_seen))}</span></div>
+          <div class="text-[13px] font-semibold mb-1">Why it is proposed</div><ul>${reasonList(c) || `<li class="text-[12.5px] text-muted">No reasons recorded.</li>`}</ul>
+          <div class="mt-4 pt-3 border-t border-border">${actions(c)}</div>` });
+      bindActions(d.panel, d.close);
+    };
+    let t = null;
+    t = easmTable($("#at-table", v), {
+      key: "attribution", mode: "remote", url: "/api/easm/attribution/candidates", columns: COLS, initial, exportButton: false,
+      params: () => ({ ...(st.seed ? { seed_id: st.seed } : {}), ...(t && t.getFilter("status") ? {} : { status: "all" }) }),
+      searchPlaceholder: "Filter by candidate…", search: false,
+      empty: () => (st.status === "pending" ? "No candidates waiting. Run “Find candidates” after a seed has been scanned." : "Nothing in this list."),
+      rowClick: (c) => openCandidate(c),
+      onLoad: (d) => { if (d.counts) counts = d.counts; },
+      onRender: (root) => { bindActions(root); root.querySelectorAll("[data-at-open]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openCandidate(find(b.dataset.atOpen)); }); },
+      onChange: () => paintTabs(),
     });
-    v.querySelectorAll("[data-at-set]").forEach((b) => b.onclick = () => decide(b.dataset.id, b.dataset.atSet, false));
+    paintTabs();
+
+    $("#at-seed", v).onchange = (e) => { st.seed = e.target.value; t.setPage(1); };
+    $("#at-run", v).onclick = async (e) => {
+      const btn = e.currentTarget; btn.disabled = true;
+      try {
+        const r = await api("/attribution/run", { method: "POST", body: { seed_id: st.seed ? Number(st.seed) : undefined, lookup: $("#at-lookup", v).checked } });
+        toast(`${fmt(r.proposed)} candidates from ${fmt(r.seeds)} seed${r.seeds === 1 ? "" : "s"} (${fmt(r.new)} new)`);
+      } catch (x) { toast(x.message, true); }
+      btn.disabled = false;
+      reload();
+    };
   }
 
   Object.assign(VIEWS, { attribution: attributionView });

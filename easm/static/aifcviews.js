@@ -19,14 +19,17 @@
     host.querySelectorAll("[data-fct]").forEach((b) => b.onclick = () => onpick(b.dataset.fct));
   }
 
-  /* a plain, dense table used inside the tab panels (FireCompass data-grid look) */
-  function fcTable(cols, rows, emptyMsg) {
-    if (!rows.length) return `<div class="px-5 py-12 text-center text-[13px] text-[#6b7280]">${esc(emptyMsg || "Nothing recorded for this tab yet.")}</div>`;
-    return `<div class="overflow-x-auto"><table class="text-[13px] w-full"><thead><tr class="border-b" style="border-color:${HAIR}">`
-      + cols.map((c, i) => `<th class="${i ? "px-2" : "pl-5 pr-2"} py-2.5 text-left font-medium text-[#6b7280] whitespace-nowrap">${esc(c)}</th>`).join("")
-      + `</tr></thead><tbody>${rows.map((r) => `<tr class="border-b last:border-0" style="border-color:${HAIR2}">`
-        + r.map((c, i) => `<td class="${i ? "px-2" : "pl-5 pr-2"} py-2.5 align-top">${c}</td>`).join("") + `</tr>`).join("")}</tbody></table></div>`;
+  /* a data table inside a panel, on the shared console table (static/etable.js): column filters, sort, paging,
+     column picker and CSV over the whole list. `columns` are easmTable columns; the rows are the whole list. */
+  function fcGrid(host, key, columns, rows, emptyMsg, extra) {
+    if (!host) return null;
+    host.innerHTML = "";
+    return easmTable(host, Object.assign({ key, data: rows || [], columns, exportName: key.replace(/\W+/g, "-"),
+      empty: emptyMsg || "Nothing recorded for this tab yet.", maxHeight: "calc(100vh - 300px)" }, extra || {}));
   }
+  const SEV_RANK = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
+  const sevCol = (field, get) => ({ field, title: "Severity", width: 120, value: (r) => String(get(r) || "info").toLowerCase(), sortValue: (r) => SEV_RANK[String(get(r) || "info").toLowerCase()] || 0,
+    labels: { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Info" }, render: (r) => badge(get(r) || "info") });
 
   /* ---------------------------------------------------------------- AI Center — summary + priorities + insights + anomaly ---------------------------------------------------------------- */
   async function aiCenter(v) {
@@ -65,17 +68,7 @@
             <span style="color:${ORANGE}">${ph("list-checks", "text-[18px]")}</span>
             <span class="text-[15px] font-semibold" style="color:${INK}">Prioritised remediation queue</span>
             <span class="ai-badge ml-auto">${ph("sparkle", "text-[12px]")}Exploitability-weighted</span></div>
-          ${(pr.rows || []).length ? `<div class="overflow-x-auto"><table class="text-[13px] w-full"><thead><tr class="border-b" style="border-color:${HAIR}">
-            ${["Asset", "AI score", "Why it ranks", "Exposure"].map((c, i) => `<th class="${i ? "px-2" : "pl-5 pr-2"} py-2.5 text-left font-medium text-[#6b7280]">${c}</th>`).join("")}</tr></thead>
-            <tbody>${pr.rows.map((r) => { const sc = r.score || 0, c2 = scoreColor(sc);
-              return `<tr class="border-b last:border-0 hover:bg-surface2/40" style="border-color:${HAIR2}">
-                <td class="pl-5 pr-2 py-3.5"><button data-aihost="${esc(r.ip)}" class="font-mono text-[12.5px] hover:underline" style="color:${INK}">${esc(r.ip)}</button>
-                  <div class="text-[11.5px] mt-0.5" style="color:${GRAY}">${esc(r.hostname || r.org || "—")}</div></td>
-                <td class="px-2 py-3.5"><div class="flex items-center gap-2"><span class="text-[16px] font-semibold tnum" style="color:${c2}">${sc}</span>
-                  <span class="h-1.5 w-16 rounded-full overflow-hidden" style="background:${HAIR}"><span class="block h-full rounded-full" style="width:${sc}%;background:${c2}"></span></span></div></td>
-                <td class="px-2 py-3.5 max-w-[360px]"><div class="flex flex-wrap gap-1">${(r.drivers || []).map((d) => chip(d)).join("")}</div></td>
-                <td class="px-2 py-3.5 whitespace-nowrap"><div class="flex items-center gap-1.5 flex-wrap">${badge(r.max_severity || "info")}${r.kev ? kev() : ""}${r.risky_ports ? `<span class="flow-pill">${r.risky_ports} risky svc</span>` : ""}${r.open_ports ? `<span class="text-[11.5px]" style="color:${GRAY}">${r.open_ports} open</span>` : ""}</div></td></tr>`; }).join("")}</tbody></table></div>`
-            : `<div class="px-5 py-16 flex flex-col items-center justify-center text-center gap-3.5">
+          ${(pr.rows || []).length ? `<div id="ai-queue"></div>`            : `<div class="px-5 py-16 flex flex-col items-center justify-center text-center gap-3.5">
               <div class="grid place-items-center w-14 h-14 rounded-2xl" style="background:#fdf1ea;color:${ORANGE}">${ph("sparkle", "text-[26px]")}</div>
               <div><div class="text-[14px] font-semibold" style="color:${INK}">No scored assets yet</div>
                 <div class="text-[12.5px] mt-1 max-w-[320px]" style="color:${GRAY}">Run a scan and the ML engine will rank what to fix first.</div></div>
@@ -99,7 +92,20 @@
     const burst = an.burst_days || [];
     if (burst.length) chart("ai-anom", "line", { labels: burst.map((b) => b.day), datasets: [{ label: "changes", data: burst.map((b) => b.count), borderColor: ORANGE, backgroundColor: ORANGE + "22", fill: true, tension: .3, pointRadius: 3 }] }, { plugins: { legend: { display: false } } });
     else chart("ai-anom", "bar", { labels: bw.map((s) => s[0].toUpperCase() + s.slice(1)), datasets: [{ data: bw.map((s) => mix[s]), backgroundColor: bw.map((s) => SEVC[s]), borderRadius: 4 }] }, { plugins: { legend: { display: false } } });
-    v.querySelectorAll("[data-aihost]").forEach((b) => b.onclick = () => asIpPanel(b.dataset.aihost));
+    if ((pr.rows || []).length) fcGrid($("#ai-queue", v), "ai.queue", [
+      { field: "ip", title: "Asset", filter: "text", widthGrow: 2, minWidth: 200, tooltip: (r) => [r.ip, r.hostname || r.org].filter(Boolean).join(" — "),
+        render: (r) => `<button data-aihost="${esc(r.ip)}" class="font-mono text-[12.5px] hover:underline" style="color:${INK}">${esc(r.ip)}</button> <span class="text-[11.5px]" style="color:${GRAY}">${esc(r.hostname || r.org || "")}</span>` },
+      { field: "score", title: "AI score", filter: "number", width: 140, render: (r) => { const sc = r.score || 0, c2 = scoreColor(sc);
+        return `<div class="flex items-center gap-2"><span class="text-[15px] font-semibold tnum" style="color:${c2}">${sc}</span><span class="h-1.5 w-16 rounded-full overflow-hidden" style="background:${HAIR}"><span class="block h-full rounded-full" style="width:${sc}%;background:${c2}"></span></span></div>`; } },
+      { field: "drivers", title: "Why it ranks", widthGrow: 3, minWidth: 240, sortable: false, values: (r) => r.drivers || [], csv: (r) => (r.drivers || []).join("; "),
+        tooltip: (r) => (r.drivers || []).join(" · "), render: (r) => `<div class="flex gap-1">${(r.drivers || []).map((d) => chip(d)).join("")}</div>` },
+      Object.assign(sevCol("max_severity", (r) => r.max_severity), { title: "Exposure", width: 190,
+        render: (r) => `<div class="flex items-center gap-1.5">${badge(r.max_severity || "info")}${r.kev ? kev() : ""}${r.risky_ports ? `<span class="flow-pill">${r.risky_ports} risky svc</span>` : ""}${r.open_ports ? `<span class="text-[11.5px]" style="color:${GRAY}">${r.open_ports} open</span>` : ""}</div>` }),
+      { field: "kev", title: "Known exploited", width: 140, hidden: true, value: (r) => (r.kev ? "yes" : "no"), labels: { yes: "Yes", no: "No" } },
+      { field: "open_ports", title: "Open ports", filter: "number", width: 120, hidden: true },
+      { field: "risky_ports", title: "Risky services", filter: "number", width: 130, hidden: true },
+    ], pr.rows, "No scored assets yet.", { onRender: (root) => root.querySelectorAll("[data-aihost]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); asIpPanel(b.dataset.aihost); }),
+      rowClick: (r) => asIpPanel(r.ip), maxHeight: "560px" });
     v.querySelectorAll("[data-aiscan]").forEach((b) => b.onclick = () => { location.hash = "dashboard"; });
     v.querySelectorAll("[data-aiins]").forEach((b) => b.onclick = () => { const r = aiHref(b.dataset.aiins); if (VIEWS[r] || r) location.hash = r; });
   }
@@ -138,15 +144,22 @@
       $("#nlout", v).innerHTML = `<div class="px-5 py-4 flex items-center gap-2.5" style="border-bottom:1px solid ${HAIR}">
           <span class="text-[14px] font-semibold" style="color:${INK}">${fmt(d.count || rows.length)} finding${(d.count || rows.length) === 1 ? "" : "s"}</span>
           <span class="ai-badge ml-auto">${ph("sparkle", "text-[12px]")}matched to your question</span></div>`
-        + fcTable(["Severity", "Finding", "Asset", "Category", "CVSS / EPSS", "Status"],
-            rows.map((r) => [badge(r.severity),
-              `<div class="flex items-center gap-1.5 flex-wrap">${r.kev ? kev() : ""}<span class="font-medium" style="color:${INK}">${esc(r.name)}</span>${/^CVE-/i.test(r.vuln_id) ? `<span class="font-mono text-[11px] rounded border px-1.5 py-0.5" style="border-color:${HAIR};color:${INK2}">${esc(r.vuln_id.toLowerCase())}</span>` : ""}</div>`,
-              `<button data-nlhost="${esc(r.ip)}" class="font-mono text-[12.5px] hover:underline" style="color:${INK}">${esc(r.ip)}</button>${r.port ? `<span class="font-mono text-[11px]" style="color:${GRAY}">:${r.port}</span>` : ""}<div class="text-[11px]" style="color:${GRAY}">${esc(r.hostname || r.org || "")}</div>`,
-              `<span class="text-[12.5px]" style="color:${INK2}">${esc(r.category || "—")}</span>`,
-              `<span class="tnum text-[12.5px]" style="color:${INK2}">${r.cvss ? "CVSS " + r.cvss : "—"}${r.epss ? " · EPSS " + Math.round(r.epss * 100) + "%" : ""}</span>`,
-              `<span class="state-pill" style="${r.status === "open" ? "background:#e6f6ee;color:#0f9d63;border-color:#bfe6cf" : ""}">${esc((r.status || "open")[0].toUpperCase() + (r.status || "open").slice(1))}</span>`]),
-            "No findings match that question. Try “critical”, “exposed”, “risky ports” or an IP address.");
-      $("#nlout", v).querySelectorAll("[data-nlhost]").forEach((b) => b.onclick = () => asIpPanel(b.dataset.nlhost));
+        + `<div id="nl-table"></div>`;
+      fcGrid($("#nl-table", v), "nl.results", [
+        sevCol("severity", (r) => r.severity),
+        { field: "name", title: "Finding", filter: "text", widthGrow: 3, minWidth: 260, tooltip: (r) => [r.name, r.vuln_id].filter(Boolean).join(" — "),
+          render: (r) => `<div class="flex items-center gap-1.5">${r.kev ? kev() : ""}<span class="font-medium" style="color:${INK}">${esc(r.name)}</span>${/^CVE-/i.test(r.vuln_id) ? `<span class="font-mono text-[11px] rounded border px-1.5 py-0.5" style="border-color:${HAIR};color:${INK2}">${esc(r.vuln_id.toLowerCase())}</span>` : ""}</div>` },
+        { field: "vuln_id", title: "ID", filter: "text", width: 150, hidden: true },
+        { field: "ip", title: "Asset", filter: "text", width: 220, tooltip: (r) => [r.ip + (r.port ? ":" + r.port : ""), r.hostname || r.org].filter(Boolean).join(" — "),
+          render: (r) => `<button data-nlhost="${esc(r.ip)}" class="font-mono text-[12.5px] hover:underline" style="color:${INK}">${esc(r.ip)}</button>${r.port ? `<span class="font-mono text-[11px]" style="color:${GRAY}">:${r.port}</span>` : ""} <span class="text-[11px]" style="color:${GRAY}">${esc(r.hostname || r.org || "")}</span>` },
+        { field: "port", title: "Port", width: 90, hidden: true },
+        { field: "category", title: "Category", width: 160, render: (r) => `<span class="text-[12.5px]" style="color:${INK2}">${esc(r.category || "—")}</span>` },
+        { field: "cvss", title: "CVSS", filter: "number", width: 100, render: (r) => `<span class="tnum text-[12.5px]" style="color:${INK2}">${r.cvss ? r.cvss : "—"}</span>` },
+        { field: "epss", title: "EPSS", filter: "number", width: 100, render: (r) => `<span class="tnum text-[12.5px]" style="color:${INK2}">${r.epss ? Math.round(r.epss * 100) + "%" : "—"}</span>` },
+        { field: "status", title: "Status", width: 120, value: (r) => r.status || "open", render: (r) => `<span class="state-pill" style="${(r.status || "open") === "open" ? "background:#e6f6ee;color:#0f9d63;border-color:#bfe6cf" : ""}">${esc((r.status || "open")[0].toUpperCase() + (r.status || "open").slice(1))}</span>` },
+      ], rows, "No findings match that question. Try “critical”, “exposed”, “risky ports” or an IP address.",
+      { rowClick: (r) => asIpPanel(r.ip), onRender: (root) => root.querySelectorAll("[data-nlhost]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); asIpPanel(b.dataset.nlhost); }) });
+
     };
     $("#nlg", v).onclick = run;
     $("#nli", v).onkeydown = (e) => { if (e.key === "Enter") run(); };
@@ -183,18 +196,19 @@
       <div class="r7card overflow-hidden"><div class="px-5 py-4 flex items-center gap-2.5" style="border-bottom:1px solid ${HAIR}">
           <span class="text-[14.5px] font-semibold" style="color:${INK}">Recent deviations</span>
           <a href="#events" class="ml-auto text-[12.5px] font-medium hover:underline" style="color:${INDIGO}">Open events</a></div>
-        <div class="overflow-x-auto"><table class="text-[13px] w-full"><thead><tr class="border-b" style="border-color:${HAIR}">
-          ${["When", "Change", "Host", "Detail", "Severity"].map((c, i) => `<th class="${i ? "px-2" : "pl-5 pr-2"} py-2.5 text-left font-medium text-[#6b7280]">${c}</th>`).join("")}</tr></thead>
-          <tbody>${(ch.rows || []).slice(0, 25).map((c) => `<tr class="border-b last:border-0" style="border-color:${HAIR2}">
-            <td class="pl-5 pr-2 py-2.5 whitespace-nowrap" style="color:${INK2}">${rel(c.at)}</td>
-            <td class="px-2 py-2.5"><span class="inline-block rounded-md px-1.5 py-1 text-[11px] font-medium leading-none whitespace-nowrap" style="background:${HAIR2};color:${INK2}">${esc(c.kind)}</span></td>
-            <td class="px-2 py-2.5"><button data-ahost="${esc(c.ip)}" class="font-mono text-[12.5px] hover:underline" style="color:${INK}">${esc(c.ip)}</button>${c.port ? `<span class="font-mono text-[11px]" style="color:${GRAY}">:${c.port}</span>` : ""}</td>
-            <td class="px-2 py-2.5" style="color:${INK2}">${esc(c.detail || "")}</td>
-            <td class="px-2 py-2.5">${badge(c.severity)}</td></tr>`).join("")
-            || `<tr><td colspan="5" class="px-5 py-12 text-center text-[13px]" style="color:${GRAY}">No changes recorded — deviations appear here after each rescan.</td></tr>`}</tbody></table></div></div></div>`;
+        <div id="an-table"></div></div></div>`;
     const bw = SEV_ORDER.filter((s) => mix[s]);
     chart("an-sev", "bar", { labels: bw.map((s) => s[0].toUpperCase() + s.slice(1)), datasets: [{ data: bw.map((s) => mix[s]), backgroundColor: bw.map((s) => SEVC[s]), borderRadius: 4 }] }, { plugins: { legend: { display: false } } });
     v.querySelectorAll("[data-ahost]").forEach((b) => b.onclick = () => asIpPanel(b.dataset.ahost));
+    fcGrid($("#an-table", v), "anomaly.changes", [
+      { field: "at", title: "When", filter: "date", width: 140, render: (c) => `<span class="whitespace-nowrap" style="color:${INK2}">${rel(c.at)}</span>`, tooltip: (c) => c.at || "" },
+      { field: "kind", title: "Change", width: 170, render: (c) => `<span class="inline-block rounded-md px-1.5 py-1 text-[11px] font-medium leading-none whitespace-nowrap" style="background:${HAIR2};color:${INK2}">${esc(c.kind)}</span>` },
+      { field: "ip", title: "Host", width: 190, render: (c) => `<button data-ahost="${esc(c.ip)}" class="font-mono text-[12.5px] hover:underline" style="color:${INK}">${esc(c.ip)}</button>${c.port ? `<span class="font-mono text-[11px]" style="color:${GRAY}">:${c.port}</span>` : ""}` },
+      { field: "port", title: "Port", width: 90, hidden: true },
+      { field: "detail", title: "Detail", filter: "text", widthGrow: 3, minWidth: 240, render: (c) => `<span style="color:${INK2}">${esc(c.detail || "")}</span>` },
+      sevCol("severity", (c) => c.severity),
+    ], ch.rows || [], "No changes recorded — deviations appear here after each rescan.",
+    { rowClick: (c) => asIpPanel(c.ip), onRender: (root) => root.querySelectorAll("[data-ahost]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); asIpPanel(b.dataset.ahost); }) });
   }
 
   /* ---------------------------------------------------------------- Surface Inventory — FireCompass rich per-target tabs ---------------------------------------------------------------- */
@@ -268,64 +282,115 @@
       // breached account names are masked by default; the reveal toggle shows them in full.
       const mask = (s, keep = 2) => { s = String(s || ""); if (!s) return "—"; if (s.length <= keep + 1) return "*".repeat(s.length); return s.slice(0, keep) + "*".repeat(Math.max(3, s.length - keep - 1)) + s.slice(-1); };
       const maskUser = (a) => { a = String(a || ""); const at = a.indexOf("@"); if (at < 0) return mask(a); const loc = a.slice(0, at), dom = a.slice(at); return (loc.length <= 2 ? mask(loc) : loc.slice(0, 2) + "*".repeat(Math.max(3, loc.length - 3)) + loc.slice(-1)) + dom; };
+      const G = (key, cols, rows, empty, extra) => fcGrid(body, "surface." + key, cols, rows, empty, extra);
+      const dateCol = (field, title, hidden) => ({ field, title, filter: "date", width: 130, hidden: !!hidden, render: (r) => `<span style="color:${GRAY}">${dshort(r[field])}</span>`, tooltip: (r) => r[field] || "" });
+      const riskCol = (field, title) => ({ field, title, filter: "number", width: 110, value: (r) => r[field] || 0, render: (r) => riskPill(r[field] || 0) });
+      const monoCol = (field, title, extra) => Object.assign({ field, title, filter: "text", width: 200, render: (r) => mono(r[field] || "—") }, extra || {});
       if (state.sufTab === "dom") {
         const certNote = (d) => d == null ? "" : d < 0
-          ? `<div class="text-[11.5px] mt-1 inline-flex items-center gap-1" style="color:#b3261e">${ph("warning-circle", "text-[12px]")}Cert expired ~${fmt(Math.max(1, Math.round(-d / 30)))} mo ago</div>`
-          : d <= 30 ? `<div class="text-[11.5px] mt-1 inline-flex items-center gap-1" style="color:#ea580c">${ph("warning-circle", "text-[12px]")}Cert expires in ${fmt(d)} days</div>` : "";
+          ? `<span class="text-[11.5px] inline-flex items-center gap-1" style="color:#b3261e">${ph("warning-circle", "text-[12px]")}Cert expired ~${fmt(Math.max(1, Math.round(-d / 30)))} mo ago</span>`
+          : d <= 30 ? `<span class="text-[11.5px] inline-flex items-center gap-1" style="color:#ea580c">${ph("warning-circle", "text-[12px]")}Cert expires in ${fmt(d)} days</span>` : "";
         const tagsCell = (a) => { a = a || []; const s = a.slice(0, 2).map((x) => `<span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-medium mr-1" style="background:${HAIR2};color:${INK2}">${esc(x)}</span>`).join(""); return (s || `<span style="color:${GRAY}">—</span>`) + (a.length > 2 ? `<span class="text-[10.5px]" style="color:${GRAY}">+${a.length - 2}</span>` : ""); };
-        body.innerHTML = fcTable(["Domain", "Tags", "Sub Domain", "Domain Expiry", "Registrant Details"], domRows.map((x, i) => [
-          `<button data-sufgo="${x.id}" class="font-mono text-[13px] hover:underline text-left" style="color:${INK}">${esc(x.value)}</button><div class="text-[11.5px] mt-0.5 font-medium" style="color:${INDIGO}">Obs: ${fmt(x.hosts || 0)}&ensp;Ins: ${fmt(x.subdomains || 0)}</div>${certNote(x.cert_days)}`,
-          tagsCell(x.tags),
-          `<button data-sufsub="${x.id}" class="hover:underline tnum" style="color:${INDIGO}">${fmt(x.subdomains || 0)}</button>`,
-          `<span id="wx-${i}" class="text-[12.5px]" style="color:${GRAY}">${ph("circle-notch", "text-[12px] spin")} looking up…</span>`,
-          `<span id="wr-${i}" class="text-[12.5px]" style="color:${GRAY}">—</span>`,
-        ]), state.sufNew ? "No domains added in the last 30 days." : "No registered-domain surfaces yet — add a domain seed to build the tree.");
-        body.querySelectorAll("[data-sufgo]").forEach((b) => b.onclick = () => { state.sufSel = +b.dataset.sufgo; render(); });
-        body.querySelectorAll("[data-sufsub]").forEach((b) => b.onclick = () => { state.sufSel = +b.dataset.sufsub; state.sufTab = "sub"; render(); });
-        domRows.forEach(async (x, i) => {
-          try {
-            const w = await api("/whois?domain=" + encodeURIComponent(baseOf(x)));
-            const d = (w && w.whois) || {};
-            const e = $("#wx-" + i, v), r = $("#wr-" + i, v);
-            if (e) e.innerHTML = d.expiry ? `<span style="color:${INK2}">${esc(d.expiry)}</span>` : `<span style="color:${GRAY}">—</span>`;
-            if (r) r.innerHTML = d.registrar ? `<span style="color:${INK2}">${esc(d.registrar)}</span>` : `<span style="color:${GRAY}">—</span>`;
-          } catch { /* offline — leave the dash */ }
+        // registration data is looked up per domain (RDAP, cached on the server); rows fill in as answers arrive
+        const whois = state.sufWhois = state.sufWhois || {};
+        const rows = domRows.map((x) => Object.assign({}, x, { _w: whois[baseOf(x)] }));
+        const wcell = (r, k) => r._w === undefined ? `<span class="text-[12.5px]" style="color:${GRAY}">${ph("circle-notch", "text-[12px] spin")} looking up…</span>`
+          : r._w && r._w[k] ? `<span class="text-[12.5px]" style="color:${INK2}">${esc(r._w[k])}</span>` : `<span style="color:${GRAY}">—</span>`;
+        const grid = G("dom", [
+          { field: "value", title: "Domain", filter: "text", widthGrow: 2, minWidth: 240, tooltip: (x) => `${x.value} — observed ${fmt(x.hosts || 0)}, ${fmt(x.subdomains || 0)} sub-domains`,
+            render: (x) => `<button data-sufgo="${x.id}" class="font-mono text-[13px] hover:underline text-left" style="color:${INK}">${esc(x.value)}</button> <span class="text-[11.5px] font-medium" style="color:${INDIGO}">Obs: ${fmt(x.hosts || 0)}&ensp;Ins: ${fmt(x.subdomains || 0)}</span> ${certNote(x.cert_days)}` },
+          { field: "tags", title: "Tags", width: 170, sortable: false, values: (x) => x.tags || [], csv: (x) => (x.tags || []).join("; "), render: (x) => tagsCell(x.tags) },
+          { field: "subdomains", title: "Sub Domain", filter: "number", width: 140, value: (x) => x.subdomains || 0, render: (x) => `<button data-sufsub="${x.id}" class="hover:underline tnum" style="color:${INDIGO}">${fmt(x.subdomains || 0)}</button>` },
+          { field: "cert_days", title: "Certificate days left", filter: "number", width: 150, hidden: true },
+          { field: "expiry", title: "Domain Expiry", width: 160, value: (x) => (x._w && x._w.expiry) || "", render: (x) => wcell(x, "expiry") },
+          { field: "registrar", title: "Registrant Details", width: 200, value: (x) => (x._w && x._w.registrar) || "", render: (x) => wcell(x, "registrar") },
+        ], rows, state.sufNew ? "No domains added in the last 30 days." : "No registered-domain surfaces yet — add a domain seed to build the tree.", {
+          rowClick: (x) => { state.sufSel = x.id; render(); },
+          onRender: (root) => {
+            root.querySelectorAll("[data-sufgo]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); state.sufSel = +b.dataset.sufgo; render(); });
+            root.querySelectorAll("[data-sufsub]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); state.sufSel = +b.dataset.sufsub; state.sufTab = "sub"; render(); });
+          } });
+        let tm = null;
+        const refill = () => { clearTimeout(tm); tm = setTimeout(() => { if (grid && body.isConnected && state.sufTab === "dom" && !document.querySelector(".et-pop")) grid.setData(domRows.map((x) => Object.assign({}, x, { _w: whois[baseOf(x)] }))); }, 250); };
+        domRows.forEach(async (x) => {
+          const k = baseOf(x);
+          if (whois[k] !== undefined) return;
+          try { const w = await api("/whois?domain=" + encodeURIComponent(k)); whois[k] = (w && w.whois) || null; }
+          catch { whois[k] = null; /* offline — show the dash */ }
+          refill();
         });
-      } else if (state.sufTab === "sub") body.innerHTML = fcTable(["Sub-domain", "Resolved IPs", "Source", "First seen", "Last seen"],
-        (sd.rows || []).map((r) => [mono(r.host), esc(((jparse(r.ips, []) || []).join(", ")) || "—"), `<span style="color:${INK2}">${esc(r.source || "—")}</span>`, `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`, `<span style="color:${GRAY}">${dshort(r.last_seen)}</span>`]),
-        "No sub-domains found. Passive recon runs when you add a registered-domain target.");
-      else if (state.sufTab === "ips") body.innerHTML = fcTable(["IP address", "Hosts up", "Open ports", "Risk", "Owner", "Last seen"],
-        (hs.rows || []).filter((h) => ipset.has(h.ip) || h.ip === base).map((h) => [mono(h.ip), `<span style="color:${INK2}">${h.up ? "Up" : "Down"}</span>`, `<span class="tnum" style="color:${INK2}">${fmt(h.open_ports || 0)}</span>`, riskPill(h.risk || 0), `<span style="color:${INK2}">${esc(h.org || h.asn_holder || "—")}</span>`, `<span style="color:${GRAY}">${rel(h.last_seen)}</span>`]),
-        "No live addresses resolved for this surface yet.");
-      else if (state.sufTab === "net") body.innerHTML = fcTable(["NetBlock", "Hosts", "Open ports", "Top risk", "ASN", "Holder", "Country"],
-        netb.map((r) => [mono(r.netblock), `<span class="tnum" style="color:${INK2}">${r.hosts}</span>`, `<span class="tnum" style="color:${INK2}">${r.ports}</span>`, riskPill(r.top_risk || 0), esc(r.asn || "—"), esc(r.asn_holder || r.org || "—"), esc(r.country || "—")]),
-        "No net-blocks spanned by this surface.");
-      else if (state.sufTab === "ports") body.innerHTML = fcTable(["IP", "Port", "Proto", "Service", "Product / version", "TLS", "Risk"],
-        ports.map((r) => [mono(r.ip), `<span class="tnum" style="color:${INK}">${r.port}</span>`, esc(r.proto || "tcp"), esc(r.service || "—"), esc([r.product, r.version].filter(Boolean).join(" ") || "—"), r.tls ? `<span class="pill-amber">TLS</span>` : `<span style="color:${GRAY}">—</span>`, riskPill(r.risk || 0)]),
-        "No open ports recorded on this surface.");
-      else if (state.sufTab === "apps") body.innerHTML = fcTable(["URL", "Status", "Title", "Server", "Tech", "WAF / CDN", "TLS grade"],
-        webs.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, esc(r.title || "—"), (r.server ? techChip(r.server) : "—"), techLine(jparse(r.tech, []) || [], 3), esc([r.waf, r.cdn].filter(Boolean).join(" / ") || "—"), r.tls_grade ? `<span class="flow-pill">${esc(r.tls_grade)}</span>` : "—"]),
-        "No fingerprinted web applications on this surface.");
-      else if (state.sufTab === "dns") body.innerHTML = fcTable(["Host", "Type", "Value", "First seen", "Last seen"],
-        (dns.rows || []).map((r) => [mono(r.host), `<span class="flow-pill">${esc(r.type)}</span>`, `<span class="break-all" style="color:${INK2}">${esc(r.value)}</span>`, `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`, `<span style="color:${GRAY}">${dshort(r.last_seen)}</span>`]),
-        "No DNS records resolved for this surface.");
+      } else if (state.sufTab === "sub") G("sub", [
+        monoCol("host", "Sub-domain", { widthGrow: 2, minWidth: 220 }),
+        { field: "ips", title: "Resolved IPs", widthGrow: 2, minWidth: 180, values: (r) => jparse(r.ips, []) || [], csv: (r) => (jparse(r.ips, []) || []).join(", "), sortValue: (r) => (jparse(r.ips, []) || []).join(", "),
+          render: (r) => esc(((jparse(r.ips, []) || []).join(", ")) || "—") },
+        { field: "source", title: "Source", width: 150, render: (r) => `<span style="color:${INK2}">${esc(r.source || "—")}</span>` },
+        dateCol("first_seen", "First seen"), dateCol("last_seen", "Last seen"),
+      ], sd.rows || [], "No sub-domains found. Passive recon runs when you add a registered-domain target.");
+      else if (state.sufTab === "ips") G("ips", [
+        monoCol("ip", "IP address"),
+        { field: "up", title: "Hosts up", width: 110, value: (h) => (h.up ? "Up" : "Down"), render: (h) => `<span style="color:${INK2}">${h.up ? "Up" : "Down"}</span>` },
+        { field: "open_ports", title: "Open ports", filter: "number", width: 120, value: (h) => h.open_ports || 0, render: (h) => `<span class="tnum" style="color:${INK2}">${fmt(h.open_ports || 0)}</span>` },
+        riskCol("risk", "Risk"),
+        { field: "owner", title: "Owner", width: 220, value: (h) => h.org || h.asn_holder || "", render: (h) => `<span style="color:${INK2}">${esc(h.org || h.asn_holder || "—")}</span>` },
+        { field: "last_seen", title: "Last seen", filter: "date", width: 130, render: (h) => `<span style="color:${GRAY}">${rel(h.last_seen)}</span>`, tooltip: (h) => h.last_seen || "" },
+      ], (hs.rows || []).filter((h) => ipset.has(h.ip) || h.ip === base), "No live addresses resolved for this surface yet.", { rowClick: (h) => asIpPanel(h.ip) });
+      else if (state.sufTab === "net") G("net", [
+        monoCol("netblock", "NetBlock"),
+        { field: "hosts", title: "Hosts", filter: "number", width: 100, render: (r) => `<span class="tnum" style="color:${INK2}">${fmt(r.hosts || 0)}</span>` },
+        { field: "ports", title: "Open ports", filter: "number", width: 120, render: (r) => `<span class="tnum" style="color:${INK2}">${fmt(r.ports || 0)}</span>` },
+        riskCol("top_risk", "Top risk"),
+        { field: "asn", title: "ASN", width: 120 },
+        { field: "holder", title: "Holder", width: 220, value: (r) => r.asn_holder || r.org || "" },
+        { field: "country", title: "Country", width: 110 },
+      ], netb, "No net-blocks spanned by this surface.");
+      else if (state.sufTab === "ports") G("ports", [
+        monoCol("ip", "IP"),
+        { field: "port", title: "Port", width: 100, render: (r) => `<span class="tnum" style="color:${INK}">${r.port}</span>` },
+        { field: "proto", title: "Proto", width: 90, value: (r) => r.proto || "tcp" },
+        { field: "service", title: "Service", width: 150 },
+        { field: "product", title: "Product / version", filter: "text", widthGrow: 2, minWidth: 180, value: (r) => [r.product, r.version].filter(Boolean).join(" ") },
+        { field: "tls", title: "TLS", width: 90, value: (r) => (r.tls ? "TLS" : ""), render: (r) => r.tls ? `<span class="pill-amber">TLS</span>` : `<span style="color:${GRAY}">—</span>` },
+        riskCol("risk", "Risk"),
+      ], ports, "No open ports recorded on this surface.", { rowClick: (r) => (typeof openServicePanel === "function" ? openServicePanel(r.ip, r.proto || "tcp", r.port) : asIpPanel(r.ip)) });
+      else if (state.sufTab === "apps") G("apps", [
+        { field: "url", title: "URL", filter: "text", widthGrow: 3, minWidth: 260, render: (r) => `<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline" style="color:${INDIGO}">${esc(r.url)}</a>` },
+        { field: "status", title: "Status", width: 100, render: (r) => `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>` },
+        { field: "title", title: "Title", filter: "text", widthGrow: 2, minWidth: 180 },
+        { field: "server", title: "Server", width: 160, render: (r) => (r.server ? techChip(r.server) : "—") },
+        { field: "tech", title: "Tech", width: 220, sortable: false, values: (r) => jparse(r.tech, []) || [], csv: (r) => (jparse(r.tech, []) || []).join("; "), tooltip: (r) => (jparse(r.tech, []) || []).join(", "), render: (r) => techLine(jparse(r.tech, []) || [], 3) },
+        { field: "edge", title: "WAF / CDN", width: 150, value: (r) => [r.waf, r.cdn].filter(Boolean).join(" / ") },
+        { field: "tls_grade", title: "TLS grade", width: 110, render: (r) => r.tls_grade ? `<span class="flow-pill">${esc(r.tls_grade)}</span>` : "—" },
+      ], webs, "No fingerprinted web applications on this surface.");
+      else if (state.sufTab === "dns") G("dns", [
+        monoCol("host", "Host", { widthGrow: 2, minWidth: 200 }),
+        { field: "type", title: "Type", width: 100, render: (r) => `<span class="flow-pill">${esc(r.type)}</span>` },
+        { field: "value", title: "Value", filter: "text", widthGrow: 3, minWidth: 220, render: (r) => `<span style="color:${INK2}">${esc(r.value)}</span>` },
+        dateCol("first_seen", "First seen"), dateCol("last_seen", "Last seen"),
+      ], dns.rows || [], "No DNS records resolved for this surface.");
       else if (state.sufTab === "leak") {
         const rv = !!state.sufLeakReveal, rows = lk.rows || [];
         const bar = `<div class="flex items-center gap-2 px-5 py-3 flex-wrap" style="border-bottom:1px solid ${HAIR}">
           <span class="text-[15px] font-semibold" style="color:${INK}">Leaked Credentials <span style="color:${GRAY};font-weight:400">(${fmt(rows.length)})</span></span>
           <button id="leak-reveal" class="ml-auto inline-flex items-center gap-1.5 text-[12.5px] px-3 py-1.5 rounded-md border transition-colors" style="${rv ? `border-color:${ORANGE};color:${ORANGE};background:#fdece0` : `border-color:${HAIR};color:${INK2};background:#fff`}" aria-pressed="${rv}">${ph(rv ? "eye-slash" : "eye", "text-[14px]")}Show account names</button></div>`;
+        body.innerHTML = bar + `<div id="leak-table"></div>`;
         // Aether stores which account leaked where, never a password: the import path discards that column.
-        body.innerHTML = bar + fcTable(["Account", "Source", "Created At", "Last Breach Date"], rows.map((r) => [
-          `<span class="font-mono text-[12.5px]" style="color:${INK}">${esc(rv ? r.account : maskUser(r.account))}</span>`,
-          `<span style="color:${INK2}">${esc(r.source || "—")}</span>`,
-          `<span style="color:${GRAY}">${dshort(r.first_seen)}</span>`,
-          `<span style="color:${INK2}">${esc(r.breach_date || "—")}</span>`,
-        ]), "No leaked credentials matched to this surface.");
+        // Masked names stay masked in the filter values, the search and the CSV too.
+        const acct = (r) => (rv ? r.account : maskUser(r.account));
+        fcGrid($("#leak-table", body), "surface.leak", [
+          { field: "account", title: "Account", filter: "text", widthGrow: 2, minWidth: 220, value: acct, render: (r) => `<span class="font-mono text-[12.5px]" style="color:${INK}">${esc(acct(r))}</span>` },
+          { field: "source", title: "Source", width: 200 },
+          dateCol("first_seen", "Created At"),
+          { field: "breach_date", title: "Last Breach Date", filter: "date", width: 150 },
+        ], rows, "No leaked credentials matched to this surface.");
         $("#leak-reveal", body).onclick = () => { state.sufLeakReveal = !rv; load(); };
       }
-      else body.innerHTML = fcTable(["Endpoint", "Method hint", "Owning app", "Status", "Tech"],
-        apis.map((r) => [`<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline break-all" style="color:${INDIGO}">${esc(r.url)}</a>`, `<span class="flow-pill">GET</span>`, esc(r.title || r.server || r.ip), `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>`, techLine(jparse(r.tech, []) || [], 2)]),
-        "No API endpoints fingerprinted on this surface.");
+      else G("api", [
+        { field: "url", title: "Endpoint", filter: "text", widthGrow: 3, minWidth: 260, render: (r) => `<a href="${esc(r.url)}" target="_blank" rel="noopener" class="hover:underline" style="color:${INDIGO}">${esc(r.url)}</a>` },
+        { field: "method", title: "Method hint", width: 120, filter: false, sortable: false, value: () => "GET", render: () => `<span class="flow-pill">GET</span>` },
+        { field: "app", title: "Owning app", width: 200, value: (r) => r.title || r.server || r.ip },
+        { field: "status", title: "Status", width: 100, render: (r) => `<span class="tnum" style="color:${INK2}">${r.status || "—"}</span>` },
+        { field: "tech", title: "Tech", width: 220, sortable: false, values: (r) => jparse(r.tech, []) || [], csv: (r) => (jparse(r.tech, []) || []).join("; "), tooltip: (r) => (jparse(r.tech, []) || []).join(", "), render: (r) => techLine(jparse(r.tech, []) || [], 2) },
+      ], apis, "No API endpoints fingerprinted on this surface.");
     };
     await load();
   }

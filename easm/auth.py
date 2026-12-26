@@ -751,42 +751,55 @@ def _int(v, default, lo, hi):
 
 
 def _audit_cols():
+    """Columns of the Audit log table (static/auth.js on static/etable.js); see easm/table_query.py."""
     from . import table_query as tq
-    return {"at": tq.Col("at"), "actor": tq.Col("actor", legacy="actor"), "role": tq.Col("role"), "via": tq.Col("via"),
-            "method": tq.Col("method"), "action": tq.Col("action"), "target": tq.Col("target"),
-            "status": tq.Col("status"), "ip": tq.Col("ip"), "detail": tq.Col("detail", sortable=False)}
-
-
-AUDIT_COLS = _audit_cols()
+    return {
+        "at": tq.Col("at"),
+        "actor": tq.Col("actor", legacy="actor"),
+        "role": tq.Col("role"),
+        "via": tq.Col("via"),
+        "method": tq.Col("method"),
+        "action": tq.Col("TRIM(CASE WHEN action LIKE (COALESCE(method,'') || ' %') "
+                         "THEN substr(action, length(method) + 2) ELSE action END)", sort="action"),
+        "target": tq.Col("target"),
+        # the Outcome tab (?status=ok|denied) is this column's filter
+        "outcome": tq.Col("(CASE WHEN status IS NULL THEN '' WHEN status < 400 THEN 'ok' ELSE 'denied' END)", legacy="status"),
+        "status": tq.Col("status"),
+        "ip": tq.Col("ip"),
+        "detail": tq.Col("detail"),
+    }
 
 
 @router.get("/api/easm/audit")
 def audit_list(request: Request, page: str = "1", size: str = "50", q: str = "", actor: str = "", status: str = ""):
-    """The audit log, newest first. Answers the console table parameters too (easm/table_query.py): f_/q_/min_/max_/
-    from_/to_<col>, sort=<col>&dir=, values=<col>&vsearch= over AUDIT_COLS."""
+    """The audit log, newest first. Also answers the console table's column filters (f_/q_/min_/max_/from_/to_<col>),
+    sort=<col>&dir= and value lists (values=<col>&vsearch=), see easm/table_query.py. ?status=ok|denied (either or
+    both, `|`-separated) is the Outcome filter."""
     from . import table_query as tq
-    p = dict(request.query_params)
     page, size = _int(page, 1, 1, 100000), _int(size, 50, 1, 500)
+    cols = _audit_cols()
     w = tq.Where()
     if q:
-        like = f"%{q.strip()[:200]}%"
-        w.add("q", "(actor LIKE ? OR action LIKE ? OR target LIKE ? OR ip LIKE ? OR detail LIKE ?)", [like] * 5)
+        like = tq.like(q.strip()[:200])
+        w.add("q", "(actor LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR target LIKE ? ESCAPE '\\' "
+                   "OR ip LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')", [like] * 5)
     if actor:
         w.add("actor", "actor=?", [actor])
-    if status == "denied":
+    outcomes = {x for x in tq.multi(status) if x in ("ok", "denied")}
+    if outcomes == {"denied"}:
         w.add("status", "status >= 400")
-    elif status == "ok":
+    elif outcomes == {"ok"}:
         w.add("status", "status < 400")
-    tq.apply(w, AUDIT_COLS, p)
+    p = dict(request.query_params)
+    tq.apply(w, cols, p)
     if p.get("values"):
         try:
-            return tq.values(AUDIT_COLS, p, "FROM audit_log", w)
+            return tq.values(cols, p, "FROM audit_log", w)
         except tq.BadColumn as e:
             raise HTTPException(400, str(e))
-    ws, prm = w.sql()
-    sql_where = " WHERE " + ws
-    order = tq.order_by(AUDIT_COLS, p)
-    total = db.one(f"SELECT COUNT(*) n FROM audit_log{sql_where}", prm)["n"]
-    rows = db.rows(f"SELECT * FROM audit_log{sql_where} ORDER BY {order + ', ' if order else ''}id DESC LIMIT ? OFFSET ?",
+    sql_where, prm = w.sql()
+    order = tq.order_by(cols, p) or "id DESC"
+    total = db.one(f"SELECT COUNT(*) n FROM audit_log WHERE {sql_where}", prm)["n"]
+    rows = db.rows(f"SELECT * FROM audit_log WHERE {sql_where} ORDER BY {order}, id DESC LIMIT ? OFFSET ?",
                    prm + [size, (page - 1) * size])
     return {"rows": rows, "total": total, "page": page, "size": size}

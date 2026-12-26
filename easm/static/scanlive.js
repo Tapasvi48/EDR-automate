@@ -82,41 +82,41 @@
       ${opts.compact ? "" : `<div class="mt-2 flex flex-wrap gap-3 text-[11px] text-muted">${[["bg-accent", "stage ran clean"], ["bg-warn/80", "a command hit its time limit"], ["bg-crit/80", "a command failed"]].map(([c, l]) => `<span class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-sm ${c}"></span>${l}</span>`).join("")}${running ? `<span class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-sm bg-accent/10 border border-dashed border-accent/40"></span>estimated time left</span>` : ""}<span class="ml-auto">Bars span the first start to the last end of a stage's commands; stages overlap because the pipeline runs them side by side.</span></div>`}`;
   }
 
-  /* ---------- tables ---------- */
-  function toolsTable(d) {
-    const rows = d.tools || [];
-    if (!rows.length) return `<div class="px-4 py-6 text-[12.5px] text-muted">No commands recorded.</div>`;
-    const total = rows.reduce((a, r) => a + (r.total_ms || 0), 0) || 1;
-    return `<table data-native-filters="1" class="w-full text-[12.5px]"><thead><tr class="text-left text-[11.5px] text-muted border-b border-border">
-        <th class="pl-4 pr-2 py-2 font-medium">Tool</th><th class="px-2 py-2 font-medium">Stage</th><th class="px-2 py-2 font-medium text-right">Runs</th>
-        <th class="px-2 py-2 font-medium">Share of tool time</th><th class="px-2 py-2 font-medium text-right">Avg</th><th class="px-2 py-2 font-medium text-right">Max</th>
-        <th class="pl-2 pr-4 py-2 font-medium text-right">Problems</th></tr></thead><tbody>
-      ${rows.map((r) => { const share = (100 * (r.total_ms || 0)) / total;
-        return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/50">
-          <td class="pl-4 pr-2 py-2"><a href="#artifacts?scan=${d.scan_id}&tool=${encodeURIComponent(r.tool)}" class="inline-flex items-center gap-2 font-medium text-fg hover:text-accent">${toolIcon(r.tool)}${esc(r.tool)}</a></td>
-          <td class="px-2 py-2 text-[11.5px] text-fg2">${(r.stages || []).map((k) => esc(stageMeta(d, k).label)).join(", ")}</td>
-          <td class="px-2 py-2 tnum text-right">${fmt(r.n)}</td>
-          <td class="px-2 py-2"><div class="flex items-center gap-2"><div class="h-1.5 w-28 rounded-full bg-surface2 overflow-hidden"><div class="h-full rounded-full bg-accent" style="width:${Math.max(1, share)}%"></div></div><span class="tnum text-[11.5px] text-fg2">${dur((r.total_ms || 0) / 1000)}</span><span class="tnum text-[11px] text-muted">${share.toFixed(0)}%</span></div></td>
-          <td class="px-2 py-2 tnum text-right text-fg2">${ms(r.avg_ms)}</td>
-          <td class="px-2 py-2 tnum text-right text-fg2">${ms(r.max_ms)}</td>
-          <td class="pl-2 pr-4 py-2 tnum text-right whitespace-nowrap">${r.errors - r.timeouts > 0 ? `<span class="text-crit">${r.errors - r.timeouts} failed</span>` : ""}${r.errors - r.timeouts > 0 && r.timeouts ? " · " : ""}${r.timeouts ? `<span class="text-warn">${r.timeouts} timed out</span>` : ""}${!r.errors ? `<span class="text-muted">—</span>` : ""}</td></tr>`; }).join("")}</tbody></table>`;
+  /* ---------- tables (static/etable.js): per tool (the whole list, filtered here) and per host (paged by the server) ---------- */
+  const bad = (r) => Math.max(0, (r.errors || 0) - (r.timeouts || 0));   // errors counts time-outs too
+  const problemCell = (n, tone) => n > 0 ? `<span class="tnum ${tone} font-medium">${fmt(n)}</span>` : `<span class="text-muted">—</span>`;
+  function toolColumns(cur) {
+    const total = () => ((cur.d || {}).tools || []).reduce((a, r) => a + (r.total_ms || 0), 0) || 1;
+    const d = new Proxy({}, { get: (_t, k) => (cur.d || {})[k] });   // always the latest response
+    return [
+      { field: "tool", title: "Tool", width: 170, render: (r) => `<a href="#artifacts?scan=${d.scan_id}&tool=${encodeURIComponent(r.tool)}" class="inline-flex items-center gap-2 font-medium text-fg hover:text-accent">${toolIcon(r.tool)}${esc(r.tool)}</a>` },
+      { field: "stages", title: "Stage", widthGrow: 2, minWidth: 160, values: (r) => (r.stages || []).map((k) => stageMeta(d, k).label), sortValue: (r) => (r.stages || []).map((k) => stageMeta(d, k).label).join(", "),
+        render: (r) => `<span class="text-[11.5px] text-fg2">${(r.stages || []).map((k) => esc(stageMeta(d, k).label)).join(", ")}</span>`, csv: (r) => (r.stages || []).map((k) => stageMeta(d, k).label).join(", ") },
+      { field: "n", title: "Runs", filter: "number", width: 100, align: "right", render: (r) => `<span class="tnum">${fmt(r.n)}</span>` },
+      { field: "total_s", title: "Share of tool time", filter: "number", headerTitle: "Summed tool time in seconds (filter in seconds)", widthGrow: 2, minWidth: 230, value: (r) => Math.round((r.total_ms || 0) / 100) / 10,
+        render: (r) => { const share = (100 * (r.total_ms || 0)) / total(); return `<div class="flex items-center gap-2"><div class="h-1.5 w-28 rounded-full bg-surface2 overflow-hidden"><div class="h-full rounded-full bg-accent" style="width:${Math.max(1, share)}%"></div></div><span class="tnum text-[11.5px] text-fg2">${dur((r.total_ms || 0) / 1000)}</span><span class="tnum text-[11px] text-muted">${share.toFixed(0)}%</span></div>`; } },
+      { field: "avg_s", title: "Avg", filter: "number", width: 100, align: "right", value: (r) => Math.round((r.avg_ms || 0) / 100) / 10, render: (r) => `<span class="tnum text-fg2">${ms(r.avg_ms)}</span>` },
+      { field: "max_s", title: "Max", filter: "number", width: 100, align: "right", value: (r) => Math.round((r.max_ms || 0) / 100) / 10, render: (r) => `<span class="tnum text-fg2">${ms(r.max_ms)}</span>` },
+      { field: "failed", title: "Failed", filter: "number", width: 100, align: "right", value: bad, render: (r) => problemCell(bad(r), "text-crit") },
+      { field: "timeouts", title: "Timed out", filter: "number", width: 110, align: "right", value: (r) => r.timeouts || 0, render: (r) => problemCell(r.timeouts || 0, "text-warn") },
+    ];
   }
-
-  const HOST_COLS = [["ip", "Host", "text-left pl-4"], ["commands", "Commands", "text-right"], ["time", "Tool time", "text-right"], ["max", "Slowest command", "text-left"],
-    ["span", "First → last", "text-right"], ["errors", "Failed", "text-right"], ["timeouts", "Timed out", "text-right pr-4"]];
-  function hostsTable(d, st) {
-    const rows = d.hosts || [];
-    const head = `<thead><tr class="text-[11.5px] text-muted border-b border-border">${HOST_COLS.map(([k, l, cls]) => `<th class="px-2 py-2 font-medium ${cls}"><button type="button" data-sl-sort="${k}" class="inline-flex items-center gap-1 hover:text-fg ${st.sort === k ? "text-fg" : ""}">${l}${st.sort === k ? ph(k === "ip" ? "caret-up" : "caret-down", "text-[10px]") : ""}</button></th>`).join("")}</tr></thead>`;
-    if (!rows.length) return `<table data-native-filters="1" class="w-full text-[12.5px]">${head}<tbody><tr><td colspan="7" class="px-4 py-8 text-center text-muted">${st.q ? "No host matches this search." : "No per-host commands recorded."}</td></tr></tbody></table>`;
-    const maxT = Math.max(1, ...rows.map((r) => r.tool_ms || 0));
-    return `<table data-native-filters="1" class="w-full text-[12.5px]">${head}<tbody>${rows.map((r) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/50">
-        <td class="pl-4 pr-2 py-2"><a href="#" data-host="${esc(r.ip)}" class="font-mono text-[12px] text-fg hover:text-accent">${esc(r.ip)}</a>${r.hostname ? `<span class="block text-[11px] text-muted truncate max-w-[220px]">${esc(r.hostname)}</span>` : ""}</td>
-        <td class="px-2 py-2 tnum text-right"><a href="#artifacts?scan=${d.scan_id}&host=${encodeURIComponent(r.ip)}" class="hover:text-accent hover:underline" title="Open this host's commands">${fmt(r.n)}</a> <span class="text-[11px] text-muted">· ${plural(r.n_tools, "tool")}</span></td>
-        <td class="px-2 py-2 text-right"><div class="inline-flex items-center gap-2"><div class="h-1.5 w-16 rounded-full bg-surface2 overflow-hidden"><div class="h-full rounded-full bg-accent/80" style="width:${Math.max(2, (100 * (r.tool_ms || 0)) / maxT)}%"></div></div><span class="tnum text-fg2 w-14 text-right">${ms(r.tool_ms)}</span></div></td>
-        <td class="px-2 py-2 text-fg2"><span class="inline-flex items-center gap-1.5">${toolIcon(r.slowest_tool, "13px")}${esc(r.slowest_tool || "—")}<span class="tnum text-muted">${ms(r.max_ms)}</span></span></td>
-        <td class="px-2 py-2 tnum text-right text-fg2" title="${esc(clock(r.t0) + " → " + clock(r.t1))}">${dur(r.span_s)}</td>
-        <td class="px-2 py-2 tnum text-right ${r.errors - r.timeouts > 0 ? "text-crit font-medium" : "text-muted"}">${r.errors - r.timeouts > 0 ? r.errors - r.timeouts : "—"}</td>
-        <td class="px-2 pr-4 py-2 tnum text-right ${r.timeouts ? "text-warn font-medium" : "text-muted"}">${r.timeouts || "—"}</td></tr>`).join("")}</tbody></table>`;
+  // field names are the server's column names (easm/ui_scanlive.py host_cols); durations filter in seconds
+  function hostColumns(st) {
+    return [
+      { field: "ip", title: "Host", filter: "text", width: 230, tooltip: (r) => [r.ip, r.hostname].filter(Boolean).join(" — "),
+        render: (r) => `<a href="#" data-host="${esc(r.ip)}" class="font-mono text-[12px] text-fg hover:text-accent">${esc(r.ip)}</a>${r.hostname ? ` <span class="text-[11px] text-muted">${esc(r.hostname)}</span>` : ""}` },
+      { field: "commands", title: "Commands", filter: "number", width: 140, align: "right", value: (r) => r.n,
+        render: (r) => `<a href="#artifacts?scan=${st.sid}&host=${encodeURIComponent(r.ip)}" class="tnum hover:text-accent hover:underline" title="Open this host's commands">${fmt(r.n)}</a> <span class="text-[11px] text-muted">· ${plural(r.n_tools, "tool")}</span>` },
+      { field: "time", title: "Tool time", filter: "number", headerTitle: "Summed tool time (filter in seconds)", width: 170, align: "right", value: (r) => Math.round((r.tool_ms || 0) / 100) / 10,
+        render: (r) => `<div class="inline-flex items-center gap-2"><div class="h-1.5 w-16 rounded-full bg-surface2 overflow-hidden"><div class="h-full rounded-full bg-accent/80" style="width:${Math.max(2, (100 * (r.tool_ms || 0)) / Math.max(1, st.maxT || 1))}%"></div></div><span class="tnum text-fg2 w-14 text-right">${ms(r.tool_ms)}</span></div>` },
+      { field: "slowest_tool", title: "Slowest tool", width: 150, render: (r) => `<span class="inline-flex items-center gap-1.5">${toolIcon(r.slowest_tool, "13px")}${esc(r.slowest_tool || "—")}</span>` },
+      { field: "max", title: "Slowest command", filter: "number", headerTitle: "Longest single command (filter in seconds)", width: 175, align: "right", value: (r) => Math.round((r.max_ms || 0) / 100) / 10, render: (r) => `<span class="tnum text-fg2">${ms(r.max_ms)}</span>` },
+      { field: "span", title: "First → last", filter: "number", headerTitle: "Seconds from the host's first to its last command", width: 140, align: "right", value: (r) => r.span_s,
+        tooltip: (r) => `${clock(r.t0)} → ${clock(r.t1)}`, render: (r) => `<span class="tnum text-fg2">${dur(r.span_s)}</span>` },
+      { field: "failed", title: "Failed", filter: "number", width: 100, align: "right", value: bad, render: (r) => problemCell(bad(r), "text-crit") },
+      { field: "timeouts", title: "Timed out", filter: "number", width: 110, align: "right", value: (r) => r.timeouts || 0, render: (r) => problemCell(r.timeouts || 0, "text-warn") },
+    ];
   }
 
   function cmdList(d, rows, empty) {
@@ -158,7 +158,7 @@
 
   /* ---------- Run details view ---------- */
   async function runView(v) {
-    const st = { sid: +(state.routeQuery.scan || 0) || null, q: "", sort: "time", offset: 0, limit: 25, timer: null, busy: false };
+    const st = { sid: +(state.routeQuery.scan || 0) || null, timer: null, busy: false, maxT: 1 };
     let runs = [];
     try { runs = ((await api("/scan/status")).runs || []); } catch (e) { runs = []; }
     if (viewStale(v)) return;
@@ -176,52 +176,52 @@
       <div class="grid xl:grid-cols-2 gap-4">
         <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border text-[13.5px] font-semibold inline-flex items-center gap-2 w-full">${ph("gauge", "text-[15px] text-accent")}Slowest commands</div><div id="sl-slow"></div></section>
         <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border text-[13.5px] font-semibold inline-flex items-center gap-2 w-full">${ph("warning-circle", "text-[15px] text-crit")}Latest failures and time-outs</div><div id="sl-fail"></div></section></div>
-      <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border text-[13.5px] font-semibold inline-flex items-center gap-2 w-full">${ph("wrench", "text-[15px] text-accent")}Per tool<span class="ml-auto text-[11.5px] font-normal text-muted">Click a tool for its commands</span></div><div id="sl-tools" class="overflow-x-auto"></div></section>
+      <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border text-[13.5px] font-semibold inline-flex items-center gap-2 w-full">${ph("wrench", "text-[15px] text-accent")}Per tool<span class="ml-auto text-[11.5px] font-normal text-muted">Click a tool for its commands</span></div><div id="sl-tools"></div></section>
       <section class="card overflow-hidden"><div class="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2">
-          <span class="text-[13.5px] font-semibold inline-flex items-center gap-2">${ph("hard-drives", "text-[15px] text-accent")}Per host</span><span id="sl-hcount" class="text-[12px] text-muted"></span>
-          <label class="ml-auto relative">${ph("magnifying-glass", "absolute left-2.5 top-1/2 -translate-y-1/2 text-[14px] text-muted pointer-events-none")}<input id="sl-q" placeholder="Filter by address or name" class="h-8 w-[220px] rounded-lg border border-border bg-surface pl-8 pr-2.5 text-[12.5px] outline-none focus:border-borderStrong"/></label>
-          <select id="sl-sort" class="h-8 rounded-lg border border-border bg-surface px-2 text-[12.5px]" aria-label="Sort hosts">${[["time", "Most tool time"], ["max", "Slowest command"], ["commands", "Most commands"], ["errors", "Most failures"], ["timeouts", "Most time-outs"], ["span", "Longest first → last"], ["ip", "Address"]].map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></div>
-        <div id="sl-hosts" class="overflow-x-auto"></div>
-        <div id="sl-pager" class="px-4 py-2.5 border-t border-border/60 flex items-center gap-2 text-[12px] text-muted"></div></section>
+          <span class="text-[13.5px] font-semibold inline-flex items-center gap-2">${ph("hard-drives", "text-[15px] text-accent")}Per host</span><span id="sl-hcount" class="text-[12px] text-muted"></span></div>
+        <div id="sl-hosts"></div></section>
       <p class="flex items-start gap-1.5 text-[11.5px] text-muted leading-relaxed">${ph("info", "text-[13px] mt-px shrink-0")}<span>Built from the commands this run recorded (Scan Artifacts). A command's stage comes from its tool and flags. Tool time adds up every command, so it exceeds the wall clock when commands ran side by side. Passive API look-ups are not commands and are not timed here.</span></p></div>`;
 
+    let toolsT = null, toolsSig = "", hostsT = null;
+    const cur = { d: null };   // the run the tool table shows (its links and shares read it)
     const paint = (d) => {
       $("#sl-head", v).innerHTML = header(d);
       $("#sl-gantt > div", v).innerHTML = gantt(d);
       $("#sl-slow", v).innerHTML = cmdList(d, d.slowest, "No commands recorded.");
       $("#sl-fail", v).innerHTML = cmdList(d, d.failures, "No command failed or timed out in this run.");
-      $("#sl-tools", v).innerHTML = toolsTable(d);
-      $("#sl-hosts", v).innerHTML = hostsTable(d, st);
-      $("#sl-hcount", v).textContent = `${fmt(d.hosts_total)} host${d.hosts_total === 1 ? "" : "s"}${st.q ? " match" : ""}`;
-      const a = st.offset + 1, b = Math.min(d.hosts_total, st.offset + (d.hosts || []).length);
-      $("#sl-pager", v).innerHTML = d.hosts_total ? `<span class="tnum">${fmt(a)}–${fmt(b)} of ${fmt(d.hosts_total)}</span>
-        <button type="button" data-sl-page="-1" class="btn btn-ghost h-7 px-2 ml-auto ${st.offset ? "" : "opacity-40 pointer-events-none"}">${ph("caret-left", "text-[12px]")}Previous</button>
-        <button type="button" data-sl-page="1" class="btn btn-ghost h-7 px-2 ${b < d.hosts_total ? "" : "opacity-40 pointer-events-none"}">Next${ph("caret-right", "text-[12px]")}</button>` : "";
+      $("#sl-hcount", v).textContent = `${fmt(d.overall ? d.overall.hosts : d.hosts_total)} host${(d.overall ? d.overall.hosts : d.hosts_total) === 1 ? "" : "s"} in this run`;
       $("#sl-live", v).classList.toggle("hidden", !(d.overall && d.overall.status === "running"));
-      v.querySelectorAll("[data-sl-sort]").forEach((b2) => b2.onclick = () => { st.sort = b2.dataset.slSort; st.offset = 0; $("#sl-sort", v).value = st.sort; load(); });
-      v.querySelectorAll("[data-sl-page]").forEach((b2) => b2.onclick = () => { st.offset = Math.max(0, st.offset + (+b2.dataset.slPage) * st.limit); load(); });
+      // the tool list repaints only when it changed (a live run refreshes every 3 s), never under an open filter menu
+      const sig = JSON.stringify([d.scan_id, d.tools || []]);
+      if (!toolsT) { cur.d = d; toolsT = easmTable($("#sl-tools", v), { key: "scanlive.tools", data: d.tools || [], columns: toolColumns(cur), exportName: "run-tools", searchPlaceholder: "Search tools…", empty: "No commands recorded.", maxHeight: "420px" }); }
+      else if (sig !== toolsSig && !document.querySelector(".et-pop")) { cur.d = d; toolsT.setData(d.tools || []); }
+      else return;
+      toolsSig = sig;
     };
-    const load = async () => {
-      if (st.busy) return; st.busy = true;
+    // one request per refresh: the host table's page comes with everything else the page shows
+    const fetchRun = async (p) => {
+      st.busy = true;
       try {
-        const p = new URLSearchParams({ sort: st.sort, limit: st.limit, offset: st.offset }); if (st.q) p.set("q", st.q);
-        const d = await api(`/scan/${st.sid}/timeline?${p}`);
-        if (viewStale(v)) { stop(); return; }
+        const d = await api(`/scan/${st.sid}/timeline?${new URLSearchParams(Object.entries(p).filter(([, x]) => x != null && x !== ""))}`);
+        if (viewStale(v)) { stop(); return { rows: [], total: 0 }; }
+        st.maxT = Math.max(1, ...(d.hosts || []).map((r) => r.tool_ms || 0));
         paint(d);
         const live = d.overall && d.overall.status === "running";
         if (live && !st.timer) st.timer = setInterval(tick, REFRESH_MS);
         if (!live) stop();
-      } catch (e) { if (!viewStale(v)) $("#sl-head", v).innerHTML = `<div class="text-crit text-[13px]">${esc(e.message)}</div>`; stop(); }
+        return { rows: d.hosts || [], total: d.hosts_total || 0 };
+      } catch (e) { if (!viewStale(v)) $("#sl-head", v).innerHTML = `<div class="text-crit text-[13px]">${esc(e.message)}</div>`; stop(); throw e; }
       finally { st.busy = false; }
     };
     const stop = () => { if (st.timer) { clearInterval(st.timer); st.timer = null; } };
     // the refresh stops on its own once the reader is elsewhere: a stale view never fetches again
-    const tick = () => { if (state.route !== "scanrun" || viewStale(v) || document.hidden) { if (state.route !== "scanrun" || viewStale(v)) stop(); return; } load(); };
-    $("#sl-run", v).onchange = (e) => { history.replaceState(null, "", `#scanrun?scan=${e.target.value}`); state.routeQuery = { scan: e.target.value }; stop(); st.sid = +e.target.value; st.offset = 0; load(); };
-    let qt; $("#sl-q", v).oninput = (e) => { clearTimeout(qt); qt = setTimeout(() => { st.q = e.target.value.trim(); st.offset = 0; load(); }, 200); };
-    $("#sl-sort", v).onchange = (e) => { st.sort = e.target.value; st.offset = 0; load(); };
+    const tick = () => { if (state.route !== "scanrun" || viewStale(v) || document.hidden) { if (state.route !== "scanrun" || viewStale(v)) stop(); return; } if (!st.busy && hostsT && !document.querySelector(".et-pop")) hostsT.reload(); };   // an open filter menu waits for the next tick
+    hostsT = easmTable($("#sl-hosts", v), {
+      key: "scanlive.hosts", mode: "remote", url: () => `/api/easm/scan/${st.sid}/timeline`, fetch: fetchRun, columns: hostColumns(st),
+      exportButton: false, searchPlaceholder: "Filter by address or name", empty: "No per-host commands recorded.", maxHeight: "620px",
+    });
+    $("#sl-run", v).onchange = (e) => { history.replaceState(null, "", `#scanrun?scan=${e.target.value}`); state.routeQuery = { scan: e.target.value }; stop(); st.sid = +e.target.value; hostsT.setPage(1); };
     window.addEventListener("hashchange", stop, { once: true });
-    await load();
   }
 
   /* ---------- Scan Console: live stage timing for every running scan ---------- */

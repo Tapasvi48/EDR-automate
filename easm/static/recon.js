@@ -32,14 +32,6 @@
     }
     return o.url || o.host || o.description || o.technology || o.name || o.tenant || o.profile_name || o.email || raw;
   }
-  function valueCell(r) {
-    const v = String(shown(r));
-    const raw = r.data == null ? "" : String(r.data);
-    const body = isUrl(v) ? `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${esc(v)}</a>` : esc(v);
-    // a shortened value must still be readable in full: the hover carries the whole event payload
-    const title = (raw.startsWith("{") && v !== raw) ? `${v} — ${raw}` : v;
-    return `<span class="inline-block max-w-[420px] truncate align-bottom" title="${esc(title)}">${body}</span>`;
-  }
   const evPill = (ev) => {
     const active = /active/.test(String(ev || ""));
     return `<span class="inline-flex items-center gap-1 text-[12px] ${active ? "text-good" : "text-muted"}" title="${active ? "Found by a BBOT module that contacted the target" : "Found in public sources — the target was not contacted"}">${ph(active ? "pulse" : "binoculars", "text-[13px]")}${active ? "Active" : "Passive"}</span>`;
@@ -58,15 +50,28 @@
         <a href="#settings" class="btn btn-accent h-9 px-4 inline-flex items-center mt-5">Open settings</a></div>`;
       return;
     }
-    const seg = { param: "type", options: [["", `All (${fmt(types.reduce((a, t) => a + t.n, 0))})`], ...types.map((t) => [t.type, `${label(t.type)} (${fmt(t.n)})`])] };
-    await tableView(v, "recon", "/recon/events", [
-      ["type", "Kind", (r) => `<span class="inline-flex items-center gap-1.5 whitespace-nowrap">${ph(icon(r.type), "text-[14px] text-muted")}${esc(label(r.type))}</span>`, { filter: "values", sortable: true, width: 170 }],
-      ["data", "What was found", valueCell, { filter: "text", sortable: true, widthGrow: 3, minWidth: 260 }],
-      ["host", "Host", (r) => r.host ? `<span class="font-mono text-[12px] text-fg2">${esc(r.host)}</span>` : `<span class="text-muted">—</span>`, { filter: "text", sortable: true, width: 200 }],
-      ["seed", "Seed", (r) => esc(r.seed || "—"), { filter: "values", sortable: true, width: 160 }],
-      ["module", "Found by", (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.module || "—")}</span> ${evPill(r.evidence)}`, { filter: "values", sortable: true, width: 170 }],
-      ["last_seen", "Last seen", (r) => `<span class="whitespace-nowrap text-fg2">${dshort(r.last_seen)}</span>`, { filter: "date", sortable: true, width: 120 }],
-    ], [], null, "Nothing of this kind yet.", null, {}, seg);
+    const tlabels = Object.fromEntries(types.map((t) => [t.type, label(t.type)]));
+    const COLS = [
+      { field: "type", title: "Kind", width: 190, filterParam: "type", labels: tlabels,
+        render: (r) => `<span class="inline-flex items-center gap-1.5 whitespace-nowrap">${ph(icon(r.type), "text-[14px] text-muted")}${esc(label(r.type))}</span>`, csv: (r) => label(r.type) },
+      { field: "data", title: "What was found", filter: "text", widthGrow: 3, minWidth: 260, csv: (r) => shown(r),
+        render: (r) => { const v = String(shown(r)); return isUrl(v) ? `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${esc(v)}</a>` : esc(v); },
+        tooltip: (r) => { const v = String(shown(r)), raw = r.data == null ? "" : String(r.data); return raw.startsWith("{") && v !== raw ? `${v} — ${raw}` : v; } },
+      { field: "host", title: "Host", width: 200, render: (r) => r.host ? `<span class="font-mono text-[12px] text-fg2">${esc(r.host)}</span>` : `<span class="text-muted">—</span>` },
+      { field: "seed", title: "Seed", width: 160 },
+      { field: "module", title: "Found by", width: 160, render: (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.module || "—")}</span>` },
+      { field: "evidence", title: "Evidence", width: 120, labels: { active: "Active", passive: "Passive" }, value: (r) => (/active/.test(String(r.evidence || "")) ? "active" : "passive"), render: (r) => evPill(r.evidence) },
+      { field: "first_seen", title: "First seen", filter: "date", width: 130, hidden: true, render: (r) => `<span class="whitespace-nowrap text-fg2">${dshort(r.first_seen)}</span>` },
+      { field: "last_seen", title: "Last seen", filter: "date", width: 130, render: (r) => `<span class="whitespace-nowrap text-fg2">${dshort(r.last_seen)}</span>` },
+    ];
+    v.innerHTML = `<div class="anim"><div class="card overflow-hidden"><div id="recon-table"></div></div></div>`;
+    easmTable($("#recon-table", v), {
+      key: "recon", mode: "remote", url: "/api/easm/recon/events", columns: COLS, exportButton: false,
+      initial: easmTable.fromParams(state.routeQuery || {}, COLS), title: `Recon intelligence · ${fmt(types.reduce((a, t) => a + t.n, 0))}`,
+      searchPlaceholder: "Search what was found, host, module or tag", empty: "Nothing of this kind yet.",
+      // the Kind filter is the old tab parameter (?type=), so #recon?type=SOCIAL still opens on that kind
+      onChange: (_s, p) => { if (state.route !== "recon") return; const qs = new URLSearchParams(Object.entries(p).filter(([, x]) => x != null && x !== "")).toString(); history.replaceState(null, "", "#recon" + (qs ? "?" + qs : "")); },
+    });
   }
 
   Object.assign(VIEWS, { recon: reconView });   // the sidebar entry lives in app.js NAV, beside Attribution Review

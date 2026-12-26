@@ -35,51 +35,6 @@
   const r7info = `<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
   /* the inventory writes Severity ⓘ / Status ⓘ — qpage inserts head labels raw, so the glyph is carried in the label */
   const r7qi = (l) => `${l}<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`;
-  /* the last column of these cards is the row-action column: no label, no funnel/sort glyphs */
-  const r7th = (c) => `<th class="px-2 py-3 text-[14px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5 last:pr-5 ${c[0] ? "" : "w-[1%]"}">${c[0]}${c[0] ? `<span class="ml-1.5 inline-flex gap-1 text-muted align-middle">${c[2] ? r7info : ""}${ph("funnel", "text-[12px]")}${ph("arrows-down-up", "text-[12px]")}</span>` : ""}</th>`;
-
-  /* Search + Refresh + Export caret cluster (spec §2 / §4.3). ids are namespaced by qid so a page
-     can hold more than one table card without duplicate ids. */
-  const r7tools = (qid, val, place) => `<div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}
-      <input id="${qid}" value="${esc(val || "")}" placeholder="${esc(place || "Search...")}" class="h-9 w-[210px] rounded-[16px] border border-[#e4e6eb] bg-white pl-9 pr-3 text-[13px] outline-none focus:border-[#b9bfcc] transition-colors"/></div>
-      <button id="${qid}-refresh" class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrows-clockwise", "text-[14px]")}Refresh</button>
-      <button id="${qid}-export" class="r7btn h-9 inline-flex items-center gap-1.5">Export ${ph("caret-down", "text-[12px]")}</button>`;
-
-  /* table card — the list chrome of spec §4.3 / inventory §2.3 (no checkbox unless a column declares it) */
-  const r7shell = (title, ctrl, cols, rowsHtml, foot) => `<div class="r7card overflow-hidden">
-      <div class="px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b border-[#e4e6eb]">
-        <div class="text-[18px] font-semibold text-[#17181c]">${title}</div><div class="flex flex-wrap items-center gap-2">${ctrl}</div></div>
-      <div class="overflow-x-auto"><table class="text-[14px] w-full min-w-[900px]"><thead><tr class="border-b border-[#e4e6eb] text-left">${cols.map(r7th).join("")}</tr></thead>
-      <tbody>${rowsHtml}</tbody></table></div>
-      <div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280] flex items-center justify-between gap-3">${foot || ""}</div></div>`;
-
-  /* Shell A / §2 footer: “1 to 26 of 26 entries.” + Previous / Page n / Next */
-  const r7foot = (qid, total, from, to, page, pages) => `<span class="tnum">${total ? `${fmt(from)} to ${fmt(to)} of ${fmt(total)} entries.` : "0 entries."}</span>
-      <span class="inline-flex items-center gap-2"><button id="${qid}-prev" class="r7btn h-8 !px-3 text-[13px]">Previous</button><span class="tnum text-[13px]">Page ${fmt(page || 1)} of ${fmt(pages || 1)}</span><button id="${qid}-next" class="r7btn h-8 !px-3 text-[13px]">Next</button></span>`;
-
-  const r7tr = (cells) => `<tr class="border-b border-[#edeff2] last:border-0 hover:bg-[#fafbfc]">${cells}</tr>`;
-  const r7td = (html, cls) => `<td class="px-2 py-3.5 ${cls || "text-[#3c4048]"}">${html}</td>`;
-
-  /* Search / Refresh / Export / pager + row-slide-over + kebab workflow menu for one table card. */
-  function r7wire(root, o) {
-    const byId = (sfx) => root.querySelector("#" + o.qid + sfx);
-    const q = root.querySelector("#" + o.qid);
-    if (q) { let tm; q.oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => o.onq(e.target.value), 260); }; }
-    const rf = byId("-refresh"); if (rf) rf.onclick = () => o.refresh();
-    const ex = byId("-export"); if (ex) ex.onclick = () => qsScrapeCsv(root.querySelector("table"), o.title || "export");
-    const pv = byId("-prev"); if (pv) pv.onclick = () => o.prev();
-    const nx = byId("-next"); if (nx) nx.onclick = () => o.next();
-    root.querySelectorAll("[data-r7row]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); asIpPanel(a.dataset.r7row); });
-    root.querySelectorAll("[data-qm-open]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); toggleQmPop(root, b); });
-    root.querySelectorAll("[data-qmpop] [data-qm]").forEach((b) => b.onclick = (e) => {
-      e.stopPropagation();
-      const pop = b.closest("[data-qmpop]"); pop.classList.add("hidden");
-      const who = pop.dataset.qmpop || "";
-      if (b.dataset.qm === "__fullhost") { if (who) openHost(who); else toast("No asset selected.", true); }
-      else runWorkflow(b.dataset.qm, who);
-    });
-  }
-
   /* client-side list-query source for qpage: returns the full row set; qpage filters by _s, sorts, paginates.
      rows carry _s (the searchable blob). */
   const r7local = (rows) => { const f = () => ({ all: rows.slice() }); f.client = true; return f; };
@@ -161,41 +116,35 @@
       const typeOf = (r) => /cidr|range/i.test(r.kind || "") ? "Network range" : /ip/i.test(r.kind || "") ? "IP address" : "Domain";
       const prefixOf = (r) => { const m = /\/(\d{1,3})$/.exec(String(r.value || "")); return m ? +m[1] : null; };
       const fromAsn = (r) => /^Expanded from /.test(r.note || "");
-      // filters and selection survive re-renders (scan / enable / delete repaint the tab)
-      const F = state.r7seedF = Object.assign({ q: "", type: "", prefix: "", status: "", src: "" }, state.r7seedF || {});
+      // selection survives re-renders (scan / enable / delete repaint the tab); the column filters are remembered by the table
       const sel = state.r7seedSel = state.r7seedSel instanceof Set ? state.r7seedSel : new Set();
-      const prefixes = [...new Set(inScope.map(prefixOf).filter((x) => x != null))].sort((a, b) => b - a);
-      const shown = () => inScope.filter((r) => (!F.q || `${r.value} ${r.label} ${r.owner || ""} ${r.lob || ""} ${r.asns || ""} ${r.tags || ""}`.toLowerCase().includes(F.q.toLowerCase()))
-        && (!F.type || typeOf(r) === F.type) && (!F.prefix || prefixOf(r) === +F.prefix)
-        && (!F.status || (F.status === "on" ? !!r.enabled : !r.enabled)) && (!F.src || (F.src === "asn" ? fromAsn(r) : !fromAsn(r))));
-      const selectCls = "h-9 rounded-xl border border-border bg-surface px-2.5 text-[13px] outline-none cursor-pointer focus:border-borderStrong";
-      const opt = (val, label, cur) => `<option value="${esc(val)}" ${String(cur) === String(val) ? "selected" : ""}>${esc(label)}</option>`;
-      const rowHtml = (r) => `<tr class="border-b border-[#edeff2] last:border-0 ${r.enabled ? "" : "opacity-60"}">
-        <td class="pl-5 pr-1 py-3.5 w-9"><input type="checkbox" data-sel="${r.id}" ${sel.has(r.id) ? "checked" : ""} class="size-4 accent-[#2f6bed]" aria-label="Select ${esc(r.value)}"/></td>
-        <td class="px-2 py-3.5 font-mono"><button data-seed-open="${r.id}" class="block truncate max-w-[200px] text-left text-accent hover:underline" title="Open seed details">${esc(r.value)}</button>${fromAsn(r) ? `<div class="text-[11px] text-muted font-sans">${esc((r.note || "").replace(/^Expanded from (\S+).*/, "from $1"))}</div>` : ""}</td>
-        <td class="px-2 py-3.5">${typeOf(r)}</td>
-        <td class="px-2 py-3.5">${r.enabled ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-good"><span class="size-2 rounded-full bg-good"></span>Enabled</span>` : `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>Disabled</span>`}</td>
-        <td class="px-2 py-3.5"><span class="block truncate max-w-[150px]">${esc(r.owner || "—")}</span></td>
-        <td class="px-2 py-3.5 font-mono"><span class="block truncate max-w-[150px]" title="${esc(r.asns || "")}">${esc(r.asns || "Pending")}</span></td>
-        <td class="px-2 py-3.5 tnum">${fmt(r.hosts_up || 0)}</td>
-        <td class="px-2 py-3.5 tnum">${fmt(r.open_ports || 0)}</td>
-        <td class="px-2 py-3.5">${r.schedule_minutes ? (r.schedule_minutes % 1440 === 0 ? `Every ${plural(r.schedule_minutes / 1440, "day")}` : `Every ${plural(Math.round(r.schedule_minutes / 60), "hour")}`) : "Manual"}</td>
-        <td class="px-2 py-3.5">${r7date(r.last_scan_at)}</td>
-        <td class="px-2 py-3.5"><a href="#assets?target=${r.id}" class="text-accent text-[13px] hover:underline">View</a></td>
-        <td class="pl-2 pr-5 py-3.5"><div class="flex items-center justify-end gap-1"><button data-seed-scan="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-accent hover:bg-[#eef3fb]" title="Scan this seed now" aria-label="Scan seed">${ph("play", "text-[14px]")}</button><button data-seed-del="${r.id}" class="size-8 inline-grid place-items-center rounded-md text-muted hover:text-crit hover:bg-[#fdecec]" title="Delete this seed and all its data" aria-label="Delete seed">${ph("trash", "text-[15px]")}</button></div></td></tr>`;
+      const repeatOf = (r) => r.schedule_minutes ? (r.schedule_minutes % 1440 === 0 ? `Every ${plural(r.schedule_minutes / 1440, "day")}` : `Every ${plural(Math.round(r.schedule_minutes / 60), "hour")}`) : "Manual";
+      const COLS = [
+        { field: "value", title: "Seed", filter: "text", frozen: true, width: 200, tooltip: (r) => [r.value, r.label && r.label !== r.value ? r.label : "", fromAsn(r) ? r.note : ""].filter(Boolean).join(" — "),
+          render: (r) => `<button data-seed-open="${r.id}" class="font-mono text-left text-accent hover:underline truncate max-w-full" title="Open seed details">${esc(r.value)}</button>${fromAsn(r) ? ` <span class="text-[11px] text-muted">${esc((r.note || "").replace(/^Expanded from (\S+).*/, "from $1"))}</span>` : ""}` },
+        { field: "type", title: "Type", width: 140, value: typeOf },
+        { field: "prefix", title: "Subnet size", width: 130, value: (r) => (prefixOf(r) == null ? "" : "/" + prefixOf(r)), sortValue: (r) => prefixOf(r) ?? 999, hidden: true },
+        { field: "enabled", title: "Status", width: 130, value: (r) => (r.enabled ? "Enabled" : "Disabled"),
+          render: (r) => (r.enabled ? `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-good"><span class="size-2 rounded-full bg-good"></span>Enabled</span>` : `<span class="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>Disabled</span>`) },
+        { field: "source", title: "Source", width: 170, hidden: true, value: (r) => (fromAsn(r) ? "Expanded from an ASN" : "Added directly") },
+        { field: "owner", title: "Owner / LOB", width: 160 },
+        { field: "asns", title: "ASN", width: 160, value: (r) => r.asns || "Pending", values: (r) => (r.asns ? String(r.asns).split(/[,\s]+/).filter(Boolean) : ["Pending"]),
+          render: (r) => `<span class="font-mono">${esc(r.asns || "Pending")}</span>` },
+        { field: "hosts_up", title: "Live hosts", filter: "number", width: 120, value: (r) => r.hosts_up || 0, render: (r) => `<span class="tnum">${fmt(r.hosts_up || 0)}</span>` },
+        { field: "open_ports", title: "Open ports", filter: "number", width: 120, value: (r) => r.open_ports || 0, render: (r) => `<span class="tnum">${fmt(r.open_ports || 0)}</span>` },
+        { field: "repeat", title: "Repeat", width: 130, value: repeatOf, sortValue: (r) => r.schedule_minutes || 0 },
+        { field: "last_scan_at", title: "Last scan", filter: "date", width: 140, render: (r) => r7date(r.last_scan_at), tooltip: (r) => r.last_scan_at || "Never" },
+        { field: "tags", title: "Tags", width: 160, hidden: true, values: (r) => String(r.tags || "").split(",").map((x) => x.trim()).filter(Boolean) },
+        { field: "assets", title: "Assets", filter: false, sortable: false, csv: false, width: 90, render: (r) => `<a href="#assets?target=${r.id}" class="text-accent text-[13px] hover:underline">View</a>` },
+        { field: "act", title: "Actions", filter: false, sortable: false, csv: false, width: 110, align: "right",
+          render: (r) => `<div class="flex items-center justify-end gap-1"><button data-seed-scan="${r.id}" class="size-7 inline-grid place-items-center rounded-md text-muted hover:text-accent hover:bg-[#eef3fb]" title="Scan this seed now" aria-label="Scan seed">${ph("play", "text-[14px]")}</button><button data-seed-del="${r.id}" class="size-7 inline-grid place-items-center rounded-md text-muted hover:text-crit hover:bg-[#fdecec]" title="Delete this seed and all its data" aria-label="Delete seed">${ph("trash", "text-[15px]")}</button></div>` },
+      ];
       v.innerHTML = `<div class="space-y-4 anim"><div class="flex gap-1 border-b border-[#e4e6eb]"><button data-asset-tab="assets" class="r7tab shrink-0">Assets</button><button data-asset-tab="seeds" class="r7tab on shrink-0">Seeds</button></div>
         <div class="inline-flex rounded-xl border border-border bg-surface p-0.5">${seg("external", "External")}${seg("internal", "Internal")}</div>
-        <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold"><span id="seed-n"></span></div><div class="flex gap-2"><button id="seed-export" class="r7btn h-9">Export CSV</button><button id="seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add ${scope} seeds</button></div></div>
-        <div class="px-5 py-3 flex flex-wrap items-center gap-2 border-b border-[#e4e6eb]">
-          <div class="relative">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="sf-q" value="${esc(F.q)}" placeholder="Search seed, owner, ASN or tag" class="h-9 w-[240px] rounded-xl border border-border bg-surface pl-9 pr-3 text-[13px] outline-none placeholder:text-muted focus:border-borderStrong"/></div>
-          <select id="sf-type" class="${selectCls}" aria-label="Seed type">${opt("", "All types", F.type)}${["IP address", "Network range", "Domain"].map((x) => opt(x, x, F.type)).join("")}</select>
-          <select id="sf-prefix" class="${selectCls}" aria-label="Subnet size">${opt("", "Any subnet size", F.prefix)}${prefixes.map((x) => opt(x, `/${x} subnets`, F.prefix)).join("")}</select>
-          <select id="sf-status" class="${selectCls}" aria-label="Status">${opt("", "Enabled and disabled", F.status)}${opt("on", "Enabled only", F.status)}${opt("off", "Disabled only", F.status)}</select>
-          <select id="sf-src" class="${selectCls}" aria-label="Source">${opt("", "Any source", F.src)}${opt("asn", "Expanded from an ASN", F.src)}${opt("manual", "Added directly", F.src)}</select>
-          <button id="sf-clear" class="text-[12.5px] text-accent hover:underline ml-1">Clear filters</button></div>
+        <div class="r7card overflow-hidden"><div class="px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e6eb]"><div class="text-[18px] font-semibold"><span id="seed-n"></span></div><div class="flex gap-2"><button id="seed-add" class="r7btn h-9 !bg-accent !text-white !border-accent">${ph("plus", "text-[14px]")}Add ${scope} seeds</button></div></div>
         <div id="seed-bulk" class="hidden px-5 py-2.5 flex flex-wrap items-center gap-2 border-b border-[#e4e6eb] bg-[#f3f7ff]"></div>
-        <div class="overflow-x-auto"><table class="w-full min-w-[1100px] text-[14px]"><thead><tr class="border-b border-[#e4e6eb] text-left"><th class="pl-5 pr-1 py-3 w-9"><input type="checkbox" id="sel-all" class="size-4 accent-[#2f6bed]" aria-label="Select all shown seeds"/></th><th class="px-2 py-3">Seed</th><th class="px-2 py-3">Type</th><th class="px-2 py-3">Status</th><th class="px-2 py-3">Owner / LOB</th><th class="px-2 py-3">ASN</th><th class="px-2 py-3">Live hosts</th><th class="px-2 py-3">Open ports</th><th class="px-2 py-3">Repeat</th><th class="px-2 py-3">Last scan</th><th class="px-2 py-3">Assets</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead><tbody id="seed-body"></tbody></table></div></div></div>`;
-      const body = $("#seed-body", v), bulk = $("#seed-bulk", v);
+        <div id="seed-table"></div></div></div>`;
+      const bulk = $("#seed-bulk", v);
       const paintBulk = () => {
         const n = sel.size;
         bulk.classList.toggle("hidden", !n);
@@ -207,29 +156,32 @@
           <button data-bulk="none" class="text-[12.5px] text-accent hover:underline ml-auto">Clear selection</button>` : "";
         bulk.querySelectorAll("[data-bulk]").forEach((b) => b.onclick = () => runBulk(b.dataset.bulk));
       };
-      const paint = () => {
-        const rows = shown();
-        $("#seed-n", v).textContent = `${fmt(rows.length)} of ${plural(inScope.length, scope + " seed")}`;
-        body.innerHTML = rows.map(rowHtml).join("") || emptyRow(12, inScope.length ? "No seeds match these filters." : `No ${scope} seeds yet.`);
-        const allBox = $("#sel-all", v);
-        allBox.checked = rows.length > 0 && rows.every((r) => sel.has(r.id));
-        allBox.indeterminate = !allBox.checked && rows.some((r) => sel.has(r.id));
-        body.querySelectorAll("[data-sel]").forEach((c) => c.onchange = () => { const id = +c.dataset.sel; c.checked ? sel.add(id) : sel.delete(id); paint(); });
-        body.querySelectorAll("[data-seed-open]").forEach((b) => b.onclick = () => { const r = all.find((x) => String(x.id) === b.dataset.seedOpen); if (r) openSeedPanel(r); });
-        body.querySelectorAll("[data-seed-scan]").forEach((b) => b.onclick = async () => {
+      const bindRows = (body) => {
+        body.querySelectorAll("[data-seed-open]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); const r = all.find((x) => String(x.id) === b.dataset.seedOpen); if (r) openSeedPanel(r); });
+        body.querySelectorAll("[data-seed-scan]").forEach((b) => b.onclick = async (e) => {
+          e.stopPropagation();
           try { const r = await api("/scan", { method: "POST", body: { target_id: +b.dataset.seedScan, mode: "full", deep: !!state.deepScan, ...(state.scanProfile ? { profile: state.scanProfile } : {}) } }); toast(r.ok ? "Full scan started" : (r.message || "Scan not started"), !r.ok); if (r.ok && typeof pollStatus === "function") pollStatus(); }
-          catch (e) { toast(e.message, true); }
+          catch (err) { toast(err.message, true); }
         });
-        body.querySelectorAll("[data-seed-del]").forEach((b) => b.onclick = async () => {
+        body.querySelectorAll("[data-seed-del]").forEach((b) => b.onclick = async (e) => {
+          e.stopPropagation();
           const r = all.find((x) => String(x.id) === b.dataset.seedDel);
           if (!r || !(await askConfirm({ title: `Delete the seed ${r.value}?`, danger: true, verb: "Delete seed and its data",
             body: "Every host, port, finding, sub-domain, scan and change this seed produced is deleted with it. This cannot be undone." }))) return;
-          try { await api(`/targets/${r.id}`, { method: "DELETE" }); sel.delete(r.id); toast("Seed and its data deleted"); r7assets(v); } catch (e) { toast(e.message, true); }
+          try { await api(`/targets/${r.id}`, { method: "DELETE" }); sel.delete(r.id); toast("Seed and its data deleted"); r7assets(v); } catch (err) { toast(err.message, true); }
         });
-        paintBulk();
       };
+      let seedT = null;
+      seedT = easmTable($("#seed-table", v), {
+        key: "seeds." + scope, data: inScope, columns: COLS, persistFilters: true, exportName: `${scope}_seeds`,
+        searchPlaceholder: "Search seed, owner, ASN or tag", searchText: (r) => `${r.value} ${r.label || ""} ${r.owner || ""} ${r.lob || ""} ${r.asns || ""} ${r.tags || ""}`,
+        empty: `No ${scope} seeds yet.`, maxHeight: "calc(100vh - 330px)",
+        selectable: { id: (r) => r.id, initial: [...sel], onChange: (ids) => { sel.clear(); ids.forEach((id) => sel.add(+id)); paintBulk(); } },
+        rowClick: (r) => openSeedPanel(r),
+        onRender: (root) => { bindRows(root); $("#seed-n", v).textContent = `${fmt(seedT ? seedT.total() : inScope.length)} of ${plural(inScope.length, scope + " seed")}`; },
+      });
       const runBulk = async (what) => {
-        if (what === "none") { sel.clear(); paint(); return; }
+        if (what === "none") { sel.clear(); seedT.clearSelection(); paintBulk(); return; }
         const picked = all.filter((r) => sel.has(r.id));
         if (!picked.length) return;
         if (what === "delete" && !(await askConfirm({ title: `Delete ${plural(picked.length, "seed")}?`, danger: true, verb: `Delete ${plural(picked.length, "seed")}`,
@@ -251,15 +203,10 @@
         if (what === "scan" && ok && typeof pollStatus === "function") pollStatus();
         r7assets(v);
       };
-      $("#sel-all", v).onchange = (e) => { shown().forEach((r) => e.target.checked ? sel.add(r.id) : sel.delete(r.id)); paint(); };
-      $("#sf-q", v).oninput = (e) => { F.q = e.target.value.trim(); paint(); };
-      [["#sf-type", "type"], ["#sf-prefix", "prefix"], ["#sf-status", "status"], ["#sf-src", "src"]].forEach(([id, k]) => { $(id, v).onchange = (e) => { F[k] = e.target.value; paint(); }; });
-      $("#sf-clear", v).onclick = () => { Object.assign(F, { q: "", type: "", prefix: "", status: "", src: "" }); r7assets(v); };
       v.querySelectorAll("[data-asset-tab]").forEach((b) => b.onclick = () => { state.r7asTab = b.dataset.assetTab; r7assets(v); });
       v.querySelectorAll("[data-seed-scope]").forEach((b) => b.onclick = () => { state.r7seedScope = b.dataset.seedScope; r7assets(v); });
       $("#seed-add", v).onclick = () => openAddSeedsModal(() => { state.r7asTab = "seeds"; r7assets(v); }, scope);
-      $("#seed-export", v).onclick = () => { const rows = shown(); qsDownload(`${scope}_seeds.csv`, qsCsv([["Seed", "Type", "Status", "Owner / LOB", "ASN", "Live hosts", "Open ports", "Repeat hours", "Last scan"], ...rows.map((r) => [r.value, typeOf(r), r.enabled ? "enabled" : "disabled", r.owner || "", r.asns || "", r.hosts_up || 0, r.open_ports || 0, r.schedule_minutes ? r.schedule_minutes / 60 : "", r.last_scan_at || ""])])); toast(`Exported ${plural(rows.length, scope + " seed")}`); };
-      paint();
+      paintBulk();
       return;
     }
     if (typeof window.exAssets === "function") return window.exAssets(v);   // explorer.js: server-side search, facets and paging
@@ -663,38 +610,33 @@
   }
 
   /* ---------------------------------------------------------------- shared table-card page renderer ---------------------------------------------------------------- */
-  /* Client-side paginated table card with the spec §4.3 chrome.
-     o = { key, qid, cols, rows(), row(r,i), title, ctrl, ph, empty, cta, size, after, refresh } */
+  /* A table card (title + page controls, then the shared console table, static/etable.js) over a client-side list.
+     o = { key, columns (easmTable columns), rows(), title(n) | title, ctrl, ph, empty, size, after(host), refresh, rowClick }
+     Returns a redraw function (re-reads rows()). after(host) runs after every paint of the rows. */
   function r7cardTable(host, o) {
     if (!host) return () => { };
-    const st = state[o.key] = Object.assign({ q: "", page: 1, size: o.size || 25 }, state[o.key] || {});
-    const draw = () => {
-      let all = [];
-      try { all = o.rows() || []; } catch (e) { all = []; }
-      const t = (st.q || "").trim().toLowerCase();
-      const f = !t ? all : all.filter((r) => String(r._s || "").toLowerCase().includes(t));
-      const total = f.length, pages = Math.max(1, Math.ceil(total / st.size));
-      st.page = Math.min(Math.max(1, st.page), pages);
-      const from = (st.page - 1) * st.size, slice = f.slice(from, from + st.size);
-      const rowsHtml = slice.length ? slice.map((r, i) => o.row(r, from + i)).join("")
-        : emptyRow(o.cols.length, st.q ? "Nothing matches that filter." : (o.empty || "No records to show."), o.cta);
-      host.innerHTML = r7shell(
-        (typeof o.title === "function" ? o.title(total) : o.title) || "",
-        `${o.ctrl || ""}${r7tools(o.qid, st.q, o.ph)}`,
-        o.cols, rowsHtml,
-        r7foot(o.qid, total, total ? from + 1 : 0, Math.min(total, from + st.size), st.page, pages));
-      r7wire(host, {
-        qid: o.qid,
-        onq: (val) => { st.q = val; st.page = 1; draw(); },
-        refresh: () => (o.refresh ? o.refresh() : draw()),
-        prev: () => { if (st.page > 1) { st.page--; draw(); } },
-        next: () => { if (st.page < pages) { st.page++; draw(); } },
-      });
-      if (o.after) o.after(host);
-    };
-    draw();
+    host.innerHTML = `<div class="r7card overflow-hidden">
+      <div class="px-5 py-4 flex flex-wrap items-center gap-3 justify-between border-b border-[#e4e6eb]">
+        <div class="text-[18px] font-semibold text-[#17181c]" data-r7title></div>
+        <div class="flex flex-wrap items-center gap-2">${o.ctrl || ""}<button data-r7refresh class="r7btn h-9 inline-flex items-center gap-1.5">${ph("arrows-clockwise", "text-[14px]")}Refresh</button></div></div>
+      <div data-r7table></div></div>`;
+    const rows = () => { try { return o.rows() || []; } catch (e) { return []; } };
+    const titleEl = host.querySelector("[data-r7title]");
+    const paintTitle = (n) => { titleEl.innerHTML = (typeof o.title === "function" ? o.title(n) : o.title) || ""; };
+    let t = null;
+    paintTitle(rows().length);
+    t = easmTable(host.querySelector("[data-r7table]"), {
+      key: o.key, data: rows(), columns: o.columns, exportName: o.exportName || o.key, searchPlaceholder: o.ph || "Search…",
+      empty: o.empty || "No records to show.", pageSize: o.size || 25, rowClick: o.rowClick, maxHeight: o.maxHeight || "calc(100vh - 300px)",
+      onRender: () => { paintTitle(t ? t.total() : rows().length); if (o.after) o.after(host); },
+    });
+    const draw = () => t.setData(rows());
+    host.querySelector("[data-r7refresh]").onclick = () => (o.refresh ? o.refresh() : draw());
     return draw;
   }
+  const r7dateCol = (field, title, extra) => Object.assign({ field, title, filter: "date", width: 150, tooltip: (r) => r[field] || "",
+    render: (r) => `<span class="text-[#3c4048] whitespace-nowrap tnum">${r[field] ? r7date(r[field]) : r7unspec}</span>`, csv: (r) => r[field] || "" }, extra || {});
+  const r7actCol = (render, width) => ({ field: "_act", title: "Actions", filter: false, sortable: false, csv: false, align: "right", width: width || 220, render });
 
   /* Testing-status / review vocabulary pills — inventory §5.2, spec §3.3 (verbatim strings only) */
   const R7_STATUS_C = {
@@ -796,16 +738,15 @@
       _s: [p.ip, p.proto, p.port, p.service, "Service"].join(" "),
     }));
     r7cardTable($("#vc-findings", v), {
-      key: "r7vec", qid: "vc-q", cols: [["Name", 1], ["Type", 1], ["Severity", 1, 1], ["Status", 1, 1], ["First Discovered", 1], ["Last Discovered", 1]],
-      rows: () => rows, ph: "Search findings…", empty: "No red team findings yet — run a Vector Command campaign.",
-      title: (n) => `${fmt(n)} Vector Command Findings`,
-      row: (r) => r7tr(`
-        <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-vrow="${esc(r.go || "assetgraph")}" data-ip="${esc(r.ip)}"`)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
-        <td class="px-2 py-3.5">${r7sev(r.sev)}</td>
-        <td class="px-2 py-3.5">${r7stPill(r.status)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${r7date(r.first)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${r7date(r.last)}</td>`),
+      key: "r7vec", rows: () => rows, ph: "Search findings…", empty: "No red team findings yet — run a Vector Command campaign.",
+      title: (n) => `${fmt(n)} Vector Command Findings`, exportName: "vector-command-findings",
+      columns: [
+        { field: "name", title: "Name", filter: "text", widthGrow: 2, minWidth: 220, render: (r) => r7link(r.name, `data-vrow="${esc(r.go || "assetgraph")}" data-ip="${esc(r.ip)}"`) },
+        { field: "type", title: "Type", width: 170 },
+        { field: "sev", title: "Severity", width: 150, labels: { critical: "Critical", high: "High", medium: "Medium", low: "Low" }, sortValue: (r) => ({ critical: 4, high: 3, medium: 2, low: 1 })[r.sev] || 0, render: (r) => r7sev(r.sev) },
+        { field: "status", title: "Status", width: 160, render: (r) => r7stPill(r.status) },
+        r7dateCol("first", "First Discovered"), r7dateCol("last", "Last Discovered"),
+      ],
       after: (host) => host.querySelectorAll("[data-vrow]").forEach((a) => a.onclick = (e) => {
         e.preventDefault(); e.stopPropagation();
         if (a.dataset.vrow === "assetgraph") { state.agSel = a.dataset.ip || ""; location.hash = "assetgraph"; }
@@ -1064,11 +1005,18 @@
         <div id="ws-out" class="border-t border-[#e4e6eb]"></div></div></div>`;
     const out = $("#ws-out", v), meta = $("#ws-meta", v);
     const fail = (msg) => { out.innerHTML = `<div class="px-5 py-8 text-center text-[13px] text-[#6b7280]">${esc(msg)}</div>`; };
-    const table = (cols, rows, note) => {
-      out.innerHTML = `<div class="overflow-x-auto"><table class="text-[14px] w-full min-w-[720px]"><thead><tr class="border-b border-[#e4e6eb] text-left">${cols.map((c) => `<th class="px-3 py-2.5 text-[13px] font-semibold text-[#3c4048] whitespace-nowrap first:pl-5">${esc(c)}</th>`).join("")}</tr></thead>
-        <tbody>${rows.length ? rows.map((r) => r7tr(r.map((c, i) => `<td class="px-3 py-2.5 ${i ? "text-[#3c4048]" : ""} ${i ? "" : "font-medium text-[#17181c]"}">${c}</td>`).join(""))).join("")
-          : `<tr><td colspan="${cols.length}" class="px-5 py-10 text-center text-[13px] text-[#6b7280]">No records match this query.</td></tr>`}</tbody></table></div>
-        ${note ? `<div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280]">${esc(note)}</div>` : ""}`;
+    // the query's rows on the shared table: the query decides the rows and their order; the table filters, sorts,
+    // pages and exports them. One remembered layout per object type.
+    const table = (key, cols, rows, note) => {
+      out.innerHTML = `<div data-ws-table></div>${note ? `<div class="px-5 py-3 border-t border-[#e4e6eb] text-[13px] text-[#6b7280]">${esc(note)}</div>` : ""}`;
+      easmTable(out.querySelector("[data-ws-table]"), {
+        key: "r7ws." + key, data: rows, exportName: "workspace-" + key, empty: "No records match this query.", maxHeight: "calc(100vh - 380px)",
+        columns: cols.map((c, i) => ({ field: c, title: c, minWidth: 120, widthGrow: i ? 1 : 2,
+          filter: R7_WS_DATE[c] ? "date" : R7_WS_NUM[c] || c === "risk" ? "number" : R7_WS_BOOL[c] || c === "kev" ? "values" : "values",
+          value: (r) => (R7_WS_BOOL[c] || c === "kev" ? (r[c] == null || r[c] === "" ? "" : r[c] ? "True" : "False") : r[c]),
+          render: (r) => (i ? r7wsCell(c, r[c]) : `<span class="font-medium text-[#17181c]">${r7wsCell(c, r[c])}</span>`) })),
+        rowClick: (r) => { const ip = cols.map((c) => r[c]).find((x, i) => R7_WS_IP[cols[i]] && /^[0-9a-f:.]{4,}$/i.test(String(x || ""))); if (ip) asIpPanel(ip); },
+      });
     };
     const run = async () => {
       meta.textContent = "Executing query…";
@@ -1085,7 +1033,7 @@
         st.sel = p.key;
         const kindEl = $("#ws-kind", v); if (kindEl) kindEl.textContent = `${(R7_QUERIES.find((x) => x.k === p.key) || {}).label || p.lab} · openCypher`;
         v.querySelectorAll("[data-wsq]").forEach((x) => { const on = x.dataset.wsq === p.key; x.style.background = on ? "#17181c" : "#e8ebf0"; x.style.color = on ? "#fff" : "#17181c"; });
-        table(cols, shown.map((r) => cols.map((c) => r7wsCell(c, r[c]))),
+        table(p.key, cols, shown,
           `${fmt(shown.length)} of ${fmt(loaded.total)} :${p.lab} ${shown.length === res.matched ? "returned" : `returned · ${fmt(res.matched)} matched`}`
           + `${p.distinct ? " · DISTINCT" : ""}${p.where ? ` · WHERE ${p.where}` : ""}${p.limit ? ` · LIMIT ${fmt(p.limit)}` : ""}`
           + (allCols.length > cols.length ? ` · table shows the first ${cols.length} of ${allCols.length} returned properties` : "")
@@ -1163,22 +1111,18 @@
     if (viewStale(v)) return;
     v.innerHTML = `<div class="space-y-4 anim"><div id="sq-body"></div></div>`;
     r7cardTable($("#sq-body", v), {
-      key: "r7sq", qid: "sq-q", ph: "Search queries…",
-      cols: [["Name", 1], ["Type", 1], ["Last Run", 1], ["Created By", 1], ["Visibility", 1], ["", 0]],
-      rows: () => rows, title: (n) => `${fmt(n)} Saved Queries`,
+      key: "r7sq", ph: "Search queries…", rows: () => rows, title: (n) => `${fmt(n)} Saved Queries`, exportName: "saved-queries",
       empty: "No saved queries yet — build one in Workspace and press Save.",
       ctrl: `<a href="#workspace" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}Query</a>`,
-      row: (r) => r7tr(`
-        <td class="pl-5 pr-2 py-3.5"><span class="inline-flex items-center gap-2">${r.lock ? `<span class="text-[#6b7280] shrink-0">${ph("lock", "text-[13px]")}</span>` : ""}${r7link(r.name, `data-sqgo="${esc(r.type)}"`)}</span></td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r.last ? r7date(r.last) : r7unspec}</td>
-        <td class="px-2 py-3.5 text-[#17181c] whitespace-nowrap">${esc(r.by)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.vis)}</td>
-        <td class="px-2 py-3.5 text-right whitespace-nowrap">
-          <button data-sq-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
-          <button data-sq-act="Execute" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Execute</button>
-          <button data-sq-act="Copy" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Copy</button>
-          <button data-sq-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
+      columns: [
+        { field: "name", title: "Name", filter: "text", widthGrow: 3, minWidth: 260, render: (r) => `<span class="inline-flex items-center gap-2 max-w-full">${r.lock ? `<span class="text-[#6b7280] shrink-0">${ph("lock", "text-[13px]")}</span>` : ""}${r7link(r.name, `data-sqgo="${esc(r.type)}"`)}</span>` },
+        { field: "type", title: "Type", width: 170 },
+        r7dateCol("last", "Last Run"),
+        { field: "by", title: "Created By", width: 230 },
+        { field: "vis", title: "Visibility", width: 140 },
+        { field: "q", title: "Query", filter: "text", width: 300, hidden: true, render: (r) => `<span class="font-mono text-[12px]">${esc(r.q)}</span>` },
+        r7actCol((r) => `<button data-sq-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button><button data-sq-act="Execute" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Execute</button><button data-sq-act="Copy" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Copy</button><button data-sq-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button>`, 250),
+      ],
       after: (host) => {
         const find = (id) => rows.find((x) => x.id === id);
         host.querySelectorAll("[data-sqgo]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); location.hash = ({ "IP Addresses": "qips", "Network Services": "qservices", "Assets": "assets", "Identities": "identities", "Certificates": "certificates", "Domains": "domains" })[a.dataset.sqgo] || "workspace"; });
@@ -1208,20 +1152,18 @@
     v.innerHTML = `<div class="space-y-4 anim"><div id="rl-body"></div></div>`;
     const allVals = (r) => (r.vals || []).concat(EXTRA[r.name] || []);
     r7cardTable($("#rl-body", v), {
-      key: "r7rl", qid: "rl-q", ph: "Search reference lists…",
-      cols: [["Name", 1], ["Type", 1], ["Items", 1], ["Last Modified", 1], ["Used By", 1], ["", 0]],
-      rows: () => rows, title: (n) => `${fmt(n)} Reference Lists`,
+      key: "r7rl", ph: "Search reference lists…", rows: () => rows, title: (n) => `${fmt(n)} Reference Lists`, exportName: "reference-lists",
       empty: "No reference lists yet — upload an .xlsx or .csv to create one.",
       ctrl: `<button id="rl-new" class="h-9 px-4 rounded-md text-[14px] font-medium text-white inline-flex items-center gap-2" style="background:#2b4bf2">${ph("plus", "text-[15px]")}List</button>`,
-      row: (r) => r7tr(`
-        <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-rl="${esc(r.id)}"`)}<div class="text-[12.5px] text-[#6b7280] mt-0.5 truncate max-w-[380px]" title="${esc(r.desc)}">${esc(r.desc)}</div></td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap">${esc(r.type)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] tnum">${fmt(r.items)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r7date(r.mod)}</td>
-        <td class="px-2 py-3.5 text-[#3c4048]">${r.used ? `<span class="r7pill-nr">${fmt(r.used)} queries</span>` : r7unspec}</td>
-        <td class="px-2 py-3.5 text-right"><button data-rl-act="Upload" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Upload</button>
-          <button data-rl-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
-          <button data-rl-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
+      columns: [
+        { field: "name", title: "Name", filter: "text", widthGrow: 3, minWidth: 260, tooltip: (r) => [r.name, r.desc].filter(Boolean).join(" — "),
+          render: (r) => `<span class="inline-flex items-center gap-2 max-w-full min-w-0">${r7link(r.name, `data-rl="${esc(r.id)}"`)}<span class="text-[12.5px] text-[#6b7280] truncate">${esc(r.desc)}</span></span>` },
+        { field: "type", title: "Type", width: 160 },
+        { field: "items", title: "Items", filter: "number", width: 110, render: (r) => `<span class="tnum text-[#3c4048]">${fmt(r.items)}</span>` },
+        r7dateCol("mod", "Last Modified"),
+        { field: "used", title: "Used By", filter: "number", width: 140, render: (r) => r.used ? `<span class="r7pill-nr">${fmt(r.used)} queries</span>` : r7unspec },
+        r7actCol((r) => `<button data-rl-act="Upload" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Upload</button><button data-rl-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button><button data-rl-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button>`, 200),
+      ],
       after: (host) => {
         const find = (id) => rows.find((x) => x.id === id);
         const setExtra = (name, arr) => { const e = store.get(RL_KEY + ".extra", {}); e[name] = arr; store.set(RL_KEY + ".extra", e); };
@@ -1359,18 +1301,17 @@
       v.querySelectorAll("[data-wftab]").forEach((b) => b.classList.toggle("on", b.dataset.wftab === st.tab));
       if (st.tab === "details") {
         r7cardTable($("#wf-body", v), {
-          key: "r7wf", qid: "wf-q", ph: "Search workflows…",
-          cols: [["Name", 1], ["Runs recorded", 1], ["Types", 1], ["Tags", 1], ["", 0]],
-          rows: () => rows, title: (n) => `${fmt(n)} Workflows`,
+          key: "r7wf", ph: "Search workflows…", rows: () => rows, title: (n) => `${fmt(n)} Workflows`, exportName: "workflows",
           empty: "No workflows yet — add one with + Workflow.",
-          row: (r) => r7tr(`
-            <td class="pl-5 pr-2 py-3.5">${r7link(r.name, `data-wfrow="${esc(r.id)}"`)}</td>
-            <td class="px-2 py-3.5 tnum ${r.inst ? "text-[#17181c] font-medium" : "text-[#6b7280]"}">${fmt(r.inst)}</td>
-            <td class="px-2 py-3.5 text-[#3c4048]">${r.types.map((t) => `<span class="r7chip !py-0 !px-2 !text-[12px] !mr-1">${esc(t)}</span>`).join("")}</td>
-            <td class="px-2 py-3.5">${r.tags.length ? r.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : `<span class="text-[#6b7280] inline-flex items-center gap-1">${ph("tag", "text-[13px]")}Add tag</span>`}</td>
-            <td class="px-2 py-3.5 text-right"><button data-wf-act="Run" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Run</button>
-              <button data-wf-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button>
-              <button data-wf-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button></td>`),
+          columns: [
+            { field: "name", title: "Name", filter: "text", widthGrow: 2, minWidth: 240, render: (r) => r7link(r.name, `data-wfrow="${esc(r.id)}"`) },
+            { field: "inst", title: "Runs recorded", filter: "number", width: 150, render: (r) => `<span class="tnum ${r.inst ? "text-[#17181c] font-medium" : "text-[#6b7280]"}">${fmt(r.inst)}</span>` },
+            { field: "types", title: "Types", width: 220, sortable: false, values: (r) => r.types, csv: (r) => r.types.join("; "), render: (r) => r.types.map((t) => `<span class="r7chip !py-0 !px-2 !text-[12px] !mr-1">${esc(t)}</span>`).join("") },
+            { field: "tags", title: "Tags", widthGrow: 2, minWidth: 220, sortable: false, values: (r) => r.tags, csv: (r) => r.tags.join("; "),
+              render: (r) => r.tags.length ? r.tags.map((t) => `<span class="r7pill-nr mr-1.5">${esc(t)}</span>`).join("") : `<span class="text-[#6b7280] inline-flex items-center gap-1">${ph("tag", "text-[13px]")}Add tag</span>` },
+            { field: "by", title: "Created by", width: 170, hidden: true },
+            r7actCol((r) => `<button data-wf-act="Run" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Run</button><button data-wf-act="Edit" data-id="${esc(r.id)}" class="text-[13px] text-[#3b4cc0] hover:underline mr-3">Edit</button><button data-wf-act="Delete" data-id="${esc(r.id)}" ${r.lock ? "disabled" : ""} class="text-[13px] ${r.lock ? "text-[#b6bbc3] cursor-not-allowed" : "text-[#6b7280] hover:text-[#b3261e]"}">${ph("trash", "text-[14px]")}</button>`, 180),
+          ],
           after: (host) => {
             const find = (id) => rows.find((x) => x.id === id);
             host.querySelectorAll("[data-wfrow]").forEach((a) => a.onclick = (e) => {
@@ -1394,16 +1335,15 @@
         });
       } else {
         r7cardTable($("#wf-body", v), {
-          key: "r7wfh", qid: "wfh-q", ph: "Search run history…",
-          cols: [["Workflow", 1], ["Object", 1], ["Input", 1], ["When", 1], ["", 0]],
-          rows: () => hist, title: (n) => `${fmt(n)} Recorded Runs`, size: 15,
+          key: "r7wfh", ph: "Search run history…", rows: () => hist, title: (n) => `${fmt(n)} Recorded Runs`, size: 25, exportName: "workflow-runs",
           empty: "No workflow has run yet — every run recorded on this device appears here.",
-          row: (r) => r7tr(`
-            <td class="pl-5 pr-2 py-3.5"><span class="text-[#17181c] font-medium">${esc(r.action)}</span></td>
-            <td class="px-2 py-3.5 tnum text-[#3c4048]">${r.target ? esc(r.target) : `<span class="text-[#6b7280]">not bound to an object</span>`}</td>
-            <td class="px-2 py-3.5 text-[#3c4048] break-words">${r.detail ? esc(r.detail) : `<span class="text-[#6b7280]">—</span>`}</td>
-            <td class="px-2 py-3.5 text-[#3c4048] whitespace-nowrap tnum">${r7date(r.at)}</td>
-            <td class="px-2 py-3.5 text-right"><button data-log="${esc(r.action)}" class="text-[13px] text-[#3b4cc0] hover:underline">All runs</button></td>`),
+          columns: [
+            { field: "action", title: "Workflow", width: 240, render: (r) => `<span class="text-[#17181c] font-medium">${esc(r.action)}</span>` },
+            { field: "target", title: "Object", filter: "text", width: 220, render: (r) => r.target ? `<span class="tnum text-[#3c4048]">${esc(r.target)}</span>` : `<span class="text-[#6b7280]">not bound to an object</span>` },
+            { field: "detail", title: "Input", filter: "text", widthGrow: 2, minWidth: 220, render: (r) => r.detail ? `<span class="text-[#3c4048]">${esc(r.detail)}</span>` : `<span class="text-[#6b7280]">—</span>` },
+            r7dateCol("at", "When"),
+            r7actCol((r) => `<button data-log="${esc(r.action)}" class="text-[13px] text-[#3b4cc0] hover:underline">All runs</button>`, 120),
+          ],
           after: (host) => { host.querySelectorAll("[data-log]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openWfLog(b.dataset.log); }); },
         });
       }

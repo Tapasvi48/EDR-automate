@@ -531,6 +531,78 @@ def queue(status="pending", seed_id=None, kind=None, min_score=0, limit=500):
     return {"rows": rows, "total": len(rows), "counts": counts}
 
 
+def _reason_filter(vals):
+    from . import table_query as tq
+    real = [v for v in vals if v != tq.EMPTY]
+    parts = ["a.reasons LIKE ? ESCAPE '\\'" for _ in real]
+    prm = [tq.like(f'"pivot": "{v}"') for v in real]
+    if tq.EMPTY in vals:
+        parts.append("COALESCE(a.reasons,'[]') IN ('[]','')")
+    return " OR ".join(f"({x})" for x in parts) or "1=1", prm
+
+
+def _reason_values(where, prm, vsearch, limit):
+    from . import table_query as tq
+    cnt, none = {}, 0
+    for r in db.rows(f"SELECT a.reasons FROM attribution_candidates a LEFT JOIN targets t ON t.id=a.seed_id WHERE {where}", prm):
+        pivots = {x.get("pivot") for x in _json(r["reasons"], []) if isinstance(x, dict) and x.get("pivot")}
+        if not pivots:
+            none += 1
+        for k in pivots:
+            cnt[k] = cnt.get(k, 0) + 1
+    s = (vsearch or "").lower()
+    out = [{"value": k, "n": n, "label": PIVOT_LABEL.get(k, k)} for k, n in sorted(cnt.items(), key=lambda x: (-x[1], x[0]))
+           if not s or s in k.lower() or s in PIVOT_LABEL.get(k, k).lower()]
+    if none and not s:
+        out.append({"value": tq.EMPTY, "n": none})
+    return out[:limit]
+
+
+def table_cols():
+    """Columns of the Attribution review table (static/integrations.js on static/etable.js)."""
+    from . import table_query as tq
+    return {
+        "value": tq.Col("a.value"),
+        "kind": tq.Col("a.kind", legacy="kind"),
+        "seed": tq.Col("COALESCE(t.value, '#' || a.seed_id)", legacy="seed_id"),
+        "score": tq.Col("a.score", legacy="min_score"),
+        "confidence": tq.Col("a.confidence", sort="a.score"),
+        "reasons": tq.Col("a.reasons", sortable=False, filter_fn=_reason_filter, values_fn=_reason_values),
+        "status": tq.Col("a.status", legacy="status"),
+        "first_seen": tq.Col("a.first_seen"),
+        "last_seen": tq.Col("a.last_seen"),
+        "reviewed_by": tq.Col("a.reviewed_by"),
+    }
+
+
+def table(p, status="pending", seed_id=None, kind=None, min_score=0):
+    """queue() as a console table: {rows, total, page, size, counts} or the values answer for values=<col>.
+    Raises ValueError for values= naming an unknown column."""
+    from . import table_query as tq
+    ensure()
+    cols = table_cols()
+    w = tq.Where()
+    sts = [x for x in tq.multi(status) if x != "all"]     # one status (the tabs) or several (a|b)
+    if sts:
+        w.add("status", f"a.status IN ({','.join('?' * len(sts))})", sts)
+    if seed_id:
+        w.add("seed_id", "a.seed_id=?", [int(seed_id)])
+    kinds = tq.multi(kind)
+    if kinds:
+        w.add("kind", f"a.kind IN ({','.join('?' * len(kinds))})", kinds)
+    if min_score:
+        w.add("min_score", "a.score>=?", [int(min_score)])
+    tq.apply(w, cols, p)
+    frm = "FROM attribution_candidates a LEFT JOIN targets t ON t.id=a.seed_id"
+    if p.get("values"):
+        return tq.values(cols, p, frm, w)
+    out = tq.run(cols, p, frm, w, "a.*, t.value seed_value, t.label seed_label", "a.score DESC, a.id")
+    for r in out["rows"]:
+        r["reasons"] = _json(r["reasons"], [])
+    out["counts"] = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM attribution_candidates GROUP BY status")}
+    return out
+
+
 def review(cid, status, create_seed=False, reviewer="aether.admin", note=""):
     """Record a decision. Only status='owned' with create_seed=True adds a seed — authorised, enabled, but with no
     repeat schedule and no scan started, so it is scanned only when someone starts a scan. Returns the row + target id."""
@@ -575,8 +647,17 @@ def _router():
     r = APIRouter()
 
     @r.get("/api/easm/attribution/candidates")
-    def list_candidates(status: str = "pending", seed_id: int = 0, kind: str = "", min_score: int = 0):
-        return queue(status, seed_id or None, kind or None, min_score)
+    def list_candidates(request: Request, status: str = "pending", seed_id: int = 0, kind: str = "", min_score: int = 0):
+        """The review queue, best score first, with a count per status. Pages (page / size; without them the first
+        500), and answers the console table's column filters, sort and value lists (values=<col>), see
+        easm/table_query.py."""
+        p = dict(request.query_params)
+        if not any(k in p for k in ("page", "size", "sort", "values")) and not any(k.startswith(("f_", "q_", "min_", "max_", "from_", "to_")) for k in p):
+            return queue(status, seed_id or None, kind or None, min_score)
+        try:
+            return table(p, status, seed_id or None, kind or None, min_score)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @r.post("/api/easm/attribution/run")
     def run_engine(data: dict = Body(default={})):

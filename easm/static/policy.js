@@ -299,15 +299,18 @@
 
     function paint() {
       const now = Date.now();
+      // when a seed's next scheduled scan is due: {html, at (ISO, for sorting and the date filter)}
       const nextRun = (s) => {
         const mins = s.schedule_minutes || (d.weekly_enabled ? 7 * 1440 : 0);
-        if (!mins) return `<span class="text-muted">not scheduled</span>`;
+        if (!mins) return { html: `<span class="text-muted">not scheduled</span>`, at: "", text: "not scheduled" };
         const last = [s.last_scan_at, s.last_attempt].filter(Boolean).sort().pop();
-        if (!last) return `<span class="font-medium text-fg">next scheduler tick</span>`;
+        if (!last) return { html: `<span class="font-medium text-fg">next scheduler tick</span>`, at: new Date(now).toISOString(), text: "next scheduler tick" };
         const due = tsDate(last).getTime() + mins * 60000;
-        return due <= now ? `<span class="font-medium text-fg">due now</span>` : `<span class="text-fg2">${esc(dshort(new Date(due).toISOString()))}</span>`;
+        return due <= now ? { html: `<span class="font-medium text-fg">due now</span>`, at: new Date(now).toISOString(), text: "due now" }
+          : { html: `<span class="text-fg2">${esc(dshort(new Date(due).toISOString()))}</span>`, at: new Date(due).toISOString(), text: dshort(new Date(due).toISOString()) };
       };
-      const seeds = (d.seeds || []).map((s) => `<tr class="border-b border-border/40 last:border-0"><td class="pl-4 pr-2 py-2 font-mono text-[12px]">${esc(s.value)}</td><td class="px-2 py-2 text-fg2">${s.schedule_minutes ? "own: every " + hours(s.schedule_minutes) : d.weekly_enabled ? "weekly" : "—"}</td><td class="px-2 pr-4 py-2 text-right">${nextRun(s)}</td></tr>`).join("");
+      const repeats = (s) => s.schedule_minutes ? "own: every " + hours(s.schedule_minutes) : d.weekly_enabled ? "weekly" : "—";
+      const seedRows = (d.seeds || []).map((s) => Object.assign({}, s, { _next: nextRun(s), _rep: repeats(s) }));
       const p = work[cur];
       const mainKeys = stepKeys.filter((k) => !byKey[k].sub_of);
       const nOn = mainKeys.filter((k) => isOn(p, k)).length;
@@ -330,12 +333,25 @@
           ${stagePanel(cur, state.polStage)}
         </div>
         <details class="card overflow-hidden"><summary class="px-4 py-3 cursor-pointer text-[12.5px] font-semibold flex items-center gap-2 list-none">${ph("calendar-blank", "text-[15px] text-[#6b7280]")}Schedule <span class="ml-auto text-[12px] font-normal text-[#6b7280]">${d.weekly_enabled ? "Weekly on" : "Weekly off"} · ${plural((d.seeds || []).length, "seed")}</span>${ph("caret-down", "text-[13px] text-[#9aa1ab]")}</summary>
-          <table data-native-filters="1" class="w-full text-[12.5px] border-t border-[#eef0f3]"><thead><tr class="text-left text-[11px] text-[#6b7280]"><th class="pl-5 py-2 font-medium">Seed</th><th class="px-2 py-2 font-medium">Repeats</th><th class="px-2 pr-5 py-2 text-right font-medium">Next run</th></tr></thead><tbody>${seeds || `<tr><td colspan="3" class="px-5 py-3 text-[#6b7280]">No enabled seeds.</td></tr>`}</tbody></table></details>
+          <div id="pol-sched" class="border-t border-[#eef0f3]"></div></details>
       </div>
       ${canEdit && dirty() ? `<div class="pol-savebar card fixed bottom-14 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 pl-4 pr-2 py-2 shadow-[0_12px_32px_-10px_rgba(16,24,40,.35)]">
         <span class="inline-flex items-center gap-2 text-[12.5px] text-fg2"><span class="size-2 rounded-full bg-accent"></span>Unsaved changes to the ${esc(cd.label || "")}</span>
         <button type="button" data-discard class="btn btn-ghost h-8 px-3 text-[12.5px]">Discard</button>
         <button id="pol-save" type="button" class="btn btn-accent h-8 px-4 text-[12.5px]">Save changes</button></div>` : ""}`;
+      const sched = $("#pol-sched", v);
+      if (sched) {
+        const t = easmTable(sched, {
+          key: "policy.schedule", data: seedRows, exportName: "scan-schedule", searchPlaceholder: "Search seeds…", empty: "No enabled seeds.", maxHeight: "420px",
+          columns: [
+            { field: "value", title: "Seed", filter: "text", widthGrow: 2, render: (r) => `<span class="font-mono text-[12px]">${esc(r.value)}</span>` },
+            { field: "_rep", title: "Repeats" },
+            { field: "_next", title: "Next run", filter: "date", align: "right", value: (r) => r._next.at, sortValue: (r) => r._next.at || "9999", csv: (r) => r._next.text, tooltip: (r) => r._next.text, render: (r) => r._next.html },
+          ],
+        });
+        // a table drawn inside a closed <details> has no width: redraw it when the section opens
+        sched.closest("details").addEventListener("toggle", (e) => { if (e.target.open) t.table.redraw(true); });
+      }
       bind();
     }
 
