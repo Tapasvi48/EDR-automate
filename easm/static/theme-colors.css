@@ -40,7 +40,6 @@ html.dark .bg-\[\#d7e3f7\] { background-color: #222f44; }
 html.dark .bg-\[\#e7ecfe\] { background-color: #23273a; }
 html.dark .bg-\[\#e8ebf0\] { background-color: #232a34; }
 html.dark .bg-\[\#e5e8ee\] { background-color: #252c35; }
-html.dark .bg-\[\#dce3f0\] { background-color: #252e40; }
 html.dark .bg-\[\#fffbeb\] { background-color: #26210c; }
 html.dark .hover\:bg-\[\#e4e7ec\]:hover { background-color: #262c36; }
 html.dark .bg-\[\#e4e6eb\] { background-color: #262d36; }
@@ -104,7 +103,6 @@ html.dark .hover\:text-\[\#2f6bed\]:hover,
 html.dark .text-\[\#2f6bed\] { color: #97b9fa; }
 html.dark .group:hover .group-hover\:text-\[\#6b7280\],
 html.dark .text-\[\#6b7280\] { color: #989eab; }
-html.dark .text-\[\#1f2a44\] { color: #a2b1d2; }
 html.dark .text-\[\#6d3fd1\] { color: #b2a2f9; }
 html.dark .text-\[\#3c4048\] { color: #bfc4cb; }
 html.dark .text-\[\#7a5a00\] { color: #cfac64; }
