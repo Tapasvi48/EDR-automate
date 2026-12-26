@@ -222,6 +222,38 @@ def _paged(sql, params, p, order, count=None, count_params=None):
     return {"total": total, "rows": rows, "page": page, "size": size}
 
 
+def _tq_cols(spec):
+    """{name: (sql_expr, {Col options})} -> table_query columns."""
+    from . import table_query as tq
+    return {k: tq.Col(*v[:1], **(v[1] if len(v) > 1 else {})) for k, v in spec.items()}
+
+
+def _tq_where(base, base_params, cols, p):
+    """The endpoint's own WHERE (one named clause) plus the console table's column filters (easm/table_query.py:
+    f_/q_/min_/max_/from_/to_). Returns the table_query Where."""
+    from . import table_query as tq
+    w = tq.Where()
+    w.add("_base", " AND ".join(base) if base else "1=1", base_params)
+    tq.apply(w, cols, p)
+    return w
+
+
+def _tq_values(cols, p, frm, w, key=None):
+    """values=<col>&vsearch= for a console table header filter; 400 for a column the table does not have."""
+    from . import table_query as tq
+    try:
+        return tq.values(cols, p, frm, w, key)
+    except tq.BadColumn as e:
+        raise HTTPException(400, str(e))
+
+
+def _tq_order(cols, p, fallback):
+    """sort=<table column>&dir=, else the endpoint's own order."""
+    from . import table_query as tq
+    o = tq.order_by(cols, p)
+    return f"{o}, {fallback}" if o else fallback
+
+
 # ------------------------------------------------------------------ evidence
 def _annotate_evidence(rows):
     """Tag every record with its evidence class so the UI can separate what we measured from what a
@@ -1906,6 +1938,40 @@ def scan_status():
             "runs": _with_profile_label(db.rows("SELECT * FROM scans ORDER BY id DESC LIMIT 20"))}
 
 
+SCAN_RUN_COLS = _tq_cols({
+    "id": ("s.id",), "scope": ("s.scope",), "kind": ("COALESCE(NULLIF(s.kind,''),'full')",), "trigger": ("s.trigger",),
+    "status": ("s.status",), "started_at": ("s.started_at",), "finished_at": ("s.finished_at",),
+    "duration": ("(CASE WHEN s.started_at IS NOT NULL AND s.finished_at IS NOT NULL THEN "
+                 "CAST(ROUND((julianday(s.finished_at) - julianday(s.started_at)) * 86400) AS INTEGER) END)",),
+    "ips_up": ("s.ips_up",), "ports_found": ("s.ports_found",), "vulns_found": ("s.vulns_found",), "changes": ("s.changes",),
+    "profile": ("s.scan_profile",), "seed": ("s.target_id",),
+})
+
+
+@app.get("/api/easm/scan/runs")
+def scan_runs(request: Request):
+    """Scan history, newest first (paged): every run with its scope, trigger, timing, status and result counts.
+    Console table parameters (SCAN_RUN_COLS): f_/q_/min_/max_/from_/to_<col>, sort=<col>&dir=, values=<col>, q=."""
+    from . import table_query as tq
+    p = dict(request.query_params)
+    w = tq.Where()
+    if p.get("q"):
+        like = f"%{str(p['q'])[:200]}%"
+        w.add("q", "(s.scope LIKE ? OR s.kind LIKE ? OR s.trigger LIKE ? OR s.status LIKE ? OR s.message LIKE ? OR CAST(s.id AS TEXT)=?)",
+              [like] * 5 + [str(p["q"]).strip().lstrip("#")])
+    tq.apply(w, SCAN_RUN_COLS, p)
+    frm = "FROM scans s"
+    if p.get("values"):
+        return _tq_values(SCAN_RUN_COLS, p, frm, w)
+    ws, prm = w.sql()
+    out = _paged(f"SELECT s.*, {SCAN_RUN_COLS['duration'].expr} duration {frm} WHERE {ws}", prm, p,
+                 _tq_order(SCAN_RUN_COLS, p, "s.id DESC"), count=f"SELECT COUNT(*) {frm} WHERE {ws}", count_params=prm)
+    for r in out["rows"]:
+        r.pop("asset_ips", None)   # can be a long list; the run page reads it when it is opened
+    _with_profile_label(out["rows"])
+    return out
+
+
 def _with_profile_label(rows):
     """Scan rows plus scan_profile_name: which profile ran (scans.scan_profile, profile_source run | seed | cadence,
     policy) as one label — a profile's name, or "<cadence> policy"."""
@@ -1988,37 +2054,47 @@ def baseline_accept():
 # ------------------------------------------------------------------ ports / services
 @app.get("/api/easm/ports")
 def ports(request: Request):
+    """Port rows (one per ip/port/proto). Answers the console table parameters too (easm/table_query.py): f_/q_/min_/
+    max_/from_/to_<col>, sort=<col>, values=<col> — the columns of the Network Services table (ui_explorer.SVC_COLS)."""
+    from . import table_query as tq
+    from . import ui_explorer as _uix
     p = dict(request.query_params)
+    cols = _uix.SVC_COLS
     # state: open (default) | claimed | unverified | closed, several joined with "|", or "live" = every state that is
     # still reported (open + claimed + unverified). A claimed port is listed with its state, never counted as open.
     st_raw = str(p.get("state") or "open").strip().lower()
     states = ["open", "claimed", "unverified"] if st_raw == "live" else [x for x in st_raw.split("|") if x] or ["open"]
-    w, prm = [f"p.state IN ({','.join('?' * len(states))})"], list(states)
+    tw = tq.Where()
+    if not p.get("f_state"):   # the table's own state filter replaces the default (open only)
+        tw.add("state", f"p.state IN ({','.join('?' * len(states))})", states)
     if p.get("ip"):
-        w.append("p.ip=?")
-        prm.append(p["ip"])
+        tw.add("ip", "p.ip=?", [p["ip"]])
     if p.get("q"):
-        w.append("(p.ip LIKE ? OR p.service LIKE ? OR p.product LIKE ? OR CAST(p.port AS TEXT) LIKE ? OR h.hostname LIKE ?)")
-        prm += [f"%{p['q']}%"] * 5
+        tw.add("q", "(p.ip LIKE ? OR p.service LIKE ? OR p.product LIKE ? OR CAST(p.port AS TEXT) LIKE ? OR h.hostname LIKE ?)",
+               [f"%{p['q']}%"] * 5)
     if p.get("risky") == "1":
-        w.append("p.risk>=80")
+        tw.add("risky", "p.risk>=80")
     if p.get("new") == "1":
-        w.append("p.baselined=0")
+        tw.add("new", "p.baselined=0")
     if p.get("port"):   # one port, or "22|80" = any of them (the column filter)
         ports_ = [int(x) for x in str(p["port"]).split("|") if x.strip().isdigit()]
         if ports_:
-            w.append(f"p.port IN ({','.join('?' * len(ports_))})")
-            prm += ports_
+            tw.add("port", f"p.port IN ({','.join('?' * len(ports_))})", ports_)
     if p.get("proto"):
         protos = [x.strip().lower() for x in p["proto"].split("|") if x.strip()]
-        w.append(f"LOWER(COALESCE(p.proto,'tcp')) IN ({','.join('?' * len(protos))})")
-        prm += protos
+        tw.add("proto", f"LOWER(COALESCE(p.proto,'tcp')) IN ({','.join('?' * len(protos))})", protos)
     eq, ep = _evidence_clause(p, "p.source")
     if eq:
-        w.append(eq)
-        prm += ep
-    sort = {"ip": "p.ip", "port": "p.port", "risk": "p.risk", "last_seen": "p.last_seen"}.get(p.get("sort"), "p.risk")
+        tw.add("evidence", eq, ep)
+    tq.apply(tw, cols, p)
+    frm = "FROM ports p LEFT JOIN hosts h ON h.ip=p.ip"
+    if p.get("values"):
+        return _tq_values(cols, p, frm, tw)
+    ws, prm = tw.sql()
+    w = [ws]
+    sort = {"ip": "p.ip", "port": "p.port", "risk": "p.risk", "last_seen": "p.last_seen"}.get(p.get("sort"))
     d = "ASC" if p.get("dir") == "asc" else "DESC"
+    order = f"{sort} {d}, p.port" if sort else _tq_order(cols, p, "p.risk DESC, p.port")
     # `evidence` here filters the PORTS by the engine that saw them; the finding counts follow ?vuln_evidence=
     # (active by default, easm/vulnview.py): findings = that kind, findings_active / findings_all always given
     vk = vulnview.kind(p, key="vuln_evidence")
@@ -2026,7 +2102,7 @@ def ports(request: Request):
     out = _paged(f"""SELECT p.ip, p.port, p.proto, p.service, p.product, p.version, p.http, p.risk, p.baselined, p.tls, p.source, p.state, p.first_seen, p.last_seen, p.last_scan_id,
                      h.hostname, h.os_guess, h.asn, h.asn_holder, h.country, h.org, {vc},
                      (SELECT GROUP_CONCAT(DISTINCT v.source) FROM vulns v WHERE v.ip=p.ip AND v.port=p.port AND {vulnview.sql(vk, 'v')}) finding_sources
-                     FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, f"{sort} {d}, p.port",
+                     FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}""", prm, p, order,
                  count=f"SELECT COUNT(*) FROM ports p LEFT JOIN hosts h ON h.ip=p.ip WHERE {' AND '.join(w)}", count_params=prm)
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
@@ -2328,6 +2404,14 @@ def hosts(request: Request):
                 prm += [int(net.network_address), int(net.broadcast_address)]
         except ValueError:
             pass
+    from . import ui_explorer as _uix
+    cols = _uix.host_cols(vk)
+    tw = _tq_where(w, prm, cols, p)
+    if p.get("values"):
+        return _tq_values(cols, p, "FROM hosts h", tw)
+    ws, prm = tw.sql()
+    w = [ws]
+    order = _tq_order(cols, p, _host_order(p)) if str(p.get("sort") or "") not in _HOST_SORTS else _host_order(p)
     week_ago = db.iso(db.now() - timedelta(days=7))
     vw = vulnview.sql(vk, "v")
     out = _paged(f"""SELECT h.*,
@@ -2340,7 +2424,7 @@ def hosts(request: Request):
                         (SELECT MAX(c.at) FROM changes c WHERE c.ip=h.ip) last_change_at,
                         (SELECT MAX(COALESCE(v.priority,0)) FROM vulns v WHERE v.ip=h.ip AND {vw}) priority_max
                      FROM hosts h WHERE {' AND '.join(w)}""",
-                 [week_ago] + prm, p, _host_order(p),
+                 [week_ago] + prm, p, order,
                  count=f"SELECT COUNT(*) FROM hosts h WHERE {' AND '.join(w)}", count_params=prm)
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     # one Nessus lookup table per page instead of 500 scan rows re-read for every asset
@@ -2759,8 +2843,19 @@ def web_snapshot(ip: str, port: int):
     return PlainTextResponse(body, media_type="text/plain; charset=utf-8")
 
 
+# console table columns of /web (easm/table_query.py): f_/q_/min_/max_/from_/to_<col>, sort=<col>, values=<col>
+WEB_COLS = _tq_cols({
+    "ip": ("web.ip", {"sort": "h.ip_num", "text": "web.ip || ' ' || COALESCE(h.hostname,'')"}),
+    "port": ("web.port",), "scheme": ("web.scheme",), "asn": ("h.asn", {"label": "h.asn_holder"}),
+    "status": ("web.status",), "title": ("web.title",), "server": ("web.server",),
+    "tech": ("web.tech", {"sortable": False}), "tls_grade": ("web.tls_grade",), "waf": ("web.waf",), "cdn": ("web.cdn",),
+    "first_seen": ("web.first_seen",), "last_seen": ("web.last_seen",),
+})
+
+
 @app.get("/api/easm/web")
 def web(request: Request):
+    """Web services. Answers the console table parameters too (WEB_COLS): f_/q_/min_/max_/from_/to_<col>, sort=, values=."""
     p = dict(request.query_params)
     w, prm = ["1=1"], []
     if p.get("q"):
@@ -2781,7 +2876,13 @@ def web(request: Request):
     if eq:
         w.append(eq)
         prm += ep
-    out = _paged(f"SELECT web.*, h.asn, h.asn_holder, h.country FROM web LEFT JOIN hosts h ON h.ip=web.ip WHERE {' AND '.join(w)}", prm, p, "web.ip, web.port")
+    tw = _tq_where(w, prm, WEB_COLS, p)
+    if p.get("values"):
+        return _tq_values(WEB_COLS, p, "FROM web LEFT JOIN hosts h ON h.ip=web.ip", tw)
+    ws, prm = tw.sql()
+    w = [ws]
+    out = _paged(f"SELECT web.*, h.asn, h.asn_holder, h.country FROM web LEFT JOIN hosts h ON h.ip=web.ip WHERE {' AND '.join(w)}", prm, p,
+                 _tq_order(WEB_COLS, p, "web.ip, web.port"))
     ctx = _console_assets({r["ip"] for r in out["rows"]})
     for r in out["rows"]:
         r["asset"] = ctx.get(r["ip"])
@@ -2998,6 +3099,13 @@ def domains():
     return {"rows": rows, "total": len(rows)}
 
 
+RECON_COLS = _tq_cols({
+    "type": ("e.type",), "data": ("e.data",), "host": ("e.host",), "module": ("e.module",),
+    "seed": ("COALESCE(t.label, CAST(e.target_id AS TEXT))",), "evidence": ("e.evidence",), "tags": ("e.tags",),
+    "first_seen": ("e.first_seen",), "last_seen": ("e.last_seen",),
+})
+
+
 @app.get("/api/easm/recon/events")
 def recon_events(request: Request):
     """Everything BBOT found that has no inventory table of its own — code repositories, cloud buckets, sister
@@ -3020,10 +3128,14 @@ def recon_events(request: Request):
     if p.get("q"):
         w.append("(e.data LIKE ? OR e.host LIKE ? OR e.module LIKE ? OR e.tags LIKE ?)")
         prm += [f"%{p['q'][:120]}%"] * 4
-    where = " AND ".join(w)
+    tw = _tq_where(w, prm, RECON_COLS, p)
+    frm = "FROM bbot_events e LEFT JOIN targets t ON t.id=e.target_id"
+    if p.get("values"):
+        return _tq_values(RECON_COLS, p, frm, tw)
+    where, prm = tw.sql()
     out = _paged(f"""SELECT e.target_id, t.label seed, e.type, e.data, e.host, e.module, e.evidence, e.tags, e.detail,
-                            e.first_seen, e.last_seen FROM bbot_events e LEFT JOIN targets t ON t.id=e.target_id WHERE {where}""",
-                 prm, p, "e.last_seen DESC, e.type, e.data")
+                            e.first_seen, e.last_seen {frm} WHERE {where}""",
+                 prm, p, _tq_order(RECON_COLS, p, "e.last_seen DESC, e.type, e.data"))
     out["types"] = db.rows(f"SELECT type, COUNT(*) n FROM bbot_events e WHERE {skip} GROUP BY type ORDER BY n DESC", mapped)
     out["covered_elsewhere"] = 0 if not mapped else db.one(
         f"SELECT COUNT(*) n FROM bbot_events WHERE type IN ({','.join('?' * len(mapped))})", mapped)["n"]
@@ -3594,8 +3706,17 @@ def telecom():
 
 
 # ------------------------------------------------------------------ changes & alerts
+CHANGE_COLS = _tq_cols({
+    "at": ("c.at",), "kind": ("c.kind",), "ip": ("c.ip", {"sort": "h.ip_num"}), "port": ("c.port",),
+    "asn": ("h.asn", {"label": "h.asn_holder"}), "detail": ("c.detail",), "scan": ("c.scan_id",),
+    "severity": ("COALESCE(NULLIF(c.severity,''),'info')", {"sort": "(CASE c.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 "
+                 "WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END)"}),
+})
+
+
 @app.get("/api/easm/changes")
 def changes(request: Request):
+    """Baseline changes (paged). Answers the console table parameters too (CHANGE_COLS)."""
     p = dict(request.query_params)
     w, prm = ["1=1"], []
     if p.get("kind"):
@@ -3613,7 +3734,13 @@ def changes(request: Request):
     if p.get("q"):
         w.append("(c.ip LIKE ? OR c.detail LIKE ?)")   # qualified: hosts (joined below) has an ip column too
         prm += [f"%{p['q']}%"] * 2
-    out = _paged(f"SELECT c.*, h.asn, h.asn_holder FROM changes c LEFT JOIN hosts h ON h.ip=c.ip WHERE {' AND '.join(w)}", prm, p, "c.id DESC")
+    tw = _tq_where(w, prm, CHANGE_COLS, p)
+    frm = "FROM changes c LEFT JOIN hosts h ON h.ip=c.ip"
+    if p.get("values"):
+        return _tq_values(CHANGE_COLS, p, frm, tw)
+    ws, prm = tw.sql()
+    w = [ws]
+    out = _paged(f"SELECT c.*, h.asn, h.asn_holder {frm} WHERE {' AND '.join(w)}", prm, p, _tq_order(CHANGE_COLS, p, "c.id DESC"))
     lookup = _source_lookup(out["rows"])
     for r in out["rows"]:
         r["evidence"], r["engines"] = _event_evidence(r, lookup)
@@ -3638,18 +3765,34 @@ def _source_lookup(events=None):
     return {"port": ports, "vuln": vulns}
 
 
+ALERT_COLS = _tq_cols({
+    "at": ("a.at",), "kind": ("a.kind",), "title": ("a.title",), "detail": ("a.detail",),
+    "ip": ("a.ip", {"sort": "h.ip_num"}), "port": ("a.port",), "asn": ("h.asn", {"label": "h.asn_holder"}),
+    "severity": ("COALESCE(NULLIF(a.severity,''),'info')", {"sort": "(CASE a.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 "
+                 "WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END)"}),
+    "remark": ("a.remark",), "acked_at": ("a.acked_at",),
+})
+
+
 @app.get("/api/easm/alerts")
 def alerts(request: Request):
+    """Alerts (paged) of one ?status. Answers the console table parameters too (ALERT_COLS)."""
     p = dict(request.query_params)
     w, prm = ["1=1"], []
     if p.get("status"):
-        w.append("status=?")
+        w.append("a.status=?")
         prm.append(p["status"])
     if p.get("severity"):
         sevs = p["severity"].split("|")
-        w.append(f"severity IN ({','.join('?' * len(sevs))})")
+        w.append(f"a.severity IN ({','.join('?' * len(sevs))})")
         prm += sevs
-    out = _paged(f"SELECT a.*, h.asn, h.asn_holder FROM alerts a LEFT JOIN hosts h ON h.ip=a.ip WHERE {' AND '.join(w)}", prm, p, "a.id DESC")
+    tw = _tq_where(w, prm, ALERT_COLS, p)
+    frm = "FROM alerts a LEFT JOIN hosts h ON h.ip=a.ip"
+    if p.get("values"):
+        return _tq_values(ALERT_COLS, p, frm, tw)
+    ws, prm = tw.sql()
+    w = [ws]
+    out = _paged(f"SELECT a.*, h.asn, h.asn_holder {frm} WHERE {' AND '.join(w)}", prm, p, _tq_order(ALERT_COLS, p, "a.id DESC"))
     for row in out["rows"]:
         row["delivery"] = db.rows("SELECT channel, status, detail, updated_at FROM alert_delivery WHERE alert_id=? ORDER BY channel", (row["id"],))
     out["counts"] = db.one("""SELECT SUM(status='open') open, SUM(severity='critical' AND status='open') critical,
@@ -4888,18 +5031,66 @@ def event_detail(eid: str):
                         for r in same if (r.get("remark") or "").strip()][:40]}
 
 
-@app.get("/api/easm/events")
-def events(request: Request):
-    """Unified event stream: alerts (deviations that need triage) + baseline changes, with severity counts and a
-    weekly severity timeline for the stacked chart."""
-    p = request.query_params
-    sev_rank = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1, "unknown": 1, "": 0, None: 0}
+_SEV_RANK = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1, "unknown": 1, "": 0, None: 0}
+
+
+def _event_cols():
+    from . import table_query as tq
+    return {
+        "event_type": tq.PyCol(field="event_type"), "kind": tq.PyCol(field="kind"), "title": tq.PyCol(field="title"),
+        "detail": tq.PyCol(field="detail"), "ip": tq.PyCol(field="ip"), "port": tq.PyCol(field="port"),
+        "asn": tq.PyCol(field="asn"), "severity": tq.PyCol(field="severity", sort=lambda r: _SEV_RANK.get(r.get("severity"), 0)),
+        "status": tq.PyCol(field="status"), "src": tq.PyCol(field="src"), "evidence": tq.PyCol(field="evidence"),
+        "engines": tq.PyCol(lambda r: [str(t).split("-", 1)[0] for t in (r.get("engines") or [])], many=True, sortable=False),
+        "remark": tq.PyCol(field="remark"), "at": tq.PyCol(field="at"), "updated_at": tq.PyCol(field="updated_at"),
+    }
+
+
+EVENT_COLS = _event_cols()
+
+
+def _events_scoped(p):
+    """The event rows of /events after its own filters (status, ip, q, severity, evidence, source, type) — the set a
+    console header filter's value list (values=<col>) is counted over."""
     rows = _event_rows(p.get("status") or "any")
     if p.get("ip"):
         rows = [r for r in rows if r["ip"] == p["ip"]]
     q = (p.get("q") or "").lower()
     if q:
         rows = [r for r in rows if q in (str(r["title"]) + str(r["detail"]) + str(r["ip"]) + str(r["kind"])).lower()]
+    if p.get("severity"):
+        rows = [r for r in rows if r["severity"] in set(p["severity"].split("|"))]
+    ev_kind = str(p.get("evidence") or "").strip().lower()
+    if ev_kind in ("active", "passive", "unverified"):
+        rows = [r for r in rows if r["evidence"] == ev_kind]
+    src_filter = {x.strip().lower() for x in str(p.get("source") or "").split("|") if x.strip()}
+    if src_filter:
+        rows = [r for r in rows if any(str(t) in src_filter or str(t).split("-", 1)[0] in src_filter for t in (r.get("engines") or []))]
+    if str(p.get("type") or "").strip():
+        rows = [r for r in rows if r["event_type"] == str(p["type"]).strip()]
+    return rows
+
+
+@app.get("/api/easm/events")
+def events(request: Request):
+    """Unified event stream: alerts (deviations that need triage) + baseline changes, with severity counts and a
+    weekly severity timeline for the stacked chart. Answers the console table parameters too (EVENT_COLS):
+    f_/q_/min_/max_/from_/to_<col>, sort=<col>&dir=, values=<col>&vsearch=."""
+    from . import table_query as tq
+    p = request.query_params
+    if p.get("values"):
+        try:
+            return tq.py_values(_events_scoped(p), EVENT_COLS, dict(p), search=False)
+        except tq.BadColumn as e:
+            raise HTTPException(400, str(e))
+    sev_rank = _SEV_RANK
+    rows = _event_rows(p.get("status") or "any")
+    if p.get("ip"):
+        rows = [r for r in rows if r["ip"] == p["ip"]]
+    q = (p.get("q") or "").lower()
+    if q:
+        rows = [r for r in rows if q in (str(r["title"]) + str(r["detail"]) + str(r["ip"]) + str(r["kind"])).lower()]
+    rows = tq.py_filter(rows, EVENT_COLS, dict(p), search=False)   # the table's column filters
     if p.get("severity"):
         want = set(p["severity"].split("|"))
         rows = [r for r in rows if r["severity"] in want]
@@ -4922,6 +5113,7 @@ def events(request: Request):
         rows = [r for r in rows if any(str(t) in src_filter or str(t).split("-", 1)[0] in src_filter
                                        for t in (r.get("engines") or []))]
     rows.sort(key=lambda r: (sev_rank.get(r["severity"], 0), r["updated_at"] or ""), reverse=True)
+    rows = tq.py_sort(rows, EVENT_COLS, dict(p)) or rows
     counts = {s: sum(1 for r in rows if r["severity"] == s) for s in ("critical", "high", "medium", "low", "info")}
     # weekly stacked timeline (last 12 weeks)
     weeks, wseries = [], {s: [] for s in ("critical", "high", "medium", "low", "info")}

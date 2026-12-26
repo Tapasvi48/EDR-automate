@@ -261,3 +261,123 @@ def run(cols, p, frm, w, select, default_order, key=None):
     total = db.one(f"SELECT COUNT(*) n {frm} WHERE {s}", prm)["n"]
     rows = db.rows(f"SELECT {select} {frm} WHERE {s} ORDER BY {order} LIMIT ? OFFSET ?", prm + [size, (pg - 1) * size])
     return {"rows": rows, "total": total, "page": pg, "size": size}
+
+
+# ------------------------------------------------------------------ Python-side lists
+# Some endpoints build their rows in Python (a union of tables, values decoded from JSON, a computed status). The same
+# parameters work on such a list: describe each column with PyCol(getter) and call py_run(rows, cols, p).
+class PyCol:
+    """One column of a Python-side list. `get(row)` returns the cell's value (a list for a multi-valued cell when
+    many=True); `sort(row)` the sort key (default get); search=True puts it in the global `q`."""
+
+    def __init__(self, get=None, *, field=None, many=False, sort=None, sortable=True, search=False, text=None):
+        self.get = get or (lambda r, _f=field: r.get(_f))
+        self.many, self.sortable, self.search = many, sortable, search
+        self.sort_key = sort
+        self.text = text
+
+
+def _pvals(col, r):
+    v = col.get(r)
+    vs = list(v) if col.many and isinstance(v, (list, tuple, set)) else [v]
+    out = [EMPTY if x is None or str(x).strip() == "" else str(x) for x in vs]
+    return out or [EMPTY]
+
+
+def _pnum(x):
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
+def _pmatch(r, cols, p, skip=None):
+    for name, col in cols.items():
+        if name == skip:
+            continue
+        vals = multi(p.get(f"f_{name}"))
+        if vals and not set(_pvals(col, r)) & set(vals):
+            return False
+        txt = str(p.get(f"q_{name}") or "").strip().lower()
+        if txt:
+            hay = str(col.text(r) if col.text else " ".join(x for x in _pvals(col, r) if x != EMPTY)).lower()
+            if txt not in hay:
+                return False
+        lo, hi = _num(p.get(f"min_{name}")), _num(p.get(f"max_{name}"))
+        if lo is not None or hi is not None:
+            n = _pnum(col.get(r))
+            if n is None or (lo is not None and n < lo) or (hi is not None and n > hi):
+                return False
+        d0, d1 = _day(p.get(f"from_{name}")), _day(p.get(f"to_{name}"))
+        if d0 or d1:
+            s = str(col.get(r) or "")[:10]
+            if not _DATE.match(s) or (d0 and s < d0.isoformat()) or (d1 and s > d1.isoformat()):
+                return False
+    return True
+
+
+def py_filter(rows, cols, p, skip=None, search=True):
+    """Rows matching every f_/q_/min_/max_/from_/to_ filter (and the global `q` over search=True columns)."""
+    words = [w.lower() for w in str(p.get("q") or "").split()[:8]] if search else []
+    sc = [c for c in cols.values() if c.search]
+    out = []
+    for r in rows:
+        if not _pmatch(r, cols, p, skip):
+            continue
+        if words and sc:
+            hay = " ".join(" ".join(x for x in _pvals(c, r) if x != EMPTY) for c in sc).lower()
+            if not all(w in hay for w in words):
+                continue
+        out.append(r)
+    return out
+
+
+def py_values(rows, cols, p, search=True):
+    """values=<col> over a Python list, counted over every OTHER filter (same answer as values())."""
+    name = str(p.get("values") or "").strip()
+    col = cols.get(name)
+    if not col:
+        raise BadColumn(f"unknown column {name!r}")
+    limit = _int(p.get("vlimit"), 200, 1, VALUES_MAX)
+    vs = str(p.get("vsearch") or "").strip().lower()
+    cnt = {}
+    for r in py_filter(rows, cols, p, skip=name, search=search):
+        for v in set(_pvals(col, r)):
+            cnt[v] = cnt.get(v, 0) + 1
+    items = sorted(((v, n) for v, n in cnt.items() if not vs or (v != EMPTY and vs in v.lower())),
+                   key=lambda x: (-x[1], x[0].lower()))
+    return {"column": name, "values": [{"value": v, "n": n} for v, n in items[:limit]], "total_values": len(items),
+            "truncated": len(items) > limit}
+
+
+def py_sort(rows, cols, p):
+    """rows sorted by sort=<col>&dir= (empty values last), or None when no known sort is asked."""
+    name = str(p.get("sort") or "").strip()
+    col = cols.get(name)
+    if not col or not col.sortable:
+        return None
+    desc = str(p.get("dir") or "").lower() != "asc"
+    key = col.sort_key or col.get
+
+    def k(r):
+        v = key(r)
+        if isinstance(v, (list, tuple)):
+            v = v[0] if v else None
+        n = _pnum(v) if not isinstance(v, str) or re.fullmatch(r"-?\d+(\.\d+)?", v or "") else None
+        return (0, n, "") if n is not None else (1, 0, str(v).lower()) if v not in (None, "") else None
+
+    full = [r for r in rows if k(r) is not None]
+    empty = [r for r in rows if k(r) is None]
+    return sorted(full, key=k, reverse=desc) + empty
+
+
+def py_run(rows, cols, p, search=True):
+    """A complete Python-side list: the values answer for values=, else {"rows", "total", "page", "size"} after the
+    filters, the sort and the page. `rows` keep their incoming order when no sort is asked."""
+    if p.get("values"):
+        return py_values(rows, cols, p, search=search)
+    got = py_filter(rows, cols, p, search=search)
+    got = py_sort(got, cols, p) or got
+    pg, size = page(p)
+    return {"rows": got[(pg - 1) * size: pg * size], "total": len(got), "page": pg, "size": size}

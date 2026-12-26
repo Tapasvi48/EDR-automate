@@ -605,12 +605,13 @@ async function auditView(v) {
   const detail = (d) => { if (!d) return ""; const o = jparse(d, null); const t = o && typeof o === "object" ? Object.entries(o).map(([k, x]) => `${k}: ${typeof x === "object" ? JSON.stringify(x) : x}`).join(" · ") : d;
     return `<span class="text-[12px] text-muted inline-block max-w-[260px] truncate align-bottom" title="${esc(t)}">${esc(t)}</span>`; };
   await tableView(v, "audit", "/audit", [
-    ["at", "When", (r) => when(r.at)],
-    ["actor", "Who", (r) => `<span class="font-medium text-fg">${esc(r.actor || "—")}</span>${r.role ? ` <span class="text-[11.5px] text-muted capitalize">${esc(r.role)}</span>` : ""}${DOOR[r.via] ? `<span class="text-[11px] text-muted"> · ${DOOR[r.via]}</span>` : ""}`],
-    ["action", "Action", (r) => `${methodPill(r.method)}<span class="font-mono text-[12px] text-fg2">${esc(String(r.action || "").replace(/^(GET|POST|PUT|PATCH|DELETE) /, ""))}</span>`],
-    ["target", "Target", (r) => r.target ? `<span class="font-mono text-[12px] inline-block max-w-[220px] truncate align-bottom" title="${esc(r.target)}">${esc(r.target)}</span>` : `<span class="text-muted">—</span>`],
-    ["status", "Result", (r) => result(r.status)],
-    ["ip", "IP", (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.ip || "—")}</span>`],
-    ["detail", "Detail", (r) => detail(r.detail)],
+    ["at", "When", (r) => when(r.at), { filter: "date", sortable: true, width: 170 }],
+    ["actor", "Who", (r) => `<span class="font-medium text-fg">${esc(r.actor || "—")}</span>${r.role ? ` <span class="text-[11.5px] text-muted capitalize">${esc(r.role)}</span>` : ""}${DOOR[r.via] ? `<span class="text-[11px] text-muted"> · ${DOOR[r.via]}</span>` : ""}`, { filter: "values", sortable: true, width: 200 }],
+    ["method", "Method", (r) => methodPill(r.method) || "—", { filter: "values", sortable: true, width: 90, hidden: true }],
+    ["action", "Action", (r) => `${methodPill(r.method)}<span class="font-mono text-[12px] text-fg2">${esc(String(r.action || "").replace(/^(GET|POST|PUT|PATCH|DELETE) /, ""))}</span>`, { filter: "text", sortable: true, width: 260 }],
+    ["target", "Target", (r) => r.target ? `<span class="font-mono text-[12px]">${esc(r.target)}</span>` : `<span class="text-muted">—</span>`, { filter: "text", sortable: true, width: 200 }],
+    ["status", "Result", (r) => result(r.status), { filter: "values", sortable: true, width: 110 }],
+    ["ip", "IP", (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.ip || "—")}</span>`, { filter: "values", sortable: true, width: 130 }],
+    ["detail", "Detail", (r) => detail(r.detail), { filter: "text", widthGrow: 2, minWidth: 200, tooltip: (r) => r.detail || "" }],
   ], [], null, "No changes recorded yet.", null, {}, { param: "status", label: "Outcome", options: [["", "All"], ["ok", "Succeeded"], ["denied", "Refused or failed"]] });
 }

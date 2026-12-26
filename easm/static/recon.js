@@ -60,12 +60,12 @@
     }
     const seg = { param: "type", options: [["", `All (${fmt(types.reduce((a, t) => a + t.n, 0))})`], ...types.map((t) => [t.type, `${label(t.type)} (${fmt(t.n)})`])] };
     await tableView(v, "recon", "/recon/events", [
-      ["type", "Kind", (r) => `<span class="inline-flex items-center gap-1.5 whitespace-nowrap">${ph(icon(r.type), "text-[14px] text-muted")}${esc(label(r.type))}</span>`],
-      ["data", "What was found", valueCell],
-      ["host", "Host", (r) => r.host ? `<span class="font-mono text-[12px] text-fg2">${esc(r.host)}</span>` : `<span class="text-muted">—</span>`],
-      ["seed", "Seed", (r) => esc(r.seed || "—")],
-      ["module", "Found by", (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.module || "—")}</span> ${evPill(r.evidence)}`],
-      ["last_seen", "Last seen", (r) => `<span class="whitespace-nowrap text-fg2">${dshort(r.last_seen)}</span>`],
+      ["type", "Kind", (r) => `<span class="inline-flex items-center gap-1.5 whitespace-nowrap">${ph(icon(r.type), "text-[14px] text-muted")}${esc(label(r.type))}</span>`, { filter: "values", sortable: true, width: 170 }],
+      ["data", "What was found", valueCell, { filter: "text", sortable: true, widthGrow: 3, minWidth: 260 }],
+      ["host", "Host", (r) => r.host ? `<span class="font-mono text-[12px] text-fg2">${esc(r.host)}</span>` : `<span class="text-muted">—</span>`, { filter: "text", sortable: true, width: 200 }],
+      ["seed", "Seed", (r) => esc(r.seed || "—"), { filter: "values", sortable: true, width: 160 }],
+      ["module", "Found by", (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.module || "—")}</span> ${evPill(r.evidence)}`, { filter: "values", sortable: true, width: 170 }],
+      ["last_seen", "Last seen", (r) => `<span class="whitespace-nowrap text-fg2">${dshort(r.last_seen)}</span>`, { filter: "date", sortable: true, width: 120 }],
     ], [], null, "Nothing of this kind yet.", null, {}, seg);
   }
 
