@@ -33,7 +33,8 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
-from . import db, ui_certweb, vulnview
+from . import db, table_mem, ui_certweb, vulnview
+from . import table_query as tq
 from .ui_exposure import _ended
 
 router = APIRouter()
@@ -563,6 +564,8 @@ _SORTS = {
     "epss": lambda x: (x["epss"] or -1, x["kev"]), "cvss": lambda x: x["cvss"] or -1, "kev": lambda x: (x["kev"], SEV_RANK[x["severity"]]),
     "first_seen": lambda x: x["first_seen"] or "", "last_seen": lambda x: x["last_seen"] or "",
     "sla": lambda x: (x["sla_due"] is None, x["sla_due"] or ""),
+    "vuln_id": lambda x: (x["vuln_id"] or "").lower(), "owner": lambda x: (x["owner"] or "").lower(),
+    "kind": lambda x: x["kind"], "endpoints": lambda x: x["endpoints"],
 }
 _DEFAULT_DIR = {"name": "asc", "category": "asc", "sla": "asc"}
 
@@ -608,19 +611,6 @@ def sort_rows(rows, p):
     rows = sorted(rows, key=lambda x: x["name"].lower())                           # stable tie-break
     rows = sorted(rows, key=lambda x: (SEV_RANK[x["severity"]], x["affected"]), reverse=True)
     return sorted(rows, key=_SORTS[sort], reverse=(d != "asc")), sort, ("asc" if d == "asc" else "desc")
-
-
-def _summary(all_rows, p):
-    """Facet counts: severity counts ignore the severity filter, category counts ignore the category filter."""
-    by_sev = {s: {"risks": 0, "affected": 0} for s in SEV_ORDER}
-    for x in apply_filters(all_rows, p, skip=("severity",)):
-        by_sev[x["severity"]]["risks"] += 1
-        by_sev[x["severity"]]["affected"] += x["affected"]
-    by_cat = {k: {"risks": 0, "affected": 0, "label": l} for k, l in CATEGORIES}
-    for x in apply_filters(all_rows, p, skip=("category",)):
-        by_cat[x["category"]]["risks"] += 1
-        by_cat[x["category"]]["affected"] += x["affected"]
-    return by_sev, by_cat
 
 
 def _assets_at_risk(rows, tid, kind="active"):
@@ -688,24 +678,97 @@ def _cell(v):
     return "'" + s if s[:1] in ("=", "+", "-", "@") else s   # no spreadsheet formulas from scanned text
 
 
+# the Risks table's columns (static/risks.js) over the per-request mem table: every one filters on the server
+_RISK_TYPES = {"i": "INTEGER", "key": "TEXT", "name": "TEXT", "vuln_id": "TEXT", "severity": "TEXT", "category": "TEXT",
+               "category_label": "TEXT", "kind": "TEXT", "affected": "INTEGER", "endpoints": "INTEGER", "open_n": "INTEGER",
+               "accepted": "INTEGER", "fixed": "INTEGER", "new": "INTEGER", "kev": "INTEGER", "epss_pct": "REAL",
+               "cvss": "REAL", "first_seen": "TEXT", "last_seen": "TEXT", "sla_due": "TEXT", "overdue": "INTEGER",
+               "owner": "TEXT", "ports": "JSON"}
+RISK_COLS = {
+    "severity": tq.Col("c.severity", legacy="severity"),
+    "name": tq.Col("c.name", text="c.name || ' ' || COALESCE(c.vuln_id,'') || ' ' || COALESCE(c.ports,'')"),
+    "vuln_id": tq.Col("c.vuln_id"),
+    "category": tq.Col("c.category", label="c.category_label", legacy="category"),
+    "kind": tq.Col("c.kind"),
+    "affected": tq.Col("c.affected"),
+    "endpoints": tq.Col("c.endpoints"),
+    "open": tq.Col("c.open_n"),
+    "accepted": tq.Col("c.accepted"),
+    "fixed": tq.Col("c.fixed"),
+    "new": tq.Col("c.new"),
+    "kev": tq.Col("CASE WHEN c.kev THEN 'yes' ELSE 'no' END"),
+    "epss": tq.Col("c.epss_pct"),
+    "cvss": tq.Col("c.cvss"),
+    "first_seen": tq.Col("c.first_seen"),
+    "last_seen": tq.Col("c.last_seen"),
+    "sla": tq.Col("c.sla_due"),
+    "owner": tq.Col("c.owner"),
+    "port": tq.Col("c.ports", sortable=False, many=table_mem.json_many("ports")),
+}
+
+
+def _risk_where(p):
+    """The page's severity / category pills as named clauses (a column's value list ignores its own) + column filters."""
+    w = tq.Where()
+    sev = _lst(p.get("severity"))
+    if sev:
+        w.add("severity", f"c.severity IN ({','.join('?' * len(sev))})", sev)
+    cat = _lst(p.get("category"))
+    if cat:
+        w.add("category", f"c.category IN ({','.join('?' * len(cat))})", cat)
+    tq.apply(w, RISK_COLS, p)
+    return w
+
+
+def _mem_risk(i, x):
+    return {**x, "i": i, "open_n": x["open"] + x["in_progress"],
+            "epss_pct": None if x["epss"] is None else round(float(x["epss"]) * 100, 2)}
+
+
 @router.get("/api/easm/risks")
 def risks(request: Request):
     """One row per risk type. Filters: evidence (active [default] | passive | all: which findings the finding risks
     count), status (open [default] | in-progress | accepted | fixed | all), severity
     (critical|high|..., | for several), category (vulnerability|misconfiguration|service|certificate|tls|web|dns),
     kind (finding|exposure), kev=1, new=1, overdue=1, q (name, CVE / check id, port), target (seed id).
+    Column filters (easm/table_query.py) on every table column: severity, name, vuln_id, category, kind, affected,
+    endpoints, open, accepted, fixed, new (numbers), kev (yes|no), epss (percent), cvss, first_seen / last_seen / sla
+    (dates), owner, port — f_/q_/min_/max_/from_/to_<col>; values=<col> answers a column's value list (counted over
+    every other filter).
     Sort: sort (severity [default] | affected | open | new | epss | cvss | kev | name | category | first_seen |
-    last_seen | sla | fixed | accepted) + dir. format=csv downloads every matching row."""
+    last_seen | sla | fixed | accepted | vuln_id | owner | kind | endpoints) + dir. format=csv downloads every matching
+    row."""
     t0 = time.perf_counter()
     p = dict(request.query_params)
+    if p.get("values") and p["values"] not in RISK_COLS:
+        raise HTTPException(400, f"unknown column {p['values']!r}")
     tid, ips = _scope(p)
     vk = vulnview.kind(p)
     all_rows, since, thr_ip = build(tid, ips, vk)
-    rows = apply_filters(all_rows, p)
+    # status / kind / KEV / new / past-SLA toggles and the search box narrow the list before the column filters
+    base = apply_filters(all_rows, p, skip=("severity", "category"))
+    frm = table_mem.load("risks", [_mem_risk(i, x) for i, x in enumerate(base)], _RISK_TYPES)
+    w = _risk_where(p)
+    if p.get("values"):
+        return tq.values(RISK_COLS, p, frm, w, key="c.i")
+
+    def keep(exclude=()):
+        s_, prm_ = w.sql(exclude=exclude)
+        return [base[r["i"]] for r in db.rows(f"SELECT c.i {frm} WHERE {s_}", prm_)]
+
+    rows = keep()
     rows, sort, d = sort_rows(rows, p)
     if p.get("format") == "csv":
         return _csv("risks.csv", _CSV_COLS, rows)
-    by_sev, by_cat = _summary(all_rows, p)
+    # facet counts: severity counts ignore the severity filters, category counts the category filters
+    by_sev = {x: {"risks": 0, "affected": 0} for x in SEV_ORDER}
+    for x in keep(("severity", "c:severity")):
+        by_sev[x["severity"]]["risks"] += 1
+        by_sev[x["severity"]]["affected"] += x["affected"]
+    by_cat = {k: {"risks": 0, "affected": 0, "label": l} for k, l in CATEGORIES}
+    for x in keep(("category", "c:category")):
+        by_cat[x["category"]]["risks"] += 1
+        by_cat[x["category"]]["affected"] += x["affected"]
     assets = _assets_at_risk(rows, tid, vk) | _extra_assets(rows, ips, thr_ip)
     sub = sum(x["affected"] for x in rows if x["key"].startswith("dns:"))
     size = _int(p.get("size"), _SIZE_MAX, 1, _SIZE_MAX)
@@ -929,29 +992,72 @@ _ASSET_CSV = [("asset", "Asset"), ("port", "Port"), ("hostname", "Host name"), (
               ("detail", "Detail"), ("first_seen", "First seen"), ("last_seen", "Last seen")]
 
 
+# a risk's affected-assets table (static/risks.js) over the per-request mem table
+_ASSET_TYPES = {"i": "INTEGER", "id": "INTEGER", "asset": "TEXT", "ip": "TEXT", "addr": "INTEGER", "port": "INTEGER",
+                "hostname": "TEXT", "asn": "TEXT", "target": "TEXT", "detail": "TEXT", "status": "TEXT",
+                "first_seen": "TEXT", "last_seen": "TEXT", "new": "INTEGER"}
+ASSET_COLS = {
+    "asset": tq.Col("c.asset", sort="c.addr", text="c.asset || ' ' || COALESCE(c.hostname,'')"),
+    "port": tq.Col("c.port"),
+    "hostname": tq.Col("c.hostname"),
+    "asn": tq.Col("c.asn"),
+    "target": tq.Col("c.target", sort="LOWER(c.target)"),
+    "detail": tq.Col("c.detail", sort="LOWER(c.detail)"),
+    "status": tq.Col("c.status"),
+    "first_seen": tq.Col("c.first_seen"),
+    "last_seen": tq.Col("c.last_seen"),
+    "new": tq.Col("CASE WHEN c.new THEN 'yes' ELSE 'no' END"),
+}
+
+
+def _addr(ip):
+    k = _ip_key(ip)
+    if len(k) == 4 and all(isinstance(x, int) for x in k):
+        return ((k[0] * 256 + k[1]) * 256 + k[2]) * 256 + k[3]
+    return 1 << 40
+
+
 @router.get("/api/easm/risks/{key:path}/assets")
 def risk_assets(key: str, request: Request):
     """The affected assets of one risk type. status: open [default: open + in progress] | in-progress | accepted |
-    fixed | all; q; target; sort (asset | port | status | first_seen | last_seen | target) + dir; page, size.
-    For finding risks ids=1 returns the finding ids that match (at most 10,000) for bulk triage
-    (POST /api/easm/vulns/bulk). format=csv downloads every matching row."""
+    fixed | all; q; target; page, size. Column filters (easm/table_query.py) on every table column: asset, port,
+    hostname, asn, target (seed), detail, status, first_seen / last_seen (dates), new (yes|no) — f_/q_/min_/max_/
+    from_/to_<col>; values=<col> answers a column's value list. Sort: sort (asset | port | status | first_seen |
+    last_seen | target | detail | hostname | asn) + dir. For finding risks ids=1 returns the finding ids that match
+    every filter (at most 10,000) for bulk triage (POST /api/easm/vulns/bulk). format=csv downloads every matching row."""
     p = dict(request.query_params)
+    if p.get("values") and p["values"] not in ASSET_COLS:
+        raise HTTPException(400, f"unknown column {p['values']!r}")
     tid, ips = _scope(p)
+    full = {k: v for k, v in p.items() if k not in ("ids", "page", "size", "sort", "dir")}
+    full["format"] = "csv"          # every row of the status / seed / search scope; the columns narrow it below
     if key.startswith("f:") and len(key) > 2:
-        out = _finding_assets(key[2:], p, tid)
+        items = _finding_assets(key[2:], full, tid)
     elif key.startswith("svc:"):
-        out = _service_assets(key[4:], p, tid)
+        items = _service_assets(key[4:], full, tid)
     elif key.startswith(("cert:", "tls:")):
-        out = _cert_assets(key, p, ips)
+        items = _cert_assets(key, full, ips)
     elif key.startswith("web:"):
-        out = _web_assets(key, p, ips)
+        items = _web_assets(key, full, ips)
     elif key.startswith("dns:"):
-        out = _dns_assets(key, p, tid)
+        items = _dns_assets(key, full, tid)
     else:
         raise HTTPException(404, "No such risk")
+    frm = table_mem.load("risk_assets", [{**r, "i": i, "addr": _addr(r.get("ip") or r.get("asset"))} for i, r in enumerate(items)],
+                         _ASSET_TYPES)
+    w = tq.Where()
+    tq.apply(w, ASSET_COLS, p)
+    if p.get("values"):
+        return tq.values(ASSET_COLS, p, frm, w, key="c.i")
+    s, prm = w.sql()
+    order = tq.order_by(ASSET_COLS, p)
+    order = (order + ", " if order else "") + "c.addr, c.port, c.i"
+    if key.startswith("f:") and str(p.get("ids") or "") == "1":
+        return {"ids": [r["id"] for r in db.rows(f"SELECT c.id {frm} WHERE {s} AND c.id IS NOT NULL ORDER BY {order} LIMIT 10000", prm)]}
     if p.get("format") == "csv":
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", key)[:80]
-        return _csv(f"risk_{safe}_assets.csv", _ASSET_CSV, out)
-    if isinstance(out, dict) and "rows" in out:
-        out["key"] = key
-    return out
+        return _csv(f"risk_{safe}_assets.csv", _ASSET_CSV, [items[r["i"]] for r in db.rows(f"SELECT c.i {frm} WHERE {s} ORDER BY {order}", prm)])
+    total = db.one(f"SELECT COUNT(*) n {frm} WHERE {s}", prm)["n"]
+    size, page = _page(p, total)
+    rows = [items[r["i"]] for r in db.rows(f"SELECT c.i {frm} WHERE {s} ORDER BY {order} LIMIT ? OFFSET ?", prm + [size, (page - 1) * size])]
+    return {"rows": rows, "total": total, "page": page, "size": size, "key": key}

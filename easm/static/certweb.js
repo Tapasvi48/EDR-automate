@@ -35,8 +35,6 @@
 
   /* ------------------------------------------------------------------ Certificates */
   const CERT_FLAGS = [["self_signed", "Self-signed"], ["wildcard", "Wildcard"], ["weak", "Weak protocol"], ["shared", "Shared"]];
-  // table column index → server sort key (the Name column sorts by address)
-  const CERT_SORT = { 0: "ip", 1: "cn", 2: "issuer", 3: "asn", 4: "expires", 5: "days", 6: "ksize", 7: "sig", 8: "proto", 11: "first", 12: "last" };
 
   function certSeverity(c) {
     if (c.days == null) return "";
@@ -131,10 +129,8 @@
     state.qcertsFilter = scope;
     const F = state.certF = { bucket: rq.bucket || "", issuer: rq.issuer || "", grade: rq.grade || "", serial: rq.serial || "" };
     CERT_FLAGS.forEach(([k]) => { F[k] = rq[k] === "1"; });
-    if (rq.q && state.qcerts) state.qcerts.q = rq.q;
-    else if (rq.q) state.qcerts = { q: rq.q };
-    if (state.qcerts && !state.qcerts.sort) state.qcerts.sort = { i: 5, dir: 1 };   // soonest expiry first
-    if (!state.qcerts) state.qcerts = { sort: { i: 5, dir: 1 } };
+    // the URL owns the table's search, filters, sort and page (qpage reads them with urlState); remembered state is dropped
+    state.qcerts = { q: rq.q || "", page: 1, size: [25, 50, 100, 250].includes(+rq.size) ? +rq.size : 25, sort: null, colFilters: {} };
     v.innerHTML = `<div class="space-y-3 anim">
       ${scope ? `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px]"><span class="text-muted">Certificates on</span><span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(scope.domain || "selected addresses")}</span><span class="text-muted">· ${plural(scope.ips.split(",").length, "address", "addresses")}</span><a href="#certificates" class="ml-auto text-accent font-medium hover:underline">Show all certificates</a></div>` : ""}
       ${Object.keys(dscope).length ? `<div class="card px-4 py-2.5 flex items-center gap-2 text-[12.5px]"><span class="text-muted">Scoped to</span>${Object.entries(dscope).map(([k, x]) => `<span class="rounded-md bg-accent/12 text-accent px-2 py-0.5 font-medium">${esc(webFilterLabel(k, x))}</span>`).join("")}<a href="#certificates" class="ml-auto text-accent font-medium hover:underline">Show all certificates</a></div>` : ""}
@@ -143,8 +139,9 @@
       <div id="cw-table"></div></div>`;
     const sumEl = $("#cw-sum", v), filtEl = $("#cw-filters", v), tableEl = $("#cw-table", v);
     let lastSummary = null;
+    let lastTable = {};   // the table's own filters, sort and page, kept in the URL beside the page's filters
     const syncHash = () => setHash("certificates", { ...(scope || {}), ...dscope, bucket: F.bucket, issuer: F.issuer, grade: F.grade, serial: F.serial,
-      ...Object.fromEntries(CERT_FLAGS.map(([k]) => [k, F[k] ? "1" : ""])) });
+      ...Object.fromEntries(CERT_FLAGS.map(([k]) => [k, F[k] ? "1" : ""])), ...lastTable });
     const reload = () => { syncHash(); paint(); const st = state.qcerts; if (st) st.page = 1; tableEl.querySelector("#q-ref")?.click(); };
     const toggle = (k, val) => { F[k] = F[k] === val ? (typeof val === "boolean" ? false : "") : val; reload(); };
     const paint = () => {
@@ -166,28 +163,44 @@
       const clr = filtEl.querySelector("[data-cwclear]");
       if (clr) clr.onclick = () => { Object.assign(F, { bucket: "", issuer: "", grade: "", serial: "" }); CERT_FLAGS.forEach(([k]) => { F[k] = false; }); reload(); };
     };
+    // the page's own filters + scope (summary tiles, issuer / grade / serial links, Dashboards scope)
+    const pageParams = () => {
+      const q = {};
+      if (scope) q.ips = scope.ips;
+      Object.entries(dscope).forEach(([k, x]) => { q[k] = x; });
+      if (F.bucket) q.bucket = F.bucket === "soon" ? "d7|d30" : F.bucket;
+      if (F.issuer) q.issuer = F.issuer;
+      if (F.grade) q.grade = F.grade;
+      if (F.serial) q.serial = F.serial;
+      CERT_FLAGS.forEach(([k]) => { if (F[k]) q[k] = "1"; });
+      return q;
+    };
+    const qsOf = (o) => new URLSearchParams(Object.entries(o).filter(([, x]) => x !== "" && x != null)).toString();
     const certFetch = async (st) => {
-      const q = new URLSearchParams({ page: st.page, size: st.size });
-      if (st.q) q.set("q", st.q);
-      if (scope) q.set("ips", scope.ips);
-      Object.entries(dscope).forEach(([k, x]) => q.set(k, x));
-      if (F.bucket) q.set("bucket", F.bucket === "soon" ? "d7|d30" : F.bucket);
-      const iss = [F.issuer, (st.serverFilters || {}).issuer].filter(Boolean).join("|");
-      if (iss) q.set("issuer", iss);
-      if (F.grade) q.set("grade", F.grade);
-      if (F.serial) q.set("serial", F.serial);
-      CERT_FLAGS.forEach(([k]) => { if (F[k]) q.set(k, "1"); });
-      const s = st.sort || { i: 5, dir: 1 };
-      q.set("sort", CERT_SORT[s.i] || "days"); q.set("dir", s.dir < 0 ? "desc" : "asc");
-      const d = await api(`/certificates?${q.toString()}`);
+      // every table column filters and sorts on the server (easm/table_query.py via GET /certificates)
+      const prm = { ...pageParams(), ...(st.tableParams || {}), page: st.page, size: st.size };
+      if (st.q) prm.q = st.q;
+      if (!prm.sort) { prm.sort = "days"; prm.dir = "asc"; }   // soonest expiry first
+      const d = await api(`/certificates?${qsOf(prm)}`);
       if (d.summary && v.isConnected) {
         const first = !lastSummary;
         lastSummary = d.summary;
         if (first) paint();
       }
+      lastTable = { ...(st.tableParams || {}), q: st.q || "", page: st.page > 1 ? st.page : "", size: st.size !== 25 ? st.size : "" };
+      if (v.isConnected && !viewStale(v)) syncHash();
       return d;
     };
-    certFetch.colParams = { "Issuer": "issuer" };
+    certFetch.cols = {
+      "Name": { param: "ip", filter: "text", minWidth: 190 }, "Common Name": { param: "cn", minWidth: 150 }, "Issuer": { param: "issuer", minWidth: 150 },
+      "ASN": { param: "asn" }, "Expires": { param: "expires", filter: "date" }, "Days Until Expiration": { param: "days", filter: "number" },
+      "Key Size": { param: "ksize" }, "Signature Algorithm": { param: "sig" }, "Protocol": { param: "proto" }, "Testing Status": { param: "status" },
+      "Severity": { param: "severity" }, "First Discovered": { param: "first", filter: "date" }, "Last Discovered": { param: "last", filter: "date" },
+    };
+    certFetch.urlState = true;   // column filters (f_/q_/min_/max_/from_/to_) and sort come back from a shared link
+    certFetch.values = (col, vsearch, p) => api(`/certificates?${qsOf({ ...pageParams(), ...p })}`);
+    certFetch.csv = (st) => { const prm = { ...pageParams(), ...(st.tableParams || {}), format: "csv" }; if (st.q) prm.q = st.q; delete prm.page; delete prm.size;
+      EX.download(`/certificates?${qsOf(prm)}`, `${fmt((lastSummary && lastSummary.total) || 0)} certificates`); };
     const title = scope && scope.domain ? `Certificates · ${scope.domain}` : "All Certificates";
     await qpage(tableEl, "qcerts", title, "CERTIFICATE",
       ["Name", "Common Name", "Issuer", "ASN", "Expires", "Days Until Expiration", "Key Size", "Signature Algorithm", "Protocol", "Testing Status", `Severity<span class="ml-1.5 inline-flex text-muted align-middle">${ph("info", "text-[12px]")}</span>`, "First Discovered", "Last Discovered"], "Name",
@@ -210,7 +223,6 @@
   async function webExposureView(v) {
     const rq = state.routeQuery || {};
     const F = state.webxF = Object.fromEntries(WEB_KEYS.map((k) => [k, rq[k] || ""]));
-    let page = 1;
     const S = await api("/web/summary");
     if (viewStale(v)) return;
     const tot = S.total || 0;
@@ -268,43 +280,48 @@
       </div>`}
       <section class="card overflow-hidden" id="wx-list"></section></div>`;
     const listEl = $("#wx-list", v);
-    const syncHash = () => setHash("webexposure", F);
-    const loadList = async () => {
-      const q = new URLSearchParams({ page, size: 25 });
-      WEB_KEYS.forEach((k) => { if (F[k]) q.set(k, F[k]); });
-      listEl.innerHTML = `<div class="px-5 py-10 text-center text-muted text-[13px] animate-pulse">Loading…</div>`;
-      let d;
-      try { d = await api(`/web/exposure?${q}`); } catch (e) { if (listEl.isConnected) listEl.innerHTML = `<div class="px-5 py-8 text-center text-crit text-[13px]">${esc(e.message)}</div>`; return; }
-      if (!listEl.isConnected) return;
-      const active = WEB_KEYS.filter((k) => F[k]);
-      const pages = Math.max(1, Math.ceil(d.total / d.size)), from = d.total ? (d.page - 1) * d.size + 1 : 0, to = Math.min(d.total, d.page * d.size);
-      const webLink = F.title ? `#web?q=${encodeURIComponent(F.title)}` : F.tech ? `#web?q=${encodeURIComponent(F.tech)}` : F.server ? `#web?q=${encodeURIComponent(F.server)}` : "#web";
-      listEl.innerHTML = `<div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center gap-2">
-          <h3 class="text-[14px] font-semibold mr-1">${active.length ? "Matching web services" : "All web services"}</h3><span class="text-[12px] text-muted tnum">${fmt(d.total)}</span>
-          ${active.map((k) => fchip(webFilterLabel(k, F[k]), k)).join("")}
-          ${active.length ? `<button type="button" data-wxclearall class="text-[12px] text-accent font-medium hover:underline">Clear</button>` : ""}
-          <div class="ml-auto flex items-center gap-2"><div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="wx-q" value="${esc(F.q)}" placeholder="Search address, title, server…" class="h-8 w-[220px] rounded-[14px] border border-border bg-surface pl-8 pr-3 text-[12.5px] outline-none focus:border-borderStrong"/></div>
-          <a href="${webLink}" class="btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5">${ph("arrow-square-out", "text-[13px]")}Web apps</a></div></div>
-        <div class="overflow-x-auto"><table data-native-filters="1" class="text-[13px] w-full min-w-[920px]"><thead><tr class="border-b border-border text-left text-[12px] text-fg2">
-          <th class="pl-5 pr-2 py-2.5 font-medium">Service</th><th class="px-2 py-2.5 font-medium">Status · title</th><th class="px-2 py-2.5 font-medium">Server</th><th class="px-2 py-2.5 font-medium">Technologies</th><th class="px-2 py-2.5 font-medium">TLS</th><th class="px-2 py-2.5 font-medium">Missing headers</th><th class="pl-2 pr-5 py-2.5 font-medium">Last seen</th></tr></thead>
-          <tbody>${(d.rows || []).map((r) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 align-top">
-            <td class="pl-5 pr-2 py-2.5 whitespace-nowrap">${ipLink(r.ip)}<span class="text-muted">:${esc(r.port)}</span><div class="text-[11.5px] text-muted max-w-[220px]" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><span class="uppercase">${esc(r.scheme || "")}</span>${r.hostname ? ` · ${esc(r.hostname)}` : ""}</div></td>
-            <td class="px-2 py-2.5"><span class="tnum font-medium ${r.status >= 500 ? "text-crit" : r.status >= 400 ? "text-warn" : r.status >= 300 ? "text-info" : "text-good"}">${esc(r.status == null ? "—" : r.status)}</span> <span class="text-fg2">${esc(r.title || "")}</span>${r.panel ? ` <span class="inline-flex rounded px-1.5 py-px text-[10.5px] font-semibold bg-crit/10 text-crit">PANEL</span>` : ""}</td>
-            <td class="px-2 py-2.5">${r.server ? techChip(r.server) : `<span class="text-muted">—</span>`}</td>
-            <td class="px-2 py-2.5"><div class="flex flex-wrap gap-1 max-w-[280px]">${(r.tech || []).slice(0, 4).map((t) => techChip(String(t))).join("") || `<span class="text-muted">—</span>`}</div></td>
-            <td class="px-2 py-2.5">${r.tls_grade ? gradePill(String(r.tls_grade).toUpperCase()) : `<span class="text-muted">—</span>`}</td>
-            <td class="px-2 py-2.5">${(r.missing_headers || []).length ? `<div class="flex flex-wrap gap-1">${r.missing_headers.map((h) => `<span class="inline-flex rounded px-1.5 py-px text-[11px] bg-warn/10 text-warn">${esc(String(h).toLowerCase().replace("strict-transport-security", "HSTS").replace("content-security-policy", "CSP").replace("x-frame-options", "X-Frame-Options"))}</span>`).join("")}</div>` : `<span class="text-good text-[12px]">none</span>`}</td>
-            <td class="pl-2 pr-5 py-2.5 text-fg2 whitespace-nowrap">${dform(r.last_seen)}</td></tr>`).join("") || `<tr><td colspan="7" class="px-5 py-10 text-center text-muted">No web service matches these filters.</td></tr>`}</tbody></table></div>
-        <div class="px-5 py-3 border-t border-border flex items-center justify-between gap-3 text-[12.5px] text-muted"><span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span>
-          <span class="flex items-center gap-2"><button data-wxpg="-1" ${d.page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum">Page ${d.page} of ${pages}</span><button data-wxpg="1" ${d.page >= pages ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></span></div>`;
-      listEl.querySelectorAll("[data-cwx]").forEach((b) => b.onclick = () => { F[b.dataset.cwx] = ""; apply(); });
-      const ca = listEl.querySelector("[data-wxclearall]"); if (ca) ca.onclick = () => { WEB_KEYS.forEach((k) => { F[k] = ""; }); apply(); };
-      listEl.querySelectorAll("[data-wxpg]").forEach((b) => b.onclick = () => { page = Math.min(pages, Math.max(1, page + +b.dataset.wxpg)); loadList(); });
-      let tm; const qi = $("#wx-q", listEl);
-      qi.oninput = () => { clearTimeout(tm); tm = setTimeout(() => { F.q = qi.value.trim(); page = 1; syncHash(); loadList().then(() => { const n = $("#wx-q", listEl); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }); }, 280); };
-    };
+    const hdrShort = (h) => String(h).toLowerCase().replace("strict-transport-security", "HSTS").replace("content-security-policy", "CSP").replace("x-frame-options", "X-Frame-Options");
+    const statusTone = (st) => (st >= 500 ? "text-crit" : st >= 400 ? "text-warn" : st >= 300 ? "text-info" : "text-good");
+    const dash = `<span class="text-muted">—</span>`;
+    // every column filters and sorts on the server (GET /web/exposure, easm/table_query.py); `param` = its server name
+    const COLUMNS = [
+      { field: "service", title: "Service", filter: "text", minWidth: 170, widthGrow: 1.4, tooltip: (r) => [`${r.ip}:${r.port}`, r.hostname, r.url].filter(Boolean).join(" · "),
+        render: (r) => `${ipLink(r.ip)}<span class="text-muted">:${esc(r.port)}</span>`, csv: (r) => `${r.ip}:${r.port}` },
+      { field: "scheme", title: "Scheme", width: 90, render: (r) => `<span class="uppercase text-[12px] text-fg2">${esc(r.scheme || "—")}</span>` },
+      { field: "hostname", title: "Host name", minWidth: 120, hidden: true, render: (r) => (r.hostname ? esc(r.hostname) : dash) },
+      { field: "status", title: "Status", width: 92, render: (r) => (r.status == null ? dash : `<span class="tnum font-medium ${statusTone(r.status)}">${esc(r.status)}</span>`) },
+      { field: "title", title: "Title", minWidth: 160, widthGrow: 1.6, render: (r) => `<span class="text-fg2">${esc(r.title || "")}</span>${r.panel ? ` <span class="inline-flex rounded px-1.5 py-px text-[10.5px] font-semibold bg-crit/10 text-crit">PANEL</span>` : ""}`, tooltip: (r) => r.title || "" },
+      { field: "panel", title: "Login / admin panel", hidden: true, labels: { yes: "Panel", no: "Not a panel" }, value: (r) => (r.panel ? "yes" : "no"), render: (r) => (r.panel ? "Panel" : "—") },
+      { field: "server", title: "Server", minWidth: 120, render: (r) => (r.server ? techChip(r.server) : dash), tooltip: (r) => r.server || "" },
+      { field: "tech", title: "Technologies", sortable: false, minWidth: 170, widthGrow: 1.4, tooltip: (r) => (r.tech || []).join(", "), csv: (r) => (r.tech || []).join(", "),
+        render: (r) => `<span class="inline-flex gap-1 overflow-hidden">${(r.tech || []).slice(0, 4).map((t) => techChip(String(t))).join("") || dash}</span>` },
+      { field: "grade", title: "TLS", width: 80, value: (r) => (r.tls_grade ? String(r.tls_grade).toUpperCase() : ""), render: (r) => (r.tls_grade ? gradePill(String(r.tls_grade).toUpperCase()) : dash) },
+      { field: "missing", title: "Missing headers", minWidth: 150, widthGrow: 1.2, labels: { "content-security-policy": "Content-Security-Policy", "strict-transport-security": "Strict-Transport-Security", "x-frame-options": "X-Frame-Options", "x-content-type-options": "X-Content-Type-Options", "referrer-policy": "Referrer-Policy", "permissions-policy": "Permissions-Policy" },
+        tooltip: (r) => (r.missing_headers || []).join(", ") || "none", csv: (r) => (r.missing_headers || []).join(", "),
+        render: (r) => ((r.missing_headers || []).length ? `<span class="inline-flex gap-1 overflow-hidden">${r.missing_headers.map((h) => `<span class="inline-flex rounded px-1.5 py-px text-[11px] bg-warn/10 text-warn">${esc(hdrShort(h))}</span>`).join("")}</span>` : `<span class="text-good text-[12px]">none</span>`) },
+      { field: "asn", title: "ASN", hidden: true, render: (r) => (r.asn ? `<span class="font-mono">${esc(r.asn)}</span>` : dash) },
+      { field: "first_seen", title: "First seen", filter: "date", hidden: true, render: (r) => esc(dform(r.first_seen)) },
+      { field: "last_seen", title: "Last seen", filter: "date", width: 120, render: (r) => esc(dform(r.last_seen)) },
+    ];
+    // the page's own filters (summary panels / tiles / Dashboards scope) go beside the table's column filters
+    const pageParams = () => Object.fromEntries(WEB_KEYS.filter((k) => k !== "q" && F[k]).map((k) => [k, F[k]]));
+    let lastTable = {};
+    const syncHash = () => setHash("webexposure", { ...pageParams(), ...lastTable });
+    const webLink = () => (F.title ? `#web?q=${encodeURIComponent(F.title)}` : F.tech ? `#web?q=${encodeURIComponent(F.tech)}` : F.server ? `#web?q=${encodeURIComponent(F.server)}` : "#web");
+    listEl.innerHTML = `<div class="px-5 pt-3.5 pb-1 flex flex-wrap items-center gap-2"><h3 data-wxh class="text-[14px] font-semibold mr-1"></h3><span data-wxn class="text-[12px] text-muted tnum"></span>
+        <a data-wxweb href="#web" class="ml-auto btn btn-ghost h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5">${ph("arrow-square-out", "text-[13px]")}Web apps</a></div><div data-wxt></div>`;
+    const initial = easmTable.fromParams(rq, COLUMNS);
+    const t = easmTable($("[data-wxt]", listEl), {
+      key: "webexposure", mode: "remote", url: "/api/easm/web/exposure", params: pageParams, columns: COLUMNS, initial,
+      search: true, searchPlaceholder: "Search address, title, server…", exportName: "web_exposure", maxHeight: "calc(100vh - 220px)",
+      empty: "No web services yet. Every HTTP(S) port a full scan reaches is fingerprinted.",
+      extraChips: () => WEB_KEYS.filter((k) => k !== "q" && F[k]).map((k) => ({ label: webFilterLabel(k, F[k]), clear: () => { F[k] = ""; paintSel(); } })),
+      onClearAll: () => { WEB_KEYS.forEach((k) => { F[k] = ""; }); paintSel(); },
+      onLoad: (d) => { const active = WEB_KEYS.some((k) => k !== "q" && F[k]); $("[data-wxh]", listEl).textContent = active ? "Matching web services" : "All web services"; $("[data-wxn]", listEl).textContent = fmt(d.total || 0); $("[data-wxweb]", listEl).setAttribute("href", webLink()); },
+      onChange: (st, prm) => { lastTable = { ...prm, page: st.page > 1 ? st.page : "", size: st.size !== 25 ? st.size : "" }; F.q = st.q || ""; syncHash(); },
+    });
     // a filter change repaints the panels' selection and reloads the list only (the summary does not change)
-    const apply = () => { page = 1; syncHash(); paintSel(); loadList(); };
+    const apply = () => { paintSel(); t.setPage(1); };
     const paintSel = () => {
       v.querySelectorAll("[data-wx]").forEach((b) => {
         const sel = on(b.dataset.wx, b.dataset.val);
@@ -315,9 +332,8 @@
       });
       const all = v.querySelector("[data-wxclear]"); if (all) { const none = !WEB_KEYS.some((k) => F[k]); all.classList.toggle("ring-2", none); all.classList.toggle("ring-accent/40", none); all.classList.toggle("border-accent/50", none); }
     };
-    v.querySelectorAll("[data-wx]").forEach((b) => b.onclick = () => { const k = b.dataset.wx, val = b.dataset.val; F[k] = on(k, val) ? "" : val; apply(); if (k !== "q") listEl.scrollIntoView({ behavior: "smooth", block: "start" }); });
-    const clearAll = v.querySelector("[data-wxclear]"); if (clearAll) clearAll.onclick = () => { WEB_KEYS.forEach((k) => { F[k] = ""; }); apply(); };
-    await loadList();
+    v.querySelectorAll("[data-wx]").forEach((b) => b.onclick = () => { const k = b.dataset.wx, val = b.dataset.val; F[k] = on(k, val) ? "" : val; apply(); listEl.scrollIntoView({ behavior: "smooth", block: "start" }); });
+    const clearAll = v.querySelector("[data-wxclear]"); if (clearAll) clearAll.onclick = () => { WEB_KEYS.forEach((k) => { F[k] = ""; }); t.clearFilters(); paintSel(); };
   }
 
   /* ------------------------------------------------------------------ register */
