@@ -11,9 +11,10 @@ signal: stages overlap (passive look-ups run alongside the port sweep), so the j
 command ends can belong to a different stage."""
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from . import db
+from . import table_query as tq
 
 router = APIRouter()
 
@@ -150,12 +151,57 @@ def _live_phases(job):
     return [{**r, "wall_s": round(r["end"] - r["start"], 1)} for r in rows]
 
 
+def host_cols():
+    """Columns of the run page's per-host table (static/scanlive.js on static/etable.js); durations in seconds."""
+    return {
+        "ip": tq.Col("g.ip", sort="h.ip_num", text="g.ip || ' ' || COALESCE(h.hostname,'')"),
+        "hostname": tq.Col("h.hostname"),
+        "commands": tq.Col("g.n"),
+        "tools": tq.Col("g.n_tools"),
+        "time": tq.Col("(g.tool_ms / 1000.0)"),
+        "max": tq.Col("(g.max_ms / 1000.0)"),
+        "slowest_tool": tq.Col("sl.tool"),
+        "span": tq.Col("(g.t1 - g.t0)"),
+        "failed": tq.Col("(g.errors - g.timeouts)"),
+        "timeouts": tq.Col("g.timeouts"),
+    }
+
+
+def _host_from(sid, with_slowest):
+    """FROM clause of the per-host rows of one run (the scan id is an int, written into the SQL)."""
+    base = _BASE.replace("scan_id=?", f"scan_id={int(sid)}")
+    g = f"""(SELECT ip, COUNT(*) n, SUM(COALESCE(duration_ms,0)) tool_ms, MAX(COALESCE(duration_ms,0)) max_ms,
+                    SUM(bad) errors, SUM(timed_out) timeouts, MIN(t_start) t0, MAX(t_end) t1, COUNT(DISTINCT tool) n_tools
+             FROM ({base}) a WHERE ip<>'' AND instr(ip,'/')=0 GROUP BY ip) g LEFT JOIN hosts h ON h.ip=g.ip"""
+    if with_slowest:
+        g += f""" LEFT JOIN (SELECT ip, tool FROM (SELECT ip, tool, ROW_NUMBER() OVER (PARTITION BY ip
+                     ORDER BY COALESCE(duration_ms,0) DESC, id) rn FROM ({base}) b WHERE ip<>'' AND instr(ip,'/')=0) WHERE rn=1) sl
+                  ON sl.ip=g.ip"""
+    return "FROM " + g
+
+
+def _host_table(sid, p, q):
+    """The per-host rows' Where, FROM and whether a table parameter asked for anything (column filter / values)."""
+    cols = host_cols()
+    w = tq.Where()
+    like = f"%{q.strip()}%" if q and q.strip() else None
+    if like:
+        w.add("q", "(g.ip LIKE ? OR h.hostname LIKE ?)", [like, like])
+    tq.apply(w, cols, p)
+    slow = any(k.endswith("slowest_tool") for k in p) or p.get("values") == "slowest_tool" or p.get("sort") == "slowest_tool"
+    return cols, w, _host_from(sid, slow)
+
+
 @router.get("/api/easm/scan/{sid}/timeline")
-def scan_timeline(sid: int, q: str = "", sort: str = "time", limit: int = 50, offset: int = 0):
+def scan_timeline(sid: int, request: Request, q: str = "", sort: str = "time", limit: int = 50, offset: int = 0):
     """Per-stage, per-tool and per-host timing of one scan run, its slowest commands and — while it runs — progress
     and an estimate of the time left. `q` filters the host table by address (or host name), `sort` orders it
-    (time | commands | errors | timeouts | max | span | ip), `limit` (1-500) / `offset` page it."""
+    (time | commands | errors | timeouts | max | span | ip), `limit` (1-500) / `offset` page it.
+    The host table also takes the console table's parameters (easm/table_query.py): page / size instead of
+    limit / offset, sort=<col>&dir=asc|desc, column filters f_/q_/min_/max_<col> (durations in seconds) and
+    values=<col>&vsearch= (answers the value list only)."""
     sid = int(sid)
+    p = dict(request.query_params)
     run = db.one("SELECT id, target_id, scope, kind, profile, status, started_at, finished_at, ips_total, ips_up,"
                  " ports_found, vulns_found, vulns_found_all, changes, tool, trigger, message, policy, scan_profile, profile_source"
                  " FROM scans WHERE id=?", (sid,))
@@ -163,9 +209,21 @@ def scan_timeline(sid: int, q: str = "", sort: str = "time", limit: int = 50, of
     total = c.execute("SELECT COUNT(*) FROM scan_artifacts WHERE scan_id=?", (sid,)).fetchone()[0]
     if not run and not total:
         raise HTTPException(404, "No such scan")
-    limit = max(1, min(int(limit or 50), 500))
-    offset = max(0, int(offset or 0))
+    if p.get("values"):
+        cols, w, frm = _host_table(sid, p, q)
+        try:
+            return tq.values(cols, p, frm, w)
+        except tq.BadColumn as e:
+            raise HTTPException(400, str(e))
+    if p.get("page") or p.get("size"):
+        pg, limit = tq.page(p, default=50, cap=500)
+        offset = (pg - 1) * limit
+    else:
+        limit = max(1, min(int(limit or 50), 500))
+        offset = max(0, int(offset or 0))
     order = HOST_SORTS.get(sort, HOST_SORTS["time"])
+    if p.get("dir"):   # a table column sort (sort=<col>&dir=); the plain sort keys above keep their own order
+        order = tq.order_by(host_cols(), p) or order
 
     stages = db.rows(f"""WITH a AS ({_BASE})
         SELECT stage, COUNT(*) n, MIN(t_start) t0, MAX(t_end) t1, SUM(COALESCE(duration_ms,0)) tool_ms,
@@ -190,18 +248,11 @@ def scan_timeline(sid: int, q: str = "", sort: str = "time", limit: int = 50, of
     for t in tools:
         t["stages"] = sorted({x for x in (t.get("stages") or "").split(",") if x}, key=lambda k: _ORDER.get(k, 99))
 
-    like = f"%{q.strip()}%" if q and q.strip() else None
-    hfilter = " AND (g.ip LIKE ? OR h.hostname LIKE ?)" if like else ""
-    hargs = (sid,) + ((like, like) if like else ())
-    host_cte = f"""WITH a AS ({_BASE}),
-        g AS (SELECT ip, COUNT(*) n, SUM(COALESCE(duration_ms,0)) tool_ms, MAX(COALESCE(duration_ms,0)) max_ms,
-                     SUM(bad) errors, SUM(timed_out) timeouts, MIN(t_start) t0, MAX(t_end) t1, COUNT(DISTINCT tool) n_tools
-              FROM a WHERE ip<>'' AND instr(ip,'/')=0 GROUP BY ip)"""
-    hosts_total = c.execute(f"""{host_cte} SELECT COUNT(*) FROM g LEFT JOIN hosts h ON h.ip=g.ip WHERE 1=1{hfilter}""",
-                            hargs).fetchone()[0]
-    hosts = db.rows(f"""{host_cte}
-        SELECT g.*, h.hostname FROM g LEFT JOIN hosts h ON h.ip=g.ip WHERE 1=1{hfilter}
-        ORDER BY {order} LIMIT ? OFFSET ?""", hargs + (limit, offset))
+    _cols, hw, hfrom = _host_table(sid, p, q)
+    hwhere, hargs = hw.sql()
+    hosts_total = c.execute(f"SELECT COUNT(*) {hfrom} WHERE {hwhere}", hargs).fetchone()[0]
+    hosts = db.rows(f"""SELECT g.*, h.hostname {hfrom} WHERE {hwhere}
+        ORDER BY {order}, g.ip LIMIT ? OFFSET ?""", list(hargs) + [limit, offset])
     if hosts:
         # the slowest command of each host on this page (not of every host: the page is all the reader sees)
         marks = ",".join("?" * len(hosts))

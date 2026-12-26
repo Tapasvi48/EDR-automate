@@ -30,6 +30,7 @@ from . import attribution, auth, confidence, db, evidence, integrations, intel, 
 CONF = evidence.counted_sql("source", with_likely=True)
 from .cache import cached_call
 from . import gzipbody, nettrust, sync, ui_certweb
+from . import table_query as tq
 
 # a console behind a TLS-inspecting proxy (Zscaler …) trusts its root CA for intel feeds and local scans:
 # EASM_EXTRA_CA_FILE=/path/to/root.crt, or a folder mounted at /certs (docs/zscaler-and-https.md)
@@ -2998,11 +2999,27 @@ def domains():
     return {"rows": rows, "total": len(rows)}
 
 
+# Recon intelligence table columns (static/recon.js on static/etable.js): f_/q_/min_/max_/from_/to_<col>, sort=<col>,
+# values=<col> — see easm/table_query.py. `type` keeps its tab parameter (?type=) as the legacy filter of the column.
+RECON_COLS = {
+    "type": tq.Col("e.type", legacy="type"),
+    "data": tq.Col("e.data", search=True),
+    "host": tq.Col("e.host", search=True),
+    "seed": tq.Col("COALESCE(t.label, t.value)", legacy="target"),
+    "module": tq.Col("e.module", search=True),
+    "evidence": tq.Col("LOWER(COALESCE(NULLIF(e.evidence,''),'passive'))"),
+    "tags": tq.Col("e.tags", search=True),
+    "first_seen": tq.Col("e.first_seen"),
+    "last_seen": tq.Col("e.last_seen"),
+}
+
+
 @app.get("/api/easm/recon/events")
 def recon_events(request: Request):
     """Everything BBOT found that has no inventory table of its own — code repositories, cloud buckets, sister
     domains in the same Microsoft tenant, social profiles, mobile apps, e-mail addresses, findings — with a count per
-    type so the Recon intelligence page can show one tab per kind."""
+    type so the Recon intelligence page can show one tab per kind. Also answers the console table's column filters,
+    sort and value lists (values=<col>)."""
     from . import bbot_engine
     bbot_engine.ensure_schema()
     p = dict(request.query_params)
@@ -3010,20 +3027,25 @@ def recon_events(request: Request):
     # (and de-duplicated) on their own inventory pages, so repeating them here would be noise. ?all=1 lists everything.
     mapped = [] if p.get("all") == "1" else list(bbot_engine.MAPPED_TYPES)
     skip = f"e.type NOT IN ({','.join('?' * len(mapped))})" if mapped else "1=1"
-    w, prm = [skip], list(mapped)
+    w = tq.Where()
+    w.add("_base", skip, mapped)
     if p.get("type"):
-        w.append("e.type=?")
-        prm.append(str(p["type"]).upper()[:40])
+        w.add("type", "e.type=?", [str(p["type"]).upper()[:40]])
     if p.get("target"):
-        w.append("e.target_id=?")
-        prm.append(_int_param(p.get("target"), 0, 0, 10**9))
+        w.add("target", "e.target_id=?", [_int_param(p.get("target"), 0, 0, 10**9)])
     if p.get("q"):
-        w.append("(e.data LIKE ? OR e.host LIKE ? OR e.module LIKE ? OR e.tags LIKE ?)")
-        prm += [f"%{p['q'][:120]}%"] * 4
-    where = " AND ".join(w)
-    out = _paged(f"""SELECT e.target_id, t.label seed, e.type, e.data, e.host, e.module, e.evidence, e.tags, e.detail,
-                            e.first_seen, e.last_seen FROM bbot_events e LEFT JOIN targets t ON t.id=e.target_id WHERE {where}""",
-                 prm, p, "e.last_seen DESC, e.type, e.data")
+        like = tq.like(str(p["q"])[:120])
+        w.add("q", "(e.data LIKE ? ESCAPE '\\' OR e.host LIKE ? ESCAPE '\\' OR e.module LIKE ? ESCAPE '\\' "
+                   "OR e.tags LIKE ? ESCAPE '\\')", [like] * 4)
+    tq.apply(w, RECON_COLS, p)
+    frm = "FROM bbot_events e LEFT JOIN targets t ON t.id=e.target_id"
+    if p.get("values"):
+        try:
+            return tq.values(RECON_COLS, p, frm, w)
+        except tq.BadColumn as e:
+            raise HTTPException(400, str(e))
+    out = tq.run(RECON_COLS, p, frm, w, """e.target_id, t.label seed, e.type, e.data, e.host, e.module, e.evidence, e.tags,
+                 e.detail, e.first_seen, e.last_seen""", "e.last_seen DESC, e.type, e.data")
     out["types"] = db.rows(f"SELECT type, COUNT(*) n FROM bbot_events e WHERE {skip} GROUP BY type ORDER BY n DESC", mapped)
     out["covered_elsewhere"] = 0 if not mapped else db.one(
         f"SELECT COUNT(*) n FROM bbot_events WHERE type IN ({','.join('?' * len(mapped))})", mapped)["n"]
