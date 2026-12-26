@@ -287,7 +287,7 @@
     const COLUMNS = [
       { field: "service", title: "Service", filter: "text", minWidth: 170, widthGrow: 1.4, tooltip: (r) => [`${r.ip}:${r.port}`, r.hostname, r.url].filter(Boolean).join(" · "),
         render: (r) => `${ipLink(r.ip)}<span class="text-muted">:${esc(r.port)}</span>`, csv: (r) => `${r.ip}:${r.port}` },
-      { field: "scheme", title: "Scheme", width: 90, render: (r) => `<span class="uppercase text-[12px] text-fg2">${esc(r.scheme || "—")}</span>` },
+      { field: "scheme", title: "Scheme", width: 108, render: (r) => `<span class="uppercase text-[12px] text-fg2">${esc(r.scheme || "—")}</span>` },
       { field: "hostname", title: "Host name", minWidth: 120, hidden: true, render: (r) => (r.hostname ? esc(r.hostname) : dash) },
       { field: "status", title: "Status", width: 92, render: (r) => (r.status == null ? dash : `<span class="tnum font-medium ${statusTone(r.status)}">${esc(r.status)}</span>`) },
       { field: "title", title: "Title", minWidth: 160, widthGrow: 1.6, render: (r) => `<span class="text-fg2">${esc(r.title || "")}</span>${r.panel ? ` <span class="inline-flex rounded px-1.5 py-px text-[10.5px] font-semibold bg-crit/10 text-crit">PANEL</span>` : ""}`, tooltip: (r) => r.title || "" },

@@ -24,8 +24,6 @@
   const ASTAT = [["open", "Open"], ["accepted", "Accepted"], ["fixed", "Fixed"], ["all", "All"]];
   const STATUS_PILL = { open: ["Open", "bg-crit/10 text-crit"], in_progress: ["In progress", "bg-info/10 text-info"],
     accepted: ["Accepted", "bg-surface2 text-fg2"], fixed: ["Fixed", "bg-good/10 text-good"] };
-  const LIST_KEYS = ["severity", "category"];
-  const FLAG_KEYS = ["kev", "new", "overdue"];
   const n0 = (x) => Number(x) || 0;
   const pct = (n, t) => (t ? Math.round((n / t) * 1000) / 10 : 0);
   const isAdmin = () => typeof AUTH === "undefined" || !AUTH.user || AUTH.user.role === "admin";
@@ -62,22 +60,24 @@
         <div class="text-[11.5px] text-muted mt-1.5 truncate">${sub || "&nbsp;"}</div></button>`;
   }
 
+  const CATL = { vulnerability: "Vulnerability", misconfiguration: "Misconfiguration", service: "Exposed service", certificate: "Certificate", tls: "Weak TLS", web: "Web", dns: "DNS" };
+  const SEV_LIST = SEVS.map((s) => ({ value: s[0], label: s[1] }));
+
   async function risksView(v) {
     const rq = state.routeQuery || {};
+    // the page's own toggles; severity / category / search and every column filter live in the table (and the URL)
     const F = {
-      q: rq.q || "", status: STATUSES.some((s) => s[0] === rq.status) ? rq.status : "open", kind: ["finding", "exposure"].includes(rq.kind) ? rq.kind : "",
-      target: /^\d+$/.test(rq.target || "") ? rq.target : "", severity: list(rq.severity), category: list(rq.category),
-      sort: rq.sort || "", dir: rq.dir === "asc" ? "asc" : rq.dir === "desc" ? "desc" : "",
-      kev: rq.kev === "1", new: rq.new === "1", overdue: rq.overdue === "1",
+      status: STATUSES.some((s) => s[0] === rq.status) ? rq.status : "open", kind: ["finding", "exposure"].includes(rq.kind) ? rq.kind : "",
+      target: /^\d+$/.test(rq.target || "") ? rq.target : "", kev: rq.kev === "1", new: rq.new === "1", overdue: rq.overdue === "1",
     };
     const open = new Set(list(rq.open));
     const AS = {};          // per expanded risk: asset list state
-    let D = null, seq = 0, timer = null;
+    let D = null, t = null, pushNext = false;
 
-    const params = () => ({ q: F.q, status: F.status === "open" ? "" : F.status, kind: F.kind, target: F.target, severity: F.severity,
-      category: F.category, sort: F.sort, dir: F.sort ? F.dir : "", kev: F.kev, new: F.new, overdue: F.overdue });
+    const pageParams = () => ({ status: F.status === "open" ? "" : F.status, kind: F.kind, target: F.target, kev: F.kev ? 1 : "", new: F.new ? 1 : "", overdue: F.overdue ? 1 : "" });
     const syncUrl = (push) => {
-      const o = { ...params(), open: [...open] };
+      const st = t ? t.getState() : { page: 1, size: 25 };
+      const o = { ...pageParams(), ...(t ? t.params() : {}), page: st.page > 1 ? st.page : "", size: st.size !== 25 ? st.size : "", open: [...open] };
       if (window.EX) EX.setUrl("risks", o, push);
       else history.replaceState(null, "", "#risks" + (qs(o) ? "?" + qs(o) : ""));
     };
@@ -86,42 +86,34 @@
       <div id="rk-kpis" class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3">${Array.from({ length: 5 }, () => `<div class="skel h-[92px]"></div>`).join("")}</div>
       <div id="rk-sum" class="grid grid-cols-1 lg:grid-cols-5 gap-3"><div class="skel h-[150px] lg:col-span-3"></div><div class="skel h-[150px] lg:col-span-2"></div></div>
       <div class="card px-3 py-2.5"><div class="flex flex-wrap items-center gap-2">
-        <div class="relative flex-1 min-w-[200px] max-w-[380px]">${ph("magnifying-glass", "text-[15px] text-muted absolute left-3 top-1/2 -translate-y-1/2")}<input id="rk-q" value="${esc(F.q)}" placeholder="Search risks, CVE ids, ports" aria-label="Search risks" class="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-3 text-[13px] text-fg outline-none focus:border-borderStrong"/></div>
         <div id="rk-status" class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5 overflow-x-auto max-w-full" role="group" aria-label="Status"></div>
         <div id="rk-kind" class="inline-flex h-9 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Kind"></div>
         <select id="rk-target" aria-label="Seed" class="h-9 rounded-lg border border-border bg-surface px-2.5 text-[13px] text-fg2 outline-none focus:border-borderStrong max-w-[200px]"><option value="">All seeds</option></select>
-        <span class="ml-auto inline-flex items-center gap-2">
-          <span id="rk-took" class="hidden sm:inline text-[11.5px] text-muted tnum"></span>
-          <button id="rk-csv" type="button" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]" title="Download every risk that matches the filters">${ph("download-simple", "text-[14px]")}Export CSV</button></span></div></div>
-      <div id="rk-chips" class="flex flex-wrap items-center gap-1.5 empty:hidden"></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table data-native-filters="1" class="w-full table-fixed !min-w-0 text-[13px]" id="rk-table">
-        <thead id="rk-head"></thead><tbody id="rk-body"><tr><td class="p-4"><div class="skel h-64"></div></td></tr></tbody></table></div>
-        <div id="rk-foot" class="flex items-center justify-between gap-3 px-5 py-3 border-t border-border text-[12.5px] text-muted"></div></div></div>`;
+        <span class="ml-auto inline-flex items-center gap-2"><span id="rk-took" class="hidden sm:inline text-[11.5px] text-muted tnum"></span></span></div></div>
+      <div class="card overflow-hidden"><div id="rk-table"></div>
+        <div id="rk-foot" class="flex items-center justify-between gap-3 px-5 py-2.5 border-t border-border text-[12px] text-muted"></div></div></div>`;
 
     /* ---------------------------------------------------------------- filters bar */
     const seg = (id, items, cur, attr) => { $(id, v).innerHTML = items.map(([k, l]) => `<button type="button" ${attr}="${esc(k)}" aria-pressed="${cur === k}" class="h-full px-3 rounded-md text-[12.5px] whitespace-nowrap transition-colors ${cur === k ? "bg-surface text-fg font-medium shadow-sm" : "text-fg2 hover:text-fg"}">${esc(l)}</button>`).join(""); };
     const paintBar = () => { seg("#rk-status", STATUSES, F.status, "data-rks"); seg("#rk-kind", KINDS, F.kind, "data-rkk"); };
     paintBar();
-
-    const catLabel = (k) => ((D && D.categories) || []).find((c) => c.key === k)?.label || k;
-    const paintChips = () => {
+    const sevF = () => ((t && t.getFilter("severity")) || {}).values || [];
+    const catF = () => ((t && t.getFilter("category")) || {}).values || [];
+    const pageChips = () => {
       const chips = [];
-      F.severity.forEach((s) => chips.push([`Severity: ${(SEVL[s] || [s, s])[1]}`, `severity:${s}`]));
-      F.category.forEach((c) => chips.push([`Category: ${catLabel(c)}`, `category:${c}`]));
-      if (F.status !== "open") chips.push([`Status: ${STATUSES.find((s) => s[0] === F.status)[1]}`, "status"]);
-      if (F.kind) chips.push([F.kind === "finding" ? "Findings only" : "Exposures only", "kind"]);
-      if (F.target) chips.push([`Seed: ${((D && D.targets) || []).find((t) => String(t.id) === F.target)?.label || F.target}`, "target"]);
-      if (F.kev) chips.push(["Known exploited (KEV)", "kev"]);
-      if (F.new) chips.push(["New since last scan", "new"]);
-      if (F.overdue) chips.push(["Past SLA", "overdue"]);
-      if (F.q) chips.push([`“${F.q}”`, "q"]);
-      $("#rk-chips", v).innerHTML = chips.length ? chips.map(([l, k]) => `<span class="inline-flex items-center gap-1 rounded-full bg-accent/10 text-accent px-2.5 py-1 text-[12px] font-medium">${esc(l)}<button type="button" data-rkx="${esc(k)}" class="hover:opacity-70 grid place-items-center" aria-label="Remove filter ${esc(l)}">${ph("x", "text-[11px]")}</button></span>`).join("")
-        + `<button type="button" data-rkx="*" class="text-[12px] text-muted hover:text-fg px-1.5">Clear all</button>` : "";
+      if (F.status !== "open") chips.push({ label: `Status: ${STATUSES.find((s) => s[0] === F.status)[1]}`, clear: () => { F.status = "open"; paintBar(); } });
+      if (F.kind) chips.push({ label: F.kind === "finding" ? "Findings only" : "Exposures only", clear: () => { F.kind = ""; paintBar(); } });
+      if (F.target) chips.push({ label: `Seed: ${((D && D.targets) || []).find((x) => String(x.id) === F.target)?.label || F.target}`, clear: () => { F.target = ""; $("#rk-target", v).value = ""; } });
+      if (F.kev) chips.push({ label: "Known exploited (KEV)", clear: () => { F.kev = false; } });
+      if (F.new) chips.push({ label: "New since last scan", clear: () => { F.new = false; } });
+      if (F.overdue) chips.push({ label: "Past SLA", clear: () => { F.overdue = false; } });
+      return chips;
     };
 
     /* ---------------------------------------------------------------- summary */
     const paintSummary = () => {
       const S = D.summary, since = D.since;
+      const sevOn = sevF(), catOn = catF();
       $("#rk-kpis", v).innerHTML = [
         kpi({ icon: "shield-warning", tone: "text-accent", label: F.status === "open" ? "Open risk types" : "Risk types", value: S.risks, sub: `${fmt(S.findings)} from findings · ${fmt(S.exposures)} exposures` }),
         kpi({ icon: "monitor", tone: "text-fg2", label: "Assets at risk", value: S.assets, sub: "hosts and sub-domains" }),
@@ -130,8 +122,8 @@
         kpi({ icon: "timer", tone: "text-warn", label: "Past SLA", value: S.overdue, sub: "open past the severity SLA", attrs: `data-rkf="overdue"`, on: F.overdue, cls: "col-span-2 sm:col-span-1" }),
       ].join("");
       const sev = S.severity || {}, totR = SEVS.reduce((a, s) => a + n0((sev[s[0]] || {}).risks), 0);
-      const bar = SEVS.filter((s) => n0((sev[s[0]] || {}).risks)).map((s) => `<button type="button" data-rksev="${s[0]}" title="${esc(s[1])}: ${fmt(sev[s[0]].risks)} risk types" class="h-full ${s[2]} transition-opacity ${F.severity.length && !F.severity.includes(s[0]) ? "opacity-30" : "hover:opacity-80"}" style="width:${pct(sev[s[0]].risks, totR)}%"></button>`).join("");
-      const sevRows = SEVS.map((s) => { const x = sev[s[0]] || {}, on = F.severity.includes(s[0]);
+      const bar = SEVS.filter((s) => n0((sev[s[0]] || {}).risks)).map((s) => `<button type="button" data-rksev="${s[0]}" title="${esc(s[1])}: ${fmt(sev[s[0]].risks)} risk types" class="h-full ${s[2]} transition-opacity ${sevOn.length && !sevOn.includes(s[0]) ? "opacity-30" : "hover:opacity-80"}" style="width:${pct(sev[s[0]].risks, totR)}%"></button>`).join("");
+      const sevRows = SEVS.map((s) => { const x = sev[s[0]] || {}, on = sevOn.includes(s[0]);
         return `<button type="button" data-rksev="${s[0]}" aria-pressed="${on}" class="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors min-w-0 ${on ? "bg-accent/10" : "hover:bg-surface2"}">
           <span class="size-2.5 rounded-full shrink-0 ${s[2]}"></span><span class="min-w-0"><span class="block text-[12px] text-fg2">${s[1]}</span>
           <span class="block text-[18px] font-semibold leading-tight tnum ${s[3]}">${fmt(x.risks || 0)}</span><span class="block text-[11px] text-muted truncate">${fmt(n0(x.affected))} assets</span></span></button>`; }).join("");
@@ -139,7 +131,7 @@
       const top = (D.rows || []).filter((r) => r.open + r.in_progress > 0).slice().sort((a, b) => (b.kev - a.kev) || (SEVS.findIndex((s) => s[0] === a.severity) - SEVS.findIndex((s) => s[0] === b.severity)) || (b.affected - a.affected)).slice(0, 3);
       const cats = (D.categories || []).map((c) => ({ ...c, ...(S.category || {})[c.key] }));
       const cMax = Math.max(1, ...cats.map((c) => n0(c.risks)));
-      const catRows = cats.map((c) => { const on = F.category.includes(c.key), zero = !n0(c.risks);
+      const catRows = cats.map((c) => { const on = catOn.includes(c.key), zero = !n0(c.risks);
         return `<button type="button" data-rkcat="${esc(c.key)}" aria-pressed="${on}" ${zero && !on ? "disabled" : ""} class="w-full text-left rounded-lg px-2 py-1 transition-colors ${on ? "bg-accent/10" : zero ? "opacity-45 cursor-default" : "hover:bg-surface2"}">
           <div class="flex items-center justify-between gap-3 text-[12.5px]"><span class="inline-flex items-center gap-1.5 text-fg2 truncate">${ph(CAT_ICON[c.key] || "circle", "text-[13px] text-muted")}${esc(c.label)}</span>
           <span class="tnum text-fg shrink-0">${fmt(c.risks || 0)} <span class="text-muted">· ${fmt(c.affected || 0)} assets</span></span></div>
@@ -154,76 +146,53 @@
         <section class="card p-4 lg:col-span-2 min-w-0"><div class="flex items-baseline justify-between gap-2 mb-2"><h3 class="text-[13.5px] font-semibold text-fg">By category</h3><span class="text-[11.5px] text-muted">risk types · assets</span></div>
           <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-x-4">${catRows}</div></section>`;
       const sel = $("#rk-target", v);
-      if (sel.options.length <= 1) sel.insertAdjacentHTML("beforeend", (D.targets || []).map((t) => `<option value="${t.id}">${esc(t.label || t.value || "Seed " + t.id)}</option>`).join(""));
+      if (sel.options.length <= 1) sel.insertAdjacentHTML("beforeend", (D.targets || []).map((x) => `<option value="${x.id}">${esc(x.label || x.value || "Seed " + x.id)}</option>`).join(""));
       sel.value = F.target;
       $("#rk-took", v).textContent = `${plural(D.total, "risk type")}`;
       $("#rk-took", v).title = D.took_ms != null ? `Built in ${D.took_ms} ms` : "";
+      $("#rk-foot", v).innerHTML = `<span>${plural(D.total, "risk type")}${D.total ? ` · ${plural(S.assets, "asset")} affected` : ""}</span><span class="hidden sm:inline">Exposures are derived from the inventory on every load; triage them where they live (linked in each row).</span>`;
     };
 
     /* ---------------------------------------------------------------- table */
-    // fixed layout: the Risk column takes what is left, so an expanded row never pushes the table wider than the card
-    const COLS = [
-      ["", "", "w-[34px] pl-3 pr-0"], ["severity", "Severity", "pl-1 pr-2 w-[100px] hidden sm:table-cell"], ["name", "Risk", "px-2"],
-      ["category", "Category", "px-2 w-[150px] hidden lg:table-cell"], ["affected", "Affected", "px-2 w-[84px] text-right"],
-      ["open", "Open", "px-2 w-[70px] text-right hidden md:table-cell"], ["accepted", "Accepted", "px-2 w-[84px] text-right hidden xl:table-cell"],
-      ["fixed", "Fixed", "px-2 w-[62px] text-right hidden xl:table-cell"], ["epss", "EPSS", "px-2 w-[70px] text-right hidden lg:table-cell"],
-      ["first_seen", "First seen", "px-2 w-[110px] hidden 2xl:table-cell"], ["last_seen", "Last seen", "px-2 w-[96px] hidden md:table-cell"],
-      ["sla", "SLA", "pl-2 pr-5 w-[118px] hidden lg:table-cell"],
-    ];
-    // a colspan wider than the columns on screen would add phantom columns to the fixed layout (hidden ones count)
-    const visCols = () => { const ths = v.querySelectorAll("#rk-head th"); const n = [...ths].filter((th) => getComputedStyle(th).display !== "none").length; return n || COLS.length; };
-    const fixSpans = () => { if (viewStale(v)) return window.removeEventListener("resize", fixSpans); const n = visCols(); v.querySelectorAll("[data-rkexp] > td, #rk-body > tr > td[colspan]").forEach((td) => { td.colSpan = n; }); };
-    window.addEventListener("resize", fixSpans);
-    const curSort = () => (D && D.sort) || "severity";
-    const paintHead = () => {
-      const s = curSort(), d = (D && D.dir) || "desc";
-      $("#rk-head", v).innerHTML = `<tr class="border-b border-border bg-surface2/50 text-left">${COLS.map(([k, l, cls]) => `<th scope="col" class="${cls} py-2.5 font-medium text-[12px] text-fg2 whitespace-nowrap">${k ? `<button type="button" data-rksort="${k}" class="inline-flex items-center gap-1 hover:text-fg ${s === k ? "text-fg" : ""}">${l}${s === k ? ph(d === "asc" ? "caret-up" : "caret-down", "text-[11px]") : ""}</button>` : `<span class="sr-only">Expand</span>`}</th>`).join("")}</tr>`;
-    };
     const slaCell = (r) => {
       if (!r.sla_due) return `<span class="text-muted">—</span>`;
       const days = Math.round((new Date(r.sla_due) - Date.now()) / 86400000);
       return r.overdue ? `<span class="inline-flex items-center gap-1 text-crit font-medium" title="Due ${esc(dform(r.sla_due))} (${r.sla_days}-day SLA for ${r.severity})">${ph("timer", "text-[13px]")}${fmt(-days)} d over</span>`
         : `<span class="text-fg2" title="${r.sla_days}-day SLA for ${esc(r.severity)}">${fmt(days)} d left</span>`;
     };
-    const row = (r) => {
-      const ex = open.has(r.key);
-      const sub = [];
-      if (r.kind === "finding" && r.vuln_id && r.vuln_id !== r.name) sub.push(`<span class="font-mono text-[11.5px] text-muted">${esc(r.vuln_id)}</span>`);
-      if (r.kind === "exposure" && (r.ports || []).length) sub.push(`<span class="font-mono text-[11.5px] text-muted">${esc(r.ports.slice(0, 6).join(", "))}${r.ports.length > 6 ? "…" : ""}</span>`);
-      if (r.kind === "exposure") sub.push(`<span class="text-[11.5px] text-muted">derived from ${esc(r.source === "service" ? "open ports" : r.source === "certificate" ? "certificates" : r.source === "web" ? "web services" : "DNS records")}</span>`);
-      const tags = [r.kev ? tag("KEV", "bg-crit/12 text-crit", "On the CISA Known Exploited Vulnerabilities list") : "",
-        r.new ? tag(`+${fmt(r.new)} new`, "bg-serious/12 text-serious", "First seen in the latest scan") : ""].join(" ");
-      // derived exposures have no triage state, and certificate / web checks keep no history of what was fixed
-      const noAcc = r.kind === "exposure" && r.source !== "dns", noFix = r.source === "certificate" || r.source === "web";
-      const na = `<span class="text-muted" title="Not tracked for this kind of risk">—</span>`;
-      const num = (n, cls = "") => n ? `<span class="tnum ${cls}">${fmt(n)}</span>` : `<span class="text-muted tnum">0</span>`;
-      return `<tr data-rkrow="${esc(r.key)}" aria-expanded="${ex}" tabindex="0" class="rk-row cursor-pointer border-b border-border/60 transition-colors ${ex ? "bg-accent/5" : "hover:bg-surface2/50"}">
-        <td class="pl-3 pr-0 py-3 text-muted">${ph(ex ? "caret-down" : "caret-right", "text-[13px]")}</td>
-        <td class="pl-1 pr-2 py-3 hidden sm:table-cell">${badge(r.severity)}</td>
-        <td class="px-2 py-3 min-w-0 whitespace-normal"><div class="flex items-center gap-1.5 flex-wrap"><span class="sm:hidden">${badge(r.severity)}</span><span class="font-medium text-fg break-words">${esc(r.name)}</span>${tags}</div>
-          <div class="flex items-center gap-2 mt-0.5 flex-wrap">${sub.join(`<span class="text-muted" aria-hidden="true">·</span>`)}</div></td>
-        <td class="px-2 py-3 hidden lg:table-cell"><span class="inline-flex items-center gap-1.5 text-fg2 whitespace-nowrap">${ph(CAT_ICON[r.category] || "circle", "text-[14px] text-muted")}${esc(r.category_label)}</span></td>
-        <td class="px-2 py-3 text-right"><span class="tnum font-semibold text-fg">${fmt(r.affected)}</span>${r.endpoints > r.affected ? `<div class="text-[11px] text-muted tnum whitespace-nowrap">${fmt(r.endpoints)} items</div>` : ""}</td>
-        <td class="px-2 py-3 text-right hidden md:table-cell">${num(r.open + r.in_progress, "text-fg")}${r.in_progress ? `<div class="text-[11px] text-info tnum whitespace-nowrap">${fmt(r.in_progress)} in progress</div>` : ""}</td>
-        <td class="px-2 py-3 text-right hidden xl:table-cell">${noAcc ? na : num(r.accepted, "text-fg2")}</td>
-        <td class="px-2 py-3 text-right hidden xl:table-cell">${noFix ? na : num(r.fixed, "text-good")}</td>
-        <td class="px-2 py-3 text-right hidden lg:table-cell tnum ${n0(r.epss) >= 0.5 ? "text-serious font-medium" : "text-fg2"}">${epssTxt(r.epss)}</td>
-        <td class="px-2 py-3 text-fg2 whitespace-nowrap hidden 2xl:table-cell">${dform(r.first_seen)}</td>
-        <td class="px-2 py-3 text-fg2 whitespace-nowrap hidden md:table-cell">${rel(r.last_seen)}</td>
-        <td class="pl-2 pr-5 py-3 whitespace-nowrap hidden lg:table-cell">${slaCell(r)}</td></tr>
-        ${ex ? `<tr data-rkexp="${esc(r.key)}" class="border-b border-border bg-surface2/30"><td colspan="${visCols()}" class="p-0 whitespace-normal"><div data-rkpanel="${esc(r.key)}" class="px-4 sm:px-5 py-4">${panelHtml(r)}</div></td></tr>` : ""}`;
-    };
-    const paintTable = () => {
-      paintHead();
-      const rows = D.rows || [];
-      const filtered = F.q || F.severity.length || F.category.length || F.kind || F.target || F.kev || F.new || F.overdue || F.status !== "open";
-      $("#rk-body", v).innerHTML = rows.length ? rows.map(row).join("")
-        : emptyRow(visCols(), filtered ? "No risk matches these filters." : "No open risks — every finding and exposure is fixed or accepted.", filtered ? ["Clear filters", "#risks"] : null);
-      $("#rk-foot", v).innerHTML = `<span>${plural(D.total, "risk type")}${D.total ? ` · ${plural(D.summary.assets, "asset")} affected` : ""}</span><span class="hidden sm:inline">Exposures are derived from the inventory on every load; triage them where they live (linked in each row).</span>`;
-      open.forEach((k) => { if (rows.some((r) => r.key === k)) loadAssets(k); });
-    };
+    // derived exposures have no triage state, and certificate / web checks keep no history of what was fixed
+    const noAcc = (r) => r.kind === "exposure" && r.source !== "dns", noFix = (r) => r.source === "certificate" || r.source === "web";
+    const na = `<span class="text-muted" title="Not tracked for this kind of risk">—</span>`;
+    const num = (n, cls = "") => (n ? `<span class="tnum ${cls}">${fmt(n)}</span>` : `<span class="text-muted tnum">0</span>`);
+    const COLUMNS = [
+      { field: "_x", title: "Expand", titleHtml: `<span class="sr-only">Expand</span>`, filter: false, sortable: false, width: 36, minWidth: 36, resizable: false, csv: false,
+        render: (r) => `<span data-rkrow="${esc(r.key)}" class="text-muted">${ph(open.has(r.key) ? "caret-down" : "caret-right", "text-[13px]")}</span>`, tooltip: () => "Show the affected assets" },
+      { field: "severity", title: "Severity", filterParam: "severity", valuesList: SEV_LIST, labels: Object.fromEntries(SEV_LIST.map((x) => [x.value, x.label])), width: 100, sortFirst: "desc", render: (r) => badge(r.severity) },
+      { field: "name", title: "Risk", filter: "text", minWidth: 180, widthGrow: 3, tooltip: (r) => [r.name, r.vuln_id && r.vuln_id !== r.name ? r.vuln_id : "", (r.ports || []).length ? "ports " + r.ports.join(", ") : ""].filter(Boolean).join(" · "),
+        render: (r) => `<span class="font-medium text-fg">${esc(r.name)}</span>${r.kev ? " " + tag("KEV", "bg-crit/12 text-crit", "On the CISA Known Exploited Vulnerabilities list") : ""}${r.new ? " " + tag(`+${fmt(r.new)} new`, "bg-serious/12 text-serious", "First seen in the latest scan") : ""}${r.kind === "finding" && r.vuln_id && r.vuln_id !== r.name ? ` <span class="font-mono text-[11.5px] text-muted">${esc(r.vuln_id)}</span>` : r.kind === "exposure" && (r.ports || []).length ? ` <span class="font-mono text-[11.5px] text-muted">${esc(r.ports.slice(0, 6).join(", "))}${r.ports.length > 6 ? "…" : ""}</span>` : ""}`,
+        csv: (r) => r.name },
+      { field: "category", title: "Category", filterParam: "category", labels: CATL, minWidth: 120, render: (r) => `<span class="inline-flex items-center gap-1.5 text-fg2">${ph(CAT_ICON[r.category] || "circle", "text-[14px] text-muted")}${esc(r.category_label)}</span>`, csv: (r) => r.category_label },
+      { field: "kind", title: "Kind", hidden: true, labels: { finding: "Finding", exposure: "Exposure" }, render: (r) => (r.kind === "finding" ? "Finding" : `Exposure <span class="text-muted">· from ${esc(r.source === "service" ? "open ports" : r.source === "certificate" ? "certificates" : r.source === "web" ? "web services" : "DNS records")}</span>`) },
+      { field: "vuln_id", title: "Finding id", hidden: true, filter: "text", render: (r) => (r.vuln_id ? `<span class="font-mono text-[12px]">${esc(r.vuln_id)}</span>` : `<span class="text-muted">—</span>`) },
+      { field: "port", title: "Ports", hidden: true, sortable: false, render: (r) => ((r.ports || []).length ? `<span class="font-mono text-[12px]">${esc(r.ports.join(", "))}</span>` : `<span class="text-muted">—</span>`), csv: (r) => (r.ports || []).join(" ") },
+      { field: "affected", title: "Affected", filter: "number", width: 94, align: "right", sortFirst: "desc", tooltip: (r) => `${plural(r.affected, "asset")}${r.endpoints > r.affected ? ` · ${fmt(r.endpoints)} items` : ""}`,
+        render: (r) => `<span class="tnum font-semibold text-fg">${fmt(r.affected)}</span>${r.endpoints > r.affected ? ` <span class="text-[11px] text-muted tnum">· ${fmt(r.endpoints)}</span>` : ""}` },
+      { field: "endpoints", title: "Items", filter: "number", hidden: true, align: "right", render: (r) => num(r.endpoints) },
+      { field: "open", title: "Open", filter: "number", width: 90, align: "right", value: (r) => r.open + r.in_progress, tooltip: (r) => `${fmt(r.open + r.in_progress)} open${r.in_progress ? ` · ${fmt(r.in_progress)} in progress` : ""}`,
+        render: (r) => `${num(r.open + r.in_progress, "text-fg")}${r.in_progress ? ` <span class="text-[11px] text-info tnum">· ${fmt(r.in_progress)} ip</span>` : ""}` },
+      { field: "accepted", title: "Accepted", filter: "number", width: 94, align: "right", hidden: true, render: (r) => (noAcc(r) ? na : num(r.accepted, "text-fg2")) },
+      { field: "fixed", title: "Fixed", filter: "number", width: 76, align: "right", render: (r) => (noFix(r) ? na : num(r.fixed, "text-good")) },
+      { field: "new", title: "New", filter: "number", hidden: true, align: "right", render: (r) => num(r.new, "text-serious") },
+      { field: "kev", title: "KEV", hidden: true, labels: { yes: "Known exploited", no: "Not on KEV" }, value: (r) => (r.kev ? "yes" : "no"), render: (r) => (r.kev ? tag("KEV", "bg-crit/12 text-crit") : `<span class="text-muted">—</span>`) },
+      { field: "epss", title: "EPSS", filter: "number", headerTitle: "EPSS, percent (0–100)", width: 90, align: "right", value: (r) => (r.epss == null ? "" : Math.round(Number(r.epss) * 1000) / 10), render: (r) => `<span class="tnum ${n0(r.epss) >= 0.5 ? "text-serious font-medium" : "text-fg2"}">${epssTxt(r.epss)}</span>` },
+      { field: "cvss", title: "CVSS", filter: "number", hidden: true, align: "right", render: (r) => (r.cvss == null ? `<span class="text-muted">—</span>` : `<span class="tnum">${esc(Number(r.cvss).toFixed(1))}</span>`) },
+      { field: "first_seen", title: "First seen", filter: "date", hidden: true, render: (r) => esc(dform(r.first_seen)) },
+      { field: "last_seen", title: "Last seen", filter: "date", width: 100, render: (r) => esc(rel(r.last_seen)), tooltip: (r) => dform(r.last_seen) },
+      { field: "sla", title: "SLA", filter: "date", headerTitle: "SLA due date", width: 116, render: slaCell, value: (r) => r.sla_due || "", tooltip: (r) => (r.sla_due ? `Due ${dform(r.sla_due)}` : "") },
+      { field: "owner", title: "Owner", hidden: true, render: (r) => (r.owner ? esc(r.owner) : `<span class="text-muted">—</span>`) },
+    ];
 
-    /* ---------------------------------------------------------------- expanded risk */
+    /* ---------------------------------------------------------------- expanded risk (a panel inside its table row) */
     function panelHtml(r) {
       const link = deepLink(r);
       const meta = [
@@ -235,71 +204,90 @@
         r.sla_due ? ["SLA", `${slaCell(r)} <span class="text-muted">· ${r.sla_days}-day target</span>`] : null,
         r.owner ? ["Owner", esc(r.owner)] : null,
       ].filter(Boolean);
-      return `<div class="grid grid-cols-1 lg:grid-cols-[minmax(0,340px)_minmax(0,1fr)] gap-4">
+      return `<div class="grid grid-cols-1 xl:grid-cols-[minmax(0,320px)_minmax(0,1fr)] gap-4">
         <div class="space-y-3 min-w-0">
           ${r.description ? `<div><div class="text-[11px] font-semibold uppercase tracking-wide text-muted mb-1">Why it matters</div><p class="text-[12.5px] text-fg2 leading-relaxed">${esc(r.description)}</p></div>` : ""}
           <div><div class="text-[11px] font-semibold uppercase tracking-wide text-muted mb-1 flex items-center gap-1.5">Remediation${r.remediation_generic ? `<span class="normal-case tracking-normal font-normal text-muted">(general guidance)</span>` : ""}</div>
             <div class="rounded-lg border border-border bg-surface px-3 py-2.5 text-[12.5px] text-fg leading-relaxed flex gap-2">${ph("wrench", "text-[14px] text-accent mt-0.5 shrink-0")}<span>${esc(r.remediation || "No remediation text from the engines.")}</span></div></div>
           <dl class="grid grid-cols-2 gap-x-3 gap-y-2 text-[12.5px]">${meta.map(([k, val]) => `<div class="min-w-0"><dt class="text-[11px] text-muted">${k}</dt><dd class="text-fg truncate">${val}</dd></div>`).join("")}</dl>
-          <div class="flex flex-wrap gap-2 pt-1">${link ? `<a href="${link[0]}" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph(link[2], "text-[14px]")}${esc(link[1])}${ph("arrow-right", "text-[12px]")}</a>` : ""}
-            <button type="button" data-rkacsv="${esc(r.key)}" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph("download-simple", "text-[14px]")}Assets CSV</button></div>
+          <div class="flex flex-wrap gap-2 pt-1">${link ? `<a href="${link[0]}" class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]">${ph(link[2], "text-[14px]")}${esc(link[1])}${ph("arrow-right", "text-[12px]")}</a>` : ""}</div>
         </div>
-        <div class="min-w-0" data-rkassets="${esc(r.key)}"><div class="skel h-48"></div></div></div>`;
+        <div class="min-w-0" data-rkassets="${esc(r.key)}"></div></div>`;
     }
 
-    const aState = (key) => (AS[key] = AS[key] || { status: F.status === "fixed" ? "fixed" : F.status === "accepted" ? "accepted" : F.status === "all" ? "all" : "open", q: "", page: 1, size: 10, sel: new Set(), seq: 0 });
-    const riskOf = (key) => (D.rows || []).find((r) => r.key === key);
+    const aState = (key) => (AS[key] = AS[key] || { status: F.status === "fixed" ? "fixed" : F.status === "accepted" ? "accepted" : F.status === "all" ? "all" : "open", sel: new Set(), init: null, t: null });
+    const riskOf = (key) => (t ? t.rows() : []).find((r) => r.key === key) || ((D && D.rows) || []).find((r) => r.key === key);
 
-    async function loadAssets(key) {
-      const box = v.querySelector(`[data-rkassets="${CSS.escape(key)}"]`);
-      if (!box) return;
-      const st = aState(key), my = ++st.seq;
-      const r = riskOf(key);
-      let d;
-      try { d = await api(`/risks/${encodeURIComponent(key)}/assets?${qs({ status: st.status, q: st.q, page: st.page, size: st.size, target: F.target })}`); }
-      catch (e) { if (box.isConnected) box.innerHTML = `<div class="text-[12.5px] text-crit py-6">Could not load the affected assets: ${esc(e.message)}</div>`; return; }
-      if (my !== st.seq || !box.isConnected || viewStale(v)) return;
-      st.total = d.total;
-      const triage = r && r.triage && isAdmin();
+    function mountAssets(key, box) {
+      const st = aState(key), r = riskOf(key);
+      const triage = !!(r && r.triage && isAdmin());
       const isDns = key.startsWith("dns:");
-      const aCols = [triage ? `<th class="pl-3 pr-1 py-2 w-[30px]"><input type="checkbox" data-rkall aria-label="Select all on this page" class="size-4 accent-[#2b4bf2]"/></th>` : "",
-        `<th class="${triage ? "px-2" : "pl-3 pr-2"} py-2">Asset</th>`, isDns ? "" : `<th class="px-2 py-2 w-[60px]">Port</th>`,
-        `<th class="px-2 py-2 hidden sm:table-cell">Seed</th>`, `<th class="px-2 py-2 hidden sm:table-cell">Detail</th>`, `<th class="px-2 py-2 w-[96px]">Status</th>`,
-        `<th class="pl-2 pr-3 py-2 w-[100px] hidden md:table-cell">First seen</th>`].join("");
-      const aRow = (a) => {
-        const sp = STATUS_PILL[a.status] || STATUS_PILL.open;
-        const asset = a.ip ? `${ipLink(a.ip)}${a.hostname ? `<div class="text-[11px] text-muted truncate max-w-[220px]">${esc(a.hostname)}</div>` : ""}` : `<span class="font-mono text-[12.5px] text-fg">${esc(a.asset)}</span>`;
-        return `<tr class="border-t border-border/60 hover:bg-surface2/40">
-          ${triage ? `<td class="pl-3 pr-1 py-2"><input type="checkbox" data-rkpick="${a.id}" ${st.sel.has(a.id) ? "checked" : ""} aria-label="Select ${esc(a.asset)}" class="size-4 accent-[#2b4bf2]"/></td>` : ""}
-          <td class="${triage ? "px-2" : "pl-3 pr-2"} py-2 align-top">${asset}</td>
-          ${isDns ? "" : `<td class="px-2 py-2 font-mono text-[12px] text-fg2 align-top">${esc(a.port == null ? "—" : a.port)}</td>`}
-          <td class="px-2 py-2 text-fg2 align-top hidden sm:table-cell whitespace-nowrap">${esc(a.target || "—")}</td>
-          <td class="px-2 py-2 text-fg2 align-top hidden sm:table-cell"><span class="block truncate max-w-[420px]" title="${esc(a.detail || "")}">${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${esc(a.detail || a.url)}</a>` : esc(a.detail || "—")}</span>${a.new ? `<span class="text-[11px] text-serious">new</span>` : ""}</td>
-          <td class="px-2 py-2 align-top"><span class="inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap ${sp[1]}">${sp[0]}</span></td>
-          <td class="pl-2 pr-3 py-2 text-fg2 whitespace-nowrap align-top hidden md:table-cell">${dform(a.first_seen)}</td></tr>`;
-      };
-      const pages = Math.max(1, Math.ceil(d.total / d.size));
       const statusTabs = (r && r.kind === "finding") || isDns ? ASTAT : ASTAT.filter((s) => s[0] !== "accepted");
       box.innerHTML = `<div class="flex flex-wrap items-center gap-2 mb-2">
-          <div class="text-[13px] font-semibold text-fg mr-1">Affected assets <span class="text-muted font-normal tnum">${fmt(d.total)}</span></div>
-          <div class="inline-flex h-8 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Asset status">${statusTabs.map(([k, l]) => `<button type="button" data-rkas="${k}" aria-pressed="${st.status === k}" class="h-full px-2.5 rounded-md text-[12px] whitespace-nowrap ${st.status === k ? "bg-surface text-fg font-medium shadow-sm" : "text-fg2 hover:text-fg"}">${l}</button>`).join("")}</div>
-          <div class="relative ml-auto w-full sm:w-[220px]">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input data-rkaq value="${esc(st.q)}" placeholder="Filter assets" aria-label="Filter affected assets" class="h-8 w-full rounded-lg border border-border bg-surface pl-8 pr-2.5 text-[12.5px] text-fg outline-none focus:border-borderStrong"/></div></div>
-        ${triage ? `<div data-rkbulk class="${st.sel.size ? "flex" : "hidden"} flex-wrap items-center gap-2 rounded-lg border border-accent/30 bg-accent/5 px-3 py-2 mb-2 text-[12.5px]">
-          <span class="font-medium text-fg" data-rkseln>${plural(st.sel.size, "finding")} selected</span>
-          ${d.total > st.sel.size ? `<button type="button" data-rkselall class="text-accent hover:underline">Select all ${fmt(d.total)}</button>` : ""}
+          <div class="text-[13px] font-semibold text-fg mr-1">Affected assets <span data-rkan class="text-muted font-normal tnum"></span></div>
+          <div class="inline-flex h-8 rounded-lg border border-border bg-surface2/60 p-0.5" role="group" aria-label="Asset status">${statusTabs.map(([k, l]) => `<button type="button" data-rkas="${k}" aria-pressed="${st.status === k}" class="h-full px-2.5 rounded-md text-[12px] whitespace-nowrap ${st.status === k ? "bg-surface text-fg font-medium shadow-sm" : "text-fg2 hover:text-fg"}">${l}</button>`).join("")}</div></div>
+        ${triage ? `<div data-rkbulk class="hidden flex-wrap items-center gap-2 rounded-lg border border-accent/30 bg-accent/5 px-3 py-2 mb-2 text-[12.5px]">
+          <span class="font-medium text-fg" data-rkseln></span>
+          <button type="button" data-rkselall class="text-accent hover:underline"></button>
           <span class="text-muted ml-1">Set to:</span>
           <button type="button" data-rkbulkset="in-progress" class="h-7 px-2.5 rounded-md border border-border bg-surface text-fg2 hover:border-borderStrong">In progress</button>
           <button type="button" data-rkbulkset="accepted" class="h-7 px-2.5 rounded-md border border-border bg-surface text-fg2 hover:border-borderStrong">Accept risk</button>
           <button type="button" data-rkbulkset="fixed" class="h-7 px-2.5 rounded-md border border-good/30 bg-good/10 text-good hover:bg-good/20">Fixed</button>
           <button type="button" data-rkbulkset="open" class="h-7 px-2.5 rounded-md border border-border bg-surface text-fg2 hover:border-borderStrong">Reopen</button>
           <button type="button" data-rkselclear class="ml-auto text-muted hover:text-fg">Clear</button></div>` : ""}
-        <div class="rounded-lg border border-border bg-surface overflow-x-auto"><table data-native-filters="1" class="w-full text-[12.5px] sm:min-w-[520px]"><thead><tr class="text-left text-[11.5px] text-muted font-medium">${aCols}</tr></thead>
-          <tbody>${d.rows.length ? d.rows.map(aRow).join("") : `<tr><td colspan="7" class="px-3 py-8 text-center text-muted">No ${st.status === "all" ? "" : (ASTAT.find((s) => s[0] === st.status) || ["", ""])[1].toLowerCase() + " "}assets${st.q ? " match the filter" : ""}.</td></tr>`}</tbody></table></div>
-        ${pages > 1 ? `<div class="flex items-center justify-end gap-2 mt-2 text-[12px] text-muted"><span class="tnum">Page ${d.page} of ${pages}</span>
-          <button type="button" data-rkapg="${d.page - 1}" ${d.page <= 1 ? "disabled" : ""} class="btn btn-ghost size-7 grid place-items-center disabled:opacity-40" aria-label="Previous page">${ph("caret-left", "text-[12px]")}</button>
-          <button type="button" data-rkapg="${d.page + 1}" ${d.page >= pages ? "disabled" : ""} class="btn btn-ghost size-7 grid place-items-center disabled:opacity-40" aria-label="Next page">${ph("caret-right", "text-[12px]")}</button></div>` : ""}
+        <div data-rkat class="rounded-lg border border-border bg-surface overflow-hidden"></div>
         ${r && r.kind === "finding" && !isAdmin() ? `<div class="text-[11.5px] text-muted mt-2">Triage is for admins; you can view every affected asset.</div>` : ""}
         ${r && r.kind === "exposure" && !isDns ? `<div class="text-[11.5px] text-muted mt-2">Derived from the inventory: it clears when the next scan no longer sees it.</div>` : ""}`;
+      const paintSel = () => {
+        const b = box.querySelector("[data-rkbulk]"); if (!b) return;
+        b.classList.toggle("hidden", !st.sel.size); b.classList.toggle("flex", !!st.sel.size);
+        b.querySelector("[data-rkseln]").textContent = `${plural(st.sel.size, "finding")} selected`;
+        const all = b.querySelector("[data-rkselall]"), tot = st.t ? st.t.total() : 0;
+        all.textContent = `Select all ${fmt(tot)}`; all.classList.toggle("hidden", tot <= st.sel.size);
+      };
+      const STL = { open: "Open", in_progress: "In progress", accepted: "Accepted", fixed: "Fixed" };
+      const cols = [
+        { field: "asset", title: "Asset", filter: "text", minWidth: 150, widthGrow: 1.4, tooltip: (a) => [a.asset, a.hostname].filter(Boolean).join(" · "),
+          render: (a) => (a.ip ? `${ipLink(a.ip)}${a.hostname ? ` <span class="text-[11px] text-muted">${esc(a.hostname)}</span>` : ""}` : `<span class="font-mono text-[12.5px] text-fg">${esc(a.asset)}</span>`), csv: (a) => a.asset },
+        isDns ? null : { field: "port", title: "Port", width: 84, render: (a) => `<span class="font-mono text-[12px] text-fg2">${esc(a.port == null ? "—" : a.port)}</span>` },
+        { field: "target", title: "Seed", minWidth: 100, render: (a) => esc(a.target || "—") },
+        { field: "detail", title: "Detail", filter: "text", minWidth: 140, widthGrow: 2, tooltip: (a) => a.detail || "",
+          render: (a) => `${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${esc(a.detail || a.url)}</a>` : esc(a.detail || "—")}${a.new ? ` <span class="text-[11px] text-serious">new</span>` : ""}` },
+        { field: "status", title: "Status", width: 104, labels: STL, render: (a) => { const sp = STATUS_PILL[a.status] || STATUS_PILL.open; return `<span class="inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-medium ${sp[1]}">${sp[0]}</span>`; } },
+        { field: "first_seen", title: "First seen", filter: "date", width: 116, render: (a) => esc(dform(a.first_seen)) },
+        { field: "last_seen", title: "Last seen", filter: "date", hidden: true, render: (a) => esc(dform(a.last_seen)) },
+        { field: "hostname", title: "Host name", hidden: true, render: (a) => esc(a.hostname || "—") },
+        { field: "asn", title: "ASN", hidden: true, render: (a) => esc(a.asn || "—") },
+        { field: "new", title: "New", hidden: true, labels: { yes: "New in the latest scan", no: "Seen before" }, value: (a) => (a.new ? "yes" : "no"), render: (a) => (a.new ? "new" : "—") },
+      ];
+      const url = `/api/easm/risks/${encodeURIComponent(key)}/assets`;
+      const make = () => {
+        if (st.t) st.t.destroy();
+        st.t = easmTable(box.querySelector("[data-rkat]"), {
+          key: "riskassets", mode: "remote", url, columns: cols, params: () => ({ status: st.status, target: F.target }),
+          initial: st.init || undefined, pageSizes: [10, 25, 50, 100], pageSize: 10, maxHeight: "440px",
+          searchPlaceholder: "Filter assets", exportName: "risk_assets",
+          exportCsv: (p) => EX.download(`/risks/${encodeURIComponent(key)}/assets?${qs(p)}`, "the affected assets"),
+          empty: () => `No ${st.status === "all" ? "" : (ASTAT.find((s) => s[0] === st.status) || ["", ""])[1].toLowerCase() + " "}affected assets.`,
+          selectable: triage ? { id: (a) => a.id, initial: [...st.sel], onChange: (ids) => { st.sel = new Set(ids.map(Number)); paintSel(); } } : undefined,
+          onLoad: (d) => { const n = box.querySelector("[data-rkan]"); if (n) n.textContent = fmt(d.total || 0); },
+          onChange: (s) => { st.init = { q: s.q, page: s.page, size: s.size, sort: s.sort, filters: s.filters }; paintSel(); },
+        });
+      };
+      make();
+      box.addEventListener("click", (e) => {
+        const b = e.target.closest("button"); if (!b) return;
+        const ds = b.dataset;
+        if (ds.rkas) { st.status = ds.rkas; st.sel.clear(); if (st.init) st.init.page = 1; box.querySelectorAll("[data-rkas]").forEach((x) => { const on = x.dataset.rkas === st.status; x.setAttribute("aria-pressed", on); x.className = `h-full px-2.5 rounded-md text-[12px] whitespace-nowrap ${on ? "bg-surface text-fg font-medium shadow-sm" : "text-fg2 hover:text-fg"}`; }); make(); paintSel(); return; }
+        if (ds.rkselclear != null) { st.sel.clear(); make(); paintSel(); return; }
+        if (ds.rkselall != null) {
+          api(`/risks/${encodeURIComponent(key)}/assets?${qs({ ...st.t.params(), status: st.status, target: F.target, ids: 1 })}`)
+            .then((x) => { (x.ids || []).forEach((i) => st.sel.add(i)); make(); paintSel(); }).catch((er) => toast(er.message, true));
+          return;
+        }
+        if (ds.rkbulkset) bulk(key, ds.rkbulkset);
+      });
+      paintSel();
     }
 
     async function bulk(key, status) {
@@ -312,97 +300,88 @@
         const res = await api("/vulns/bulk", { method: "POST", body: { ids: [...st.sel], status } });
         toast(`${plural(res.updated || 0, "finding")} set to ${label.toLowerCase()}`);
         st.sel.clear();
-        await load(false);
+        t.reload();
       } catch (e) { toast(`Could not update the findings: ${e.message}`, true); }
     }
 
-    /* ---------------------------------------------------------------- load */
-    async function load(push) {
-      const my = ++seq;
-      let d;
-      try { d = await api(`/risks?${qs(params())}`); }
-      catch (e) { if (!viewStale(v) && $("#rk-body", v)) $("#rk-body", v).innerHTML = emptyRow(COLS.length, `Could not load risks: ${e.message}`); return; }
-      if (my !== seq || viewStale(v)) return;
-      D = d;
-      syncUrl(push);
-      paintBar(); paintChips(); paintSummary(); paintTable();
-    }
-    const refresh = (push = true) => load(push);
-
-    /* ---------------------------------------------------------------- events */
-    $("#rk-q", v).addEventListener("input", (e) => { clearTimeout(timer); timer = setTimeout(() => { F.q = e.target.value.trim(); refresh(false); }, 250); });
-    $("#rk-target", v).onchange = (e) => { F.target = e.target.value; Object.keys(AS).forEach((k) => delete AS[k]); refresh(); };
-    $("#rk-csv", v).onclick = () => EX.download(`/risks?${qs({ ...params(), format: "csv" })}`, `${fmt((D && D.total) || 0)} risk types`);
-    v.addEventListener("click", (e) => {
-      const t = e.target.closest("button, a, input, tr[data-rkrow]");
-      if (!t || !v.contains(t)) return;
-      const ds = t.dataset;
-      if (ds.rks) { F.status = ds.rks; return refresh(); }
-      if (ds.rkk != null) { F.kind = ds.rkk; return refresh(); }
-      if (ds.rkf) { F[ds.rkf] = !F[ds.rkf]; return refresh(); }
-      if (ds.rksev) { const i = F.severity.indexOf(ds.rksev); i < 0 ? F.severity.push(ds.rksev) : F.severity.splice(i, 1); return refresh(); }
-      if (ds.rkcat) { const i = F.category.indexOf(ds.rkcat); i < 0 ? F.category.push(ds.rkcat) : F.category.splice(i, 1); return refresh(); }
-      if (ds.rksort) { const s = curSort(); if (s === ds.rksort) F.dir = (D.dir === "asc" ? "desc" : "asc"); else { F.dir = ["name", "category", "sla"].includes(ds.rksort) ? "asc" : "desc"; } F.sort = ds.rksort; return refresh(); }
-      if (ds.rkx) {
-        const k = ds.rkx;
-        if (k === "*") { Object.assign(F, { q: "", status: "open", kind: "", target: "", severity: [], category: [], kev: false, new: false, overdue: false }); $("#rk-q", v).value = ""; }
-        else if (k.startsWith("severity:")) F.severity = F.severity.filter((x) => x !== k.slice(9));
-        else if (k.startsWith("category:")) F.category = F.category.filter((x) => x !== k.slice(9));
-        else if (k === "status") F.status = "open";
-        else if (k === "q") { F.q = ""; $("#rk-q", v).value = ""; }
-        else if (FLAG_KEYS.includes(k)) F[k] = false;
-        else F[k] = "";
-        return refresh();
-      }
-      if (ds.rkopen) {
-        const key = ds.rkopen;
-        if (!open.has(key)) toggle(key);
-        const tr = v.querySelector(`tr[data-rkrow="${CSS.escape(key)}"]`);
-        if (tr) tr.scrollIntoView({ behavior: "smooth", block: "start" });
-        return;
-      }
-      if (ds.rkacsv) { e.stopPropagation(); const st = aState(ds.rkacsv); return EX.download(`/risks/${encodeURIComponent(ds.rkacsv)}/assets?${qs({ status: st.status, q: st.q, target: F.target, format: "csv" })}`, "the affected assets"); }
-      const panel = t.closest("[data-rkpanel]");
-      if (panel) {
-        const key = panel.dataset.rkpanel, st = aState(key);
-        if (ds.rkas) { st.status = ds.rkas; st.page = 1; st.sel.clear(); return loadAssets(key); }
-        if (ds.rkapg) { st.page = +ds.rkapg; return loadAssets(key); }
-        if (ds.rkpick != null) { t.checked ? st.sel.add(+ds.rkpick) : st.sel.delete(+ds.rkpick); return paintSel(panel, st); }
-        if (ds.rkall != null) { panel.querySelectorAll("[data-rkpick]").forEach((c) => { c.checked = t.checked; t.checked ? st.sel.add(+c.dataset.rkpick) : st.sel.delete(+c.dataset.rkpick); }); return paintSel(panel, st); }
-        if (ds.rkselclear != null) { st.sel.clear(); return loadAssets(key); }
-        if (ds.rkselall != null) {
-          return api(`/risks/${encodeURIComponent(key)}/assets?${qs({ status: st.status, q: st.q, target: F.target, ids: 1 })}`)
-            .then((x) => { (x.ids || []).forEach((i) => st.sel.add(i)); loadAssets(key); }).catch((er) => toast(er.message, true));
-        }
-        if (ds.rkbulkset) return bulk(key, ds.rkbulkset);
-        return;
-      }
-      const tr = t.closest("tr[data-rkrow]");
-      if (tr && t === tr) toggle(tr.dataset.rkrow);
-    });
-    v.addEventListener("keydown", (e) => { const tr = e.target.closest && e.target.closest("tr[data-rkrow]"); if (tr && e.target === tr && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(tr.dataset.rkrow); } });
-    v.addEventListener("input", (e) => {
-      const inp = e.target.closest("[data-rkaq]"); if (!inp) return;
-      const key = inp.closest("[data-rkpanel]").dataset.rkpanel, st = aState(key);
-      clearTimeout(st.timer); st.timer = setTimeout(() => { st.q = inp.value.trim(); st.page = 1; loadAssets(key).then(() => { const n = v.querySelector(`[data-rkpanel="${CSS.escape(key)}"] [data-rkaq]`); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }); }, 250);
-    });
-    function paintSel(panel, st) {
-      const b = panel.querySelector("[data-rkbulk]"); if (!b) return;
-      b.classList.toggle("hidden", !st.sel.size); b.classList.toggle("flex", !!st.sel.size);
-      const n = b.querySelector("[data-rkseln]"); if (n) n.textContent = `${plural(st.sel.size, "finding")} selected`;
-    }
+    // an open risk's panel sits right after its Tabulator row (the basic renderer draws each page's rows once, so it
+    // stays until the next page / filter; it is no Tabulator row, so clicks inside it never toggle the risk)
+    const ownRows = (root) => [...root.querySelectorAll(".tabulator-row")].filter((x) => x.closest(".et-wrap") === root);
+    const keyOf = (rowEl) => rowEl.querySelector("[data-rkrow]")?.dataset.rkrow;
+    const fitPanels = () => {
+      if (viewStale(v)) return window.removeEventListener("resize", fitPanels);
+      const holder = v.querySelector("#rk-table .tabulator-tableholder");
+      v.querySelectorAll("#rk-table .rk-panel").forEach((p) => { p.style.width = (holder ? holder.clientWidth : p.parentElement.clientWidth) + "px"; });
+    };
+    window.addEventListener("resize", fitPanels);
+    const dropPanel = (k) => { if (AS[k] && AS[k].t) { try { AS[k].t.destroy(); } catch (e) { /* gone with its rows */ } AS[k].t = null; } };
+    const paintPanels = (root) => {
+      Object.keys(AS).forEach((k) => { if (AS[k].t && !document.body.contains(AS[k].t.table.element)) dropPanel(k); });
+      ownRows(root).forEach((rowEl) => {
+        const k = keyOf(rowEl);
+        if (!k || !open.has(k)) return;
+        const nx = rowEl.nextElementSibling;
+        if (nx && nx.dataset && nx.dataset.rkpanel === k) return;
+        const r = riskOf(k); if (!r) return;
+        const div = document.createElement("div");
+        div.className = "rk-panel px-4 sm:px-5 py-4 border-b border-border bg-surface2/40";
+        div.style.cssText = "white-space:normal;position:sticky;left:0;box-sizing:border-box";
+        div.dataset.rkpanel = k;
+        div.innerHTML = panelHtml(r);
+        rowEl.after(div);
+        rowEl.classList.add("rk-open");
+        dropPanel(k);
+        mountAssets(k, div.querySelector("[data-rkassets]"));
+      });
+      fitPanels();
+    };
     function toggle(key) {
       open.has(key) ? open.delete(key) : open.add(key);
       syncUrl(false);
-      const r = riskOf(key); if (!r) return;
-      const tr = v.querySelector(`tr[data-rkrow="${CSS.escape(key)}"]`);
-      const next = tr && tr.nextElementSibling && tr.nextElementSibling.matches("[data-rkexp]") ? tr.nextElementSibling : null;
-      if (next) next.remove();
-      if (tr) tr.outerHTML = row(r);
-      if (open.has(key)) loadAssets(key);
+      const root = v.querySelector("#rk-table .et-wrap");
+      const rowEl = root && ownRows(root).find((x) => keyOf(x) === key);
+      if (!rowEl) return;
+      const caret = rowEl.querySelector("[data-rkrow]");
+      if (caret) caret.innerHTML = ph(open.has(key) ? "caret-down" : "caret-right", "text-[13px]");
+      if (open.has(key)) paintPanels(root);
+      else { const nx = rowEl.nextElementSibling; if (nx && nx.dataset && nx.dataset.rkpanel === key) nx.remove(); rowEl.classList.remove("rk-open"); dropPanel(key); }
     }
 
-    await load(false);
+    const initial = easmTable.fromParams(rq, COLUMNS);
+    if (!initial.sort && !rq.sort) initial.sort = null;   // the server's order: KEV, severity, reach
+    t = easmTable($("#rk-table", v), {
+      key: "risks", mode: "remote", url: "/api/easm/risks", params: pageParams, columns: COLUMNS, initial,
+      search: true, searchPlaceholder: "Search risks, CVE ids, ports", exportName: "risks", maxHeight: "calc(100vh - 150px)",
+      exportCsv: (p) => EX.download(`/risks?${qs(p)}`, `${fmt((D && D.total) || 0)} risk types`),
+      empty: "No open risks — every finding and exposure is fixed or accepted.",
+      extraChips: pageChips, onClearAll: () => { Object.assign(F, { status: "open", kind: "", target: "", kev: false, new: false, overdue: false }); $("#rk-target", v).value = ""; paintBar(); },
+      rowClick: (r) => toggle(r.key),
+      onLoad: (d) => { D = d; if (!viewStale(v)) paintSummary(); },
+      onRender: (root) => paintPanels(root),
+      onChange: () => { syncUrl(pushNext); pushNext = false; },
+    });
+    const reload = () => { pushNext = true; t.setPage(1); };
+
+    /* ---------------------------------------------------------------- events */
+    $("#rk-target", v).onchange = (e) => { F.target = e.target.value; Object.keys(AS).forEach((k) => delete AS[k]); reload(); };
+    v.addEventListener("click", (e) => {
+      const b = e.target.closest("button, a");
+      if (!b || !v.contains(b) || b.closest("[data-rkpanel]")) return;
+      const ds = b.dataset;
+      if (ds.rks) { F.status = ds.rks; paintBar(); return reload(); }
+      if (ds.rkk != null && b.closest("#rk-kind")) { F.kind = ds.rkk; paintBar(); return reload(); }
+      if (ds.rkf) { F[ds.rkf] = !F[ds.rkf]; return reload(); }
+      if (ds.rksev) { const cur = sevF(), i = cur.indexOf(ds.rksev); const nx = i < 0 ? [...cur, ds.rksev] : cur.filter((x) => x !== ds.rksev); pushNext = true; return t.setFilter("severity", nx.length ? { values: nx } : null); }
+      if (ds.rkcat) { const cur = catF(), i = cur.indexOf(ds.rkcat); const nx = i < 0 ? [...cur, ds.rkcat] : cur.filter((x) => x !== ds.rkcat); pushNext = true; return t.setFilter("category", nx.length ? { values: nx } : null); }
+      if (ds.rkopen) {
+        const key = ds.rkopen;
+        const onPage = t.rows().some((r) => r.key === key);
+        if (!onPage) { const r = riskOf(key); open.add(key); if (r) t.setSearch(r.vuln_id || r.name); return; }
+        if (!open.has(key)) toggle(key);
+        const rowEl = [...v.querySelectorAll("#rk-table [data-rkrow]")].find((x) => x.dataset.rkrow === key);
+        if (rowEl) rowEl.closest(".tabulator-row").scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
   }
 
   VIEWS.risks = risksView;
