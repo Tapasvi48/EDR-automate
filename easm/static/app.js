@@ -2752,31 +2752,40 @@ const VIEWS = {
     const ring = (pct) => { const R = 15, C = 2 * Math.PI * R, off = C * (1 - Math.min(100, Math.max(0, pct || 0)) / 100);
       return `<span class="relative size-9 shrink-0 inline-grid place-items-center"><svg width="36" height="36" viewBox="0 0 36 36" class="-rotate-90"><circle cx="18" cy="18" r="${R}" fill="none" stroke="#e4e6eb" stroke-width="3.4"/><circle cx="18" cy="18" r="${R}" fill="none" stroke="#2f6bed" stroke-width="3.4" stroke-linecap="round" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"/></svg><span class="absolute text-[9px] font-semibold tnum text-accent">${Math.round(pct || 0)}%</span></span>`; };
     const CAD = [[0, "Manual (no repeats)"], [360, "Every 6 hours"], [720, "Every 12 hours"], [1440, "Every 24 hours"], [2880, "Every 48 hours"], [10080, "Every 7 days"]];
-    const rowHtml = (r) => {
-      const st = STP[r.live] || STP.idle;
+    const stOf = (r) => STP[r.live] || STP.idle;
+    const stateCell = (r) => {
       const pct = r.job ? Math.round((r.job.overall || 0) * 100) : null;
       const phase = r.job ? `${esc(r.job.phase || "scanning")}${r.job.eta ? " · ~" + fmtDur(r.job.eta) + " left" : ""}` : esc(r.phase || "");
-      const known = CAD.some(([mv]) => mv === (r.schedule_minutes || 0));
-      const cadSel = `<select data-sc-cad="${r.id}" class="h-8 rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer">${CAD.map(([mv, ml]) => `<option value="${mv}" ${mv === (r.schedule_minutes || 0) ? "selected" : ""}>${ml}</option>`).join("")}${known || !r.schedule_minutes ? "" : `<option value="${r.schedule_minutes}" selected>Every ${Math.round(r.schedule_minutes / 60)} hours</option>`}</select>`;
-      return `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 align-middle">
-        <td class="pl-5 pr-2 py-3"><a href="#assets?target=${r.id}" class="block text-[12.5px] font-medium text-fg hover:text-accent truncate max-w-[240px]" title="${esc(r.label || r.value)}">${esc(r.label || r.value)}</a><span class="block font-mono text-[11px] text-muted truncate max-w-[240px]">${esc(r.value)}</span></td>
-        <td class="px-2 py-3"><div class="flex items-center gap-2.5">${r.live === "running" ? ring(pct) : `<span class="size-9 shrink-0 grid place-items-center text-muted">${ph(r.live === "scheduled" ? "calendar-dots" : r.live === "pending" ? "hourglass-medium" : "pause-circle", "text-[17px]")}</span>`}<span class="min-w-0">${pill(st)}<span class="block text-[11px] text-muted mt-1 truncate max-w-[170px]">${phase}</span></span></div></td>
-        <td class="px-2 py-3 text-fg2 whitespace-nowrap text-[12px] capitalize">${esc((r.job && r.job.mode) || r.kind || "full")}</td>
-        <td class="px-2 py-3 whitespace-nowrap">${pill(LST[r.lastSt] || LST.never)}<span class="block text-[11px] text-muted mt-1" title="${r.lastAt ? esc(tsDate(r.lastAt).toLocaleString()) : ""}">${r.lastAt ? rel(r.lastAt) : "—"}${r.lastSt !== "ok" && r.last_ok_at ? ` · last OK ${rel(r.last_ok_at)}` : ""}</span></td>
-        <td class="px-2 py-3">${cadSel}</td>
-        <td class="px-2 py-3">${nodeSel(r)}</td>
-        <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">
-          <button data-sc-run="${r.id}" class="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("play", "text-[12px]")}Run now</button>
-          ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="ml-1.5 inline-flex items-center h-8 px-2.5 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">Cancel</button>` : ""}
-          <a href="#assets?target=${r.id}" class="inline-flex items-center h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5">Assets</a>
-          ${isAdmin_ ? `<button data-sc-del="${r.id}" class="ml-1.5 inline-grid place-items-center size-8 align-middle rounded-lg border border-border text-muted hover:text-crit hover:border-crit/40 transition-colors" title="Delete this seed and its scan configuration">${ph("trash", "text-[14px]")}</button>` : ""}
-          ${r.job ? `<a href="#artifacts?job=${r.job.job_id}" class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors ml-1.5" title="Commands this scan ran">${ph("scroll", "text-[12px]")}Artifacts</a>` : ""}</td></tr>`;
+      return `<span class="inline-flex items-center gap-2">${r.live === "running" ? ring(pct) : `<span class="size-7 shrink-0 grid place-items-center text-muted">${ph(r.live === "scheduled" ? "calendar-dots" : r.live === "pending" ? "hourglass-medium" : "pause-circle", "text-[16px]")}</span>`}${pill(stOf(r))}<span class="text-[11px] text-muted">${phase}</span></span>`;
     };
+    const cadSel = (r) => { const known = CAD.some(([mv]) => mv === (r.schedule_minutes || 0));
+      return `<select data-sc-cad="${r.id}" class="h-7 rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer">${CAD.map(([mv, ml]) => `<option value="${mv}" ${mv === (r.schedule_minutes || 0) ? "selected" : ""}>${ml}</option>`).join("")}${known || !r.schedule_minutes ? "" : `<option value="${r.schedule_minutes}" selected>Every ${Math.round(r.schedule_minutes / 60)} hours</option>`}</select>`; };
+    const cadLabel = (r) => { const c_ = CAD.find(([mv]) => mv === (r.schedule_minutes || 0)); return c_ ? c_[1] : `Every ${Math.round(r.schedule_minutes / 60)} hours`; };
+    const nodeName = (r) => { const n = (state.nodes || []).find((x) => String(x.id) === String(r.scanner_id || "")); return n ? n.name : (remoteOnly_ ? "Default scanner" : "This server"); };
+    const actCell = (r) => `<span class="inline-flex items-center gap-1.5">
+          <button data-sc-run="${r.id}" class="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 transition-colors">${ph("play", "text-[12px]")}Run now</button>
+          ${r.job ? `<button data-sc-cancel="${r.job.job_id}" class="inline-flex items-center h-7 px-2.5 rounded-lg border border-crit/30 text-crit text-[12px] font-medium hover:bg-crit/10 transition-colors">Cancel</button>` : ""}
+          <a href="#assets?target=${r.id}" class="inline-flex items-center h-7 px-2 rounded-lg border border-border text-[12px] text-fg2 hover:border-borderStrong transition-colors">Assets</a>
+          ${isAdmin_ ? `<button data-sc-del="${r.id}" class="inline-grid place-items-center size-7 rounded-lg border border-border text-muted hover:text-crit hover:border-crit/40 transition-colors" title="Delete this seed and its scan configuration">${ph("trash", "text-[13px]")}</button>` : ""}
+          ${r.job ? `<a href="#artifacts?job=${r.job.job_id}" class="inline-grid place-items-center size-7 rounded-lg border border-border text-fg2 hover:border-borderStrong transition-colors" title="Commands this scan ran (artifacts)">${ph("scroll", "text-[13px]")}</a>` : ""}</span>`;
+    const TASK_COLS = [
+      { field: "label", title: "Task / seed", filter: "text", widthGrow: 2, minWidth: 170, value: (r) => r.label || r.value,
+        render: (r) => `<a href="#assets?target=${r.id}" class="text-[12.5px] font-medium text-fg hover:text-accent">${esc(r.label || r.value)}</a> <span class="font-mono text-[11px] text-muted">${esc(r.value)}</span>`,
+        tooltip: (r) => `${r.label || r.value} — ${r.value}` },
+      { field: "live", title: "State", width: 180, value: (r) => r.live || "idle", labels: { running: "Running", pending: "Pending", scheduled: "Scheduled", idle: "Idle" }, render: stateCell, csv: (r) => stOf(r)[0] },
+      { field: "mode", title: "Mode", width: 80, value: (r) => (r.job && r.job.mode) || r.kind || "full", render: (r) => `<span class="capitalize text-fg2">${esc((r.job && r.job.mode) || r.kind || "full")}</span>` },
+      { field: "lastSt", title: "Last scan", width: 180, labels: Object.fromEntries(Object.entries(LST).map(([k, m]) => [k, m[0]])), sortValue: (r) => r.lastAt || "",
+        render: (r) => `${pill(LST[r.lastSt] || LST.never)} <span class="text-[11px] text-muted" title="${r.lastAt ? esc(tsDate(r.lastAt).toLocaleString()) : ""}">${r.lastAt ? rel(r.lastAt) : "—"}${r.lastSt !== "ok" && r.last_ok_at ? ` · last OK ${rel(r.last_ok_at)}` : ""}</span>`, csv: (r) => (LST[r.lastSt] || LST.never)[0] },
+      { field: "lastAt", title: "Last run", filter: "date", width: 120, hidden: true, render: (r) => r.lastAt ? rel(r.lastAt) : "—" },
+      { field: "schedule", title: "Repeat", width: 160, value: cadLabel, sortValue: (r) => r.schedule_minutes || 0, render: cadSel, csv: cadLabel },
+      { field: "scanner", title: "Scanner", width: 140, value: nodeName, render: (r) => nodeSel(r), csv: nodeName },
+      { field: "_act", title: "Actions", filter: false, sortable: false, width: 236, csv: false, render: actCell },
+    ];
     const remoteOnly_ = (typeof AUTH !== "undefined") && AUTH.user && AUTH.user.scan_mode === "remote";
     const isAdmin_ = (typeof AUTH === "undefined") || !AUTH.user || AUTH.user.role === "admin";
     /* the scanner every scan of this seed runs on: pinned here, or the default ("this server" on a console with
        tools, the default / least-busy scanner on a remote-only console) */
-    const nodeSel = (r) => `<select data-sc-node="${r.id}" class="h-8 max-w-[170px] rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer" title="Where this seed is scanned">
+    const nodeSel = (r) => `<select data-sc-node="${r.id}" class="h-7 max-w-[130px] rounded-lg border border-border bg-white px-2 text-[12px] text-fg2 outline-none focus:border-borderStrong cursor-pointer" title="Where this seed is scanned">
       <option value="">${remoteOnly_ ? "Default scanner" : "This server"}</option>${(state.nodes || []).map((n) => `<option value="${n.id}" ${String(n.id) === String(r.scanner_id || "") ? "selected" : ""}>${esc(n.name)}${n.online ? "" : " (offline)"}</option>`).join("")}</select>`;
     const TRIG = { "manual": "Manual", "seed-added": "Seed added", "schedule": "Scheduled", "daily-delta": "Scheduled", "weekly-full": "Scheduled", "api": "API" };
     const kpi = (rows, n, label, tone, icon, tab) => `<button data-sc-tab="${tab}" class="card card-hover p-4 text-left block"><div class="flex items-center justify-between"><span class="text-[12px] text-muted">${label}</span>${ph(icon, "text-[16px] " + (tone || "text-muted"))}</div><div class="text-[26px] font-semibold tnum mt-1.5 ${tone || ""}">${fmt(n)}</div></button>`;
@@ -2792,13 +2801,49 @@ const VIEWS = {
             <select id="sc-profile" title="Scan profile for Run now / Scan all seeds (this run only). On-demand policy = the steps saved on Scan Policies." class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <select id="sc-node" title="Run the selected scan on this server or on a remote scanner" class="h-8 max-w-[190px] rounded-lg border border-border bg-white px-2 text-[12.5px] text-fg2 outline-none focus:border-borderStrong"></select>
             <button id="sc-run-all" class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90 transition-colors">${ph("crosshair", "text-[13px]")}Scan all seeds</button></div></div>
-        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[1080px] w-full"><thead><tr class="border-b border-border text-left text-muted">
-          <th class="pl-5 pr-2 py-2.5 font-medium">Task / seed</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Mode</th><th class="px-2 py-2.5 font-medium">Last scan</th><th class="px-2 py-2.5 font-medium">Repeat</th><th class="px-2 py-2.5 font-medium">Scanner</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
-          <tbody id="sc-rows"></tbody></table></div></div>
-      <div class="card p-5"><div class="text-[13.5px] font-medium mb-1">Recent runs</div><div class="text-[11.5px] text-muted mb-3">The last scans across every seed — pick a task above to drill into its assets.</div>
-        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[760px] w-full"><thead><tr class="border-b border-border text-left text-muted"><th class="pl-5 pr-2 py-2.5 font-medium">Scope</th><th class="px-2 py-2.5 font-medium">Type</th><th class="px-2 py-2.5 font-medium">Trigger</th><th class="px-2 py-2.5 font-medium">Started</th><th class="px-2 py-2.5 font-medium">Duration</th><th class="px-2 py-2.5 font-medium">Status</th><th class="pl-2 pr-5 py-2.5 font-medium">Results</th></tr></thead>
-          <tbody id="sc-hist"></tbody></table></div></div>
+        <div id="sc-rows"></div></div>
+      <div class="card p-5"><div class="text-[13.5px] font-medium mb-1">Recent runs</div><div class="text-[11.5px] text-muted mb-3">Every scan across every seed, newest first — pick a task above to drill into its assets.</div>
+        <div id="sc-hist" class="-mx-5 -mb-5 border-t border-border"></div></div>
     </div>`;
+    const bindTasks = (root) => {
+      root.querySelectorAll("[data-sc-run]").forEach((b) => b.onclick = () => startScan(+b.dataset.scRun));
+      root.querySelectorAll("[data-sc-cancel]").forEach((b) => b.onclick = async () => { b.disabled = true; try { const r = await api(`/scan/${b.dataset.scCancel}/cancel`, { method: "POST" }); toast(r.message || "Cancellation requested"); load(); } catch (e) { toast(e.message, true); b.disabled = false; } });
+      root.querySelectorAll("[data-sc-node]").forEach((sel) => sel.onchange = async () => {
+        try { await api(`/targets/${sel.dataset.scNode}`, { method: "PUT", body: { scanner_id: sel.value ? +sel.value : null } }); toast(sel.value ? `Scans of this seed now run on ${sel.options[sel.selectedIndex].text}` : "This seed uses the default scanner again"); load(); }
+        catch (e) { toast(e.message, true); load(); } });
+      root.querySelectorAll("[data-sc-del]").forEach((b) => b.onclick = async () => {
+        const r = (SQ.targets || []).find((x) => String(x.id) === b.dataset.scDel) || {};
+        if (!(await askConfirm({ title: `Delete “${r.label || r.value || "this seed"}”?`, icon: "trash", danger: true, verb: "Delete seed",
+          body: "The seed, its schedule and the scan results that belong only to it are removed. A scan of it that is running now is stopped first." }))) return;
+        b.disabled = true;
+        try { const res = await api(`/targets/${b.dataset.scDel}`, { method: "DELETE" }); toast(`Seed deleted${res.stopped_scans ? ` · ${plural(res.stopped_scans, "running scan")} stopped` : ""}`); load(); }
+        catch (e) { toast(e.message, true); b.disabled = false; } });
+      root.querySelectorAll("[data-sc-cad]").forEach((sel) => sel.onchange = async () => { try { await api(`/targets/${sel.dataset.scCad}`, { method: "PUT", body: { schedule_minutes: +sel.value, enabled: 1 } }); const lbl = sel.options[sel.selectedIndex]?.text || ""; toast(+sel.value ? `Recurring scan set — ${lbl.toLowerCase()}` : "Recurring scan turned off — this seed now scans only on demand"); load(); } catch (e) { toast(`Could not change the schedule: ${e.message}`, true); load(); } });
+    };
+    const RUN_ST = (r) => { const st = (r.status || "").toLowerCase(); const live = ["running", "queued", "pending", "ingesting", "retrying"].includes(st);
+      return st === "ok" ? LST.ok : st === "error" || st === "failed" ? LST.error : st === "cancelled" ? LST.cancelled : st === "queued" || st === "pending" ? ["Queued", "#c77700", "#fdf1e7"] : live ? ["Running", "#2f6bed", "#e7ecfe"] : [esc(st || "Unknown"), "#6b7280", "#eef0f3"]; };
+    const runDur = (r) => { const st = (r.status || "").toLowerCase(), live = ["running", "queued", "pending", "ingesting", "retrying"].includes(st);
+      // a run that ended without a finish time (interrupted by a restart) has no duration — counting to "now" grew forever
+      return r.started_at && (r.finished_at || live) ? fmtDur(Math.max(0, Math.round(((r.finished_at ? tsDate(r.finished_at) : new Date()) - tsDate(r.started_at)) / 1000))) : "—"; };
+    const RUN_COLS = [
+      { field: "id", title: "Run", filter: "number", width: 80, render: (r) => `<a href="#scanrun?scan=${r.id}" class="font-medium text-accent hover:underline">#${r.id}</a>` },
+      { field: "scope", title: "Scope", filter: "text", widthGrow: 2, minWidth: 180, render: (r) => `<span class="font-mono text-[11.5px]">${esc(r.scope || "—")}</span>` },
+      { field: "kind", title: "Type", width: 160, render: (r) => `<span class="capitalize text-fg2">${esc(r.kind || "full")}</span>${r.scan_profile ? `<span class="text-muted"> · ${esc(profileLabel(r.scan_profile))}</span>` : ""}` },
+      { field: "trigger", title: "Trigger", width: 120, labels: TRIG, render: (r) => `<span class="text-muted">${esc(TRIG[r.trigger] || r.trigger || "—")}</span>` },
+      { field: "started_at", title: "Started", filter: "date", width: 120, render: (r) => `<span class="text-muted" title="${esc(r.started_at || "")}">${r.started_at ? rel(r.started_at) : "—"}</span>` },
+      { field: "duration", title: "Duration", filter: "number", width: 100, align: "right", render: (r) => `<span class="tnum text-fg2">${runDur(r)}</span>`, csv: (r) => r.duration },
+      { field: "status", title: "Status", width: 120, render: (r) => pill(RUN_ST(r)), csv: (r) => r.status },
+      { field: "ips_up", title: "Hosts up", filter: "number", width: 95, align: "right", hidden: true },
+      { field: "ports_found", title: "Ports", filter: "number", width: 80, align: "right", hidden: true },
+      { field: "vulns_found", title: "Findings", filter: "number", width: 90, align: "right", hidden: true },
+      { field: "results", title: "Results", filter: false, sortable: false, width: 360, csv: (r) => `${r.ips_up || 0} up, ${r.ports_found || 0} ports, ${r.vulns_found || 0} vulns`,
+        render: (r) => `<span class="text-muted tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}</span><a href="#scanrun?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline" title="Where this run spent its time: per stage, tool and host">${ph("chart-bar-horizontal", "text-[11px]")}Timing</a><a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a>` },
+    ];
+    let taskSig = "";
+    const taskT = easmTable($("#sc-rows", v), { key: "scan-tasks", data: [], columns: TASK_COLS, exportName: "scan-tasks", search: true, searchPlaceholder: "Search seeds",
+      maxHeight: "calc(100vh - 330px)", empty: () => state.scTab === "all" ? "No seeds yet — add one from Assets → Seeds." : `Nothing in ${state.scTab}.`, onRender: bindTasks });
+    const histT = easmTable($("#sc-hist", v), { key: "scan-runs", mode: "remote", url: "/api/easm/scan/runs", columns: RUN_COLS, search: true, searchPlaceholder: "Search runs",
+      exportButton: false, pageSize: 25, maxHeight: "560px", empty: "No scans have run yet.", rowClick: (r) => { location.hash = `#scanrun?scan=${r.id}`; } });
     const paint = () => {
       const rows = build(), n = (t) => inTab(rows, t).length;
       $("#sc-kpis", v).innerHTML = kpi(rows, n("active"), "Active now", n("active") ? "text-accent" : "", "circle-notch", "active")
@@ -2807,7 +2852,9 @@ const VIEWS = {
         + kpi(rows, n("completed"), "Completed", "", "seal-check", "completed");
       $("#sc-tabs", v).innerHTML = TABS.map(([k, l]) => `<button data-sc-tab="${k}" class="h-8 px-3 rounded-lg text-[12.5px] font-medium transition-colors ${state.scTab === k ? "bg-accent/10 text-accent" : "text-fg2 hover:bg-surface2"}">${l}<span class="ml-1.5 tnum ${state.scTab === k ? "text-accent/70" : "text-muted"}">${n(k)}</span></button>`).join("");
       const list = inTab(rows, state.scTab);
-      $("#sc-rows", v).innerHTML = list.length ? list.map(rowHtml).join("") : emptyRow(7, state.scTab === "all" ? "No seeds yet — add one from External Attack Surface → Seeds." : `Nothing in ${state.scTab}.`, state.scTab === "all" ? ["Add seeds", "#attacksurface?tab=seeds"] : null);
+      // a repaint must not close a header filter the reader has open
+      const sig = JSON.stringify(list) + (state.nodes || []).length;
+      if (!document.querySelector(".et-pop") && sig !== taskSig) { taskSig = sig; taskT.setData(list); }
       const paintNodes = () => {
         const sel = $("#sc-node", v); if (!sel) return;
         const cur = String(state.scanNode || "");
@@ -2817,30 +2864,11 @@ const VIEWS = {
         if (state.scanNode !== sel.value) { state.scanNode = sel.value; store.set("aether.scanNode", sel.value); }
       };
       paintNodes();
-      const runs = (s.runs || []).slice(0, 12);
-      $("#sc-hist", v).innerHTML = runs.length ? runs.map((r) => {
-        const st = (r.status || "").toLowerCase();
-        // a run that ended without a finish time (interrupted by a restart) has no duration — counting to "now" grew forever
-        const live = ["running", "queued", "pending", "ingesting", "retrying"].includes(st);
-        const dur = r.started_at && (r.finished_at || live) ? fmtDur(Math.max(0, Math.round(((r.finished_at ? tsDate(r.finished_at) : new Date()) - tsDate(r.started_at)) / 1000))) : "—";
-        return `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5 font-mono text-[11.5px]"><span class="block truncate max-w-[220px]" title="${esc(r.scope || '')}">${esc(r.scope || "—")}</span></td><td class="px-2 py-2.5 text-fg2 capitalize">${esc(r.kind || "full")}${r.scan_profile ? `<span class="normal-case text-muted"> · ${esc(profileLabel(r.scan_profile))}</span>` : ""}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${esc(TRIG[r.trigger] || r.trigger || "—")}</td><td class="px-2 py-2.5 text-muted whitespace-nowrap">${r.started_at ? rel(r.started_at) : "—"}</td><td class="px-2 py-2.5 text-fg2 tnum whitespace-nowrap">${dur}</td><td class="px-2 py-2.5">${pill(st === "ok" ? LST.ok : st === "error" || st === "failed" ? LST.error : st === "cancelled" ? LST.cancelled : st === "queued" || st === "pending" ? ["Queued", "#c77700", "#fdf1e7"] : live ? ["Running", "#2f6bed", "#e7ecfe"] : [esc(st || "Unknown"), "#6b7280", "#eef0f3"])}</td><td class="pl-2 pr-5 py-2.5 text-muted whitespace-nowrap tnum">${fmt(r.ips_up || 0)} up · ${plural(r.ports_found || 0, "port")} · ${plural(r.vulns_found || 0, "vuln")}${r.changes ? ` · <span class="text-accent">${fmt(r.changes)} Δ</span>` : ""}<a href="#scanrun?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline" title="Where this run spent its time: per stage, tool and host">${ph("chart-bar-horizontal", "text-[11px]")}Timing</a><a href="#artifacts?scan=${r.id}" class="ml-2 inline-flex items-center gap-1 text-accent hover:underline">${ph("scroll", "text-[11px]")}Artifacts</a></td></tr>`;
-      }).join("") : emptyRow(7, "No scans have run yet.");
+      if (!document.querySelector(".et-pop") && (s.runs || [])[0] && s.runs[0].id !== state._scTopRun) { state._scTopRun = s.runs[0].id; histT.reload(); }
+      else if ((s.jobs || []).some((j) => j.running) && !document.querySelector(".et-pop")) histT.reload();
       renderJobs($("#dash-scan"), (s.jobs || []).filter((j) => j.running));
       if (typeof window.scanliveDash === "function") window.scanliveDash(v, s);   // live stage timing (scanlive.js)
       v.querySelectorAll("[data-sc-tab]").forEach((b) => b.onclick = () => { state.scTab = b.dataset.scTab; paint(); });
-      v.querySelectorAll("[data-sc-run]").forEach((b) => b.onclick = () => startScan(+b.dataset.scRun));
-      v.querySelectorAll("[data-sc-cancel]").forEach((b) => b.onclick = async () => { b.disabled = true; try { const r = await api(`/scan/${b.dataset.scCancel}/cancel`, { method: "POST" }); toast(r.message || "Cancellation requested"); load(); } catch (e) { toast(e.message, true); b.disabled = false; } });
-      v.querySelectorAll("[data-sc-node]").forEach((sel) => sel.onchange = async () => {
-        try { await api(`/targets/${sel.dataset.scNode}`, { method: "PUT", body: { scanner_id: sel.value ? +sel.value : null } }); toast(sel.value ? `Scans of this seed now run on ${sel.options[sel.selectedIndex].text}` : "This seed uses the default scanner again"); load(); }
-        catch (e) { toast(e.message, true); load(); } });
-      v.querySelectorAll("[data-sc-del]").forEach((b) => b.onclick = async () => {
-        const r = (SQ.targets || []).find((x) => String(x.id) === b.dataset.scDel) || {};
-        if (!(await askConfirm({ title: `Delete “${r.label || r.value || "this seed"}”?`, icon: "trash", danger: true, verb: "Delete seed",
-          body: "The seed, its schedule and the scan results that belong only to it are removed. A scan of it that is running now is stopped first." }))) return;
-        b.disabled = true;
-        try { const res = await api(`/targets/${b.dataset.scDel}`, { method: "DELETE" }); toast(`Seed deleted${res.stopped_scans ? ` · ${plural(res.stopped_scans, "running scan")} stopped` : ""}`); load(); }
-        catch (e) { toast(e.message, true); b.disabled = false; } });
-      v.querySelectorAll("[data-sc-cad]").forEach((sel) => sel.onchange = async () => { try { await api(`/targets/${sel.dataset.scCad}`, { method: "PUT", body: { schedule_minutes: +sel.value, enabled: 1 } }); const lbl = sel.options[sel.selectedIndex]?.text || ""; toast(+sel.value ? `Recurring scan set — ${lbl.toLowerCase()}` : "Recurring scan turned off — this seed now scans only on demand"); load(); } catch (e) { toast(`Could not change the schedule: ${e.message}`, true); load(); } });
     };
     const load = async () => {
       const needNodes = !state.nodes.length || Date.now() - (state._nodesAt || 0) > 60000;
@@ -3008,47 +3036,38 @@ const VIEWS = {
         </div></div>`;
     };
 
-    /* a command opened in place: the exact argv (wrapped, copyable) and the last lines of what it printed */
-    const inlineHtml = (r) => {
-      const k = keyOf(r), secs_ = sections(r.output), tailN = 24;
-      return `<tr class="bg-surface2/40"><td colspan="5" class="px-4 pt-1 pb-3">
-        <div class="relative"><pre class="rounded-lg bg-[#0f141a] text-[#d7e2ee] pl-3 pr-16 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-all m-0 font-mono"><span class="text-[#7dd3fc]">$</span> ${esc(r.command || "")}</pre>
-          <button type="button" data-copy-cmd="${k}" class="absolute top-1.5 right-1.5 h-6 px-2 rounded bg-white/10 text-[#d7e2ee] text-[11px] hover:bg-white/20">Copy</button></div>
-        <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted"><span>exit ${r.exit_code == null ? "—" : esc(r.exit_code)}</span><span>${secs(r.duration_ms)}</span>${r.bytes_out ? `<span>${fmt(r.bytes_out)} bytes out${r.truncated ? " · tail kept" : ""}</span>` : ""}${r.created_at ? `<span>ended ${esc(tsDate(r.created_at).toLocaleTimeString())}</span>` : ""}${r.phase ? `<span class="truncate max-w-[360px]">phase: ${esc(r.phase)}</span>` : ""}
-          <button type="button" data-row="${k}" class="ml-auto text-accent hover:underline">Open full output and arguments</button></div>
-        ${secs_.length ? secs_.map(([l, body]) => { const lines = String(body || "").replace(/\s+$/, "").split("\n"), tail = lines.slice(-tailN).join("\n");
-          return `<details class="mt-1.5" ${l === "stderr" && bad(r) ? "open" : ""}><summary class="cursor-pointer text-[11.5px] font-medium text-fg2 select-none">${esc(l.replace(/ \(.*/, ""))} <span class="font-normal text-muted">· ${plural(lines.length, "line")}${lines.length > tailN ? `, last ${tailN} shown` : ""}</span></summary>
-            <pre class="mt-1 rounded-lg ${l === "stderr" ? "bg-[#1c1214] text-[#f3c7c7]" : "bg-[#0f141a] text-[#d7e2ee]"} px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-[260px] overflow-auto m-0">${esc(tail.trim() || "(empty)")}</pre></details>`; }).join("")
-          : `<div class="mt-1.5 text-[11.5px] text-muted">The command printed nothing.</div>`}</td></tr>`;
-    };
-    const tableHtml = () => {
+    /* the commands as one table (static/etable.js): stage, tool, target, what it found, time, status — a row opens the
+       command with every argument and its output */
+    const ST_ORDER = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
+    const ART_COLS = [
+      { field: "stage", title: "Stage", width: 150, value: stageOf, sortValue: (r) => ST_ORDER[stageOf(r)], labels: Object.fromEntries(STAGES.map(([k, l]) => [k, l])),
+        render: (r) => { const st_ = STAGES.find(([k]) => k === stageOf(r)) || STAGES[STAGES.length - 1]; return `<span class="inline-flex items-center gap-1.5 text-fg2">${ph(st_[2], "text-[13px] text-[#2f6bed]")}${esc(st_[1])}</span>`; },
+        csv: (r) => (STAGES.find(([k]) => k === stageOf(r)) || ["", ""])[1] },
+      { field: "tool", title: "Tool", width: 130, render: (r) => `<span class="inline-flex items-center gap-2">${engIcon(r.tool, "14px")}<span class="font-semibold">${esc(r.tool || "tool")}</span></span>` },
+      { field: "target", title: "Target", filter: "text", width: 180, value: targetOf, render: (r) => `<span class="font-mono text-[11.5px] text-fg2">${esc(targetOf(r))}</span>` },
+      { field: "found", title: "What it found", filter: "text", widthGrow: 3, minWidth: 260, value: (r) => result(r).text,
+        render: (r) => { const res = result(r), fn = feedNote(r); return `${proxied(r) ? `<span class="inline-flex items-center rounded px-1.5 py-px mr-1.5 text-[10.5px] font-medium" style="color:#9a6200;background:#fff3dc" title="The answer came from the scanner's own TLS-inspecting proxy, not from the target">proxy</span>` : ""}<span class="${res.n ? "text-fg" : "text-muted"}">${esc(res.text)}</span>${fn ? ` <span class="text-[11px]">· ${fn}</span>` : ""}`; },
+        tooltip: (r) => result(r).text },
+      { field: "duration_ms", title: "Time", filter: "number", width: 90, align: "right", sortFirst: "desc", render: (r) => `<span class="tnum text-muted">${secs(r.duration_ms)}</span>` },
+      { field: "status", title: "Status", width: 110, value: (r) => stateOf(r)[0], render: (r) => pill(r) },
+      { field: "exit_code", title: "Exit", filter: "number", width: 70, align: "right", hidden: true },
+      { field: "created_at", title: "Ended", filter: "date", width: 110, hidden: true, render: (r) => r.created_at ? rel(r.created_at) : "—" },
+      { field: "phase", title: "Phase", filter: "text", width: 200, hidden: true },
+      { field: "command", title: "Command", filter: "text", width: 320, hidden: true, render: (r) => `<span class="font-mono text-[11px]">${esc(r.command || "")}</span>` },
+    ];
+    const paintTable = (host) => {
       for (const k in discovered) delete discovered[k];
       cache.rows.filter((r) => stageOf(r) === "ports").forEach(result);   // discovery first: verify rows read it
-      const shown = visible();
-      if (!shown.length) return `<tbody><tr><td colspan="5" class="px-4 py-10 text-center text-[12.5px] text-muted">${cache.rows.length ? "No command matches these filters." : cache.sel ? "This run recorded no commands. Passive-only runs call APIs, not tools." : "No run has recorded commands yet. Start a scan and its commands appear here live."}</td></tr></tbody>`;
-      const order = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
-      const byTool = state.artGroup === "tool", gkey = (r) => (byTool ? String(r.tool || "tool") : stageOf(r));
-      const groups = {}, gms = {};
-      shown.forEach((r) => { const g = gkey(r); (groups[g] = groups[g] || []).push(r); gms[g] = (gms[g] || 0) + (r.duration_ms || 0); });
-      /* stages in pipeline order; tools by the time they cost */
-      return Object.keys(groups).sort((a, b) => (byTool ? gms[b] - gms[a] : order[a] - order[b])).map((g) => {
-        const [, label, icon] = byTool ? [g, g, ""] : STAGES.find(([k]) => k === g);
-        const rows = groups[g].sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
-        const ms = rows.reduce((a, r) => a + (r.duration_ms || 0), 0), nb = rows.filter(bad).length, nto = rows.filter((r) => r.timed_out).length;
-        const sub = byTool ? [...new Set(rows.map(stageOf))].map((k) => (STAGES.find(([x]) => x === k) || [k, k])[1]).join(", ") : [...new Set(rows.map((r) => r.tool))].slice(0, 6).join(", ");
-        return `<tbody><tr><td colspan="5" class="pl-4 pr-4 pt-3.5 pb-1.5 border-t border-border/60"><span class="inline-flex flex-wrap items-center gap-2 text-[12px] font-semibold text-fg">${byTool ? engIcon(g, "14px") : ph(icon, "text-[14px] text-[#2f6bed]")}${esc(label)}
-            <span class="font-normal text-muted text-[11.5px]">${plural(rows.length, "command")} · ${secs(ms)} tool time${nb - nto > 0 ? ` · <span class="text-crit">${nb - nto} failed</span>` : ""}${nto ? ` · <span class="text-warn">${nto} timed out</span>` : ""}</span>
-            <span class="font-normal text-muted text-[11px]">${esc(sub)}</span></span></td></tr>
-          ${rows.slice(0, cache.more.has(g) ? rows.length : GROUP_CAP).map((r) => { const k = keyOf(r), on = cache.drawer === k, res = result(r), fn = feedNote(r);
-            return `<tr data-row="${k}" class="cursor-pointer transition-colors ${on ? "bg-[#f3f7fe]" : "hover:bg-[#f7f9fc]"}">
-              <td class="pl-4 pr-2 py-2.5 w-[150px]"><span class="inline-flex items-center gap-2">${engIcon(r.tool, "15px")}<span class="text-[12.5px] font-semibold">${esc(r.tool || "tool")}</span></span></td>
-              <td class="px-2 py-2.5 font-mono text-[11.5px] text-fg2 max-w-[200px] overflow-hidden"><span class="block truncate" title="${esc(targetOf(r))}">${esc(targetOf(r))}</span></td>
-              <td class="px-2 py-2.5 text-[12px] min-w-0 overflow-hidden"><span class="block truncate ${res.n ? "text-fg" : "text-muted"}" title="${esc(res.text)}">${proxied(r) ? `<span class="inline-flex items-center rounded px-1.5 py-px mr-1.5 text-[10.5px] font-medium" style="color:#9a6200;background:#fff3dc" title="The answer came from the scanner's own TLS-inspecting proxy, not from the target">proxy</span>` : ""}${esc(res.text)}</span>${fn ? `<span class="block truncate text-[11px] mt-0.5">${fn}</span>` : ""}</td>
-              <td class="px-2 py-2.5 text-[11.5px] text-muted tnum whitespace-nowrap text-right">${secs(r.duration_ms)}</td>
-              <td class="pl-2 pr-4 py-2.5 text-right whitespace-nowrap">${pill(r)}<button type="button" data-expand="${k}" class="ml-1.5 size-6 inline-grid place-items-center rounded hover:bg-surface2 align-middle" title="${cache.open.has(k) ? "Hide" : "Show"} the command and its output tail" aria-expanded="${cache.open.has(k)}">${ph(cache.open.has(k) ? "caret-down" : "caret-right", "text-[11px] text-muted")}</button></td></tr>
-              ${cache.open.has(k) ? inlineHtml(r) : ""}`; }).join("")}
-          ${rows.length > GROUP_CAP ? `<tr><td colspan="5" class="px-4 py-2"><button type="button" data-more="${esc(g)}" class="text-[12px] font-medium text-accent hover:underline">${cache.more.has(g) ? `Show the first ${GROUP_CAP} only` : `Show all ${fmt(rows.length)} commands of this group (${fmt(rows.length - GROUP_CAP)} more)`}</button></td></tr>` : ""}</tbody>`;
-      }).join("");
+      const rows = visible();
+      let at = host.__easmTable;
+      if (!at) {
+        at = easmTable(host, { key: "artifacts", data: rows, columns: ART_COLS, search: false, exportButton: false, maxHeight: "calc(100vh - 280px)",
+          sort: { field: state.artGroup === "tool" ? "tool" : "stage", dir: "asc" },
+          empty: () => cache.rows.length ? "No command matches these filters." : cache.sel ? "This run recorded no commands. Passive-only runs call APIs, not tools." : "No run has recorded commands yet. Start a scan and its commands appear here live.",
+          rowClick: (r) => openDrawer(keyOf(r)) });
+        return;
+      }
+      if (!document.querySelector(".et-pop")) at.setData(rows);   // a live refresh never closes an open header filter
     };
     const stageChips = () => {
       const cnt = {}, failed = {}; cache.rows.forEach((r) => { const g = stageOf(r); cnt[g] = (cnt[g] || 0) + 1; if (bad(r)) failed[g] = (failed[g] || 0) + 1; });
@@ -3120,8 +3139,7 @@ const VIEWS = {
       const tsel = $("#art-tool", v); if (tsel) tsel.innerHTML = toolOptions();
       v.querySelectorAll("[data-agroup]").forEach((x) => { const on = x.dataset.agroup === state.artGroup; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
       v.querySelectorAll("[data-aview]").forEach((x) => { const on = x.dataset.aview === state.artView; x.classList.toggle("bg-white", on); x.classList.toggle("text-fg", on); x.classList.toggle("shadow-sm", on); x.classList.toggle("text-muted", !on); });
-      const t = $("#art-table", v); if (t) t.innerHTML = `<colgroup><col style="width:170px"><col style="width:190px"><col><col style="width:80px"><col style="width:110px"></colgroup>
-        <thead><tr class="border-b border-border text-left text-[11.5px] text-muted bg-[#fafbfc]"><th class="pl-4 py-2.5 font-medium">Tool</th><th class="px-2 py-2.5 font-medium">Target</th><th class="px-2 py-2.5 font-medium">What it found</th><th class="px-2 py-2.5 font-medium text-right">Time</th><th class="pl-2 pr-4 py-2.5 font-medium text-right">Status</th></tr></thead>${tableHtml()}`;
+      const t = $("#art-table", v); if (t) paintTable(t);
       const c = $("#art-stages", v); if (c) c.innerHTML = stageChips();
       const s = $("#art-sum", v); if (s) s.innerHTML = summary();
       bindRows();
@@ -3238,7 +3256,7 @@ const VIEWS = {
           <div id="art-slow"></div>
           <div id="art-stages" class="flex items-center gap-1 px-2 border-b border-border overflow-x-auto overflow-y-hidden"></div>
           <div id="art-timeline" class="hidden"></div>
-          <div id="art-tablewrap" class="overflow-x-auto"><table id="art-table" data-native-filters="1" class="w-full min-w-[760px] table-fixed text-[12.5px]"></table></div></section>
+          <div id="art-tablewrap"><div id="art-table"></div></div></section>
         <p class="flex items-start gap-1.5 text-[11.5px] text-muted leading-relaxed">${ph("info", "text-[13px] mt-px shrink-0")}<span>Kept ${esc(String((state.settings || {}).artifact_retention_days || 30))} days, output tail only. API lookups (InternetDB, VirusTotal …) are listed on each asset. Deleting a run removes its command trail; ports and findings stay.</span></p></div>`;
       paint();
       $("#art-run", v).onchange = (e) => { state.artKey = e.target.value; const [kind, id] = e.target.value.split(":"); history.replaceState(null, "", `#artifacts?${kind}=${id}`); state.routeQuery = { [kind]: id }; cache.open.clear(); load(); };
@@ -3249,7 +3267,7 @@ const VIEWS = {
       $("#art-refresh", v).onclick = () => load();
       $("#art-host", v).onchange = (e) => { state.artHost = e.target.value; paint(); };
       $("#art-tool", v).onchange = (e) => { state.artTool = e.target.value; paint(); };
-      v.querySelectorAll("[data-agroup]").forEach((b) => b.onclick = () => { state.artGroup = b.dataset.agroup; paint(); });
+      v.querySelectorAll("[data-agroup]").forEach((b) => b.onclick = () => { state.artGroup = b.dataset.agroup; const at = ($("#art-table", v) || {}).__easmTable; if (at) at.setSort(state.artGroup === "tool" ? "tool" : "stage", "asc"); paint(); });
       v.querySelectorAll("[data-aview]").forEach((b) => b.onclick = () => { state.artView = b.dataset.aview; paint(); });
       $("#art-export", v).onclick = () => {
         const blob = new Blob([JSON.stringify(visible().map(({ _lane, ...r }) => r), null, 2)], { type: "application/json" });
