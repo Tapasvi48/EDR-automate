@@ -44,6 +44,38 @@ def _download(body, media, name):
     return PlainTextResponse(body, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+# ------------------------------------------------------------------ console table parameters (easm/table_query.py)
+_TQ_PREFIX = ("f_", "q_", "min_", "max_", "from_", "to_")
+
+
+def _table_params(p):
+    return any(k.startswith(_TQ_PREFIX) and str(v).strip() for k, v in p.items()) or bool(p.get("values")) or bool(p.get("sort"))
+
+
+def _table(rows, cols, p):
+    """f_/q_/min_/max_/from_/to_<col>, sort=<col>&dir=, values=<col> over a Python list (rows keep their order otherwise)."""
+    from . import table_query as tq
+    try:
+        return tq.py_run(rows, cols, p, search=False)
+    except tq.BadColumn as e:
+        raise HTTPException(400, str(e))
+
+
+def _tq_cols():
+    from . import table_query as tq
+    sev = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
+    wf = {k: tq.PyCol(field=k) for k in ("ip", "port", "vuln_id", "name", "hostname", "assignee", "workflow_status", "category",
+                                          "cvss", "epss", "due_at", "first_seen", "last_seen", "days_open")}
+    wf["severity"] = tq.PyCol(lambda r: (r.get("severity") or "info").lower(), sort=lambda r: sev.get((r.get("severity") or "").lower(), 0))
+    wf["kev"] = tq.PyCol(lambda r: "yes" if r.get("kev") else "no")
+    wf["overdue"] = tq.PyCol(lambda r: "yes" if r.get("overdue") else "no")
+    cert = {k: tq.PyCol(field=k) for k in ("ip", "port", "hostname", "subject", "issuer", "expires", "days_left", "grade", "status")}
+    return wf, cert
+
+
+WF_COLS, CERT_COLS = _tq_cols()
+
+
 def _run(fn, *a, **kw):
     try:
         return fn(*a, **kw)
@@ -142,6 +174,13 @@ def certificates(request: Request):
     out = _run(reports.cert_inventory, p)
     size = reports._int(p.get("size"), 100, 1, 10000)
     page = reports._int(p.get("page"), 1, 1, 10**6)
+    if _table_params(p):   # console table column filters / sort / value list
+        t = _table(out["rows"], CERT_COLS, p)
+        if p.get("values"):
+            return t
+        out.update(rows=t["rows"], total=t["total"], page=t["page"], size=t["size"])
+        return out
+    out["total"] = len(out["rows"])
     out["rows"] = out["rows"][(page - 1) * size: page * size]
     out.update(page=page, size=size)
     return out
@@ -166,8 +205,17 @@ def wf_findings(request: Request):
         sql, prm, _ = _run(reports.seed_filter, seed)
     size = reports._int(p.get("size"), 100, 1, 10000)
     page = reports._int(p.get("page"), 1, 1, 10**6)
-    rows, total = _run(workflow.query, p, sql, prm, limit=page * size)
-    return {"rows": rows[(page - 1) * size: page * size], "total": total, "page": page, "size": size,
+    if _table_params(p):   # console table column filters / sort / value list: over every matching row
+        rows, _ = _run(workflow.query, p, sql, prm)
+        out = _table(rows, WF_COLS, p)
+        if p.get("values"):
+            return out
+        rows, total = out["rows"], out["total"]
+        page, size = out["page"], out["size"]
+    else:
+        rows, total = _run(workflow.query, p, sql, prm, limit=page * size)
+        rows = rows[(page - 1) * size: page * size]
+    return {"rows": rows, "total": total, "page": page, "size": size,
             "statuses": list(workflow.STATUSES), "evidence_kind": str(p.get("evidence") or "").lower()
             if str(p.get("evidence") or "").lower() == "unverified" else vulnview.kind(p)}
 

@@ -10,6 +10,9 @@
   const sevPill = (s) => `<span class="inline-flex rounded px-1.5 py-px text-[11px] font-semibold text-white" style="background:${SEV[(s || "unknown").toLowerCase()] || SEV.unknown}">${esc(s || "unknown")}</span>`;
   const tile = (label, value, tone = "") => `<div class="rounded-lg bg-surface2 px-4 py-3 min-w-[130px]"><div class="text-[11.5px] text-muted">${esc(label)}</div><div class="text-[17px] font-semibold tnum ${tone}">${esc(value)}</div></div>`;
   const table = (cols, rows, empty) => rows.length ? `<div class="overflow-x-auto"><table class="w-full text-[12.5px]"><thead><tr class="text-left text-muted border-b border-border">${cols.map((c) => `<th class="px-2 py-2 font-medium">${esc(c[0])}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr class="border-b border-border/40">${cols.map((c) => `<td class="px-2 py-1.5 align-top">${c[1](r)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` : `<div class="text-[12.5px] text-muted py-4">${esc(empty || "Nothing to show.")}</div>`;
+  /* data lists are the shared console table (static/etable.js); `table` above stays for the small fixed summaries */
+  const etab = (host, o) => host ? easmTable(host, Object.assign({ search: false, maxHeight: "460px", pageSize: 25 }, o)) : null;
+  const assetCol = { field: "asset", title: "Asset", filter: "text", width: 190, value: (r) => `${r.ip}:${r.port}`, sortValue: (r) => `${r.ip}`, render: (r) => `<a href="#" data-host="${esc(r.ip)}" class="font-mono hover:text-accent">${esc(r.ip)}:${esc(r.port)}</a>` };
   const qs = (o) => Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
   const link = (path, label, icon) => `<a class="btn btn-ghost h-8 px-3 inline-flex items-center gap-1.5 text-[12.5px]" href="/api/easm${path}" target="_blank" rel="noopener">${ph(icon || "download-simple", "text-[13px]")}${esc(label)}</a>`;
   let seeds = [];
@@ -28,7 +31,7 @@
   const seedSelect = (id, sel) => `<select id="${id}" class="${inp}"><option value="">All seeds</option>${seeds.map((t) => `<option value="${t.id}" ${String(sel) === String(t.id) ? "selected" : ""}>${esc(t.label || t.value)}</option>`).join("")}</select>`;
 
   async function digest(b, opts = { period: "daily", seed: "" }) {
-    const d = await api("/reports/digest?" + qs({ period: opts.period, seed: opts.seed, limit: 200 }));
+    const d = await api("/reports/digest?" + qs({ period: opts.period, seed: opts.seed, limit: 2000 }));   // the tables page the rows (200 cut lists short)
     const st = await api("/reports/status").catch(() => ({}));
     const sm = d.summary, q = qs({ period: opts.period, seed: opts.seed });
     b.innerHTML = `<section class="card p-5 space-y-4">
@@ -45,10 +48,26 @@
         ${tile("New findings", fmt(sm.new_findings))}${tile("Fixed", fmt(sm.fixed_findings), "text-good")}${tile("New KEV", fmt(sm.new_kev), sm.new_kev ? "text-crit" : "")}
         ${tile(`Certs ≤ ${d.cert_days} d`, fmt(sm.certs_expiring + sm.certs_expired), sm.certs_expired ? "text-crit" : "")}
       </div>
-      <div><div class="text-[13px] font-semibold mb-1">New findings</div>${table([["Severity", (f) => sevPill(f.severity) + (f.kev ? ` <span class="text-[11px] font-semibold text-[#7a1f9c]">KEV</span>` : "")], ["Asset", (f) => `<span class="font-mono">${esc(f.ip)}:${esc(f.port)}</span>`], ["Finding", (f) => esc(f.vuln_id)], ["Name", (f) => esc(f.name)], ["Evidence", (f) => esc(f.evidence)]], d.new_findings, "No new finding in this window.")}</div>
-      <div><div class="text-[13px] font-semibold mb-1">New open ports</div>${table([["Asset", (p) => `<span class="font-mono">${esc(p.ip)}:${esc(p.port)}</span>`], ["Service", (p) => esc(p.service)], ["Product", (p) => esc([p.product, p.version].filter(Boolean).join(" "))], ["Risk", (p) => esc(p.risk)]], d.new_ports, "No newly open port.")}</div>
-      <div><div class="text-[13px] font-semibold mb-1">Certificates</div>${table([["Asset", (c) => `<span class="font-mono">${esc(c.ip)}:${esc(c.port)}</span>`], ["Subject", (c) => esc(c.subject)], ["Expires", (c) => esc((c.expires || "").slice(0, 10))], ["Days left", (c) => `<span class="${c.days_left < 0 ? "text-crit font-semibold" : ""}">${esc(c.days_left)}</span>`]], d.certificates, "No certificate expires in this window.")}</div>
+      <div><div class="text-[13px] font-semibold mb-1">New findings</div><div data-rt="nf" class="rounded-lg border border-border overflow-hidden"></div></div>
+      <div><div class="text-[13px] font-semibold mb-1">New open ports</div><div data-rt="np" class="rounded-lg border border-border overflow-hidden"></div></div>
+      <div><div class="text-[13px] font-semibold mb-1">Certificates</div><div data-rt="ct" class="rounded-lg border border-border overflow-hidden"></div></div>
     </section>`;
+    etab($('[data-rt="nf"]', b), { key: "reports.digest.findings", data: d.new_findings || [], exportName: "new-findings", empty: "No new finding in this window.",
+      columns: [
+        { field: "severity", title: "Severity", width: 120, sortValue: (f) => ({ critical: 5, high: 4, medium: 3, low: 2 })[(f.severity || "").toLowerCase()] || 1, render: (f) => sevPill(f.severity) + (f.kev ? ` <span class="text-[11px] font-semibold text-[#7a1f9c]">KEV</span>` : "") },
+        assetCol,
+        { field: "vuln_id", title: "Finding", filter: "text", width: 170, render: (f) => `<span class="font-mono text-[12px]">${esc(f.vuln_id)}</span>` },
+        { field: "name", title: "Name", filter: "text", widthGrow: 3, minWidth: 220 },
+        { field: "evidence", title: "Evidence", width: 120 },
+      ] });
+    etab($('[data-rt="np"]', b), { key: "reports.digest.ports", data: d.new_ports || [], exportName: "new-open-ports", empty: "No newly open port.",
+      columns: [assetCol, { field: "service", title: "Service", width: 150 },
+        { field: "product", title: "Product", filter: "text", widthGrow: 2, minWidth: 180, value: (p) => [p.product, p.version].filter(Boolean).join(" ") },
+        { field: "risk", title: "Risk", filter: "number", width: 90, align: "right" }] });
+    etab($('[data-rt="ct"]', b), { key: "reports.digest.certs", data: d.certificates || [], exportName: "certificates", empty: "No certificate expires in this window.",
+      columns: [assetCol, { field: "subject", title: "Subject", filter: "text", widthGrow: 2, minWidth: 200 },
+        { field: "expires", title: "Expires", filter: "date", width: 120, render: (c) => esc((c.expires || "").slice(0, 10)) },
+        { field: "days_left", title: "Days left", filter: "number", width: 100, align: "right", render: (c) => `<span class="${c.days_left < 0 ? "text-crit font-semibold" : ""}">${esc(c.days_left)}</span>` }] });
     const again = () => digest(b, { period: $("#dg-period", b).value, seed: $("#dg-seed", b).value });
     $("#dg-period", b).onchange = again; $("#dg-seed", b).onchange = again;
     $("#dg-send", b).onclick = async () => {
@@ -88,21 +107,28 @@
   }
 
   async function certs(b, status = "expired|expiring") {
-    const d = await api("/reports/certificates?" + qs({ status, size: 500 }));
+    const d = await api("/reports/certificates?" + qs({ status, size: 1 }));   // counts; the table pages the rows
     const c = d.counts;
     b.innerHTML = `<section class="card p-5 space-y-4">
       <div class="flex flex-wrap gap-2.5">${tile("Expired", fmt(c.expired), c.expired ? "text-crit" : "")}${tile(`Expiring ≤ ${d.alert_days} d`, fmt(c.expiring))}${tile("Within 90 d", fmt(c.soon))}${tile("Healthy", fmt(c.ok), "text-good")}</div>
       <div class="flex flex-wrap items-center gap-2"><select id="ct-st" class="${inp}">${[["expired|expiring", "Expired or expiring"], ["soon", "Within 90 days"], ["", "All"]].map(([k, l]) => `<option value="${k}" ${k === status ? "selected" : ""}>${l}</option>`).join("")}</select>
         <span class="flex-1"></span>${link(`/reports/export/certificates?fmt=csv&${qs({ status })}`, "CSV")}
         <button id="ct-check" class="btn btn-ghost h-8 px-3 text-[12.5px]">Check and alert now</button></div>
-      ${table([["Asset", (r) => `<span class="font-mono">${esc(r.ip)}:${esc(r.port)}</span>`], ["Host", (r) => esc(r.hostname)], ["Subject", (r) => esc(r.subject)], ["Issuer", (r) => esc(r.issuer)], ["Expires", (r) => esc((r.expires || "").slice(0, 10))], ["Days left", (r) => `<span class="${r.days_left < 0 ? "text-crit font-semibold" : ""}">${esc(r.days_left ?? "—")}</span>`], ["Grade", (r) => esc(r.grade)]], d.rows, "No certificate in this view.")}
+      <div data-rt="certs" class="rounded-lg border border-border overflow-hidden"></div>
     </section>`;
+    etab($('[data-rt="certs"]', b), { key: "reports.certs", mode: "remote", url: "/api/easm/reports/certificates", params: () => ({ status }), exportButton: false, search: true,
+      searchPlaceholder: "IP, host, subject or issuer", maxHeight: "calc(100vh - 340px)", empty: "No certificate matches.",
+      columns: [assetCol, { field: "hostname", title: "Host", filter: "text", width: 200 },
+        { field: "subject", title: "Subject", filter: "text", widthGrow: 2, minWidth: 200 }, { field: "issuer", title: "Issuer", widthGrow: 2, minWidth: 180 },
+        { field: "expires", title: "Expires", filter: "date", width: 115, render: (r) => esc((r.expires || "").slice(0, 10)) },
+        { field: "days_left", title: "Days left", filter: "number", width: 100, align: "right", render: (r) => `<span class="${r.days_left < 0 ? "text-crit font-semibold" : ""}">${esc(r.days_left ?? "—")}</span>` },
+        { field: "status", title: "Status", width: 110 }, { field: "grade", title: "Grade", width: 90 }] });
     $("#ct-st", b).onchange = () => certs(b, $("#ct-st", b).value);
     $("#ct-check", b).onclick = async () => { try { const r = await api("/reports/certificates/check", { method: "POST", body: {} }); toast(r.raised ? `${plural(r.raised, "alert")} raised` : (r.detail || "No new certificate to alert on")); } catch (e) { toast(e.message, true); } };
   }
 
   async function sla(b, f = { status: "open|in-progress", overdue: "", assignee: "" }) {
-    const [s, list] = await Promise.all([api("/workflow/sla"), api("/workflow/findings?" + qs({ ...f, size: 200 }))]);
+    const s = await api("/workflow/sla");
     const STS = ["open", "in-progress", "accepted_risk", "false_positive", "fixed"];
     b.innerHTML = `<section class="card p-5 space-y-4">
       <div class="flex flex-wrap gap-2.5">${tile("Open", fmt(s.open))}${tile("Overdue", fmt(s.overdue), s.overdue ? "text-crit" : "")}${tile("Within SLA", s.within_sla_pct + "%")}${tile("Accepted risk", fmt(s.statuses.accepted_risk))}${tile("False positive", fmt(s.statuses.false_positive))}</div>
@@ -111,17 +137,29 @@
         <select id="sl-st" class="${inp}">${["open|in-progress", ...STS, "all"].map((k) => `<option ${k === f.status ? "selected" : ""}>${k}</option>`).join("")}</select>
         <label class="text-[12.5px] inline-flex items-center gap-1"><input id="sl-over" type="checkbox" ${f.overdue ? "checked" : ""}/>Overdue only</label>
         <input id="sl-as" class="${inp} w-[160px]" placeholder="assignee (- = none)" value="${esc(f.assignee)}"/>
-        <span class="text-[12px] text-muted">${plural(list.total, "finding")}</span></div>
-      ${table([["Severity", (r) => sevPill(r.severity)], ["Asset", (r) => `<span class="font-mono">${esc(r.ip)}:${esc(r.port)}</span>`], ["Finding", (r) => esc(r.vuln_id)],
-        ["Status", (r) => `<select data-st="${r.id}" class="${inp}">${STS.map((k) => `<option ${k === r.workflow_status ? "selected" : ""}>${k}</option>`).join("")}</select>`],
-        ["Assignee", (r) => `<input data-as="${r.id}" class="${inp} w-[120px]" value="${esc(r.assignee)}"/>`],
-        ["Due", (r) => `<span class="${r.overdue ? "text-crit font-semibold" : ""}">${esc((r.due_at || "").slice(0, 10) || "—")}</span>`], ["Age (d)", (r) => esc(r.days_open ?? "")]], list.rows, "No finding matches.")}
+        <span class="text-[12px] text-muted" data-sl-n></span></div>
+      <div data-rt="sla" class="rounded-lg border border-border overflow-hidden"></div>
     </section>`;
     const again = () => sla(b, { status: $("#sl-st", b).value, overdue: $("#sl-over", b).checked ? "1" : "", assignee: $("#sl-as", b).value.trim() });
     $("#sl-st", b).onchange = again; $("#sl-over", b).onchange = again; $("#sl-as", b).onchange = again;
     const put = async (id, body) => { try { await api("/workflow/findings/" + id, { method: "PUT", body }); toast("Saved"); } catch (e) { toast(e.message, true); } };
-    b.querySelectorAll("[data-st]").forEach((x) => { x.onchange = () => put(x.dataset.st, { status: x.value }); });
-    b.querySelectorAll("[data-as]").forEach((x) => { x.onchange = () => put(x.dataset.as, { assignee: x.value.trim() }); });
+    etab($('[data-rt="sla"]', b), { key: "reports.sla", mode: "remote", url: "/api/easm/workflow/findings", params: () => f, exportButton: false, search: true,
+      searchPlaceholder: "IP, finding or name", maxHeight: "calc(100vh - 360px)", empty: "No finding matches.",
+      onLoad: (d) => { const n = $("[data-sl-n]", b); if (n) n.textContent = plural(d.total, "finding"); },
+      onRender: (root) => {
+        root.querySelectorAll("[data-st]").forEach((x) => { x.onchange = () => put(x.dataset.st, { status: x.value }); });
+        root.querySelectorAll("[data-as]").forEach((x) => { x.onchange = () => put(x.dataset.as, { assignee: x.value.trim() }); });
+      },
+      columns: [
+        { field: "severity", title: "Severity", width: 110, render: (r) => sevPill(r.severity) },
+        assetCol,
+        { field: "vuln_id", title: "Finding", filter: "text", width: 170, render: (r) => `<span class="font-mono text-[12px]">${esc(r.vuln_id)}</span>` },
+        { field: "name", title: "Name", filter: "text", widthGrow: 2, minWidth: 180, hidden: true },
+        { field: "workflow_status", title: "Status", width: 160, render: (r) => `<select data-st="${r.id}" class="${inp}">${STS.map((k) => `<option ${k === r.workflow_status ? "selected" : ""}>${k}</option>`).join("")}</select>` },
+        { field: "assignee", title: "Assignee", width: 150, render: (r) => `<input data-as="${r.id}" class="${inp} w-[120px]" value="${esc(r.assignee)}"/>` },
+        { field: "due_at", title: "Due", filter: "date", width: 115, render: (r) => `<span class="${r.overdue ? "text-crit font-semibold" : ""}">${esc((r.due_at || "").slice(0, 10) || "—")}</span>` },
+        { field: "days_open", title: "Age (d)", filter: "number", width: 95, align: "right" },
+      ] });
   }
 
   async function seedsTab(b) {
@@ -149,8 +187,14 @@
         const r = await api("/seeds/import", { method: "POST", body });
         const counts = Object.entries(r.counts).map(([k, n]) => `${fmt(n)} ${k.replace("_", " ")}`).join(" · ");
         $("#si-out", b).innerHTML = `<div class="text-[12.5px] font-medium mb-2">${dry ? "Check" : "Imported"}: ${esc(counts)} · ${fmt(r.addresses)} addresses</div>` +
-          table([["Line", (x) => esc(x.line)], ["Entry", (x) => `<span class="font-mono">${esc(x.input)}</span>`], ["Seed", (x) => `<span class="font-mono">${esc(x.value)}</span>`], ["Result", (x) => esc(x.status.replace("_", " "))], ["Why", (x) => esc(x.reason)]],
-            r.rows.filter((x) => x.status !== (dry ? "would_add" : "added")).slice(0, 500), "Every entry is new and valid.");
+          `<div data-rt="imp" class="rounded-lg border border-border overflow-hidden"></div>`;
+        etab($('[data-rt="imp"]', b), { key: "reports.import", data: r.rows.filter((x) => x.status !== (dry ? "would_add" : "added")), exportName: "seed-import", search: true,
+          empty: "Every entry is new and valid.",
+          columns: [{ field: "line", title: "Line", filter: "number", width: 80, align: "right" },
+            { field: "input", title: "Entry", filter: "text", widthGrow: 2, minWidth: 180, render: (x) => `<span class="font-mono">${esc(x.input)}</span>` },
+            { field: "value", title: "Seed", filter: "text", widthGrow: 2, minWidth: 160, render: (x) => `<span class="font-mono">${esc(x.value)}</span>` },
+            { field: "status", title: "Result", width: 150, render: (x) => esc(String(x.status || "").replace("_", " ")) },
+            { field: "reason", title: "Why", filter: "text", widthGrow: 3, minWidth: 200 }] });
         if (!dry && r.added) toast(`${plural(r.added, "seed")} added`);
       } catch (e) { toast(e.message, true); }
     };
