@@ -617,7 +617,7 @@
     tab.on("columnResized", (column) => { st.widths[column.getField()] = Math.round(column.getWidth()); persist(); });
     tab.on("rowClick", (e, row) => {
       if (!o.rowClick) return;
-      if (e.target.closest("button,a,input,select,textarea,label,[data-qm-open],[data-qmpop]")) return;
+      if (e.target.closest("button,a,input,select,textarea,label,[data-qm-open],[data-qmpop],.tabulator-cell[tabulator-field=\"__sel\"]")) return;
       if (window.getSelection && String(window.getSelection()).length > 2) return;   // the reader is selecting text
       o.rowClick(row.getData(), e);
     });
@@ -637,7 +637,6 @@
         if (o.selectable && o.selectable.onChange) o.selectable.onChange([...selected.keys()], [...selected.values()]);
       }
     });
-    wrap.addEventListener("click", (e) => { if (e.target.closest("[data-et-all]")) e.stopPropagation(); }, true);
     if ($q) { let tm; $q.oninput = () => { clearTimeout(tm); tm = setTimeout(() => { st.q = $q.value.trim(); st.page = 1; load(); }, 260); };
       $q.onkeydown = (e) => { if (e.key === "Enter") { clearTimeout(tm); st.q = $q.value.trim(); st.page = 1; load(); } }; }
     bar.querySelector("[data-et-cols]").onclick = (e) => { e.stopPropagation(); openCols(e.currentTarget); };
