@@ -3661,21 +3661,48 @@ const VIEWS = {
 
   async alerts(v) {
     const tab = state.alertTab || "open";
-    const [data, all] = await Promise.all([api("/alerts?status=" + tab), api("/alerts?status=open&size=1")]);
+    const all = await api("/alerts?status=open&size=1");
     if (viewStale(v)) return;   // a newer route already owns #view — stale data must not paint over it
     const c = all.counts || {};
     const tabs = [["open", "Open"], ["ack", "Acknowledged"], ["closed", "Closed"]];
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="flex flex-wrap items-center gap-3">
         <div class="inline-flex rounded-xl border border-border bg-surface p-0.5">${tabs.map(([k, l]) => `<button data-tab="${k}" class="h-8 px-3.5 rounded-[9px] text-[13px] transition-colors ${tab === k ? "bg-elevated text-fg font-medium" : "text-muted hover:text-fg"}">${l}${k === "open" && c.open ? ` <span class="ml-1 text-[11px] tnum text-crit">${c.open}</span>` : ""}</button>`).join("")}</div>
-        <span class="text-[12.5px] text-muted">${tab === "open" ? `${fmt(c.critical || 0)} critical · ${fmt(c.high || 0)} high` : `${fmt(data.total)} ${tab === "ack" ? "acknowledged" : "closed"}`}</span>
-        ${tab === "open" && data.rows.length ? `<button id="ack-all" class="btn btn-ghost h-9 px-3.5 ml-auto flex items-center gap-1.5">${ph("checks", "text-[15px]")}Acknowledge all</button>` : ""}</div>
-      <div class="card overflow-hidden">${data.rows.length ? `<ul class="divide-y divide-border/60">${data.rows.map((a) => `<li class="flex items-start gap-4 px-5 py-4">
-          <span class="mt-0.5">${badge(a.severity)}</span>
-          <div class="min-w-0 flex-1"><div class="text-[13.5px] font-medium">${esc(a.title)}</div><div class="text-[12.5px] text-muted mt-0.5">${esc(a.detail || "")}</div>
-            <div class="flex flex-wrap items-center gap-3 mt-2 text-[12px] text-muted">${a.ip ? `<span>${ipLink(a.ip, a.port ? `<span class="font-mono text-muted">:${a.port}</span>` : "")}</span>` : ""}<span>${rel(a.at)}</span>${deliveryRows(a.delivery).filter((d) => d.tone !== "muted" || d.status === "Switched off").map((d) => `<span class="${d.tone === "good" ? "text-good" : d.tone === "crit" ? "text-crit" : "text-muted"}" title="${esc(d.detail)}">${d.short}: ${d.status.toLowerCase()}</span>`).join("")}${a.remark ? `<span>Closure: ${esc(a.remark)}</span>` : ""}</div></div>
-          <div class="flex items-center gap-1.5 shrink-0">${tab === "open" ? `<button data-ack="${a.id}" class="btn btn-ghost h-8 px-3 text-[12px]">Acknowledge</button><button data-close="${a.id}" class="h-8 px-2.5 rounded-lg text-[12px] text-muted hover:text-fg transition-colors">Close</button>` : `<button data-reopen="${a.id}" class="btn btn-ghost h-8 px-3 text-[12px]">Reopen</button>`}</div></li>`).join("")}</ul>`
-        : `<div class="px-5 py-16 text-center"><span class="inline-grid place-items-center size-11 rounded-2xl bg-good/10 text-good mb-3">${ph("check-circle", "text-[24px]")}</span><div class="text-[14px] font-medium">${tab === "open" ? "No open alerts" : "Nothing here"}</div><div class="text-[12.5px] text-muted mt-1">${tab === "open" ? "A new open port, a new finding or an expiring certificate will appear here." : "Items you triage move to this tab."}</div></div>`}</div></div>`;
+        <span id="al-sum" class="text-[12.5px] text-muted">${tab === "open" ? `${fmt(c.critical || 0)} critical · ${fmt(c.high || 0)} high` : ""}</span>
+        ${tab === "open" && c.open ? `<button id="ack-all" class="btn btn-ghost h-9 px-3.5 ml-auto flex items-center gap-1.5">${ph("checks", "text-[15px]")}Acknowledge all</button>` : ""}</div>
+      <div class="card overflow-hidden"><div id="al-table"></div></div></div>`;
+    const dl = (a) => deliveryRows(a.delivery).filter((d) => d.tone !== "muted" || d.status === "Switched off");
+    const t = easmTable($("#al-table", v), {
+      key: "alerts", mode: "remote", url: "/api/easm/alerts", params: () => ({ status: tab }), search: false, exportButton: false,
+      maxHeight: "calc(100vh - 300px)",
+      empty: tab === "open" ? "No open alerts — a new open port, a new finding or an expiring certificate will appear here." : "Nothing here — alerts you triage move to this tab.",
+      columns: [
+        { field: "severity", title: "Severity", width: 110, render: (a) => badge(a.severity) },
+        { field: "title", title: "Alert", filter: "text", widthGrow: 2, minWidth: 240, render: (a) => `<span class="font-medium text-fg">${esc(a.title)}</span>` },
+        { field: "detail", title: "Detail", filter: "text", widthGrow: 2, minWidth: 220, render: (a) => `<span class="text-muted">${esc(a.detail || "")}</span>` },
+        { field: "kind", title: "Kind", width: 140, labels: KIND_LABELS, render: (a) => esc(devStyle(a.kind).tag), csv: (a) => devStyle(a.kind).tag },
+        { field: "ip", title: "Host", filter: "text", width: 170, render: (a) => a.ip ? ipLink(a.ip, a.port ? `<span class="font-mono text-muted">:${a.port}</span>` : "") : '<span class="text-muted">—</span>' },
+        { field: "asn", title: "ASN", width: 110, hidden: true, render: (a) => `<span class="font-mono">${esc(a.asn || "—")}</span>` },
+        { field: "at", title: "When", filter: "date", width: 110, render: (a) => `<span title="${esc(a.at || "")}">${rel(a.at)}</span>` },
+        { field: "delivery", title: "Delivery", filter: false, sortable: false, width: 170, render: (a) => dl(a).map((d) => `<span class="${d.tone === "good" ? "text-good" : d.tone === "crit" ? "text-crit" : "text-muted"}">${d.short}: ${d.status.toLowerCase()}</span>`).join(" · ") || '<span class="text-muted">—</span>',
+          tooltip: (a) => dl(a).map((d) => `${d.short}: ${d.status}${d.detail ? " — " + d.detail : ""}`).join("\n") },
+        { field: "remark", title: "Remark", filter: "text", width: 180, hidden: tab === "open", render: (a) => esc(a.remark || "—") },
+        { field: "_act", title: "Actions", filter: false, sortable: false, width: 190, csv: false, render: (a) => tab === "open"
+          ? `<button data-ack="${a.id}" class="btn btn-ghost h-7 px-2.5 text-[12px]">Acknowledge</button><button data-close="${a.id}" class="h-7 px-2.5 rounded-lg text-[12px] text-muted hover:text-fg transition-colors">Close</button>`
+          : `<button data-reopen="${a.id}" class="btn btn-ghost h-7 px-2.5 text-[12px]">Reopen</button>` },
+      ],
+      onLoad: (d) => { if (tab !== "open") { const el_ = $("#al-sum", v); if (el_) el_.textContent = `${fmt(d.total)} ${tab === "ack" ? "acknowledged" : "closed"}`; } },
+      onRender: (root) => {
+        root.querySelectorAll("[data-ack]").forEach((b) => b.onclick = () => triage(b, b.dataset.ack, { status: "ack" }, "Alert acknowledged"));
+        root.querySelectorAll("[data-close]").forEach((b) => b.onclick = async () => {
+          const remark = await askText({ title: "Close this alert", label: "Closure remark", multiline: true, verb: "Close alert", icon: "seal-check",
+            hint: "Say why it is closed — accepted, a false positive, or handled elsewhere. The remark is kept in the triage history.",
+            placeholder: "e.g. Expected — port opened for the new VPN gateway, change CHG-1042." });
+          if (remark) triage(b, b.dataset.close, { status: "closed", remark }, "Alert closed with your remark");
+        });
+        root.querySelectorAll("[data-reopen]").forEach((b) => b.onclick = () => triage(b, b.dataset.reopen, { status: "open" }, "Alert reopened"));
+      },
+    });
     v.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { state.alertTab = b.dataset.tab; render(); });
     // every triage action reports what happened; a failed request leaves the row as it was and says why
     const triage = async (btn, id, body, done) => {
@@ -3685,20 +3712,12 @@ const VIEWS = {
     };
     $("#ack-all")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
-      if (!(await askConfirm({ title: "Acknowledge every open alert?", icon: "checks", verb: `Acknowledge ${plural(c.open || data.rows.length, "alert")}`,
+      if (!(await askConfirm({ title: "Acknowledge every open alert?", icon: "checks", verb: `Acknowledge ${plural(c.open || t.total(), "alert")}`,
         body: "They move to the Acknowledged tab. Nothing is closed and no remark is recorded." }))) return;
       btn.disabled = true;
       try { await api("/alerts/ack-all", { method: "POST" }); toast("All open alerts acknowledged"); render(); }
       catch (err) { toast(`Could not acknowledge the alerts: ${err.message}`, true); btn.disabled = false; }
     });
-    v.querySelectorAll("[data-ack]").forEach((b) => b.onclick = () => triage(b, b.dataset.ack, { status: "ack" }, "Alert acknowledged"));
-    v.querySelectorAll("[data-close]").forEach((b) => b.onclick = async () => {
-      const remark = await askText({ title: "Close this alert", label: "Closure remark", multiline: true, verb: "Close alert", icon: "seal-check",
-        hint: "Say why it is closed — accepted, a false positive, or handled elsewhere. The remark is kept in the triage history.",
-        placeholder: "e.g. Expected — port opened for the new VPN gateway, change CHG-1042." });
-      if (remark) triage(b, b.dataset.close, { status: "closed", remark }, "Alert closed with your remark");
-    });
-    v.querySelectorAll("[data-reopen]").forEach((b) => b.onclick = () => triage(b, b.dataset.reopen, { status: "open" }, "Alert reopened"));
   },
 
   async map(v) {
@@ -4067,11 +4086,25 @@ const VIEWS = {
           ${ph("caret-right", "text-[12px] text-[#c4c9d1] group-hover:text-[#6b7280]")}</div>
       </div>`;
     };
-    const pager = (d, page, size, which) => {
-      const from = d.total ? (page - 1) * size + 1 : 0, to = Math.min(d.total, page * size);
-      return `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(d.total)}</span><div class="flex items-center gap-1"><button data-pg="${which}" data-dir="-1" ${page <= 1 ? "disabled" : ""} class="h-7 px-2.5 rounded-md hover:bg-[#f1f3f6] disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${page}</span><button data-pg="${which}" data-dir="1" ${to >= d.total ? "disabled" : ""} class="h-7 px-2.5 rounded-md hover:bg-[#f1f3f6] disabled:opacity-40">Next</button></div>`;
-    };
-
+    const evCols = () => [
+      { field: "kind", title: "Change", width: 130, labels: KIND_LABELS, render: (r) => { const m = devStyle(r.kind); return `<span class="rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold ${m.cls}">${esc(m.tag)}</span>`; }, csv: (r) => devStyle(r.kind).tag },
+      { field: "title", title: "Event", filter: "text", widthGrow: 3, minWidth: 260, render: (r) => { const cve = eventCve(r), head = eventTitle(r);
+        return `${cve && !head.includes(cve) ? `<span class="rounded border border-[#e4e6eb] bg-[#f7f8fa] px-1.5 py-0.5 font-mono text-[10.5px] text-[#6b7280] mr-1.5">${esc(cve)}</span>` : ""}<span class="font-semibold text-fg">${esc(head)}</span> <span class="text-muted">${esc(eventLine(r))}</span>`; },
+        tooltip: (r) => `${eventTitle(r)} — ${r.detail || ""}` },
+      { field: "ip", title: "Host", filter: "text", width: 170, render: (r) => r.ip ? ipLink(r.ip, r.port ? `<span class="text-[#6b7280]">:${r.port}</span>` : "") : '<span class="text-muted">—</span>' },
+      { field: "event_type", title: "Type", width: 140, hidden: true },
+      { field: "engines", title: "Found by", sortable: false, width: 150, values: (r) => (r.engines || []).map((x) => String(x).split("-")[0]),
+        render: (r) => esc((r.engines || []).slice(0, 2).map((x) => engMeta(engKey(x))[0]).join(", ") || "—") },
+      { field: "at", title: "When", filter: "date", width: 110, render: (r) => `<span title="${esc(r.at || "")}">${rel(r.at)}</span>` },
+      { field: "remark", title: "Remark", filter: "text", width: 180, hidden: true, render: (r) => r.remark ? `<span class="italic">“${esc(r.remark)}”</span>` : '<span class="text-muted">—</span>' },
+      { field: "src", title: "Delivery", width: 150, labels: { alert: "Alert", change: "Change" }, render: (r) => delivery(r), tooltip: (r) => r.src === "alert" ? deliveryRows(r.delivery).map((x) => `${x.short}: ${x.status}`).join(" · ") || "No alert channel configured" : "A baseline change is recorded, not sent to an alert channel" },
+      { field: "severity", title: "Severity", width: 110, render: (r) => badge(r.severity) },
+      { field: "status", title: "Status", width: 110, render: (r) => r.status === "closed" ? '<span class="text-muted">Closed</span>' : `<span class="capitalize">${esc(r.status || "open")}</span>` },
+      { field: "_act", title: "", filter: false, sortable: false, width: 96, csv: false, render: (r) => r.status === "closed"
+        ? `<button data-ev-reopen="${r.id}" class="h-7 px-2.5 rounded-lg text-[12px] text-[#6b7280] hover:bg-[#f1f3f6]">Reopen</button>`
+        : `<button data-ev-close="${r.id}" class="h-7 px-2.5 rounded-lg text-[12px] font-medium text-[#2f6bed] hover:bg-[#eef3fd] inline-flex items-center gap-1">${ph("check", "text-[12px]")}Close</button>` },
+    ];
+    const pageParams = (evidence) => Object.fromEntries(qsFor(evidence, 1, 25));
     v.innerHTML = `<div class="space-y-3 anim">
       <section class="card">
         <div class="flex flex-wrap items-center gap-2 px-4 py-2.5">
@@ -4094,18 +4127,16 @@ const VIEWS = {
           <span class="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#17181c]">${ph("check-circle", "text-[15px] text-good")}Active scan evidence</span>
           <span class="text-[12px] text-[#6b7280]">Measured by our own scanners — the default view</span>
           <span id="ev-active-n" class="ml-auto text-[12px] text-[#6b7280] tnum"></span></div>
-        <div id="ev-active-list" class="divide-y divide-[#f0f1f4]"></div>
-        <div id="ev-active-pager" class="flex items-center justify-between gap-3 px-4 py-2 border-t border-[#eef0f3] text-[12px] text-[#6b7280]"></div></section>
+        <div id="ev-active-list"></div></section>
       <section class="card overflow-hidden">
         <div class="px-4 py-2.5 border-b border-[#eef0f3] flex flex-wrap items-center gap-x-3 gap-y-1">
           <span class="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#17181c]">${ph("binoculars", "text-[15px] text-info")}Passive-only deltas</span>
           <span class="text-[12px] text-[#6b7280]">Claimed by third-party intelligence and not confirmed by an active scan</span>
           <span id="ev-passive-n" class="ml-auto text-[12px] text-[#6b7280] tnum"></span></div>
-        <div id="ev-passive-list" class="divide-y divide-[#f0f1f4]"></div>
-        <div id="ev-passive-pager" class="flex items-center justify-between gap-3 px-4 py-2 border-t border-[#eef0f3] text-[12px] text-[#6b7280]"></div></section></div>`;
+        <div id="ev-passive-list"></div></section></div>`;
 
-    const paint = (a, p) => {
-      // severity chip state + active counts
+    // the active section's answer paints the filter bar (severity counts, type and source pickers) and the timeline
+    const paintTop = (a) => {
       v.querySelectorAll("[data-sev]").forEach((b) => {
         const on = F.sev.includes(b.dataset.sev), n = (a.counts || {})[b.dataset.sev] || 0;
         b.className = `inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors ${on ? "border-[#2f6bed] bg-[#f4f8ff]" : "border-transparent hover:bg-[#f3f4f6]"}`;
@@ -4118,15 +4149,7 @@ const VIEWS = {
       if (srcSel) srcSel.innerHTML = `<option value="">All sources</option>${(a.source_counts || []).map((s) => `<option value="${esc(s.source)}" ${F.source === s.source ? "selected" : ""}>${esc(engMeta(s.source)[0])} (${fmt(s.total)})</option>`).join("")}`;
       const filtered = F.sev.length || F.type || F.source || F.status || F.q;
       $("#ev-clear", v)?.classList.toggle("hidden", !filtered);
-
-      const activeList = $("#ev-active-list", v), passiveList = $("#ev-passive-list", v);
-      activeList.innerHTML = a.rows.map(rowHtml).join("") || `<div class="px-4 py-10 text-center text-[12.5px] text-[#6b7280]">${a.error ? esc(a.error) : (filtered ? "No active events match these filters." : "No active events yet — measured deviations appear here after each scan.")}</div>`;
       $("#ev-active-n", v).textContent = `${fmt(a.total)} event${a.total === 1 ? "" : "s"}`;
-      $("#ev-active-pager", v).innerHTML = pager(a, F.page, 25, "active");
-      passiveList.innerHTML = p.rows.map(rowHtml).join("") || `<div class="px-4 py-8 text-center text-[12.5px] text-[#6b7280]">${p.error ? esc(p.error) : (filtered ? "No passive-only deltas match these filters." : "No passive-only deltas — nothing here is claimed without a supporting active observation.")}</div>`;
-      $("#ev-passive-n", v).textContent = `${fmt(p.total)} event${p.total === 1 ? "" : "s"}`;
-      $("#ev-passive-pager", v).innerHTML = pager(p, F.ppage, 10, "passive");
-
       // timeline (active only) — delta = per-week counts (bars), cumulative = running totals (area), unique = non-stacked
       const weeks = (a.timeline || {}).weeks || [], series = (a.timeline || {}).series || {};
       if (weeks.length) {
@@ -4136,35 +4159,35 @@ const VIEWS = {
         if (F.mode === "unique") { datasets = datasets.map((x) => ({ ...x, stacked: false })); stacked = false; }
         chart("ev-tl", type, { labels: weeks, datasets }, { scales: { x: { stacked }, y: { stacked, beginAtZero: true } }, plugins: { legend: { position: "bottom", labels: { boxWidth: 10, usePointStyle: true } } } });
       } else if (state.charts["ev-tl"]) { state.charts["ev-tl"].destroy(); delete state.charts["ev-tl"]; }
-
-      v.querySelectorAll("#ev-active-list [data-ev-open],#ev-passive-list [data-ev-open]").forEach((tr) => tr.onclick = (e) => { if (e.target.closest("[data-host],button,a")) return; openEvent(tr.dataset.evOpen); });
-      v.querySelectorAll("[data-ev-close]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openEvent(b.dataset.evClose, "triage"); });
-      v.querySelectorAll("[data-ev-reopen]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await api(`/events/${b.dataset.evReopen}/state`, { method: "POST", body: { state: "open" } }); toast("Event reopened"); load(); } catch (x) { toast(x.message, true); } });
-      v.querySelectorAll("[data-pg]").forEach((b) => b.onclick = () => {
-        if (b.dataset.pg === "active") F.page = Math.max(1, F.page + +b.dataset.dir); else F.ppage = Math.max(1, F.ppage + +b.dataset.dir);
-        load();
-      });
     };
-
-    let loadSeq = 0;
-    const load = async () => {
-      const seq = ++loadSeq;
-      const [a, p] = await Promise.all([fetchSection("active", F.page, 25), fetchSection("passive", F.ppage, 10)]);
-      if (seq !== loadSeq || viewStale(v)) return;
-      paint(a, p);
-      if (state.routeQuery && state.routeQuery.evidence === "passive") { delete state.routeQuery.evidence; $("#ev-passive-list", v)?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+    const bindRows = (root) => {
+      root.querySelectorAll("[data-ev-close]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openEvent(b.dataset.evClose, "triage"); });
+      root.querySelectorAll("[data-ev-reopen]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await api(`/events/${b.dataset.evReopen}/state`, { method: "POST", body: { state: "open" } }); toast("Event reopened"); load(); } catch (x) { toast(x.message, true); } });
     };
-    state.evRefresh = () => { if (location.hash.startsWith("#events")) load(); };
+    const filteredNow = () => F.sev.length || F.type || F.source || F.status || F.q;
+    const mk = (el_, evidence, key, size) => easmTable(el_, {
+      key, mode: "remote", url: "/api/easm/events", params: () => pageParams(evidence), columns: evCols(), search: false, exportButton: false,
+      pageSize: size, maxHeight: evidence === "active" ? "calc(100vh - 300px)" : "520px",
+      empty: () => evidence === "active" ? (filteredNow() ? "No active events match these filters." : "No active events yet — measured deviations appear here after each scan.")
+        : (filteredNow() ? "No passive-only deltas match these filters." : "No passive-only deltas — nothing here is claimed without a supporting active observation."),
+      rowClick: (r) => openEvent(r.id),
+      onLoad: (d) => { if (evidence === "active") paintTop(d); else $("#ev-passive-n", v).textContent = `${fmt(d.total)} event${d.total === 1 ? "" : "s"}`;
+        if (evidence === "passive" && state.routeQuery && state.routeQuery.evidence === "passive") { delete state.routeQuery.evidence; $("#ev-passive-list", v)?.scrollIntoView({ block: "nearest", behavior: "smooth" }); } },
+      onRender: bindRows,
+    });
+    const tA = mk($("#ev-active-list", v), "active", "events.active", 25);
+    const tP = mk($("#ev-passive-list", v), "passive", "events.passive", 10);
+    const load = () => { tA.setPage(1); tP.setPage(1); };
+    state.evRefresh = () => { if (location.hash.startsWith("#events")) { tA.reload(); tP.reload(); } };
 
-    v.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { const k = b.dataset.sev; F.sev = F.sev.includes(k) ? F.sev.filter((x) => x !== k) : [...F.sev, k]; F.page = F.ppage = 1; load(); });
-    v.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { F.mode = b.dataset.mode; v.querySelectorAll("[data-mode]").forEach((x) => { const on = x.dataset.mode === F.mode; x.className = `h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${on ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}`; }); load(); });
-    v.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { F.status = b.dataset.state; F.page = F.ppage = 1; load(); });
-    $("#ev-clear")?.addEventListener("click", () => { Object.assign(F, { sev: [], type: "", source: "", status: "", q: "", page: 1, ppage: 1 }); load(); });
-    const ty = $("#ev-type", v); if (ty) ty.onchange = () => { F.type = ty.value; F.page = F.ppage = 1; load(); };
-    const srcSel = $("#ev-source", v); if (srcSel) srcSel.onchange = () => { F.source = srcSel.value; F.page = F.ppage = 1; load(); };
+    v.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { const k = b.dataset.sev; F.sev = F.sev.includes(k) ? F.sev.filter((x) => x !== k) : [...F.sev, k]; load(); });
+    v.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { F.mode = b.dataset.mode; v.querySelectorAll("[data-mode]").forEach((x) => { const on = x.dataset.mode === F.mode; x.className = `h-7 px-2.5 rounded-md text-[12px] font-medium transition-all ${on ? "bg-white text-[#17181c] shadow-[0_1px_2px_rgba(16,24,40,.08)] ring-1 ring-[#e4e6eb]" : "text-[#6b7280] hover:text-[#17181c]"}`; }); tA.reload(); });
+    v.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { F.status = b.dataset.state; load(); });
+    $("#ev-clear")?.addEventListener("click", () => { Object.assign(F, { sev: [], type: "", source: "", status: "", q: "", page: 1, ppage: 1 }); const qi = $("#ev-q", v); if (qi) qi.value = ""; load(); });
+    const ty = $("#ev-type", v); if (ty) ty.onchange = () => { F.type = ty.value; load(); };
+    const srcSel = $("#ev-source", v); if (srcSel) srcSel.onchange = () => { F.source = srcSel.value; load(); };
     const tlb = $("#ev-tl-box", v); if (tlb) tlb.ontoggle = () => { state.evTimeline = tlb.open; };
-    let tm; $("#ev-q").oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { F.q = e.target.value; F.page = F.ppage = 1; load(); }, 280); };
-    await load();
+    let tm; $("#ev-q").oninput = (e) => { clearTimeout(tm); tm = setTimeout(() => { F.q = e.target.value; load(); }, 280); };
   },
 
   /* ---------- AI Pentest — autonomous campaign playbooks with ML-chained attack flows ---------- */
