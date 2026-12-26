@@ -25,15 +25,17 @@
                      filter,               "values" (default) | "text" | "number" | "date" | false
                      filterParam,          values filter sent as <filterParam>=a|b (an endpoint's existing param) instead
                                            of f_<param>=a|b; `defaultFilter: [...]` = the value when "cleared"
-                     valuesList,           [{value,label}] fixed choices (no server lookup); valuesFn(search) => Promise same
+                     valuesList,           [{value,label}] fixed choices (no server lookup); valuesFn(search) => Promise same;
+                                           labels {value: label} names the values (server counts kept)
                      sortable,             default true; sortParam = server sort key (default param)
                      render(row),          cell HTML (escape yourself!); default: escaped value
                      value(row),           raw value for local filter/sort/CSV (default row[field]); values(row) => [..]
                                            for multi-valued cells (tags)
                      tooltip(row),         tooltip text (default: the cell's text)
                      csv(row),             CSV text (default value(row))
-                     width, minWidth, hidden, frozen, align, headerTitle, cssClass }]
-     selectable   { id: (row) => key, onChange(ids) }    adds a checkbox column; selection survives paging
+                     width, minWidth, widthGrow, hidden, frozen, align, headerTitle, cssClass,
+                     noChip }]              noChip: the page shows this filter as its own chip (a facet pill)
+     selectable   { id: (row) => key, onChange(ids, rows), initial: [ids] }   a checkbox column; selection survives paging
      rowClick     (row, event) => void     ignored when the click lands on a button / link / input / select
      search       true                     show the global search box (local: matches searchText(row); remote: q=)
      searchText   (row) => string          local search haystack (default: every column's text)
@@ -135,7 +137,7 @@
 .et-empty{padding:34px 16px;text-align:center;color:rgb(var(--c-muted));font-size:13px;white-space:normal}
 /* Tabulator re-skin */
 .et-wrap .tabulator{border:0;background:transparent;font-size:13px;color:rgb(var(--c-fg))}
-.et-wrap .tabulator .tabulator-header{background:rgb(var(--c-thead));border-bottom:1px solid rgb(var(--c-border));color:rgb(var(--c-fg2));font-weight:500}
+.et-wrap .tabulator .tabulator-header{font-size:12px;background:rgb(var(--c-thead));border-bottom:1px solid rgb(var(--c-border));color:rgb(var(--c-fg2));font-weight:500}
 .et-wrap .tabulator .tabulator-header .tabulator-col{background:rgb(var(--c-thead));border-right:0}
 .et-wrap .tabulator .tabulator-header .tabulator-col .tabulator-col-content{padding:7px 8px}
 .et-wrap .tabulator .tabulator-header .tabulator-col:hover{background:rgb(var(--c-surface2))}
@@ -146,12 +148,16 @@
 .et-wrap .tabulator-row.tabulator-selectable:hover,.et-wrap .tabulator-row:hover{background:rgb(var(--c-row-hover))}
 .et-wrap.et-click .tabulator-row{cursor:pointer}
 .et-wrap .tabulator-row.et-sel{background:rgb(var(--c-accent)/.07)}
-.et-wrap .tabulator-row .tabulator-cell{padding:8px 8px;border-right:0;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.et-wrap .tabulator-row .tabulator-cell{padding:6px 8px;border-right:0;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
 .et-wrap .tabulator-row .tabulator-cell.tabulator-frozen{background:inherit}
+.et-wrap .tabulator .tabulator-frozen.tabulator-frozen-left{border-right:1px solid rgb(var(--c-border)/.6)}
 .et-wrap .tabulator .tabulator-col-resize-handle:hover{background:rgb(var(--c-accent)/.25)}
 .et-wrap .tabulator .tabulator-placeholder{background:rgb(var(--c-surface))}
 .et-wrap .tabulator .tabulator-placeholder .tabulator-placeholder-contents{color:rgb(var(--c-muted));font-size:13px;font-weight:400;padding:0}
 .et-cell{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+/* one line per cell, whatever the content's own classes say (the console's text-wrap:pretty would re-enable wrapping) */
+.et-wrap .tabulator-cell,.et-wrap .tabulator-cell *{white-space:nowrap!important;text-wrap:nowrap!important}
+.et-wrap .tabulator-cell .line-clamp-1,.et-wrap .tabulator-cell .line-clamp-2{display:inline!important;-webkit-line-clamp:unset!important}
 .et-h{display:flex;align-items:center;gap:3px;min-width:0;white-space:nowrap;user-select:none}
 .et-ht{overflow:hidden;text-overflow:ellipsis}
 .et-sort{display:inline-flex;color:rgb(var(--c-muted));opacity:0;transition:opacity .12s}
@@ -284,7 +290,7 @@
     const persist = () => { if (o.key) store.set(o.key, { size: st.size, sort: st.sort, hidden: st.hidden, widths: st.widths, filters: o.persistFilters ? st.filters : undefined }); };
     let all = Array.isArray(o.data) ? o.data.slice() : [];       // local rows
     let pageRows = [], total = 0, seq = 0, lastResp = null, destroyed = false;
-    const selected = new Map();
+    const selected = new Map((((o.selectable || {}).initial) || []).map((id) => [String(id), null]));
     const valCache = {};                                          // field -> {value: label} for chip labels
 
     /* ---- DOM */
@@ -315,7 +321,7 @@
     };
     const textOf = (c, r) => { if (c.tooltip) return String(c.tooltip(r) || ""); if (c.render) return plainOf(c.render(r)); const v = rawOf(c, r); return v == null ? "" : String(v); };
     const csvOf = (c, r) => { if (c.csv) return c.csv(r); const v = rawOf(c, r); if (v != null && typeof v !== "object") return v; return textOf(c, r); };
-    const labelOf = (c, v) => { if (v === EMPTY) return "(empty)"; const fix = (c.valuesList || []).find((x) => String(x.value) === String(v)); if (fix) return fix.label || String(v); return (valCache[c.field] || {})[v] || String(v); };
+    const labelOf = (c, v) => { if (v === EMPTY) return "(empty)"; if (c.labels && c.labels[v] != null) return c.labels[v]; const fix = (c.valuesList || []).find((x) => String(x.value) === String(v)); if (fix) return fix.label || String(v); return (valCache[c.field] || {})[v] || String(v); };
 
     /* ---- Tabulator columns */
     const selId = o.selectable ? (o.selectable.id || ((r) => r.id)) : null;
@@ -330,7 +336,7 @@
       const w = st.widths[c.field] || c.width;
       tcols.push({
         field: c.field, title: c.title, visible: !st.hidden[c.field], frozen: !!c.frozen, headerSort: false, resizable: c.resizable !== false,
-        width: w, minWidth: c.minWidth || 70, hozAlign: c.align || "left", cssClass: c.cssClass || "",
+        width: w, widthGrow: c.widthGrow, minWidth: Math.max(c.minWidth || 0, Math.ceil(String(c.title || "").length * 6.9 + (c.filter ? 22 : 0) + (c.sortable ? 12 : 0) + 18)), hozAlign: c.align || "left", cssClass: c.cssClass || "",
         titleFormatter: () => headHtml(c),
         formatter: (cell) => {
           const r = cell.getRow().getData();
@@ -404,7 +410,7 @@
       if (st.q) p.q = st.q;
       cols.forEach((c) => {
         const f = st.filters[c.field];
-        if (!filterActive(f)) return;
+        if (!filterActive(f) || c.noChip) return;
         if (c.defaultFilter && f.values && sameVals(f.values, c.defaultFilter) && !f.text) return;   // the default is implied
         filterToParams(c, f, p);
       });
@@ -456,7 +462,7 @@
       if (st.q && !o.search) chips.push({ label: `Search: ${st.q}`, clear: () => { st.q = ""; } });
       cols.forEach((c) => {
         const f = st.filters[c.field];
-        if (!filterActive(f)) return;
+        if (!filterActive(f) || c.noChip) return;
         if (c.defaultFilter && f.values && sameVals(f.values, c.defaultFilter) && !f.text) return;
         chips.push({ label: chipLabel(c, f), clear: () => { if (c.defaultFilter) st.filters[c.field] = { values: [...c.defaultFilter] }; else delete st.filters[c.field]; } });
       });

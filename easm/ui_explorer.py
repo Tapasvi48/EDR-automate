@@ -579,7 +579,7 @@ SVC_COLS = {
     "port": tq.Col("p.port", legacy="port"),
     "proto": tq.Col("LOWER(COALESCE(p.proto,'tcp'))", legacy="proto"),
     "hostname": tq.Col("h.hostname"),
-    "service": tq.Col("LOWER(COALESCE(NULLIF(p.service,''),''))", sort="p.service", legacy="service"),
+    "service": tq.Col("LOWER(COALESCE(NULLIF(p.service,''),'unknown'))", sort="p.service", legacy="service"),
     "product": tq.Col("TRIM(COALESCE(p.product,'') || ' ' || COALESCE(p.version,''))", sort="p.product", legacy="product"),
     "response": tq.Col("p.http", sortable=False),
     "state": tq.Col("p.state", legacy="state"),
