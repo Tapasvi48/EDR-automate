@@ -310,6 +310,8 @@
     if (o.toolbarEl) { o.toolbarEl.appendChild(bar); bar.classList.add("et-wrap"); bar.style.borderBottom = "0"; bar.style.padding = "0"; }
     const $q = bar.querySelector("[data-et-q]"), $chips = bar.querySelector("[data-et-chips]"), $count = bar.querySelector("[data-et-count]");
     const $foot = wrap.querySelector("[data-et-foot]");
+    // this table's own elements only: a table nested in another's row (a detail panel) keeps its heads and checkboxes
+    const own = (sel) => [...wrap.querySelectorAll(sel)].filter((x) => x.closest(".et-wrap") === wrap);
     const placeholder = document.createElement("div");
     placeholder.className = "et-empty";
 
@@ -356,7 +358,7 @@
 
     /* ---- header painting (sort caret, filter state) */
     const paintHeads = () => {
-      wrap.querySelectorAll("[data-et-h]").forEach((h) => {
+      own("[data-et-h]").forEach((h) => {
         const c = colBy[h.dataset.etH]; if (!c) return;
         const sorted = st.sort && st.sort.field === c.field;
         h.classList.toggle("sorted", !!sorted);
@@ -364,7 +366,7 @@
         const f = st.filters[c.field];
         h.classList.toggle("filtered", filterActive(f) && !(c.defaultFilter && f.values && sameVals(f.values, c.defaultFilter) && !f.text));
       });
-      const all_ = wrap.querySelector("[data-et-all]");
+      const all_ = own("[data-et-all]")[0];
       if (all_) { const ids = pageRows.map((r) => String(selId(r))); const n = ids.filter((i) => selected.has(i)).length; all_.checked = !!ids.length && n === ids.length; all_.indeterminate = n > 0 && n < ids.length; }
     };
 
@@ -481,7 +483,7 @@
       rows.forEach((r, i) => { r.__etid = i + 1; });
       placeholder.textContent = emptyMsg();
       await tab.replaceData(rows);
-      wrap.querySelectorAll(".tabulator-row").forEach((rEl) => { const ck = rEl.querySelector("[data-et-ck]"); rEl.classList.toggle("et-sel", !!(ck && ck.checked)); });
+      own(".tabulator-row").forEach((rEl) => { const ck = rEl.querySelector("[data-et-ck]"); rEl.classList.toggle("et-sel", !!(ck && ck.checked)); });
       paintHeads(); paintFoot(); paintChips();
       if (o.onRender) o.onRender(wrap);
     };
@@ -622,6 +624,7 @@
       o.rowClick(row.getData(), e);
     });
     wrap.addEventListener("change", (e) => {
+      if (!selId || e.target.closest(".et-wrap") !== wrap) return;   // no checkbox column, or a nested table's own
       const ck = e.target.closest("[data-et-ck]");
       if (ck) {
         const id = ck.dataset.etCk, r = pageRows.find((x) => String(selId(x)) === id);
@@ -633,7 +636,7 @@
       const a = e.target.closest("[data-et-all]");
       if (a) {
         pageRows.forEach((r) => { const id = String(selId(r)); if (a.checked) selected.set(id, r); else selected.delete(id); });
-        wrap.querySelectorAll("[data-et-ck]").forEach((x) => { x.checked = a.checked; const rEl = x.closest(".tabulator-row"); if (rEl) rEl.classList.toggle("et-sel", a.checked); });
+        own("[data-et-ck]").forEach((x) => { x.checked = a.checked; const rEl = x.closest(".tabulator-row"); if (rEl) rEl.classList.toggle("et-sel", a.checked); });
         if (o.selectable && o.selectable.onChange) o.selectable.onChange([...selected.keys()], [...selected.values()]);
       }
     });
@@ -664,7 +667,7 @@
       setPage: (n) => { const pages = Math.max(1, Math.ceil(total / st.size)); st.page = Math.min(Math.max(1, +n || 1), pages); return load(); },
       selected: () => [...selected.keys()],
       selectedRows: () => [...selected.values()],
-      clearSelection: () => { selected.clear(); wrap.querySelectorAll("[data-et-ck]").forEach((x) => { x.checked = false; }); wrap.querySelectorAll(".et-sel").forEach((x) => x.classList.remove("et-sel")); paintHeads(); if (o.selectable && o.selectable.onChange) o.selectable.onChange([], []); },
+      clearSelection: () => { selected.clear(); own("[data-et-ck]").forEach((x) => { x.checked = false; }); own(".et-sel").forEach((x) => x.classList.remove("et-sel")); paintHeads(); if (o.selectable && o.selectable.onChange) o.selectable.onChange([], []); },
       rows: () => pageRows.slice(),
       total: () => total,
       exportCsv: () => {

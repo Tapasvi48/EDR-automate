@@ -157,7 +157,7 @@
     const SVC_COLS = [
       { field: "port", title: "Port", filter: "number", width: 104, render: (s) => `<a href="#qservices?port=${n0(s.port)}" class="font-mono text-[12.5px] font-medium text-fg hover:text-accent">${n0(s.port)}<span class="text-muted">/${esc(s.proto || "tcp")}</span></a>`, tooltip: (s) => `${n0(s.port)}/${s.proto || "tcp"}` },
       { field: "proto", title: "Protocol", hidden: true },
-      { field: "service", title: "Service", minWidth: 120, widthGrow: 2, render: (s) => `<span class="inline-flex items-center gap-1.5 text-fg2">${n0(s.risk) >= 80 ? `<span class="size-1.5 rounded-full bg-crit"></span>` : n0(s.risk) >= 60 ? `<span class="size-1.5 rounded-full bg-serious"></span>` : `<span class="size-1.5 rounded-full bg-border"></span>`}${esc(s.service)}</span>`, tooltip: (s) => s.service },
+      { field: "service", title: "Service", minWidth: 120, widthGrow: 2, render: (s) => `<span class="text-fg2"><span class="inline-block align-middle mr-1.5 size-1.5 rounded-full ${n0(s.risk) >= 80 ? "bg-crit" : n0(s.risk) >= 60 ? "bg-serious" : "bg-border"}"></span>${esc(s.service)}</span>`, tooltip: (s) => s.service },
       { field: "n", title: "Open", filter: "number", width: 86, align: "right", sortFirst: "desc", render: (s) => `<a href="#qservices?port=${n0(s.port)}" class="font-semibold tnum hover:text-accent">${fmt(s.n)}</a>` },
       { field: "hosts", title: "Hosts", filter: "number", width: 88, align: "right", sortFirst: "desc", render: (s) => `<span class="tnum text-fg2">${fmt(s.hosts)}</span>` },
       { field: "risk", title: "Risk", filter: "number", width: 80, align: "right", sortFirst: "desc", render: (s) => `<span class="font-semibold tnum ${riskTone(n0(s.risk))}">${n0(s.risk)}</span>` },
