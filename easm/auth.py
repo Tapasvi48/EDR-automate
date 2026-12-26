@@ -750,22 +750,43 @@ def _int(v, default, lo, hi):
         return default
 
 
+def _audit_cols():
+    from . import table_query as tq
+    return {"at": tq.Col("at"), "actor": tq.Col("actor", legacy="actor"), "role": tq.Col("role"), "via": tq.Col("via"),
+            "method": tq.Col("method"), "action": tq.Col("action"), "target": tq.Col("target"),
+            "status": tq.Col("status"), "ip": tq.Col("ip"), "detail": tq.Col("detail", sortable=False)}
+
+
+AUDIT_COLS = _audit_cols()
+
+
 @router.get("/api/easm/audit")
-def audit_list(page: str = "1", size: str = "50", q: str = "", actor: str = "", status: str = ""):
+def audit_list(request: Request, page: str = "1", size: str = "50", q: str = "", actor: str = "", status: str = ""):
+    """The audit log, newest first. Answers the console table parameters too (easm/table_query.py): f_/q_/min_/max_/
+    from_/to_<col>, sort=<col>&dir=, values=<col>&vsearch= over AUDIT_COLS."""
+    from . import table_query as tq
+    p = dict(request.query_params)
     page, size = _int(page, 1, 1, 100000), _int(size, 50, 1, 500)
-    where, prm = [], []
+    w = tq.Where()
     if q:
         like = f"%{q.strip()[:200]}%"
-        where.append("(actor LIKE ? OR action LIKE ? OR target LIKE ? OR ip LIKE ? OR detail LIKE ?)")
-        prm += [like] * 5
+        w.add("q", "(actor LIKE ? OR action LIKE ? OR target LIKE ? OR ip LIKE ? OR detail LIKE ?)", [like] * 5)
     if actor:
-        where.append("actor=?")
-        prm.append(actor)
+        w.add("actor", "actor=?", [actor])
     if status == "denied":
-        where.append("status >= 400")
+        w.add("status", "status >= 400")
     elif status == "ok":
-        where.append("status < 400")
-    sql_where = (" WHERE " + " AND ".join(where)) if where else ""
+        w.add("status", "status < 400")
+    tq.apply(w, AUDIT_COLS, p)
+    if p.get("values"):
+        try:
+            return tq.values(AUDIT_COLS, p, "FROM audit_log", w)
+        except tq.BadColumn as e:
+            raise HTTPException(400, str(e))
+    ws, prm = w.sql()
+    sql_where = " WHERE " + ws
+    order = tq.order_by(AUDIT_COLS, p)
     total = db.one(f"SELECT COUNT(*) n FROM audit_log{sql_where}", prm)["n"]
-    rows = db.rows(f"SELECT * FROM audit_log{sql_where} ORDER BY id DESC LIMIT ? OFFSET ?", prm + [size, (page - 1) * size])
+    rows = db.rows(f"SELECT * FROM audit_log{sql_where} ORDER BY {order + ', ' if order else ''}id DESC LIMIT ? OFFSET ?",
+                   prm + [size, (page - 1) * size])
     return {"rows": rows, "total": total, "page": page, "size": size}

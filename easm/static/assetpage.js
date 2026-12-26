@@ -190,70 +190,90 @@
       </div></div>`;
   }
 
-  function tabServices(h, d) {
-    const certByPort = Object.fromEntries((d.certificates || []).map((c) => [c.port, c]));
-    const q = ui.svcQ.trim().toLowerCase();
-    const all = (h.ports || []).slice().sort((a, b) => (a.state === "open" ? 0 : 1) - (b.state === "open" ? 0 : 1) || (b.risk || 0) - (a.risk || 0) || a.port - b.port);
-    const list = all.filter((p) => (ui.svcAll || p.state === "open") && (!q || [p.port, p.proto, p.service, p.product, p.version, p.extrainfo].join(" ").toLowerCase().includes(q)));
+  // services and findings tables are the shared console table (static/etable.js), mounted after the tab's HTML lands
+  const svcRows = (h) => (h.ports || []).slice().filter((p) => ui.svcAll || p.state === "open")
+    .sort((a, b) => (a.state === "open" ? 0 : 1) - (b.state === "open" ? 0 : 1) || (b.risk || 0) - (a.risk || 0) || a.port - b.port);
+  function tabServices(h) {
+    const all = h.ports || [];
     const nOther = all.filter((p) => p.state !== "open").length;
+    return `<div class="space-y-3 anim">
+      <div class="card px-4 py-2.5 flex flex-wrap items-center gap-3">
+        <label class="inline-flex items-center gap-2 text-[12.5px] text-fg2"><input type="checkbox" data-ap-chk="svcAll" ${ui.svcAll ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Include closed, claimed and unverified <span class="text-muted tnum">(${nOther})</span></label>
+        <span class="ml-auto text-[12px] text-muted tnum">${svcRows(h).length} of ${all.length}</span></div>
+      <div class="card overflow-hidden"><div data-ap-tbl="services"></div></div></div>`;
+  }
+  function mountServices(el_, h, d) {
+    const certByPort = Object.fromEntries((d.certificates || []).map((c) => [c.port, c]));
     const tlsCell = (p) => { const c = certByPort[p.port]; const t = jparse(p.tls, null);
       if (!c && !t) return `<span class="text-muted">—</span>`;
       return `<button data-ap-tab="certs" class="inline-flex items-center gap-1.5 hover:text-accent">${gradePill((c && c.grade) || (t && t.grade) || "")}<span class="text-[11.5px] ${daysCls(c && c.days)}">${c ? esc(daysTxt(c.days)) : "TLS"}</span></button>`; };
-    return `<div class="space-y-3 anim">
-      <div class="card px-4 py-2.5 flex flex-wrap items-center gap-3">
-        <div class="relative w-full sm:w-[300px]">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input data-ap-in="svcQ" value="${esc(ui.svcQ)}" placeholder="Filter port, service, product…" class="h-8 w-full pl-8 pr-3 rounded-lg border border-border bg-surface text-[12.5px] outline-none focus:border-accent"/></div>
-        <label class="inline-flex items-center gap-2 text-[12.5px] text-fg2"><input type="checkbox" data-ap-chk="svcAll" ${ui.svcAll ? "checked" : ""} class="size-4 accent-[#2f6bed]"/>Include closed, claimed and unverified <span class="text-muted tnum">(${nOther})</span></label>
-        <span class="ml-auto text-[12px] text-muted tnum">${list.length} of ${all.length}</span></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[1080px] text-[12.5px]">
-        <thead><tr class="border-b border-border text-left text-muted text-[11.5px]"><th class="pl-4 pr-2 py-2.5 font-medium">Port</th><th class="px-2 py-2.5 font-medium">State</th><th class="px-2 py-2.5 font-medium">Service</th><th class="px-2 py-2.5 font-medium">Product / version</th><th class="px-2 py-2.5 font-medium">TLS</th><th class="px-2 py-2.5 font-medium">Risk</th><th class="px-2 py-2.5 font-medium">Evidence</th><th class="px-2 py-2.5 font-medium">First seen</th><th class="pl-2 pr-4 py-2.5 font-medium">Last seen</th></tr></thead>
-        <tbody>${list.map((p) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40 ${p.state === "open" ? "" : "opacity-70"}">
-          <td class="pl-4 pr-2 py-2.5 whitespace-nowrap"><span class="font-mono font-semibold">${p.port}</span><span class="text-muted">/${esc(p.proto || "tcp")}</span>${p.baselined ? "" : ` <span class="text-[10px] font-semibold text-warn ml-1">NEW</span>`}</td>
-          <td class="px-2 py-2.5">${portStatePill(p.state)}</td>
-          <td class="px-2 py-2.5 font-medium">${esc(svcName(p))}</td>
-          <td class="px-2 py-2.5 text-fg2"><span class="block max-w-[300px] truncate" title="${esc([p.product, p.version, p.extrainfo].filter(Boolean).join(" "))}">${esc([p.product, p.version].filter(Boolean).join(" ") || "—")}${p.extrainfo ? ` <span class="text-muted">(${esc(p.extrainfo)})</span>` : ""}</span></td>
-          <td class="px-2 py-2.5 whitespace-nowrap">${tlsCell(p)}</td>
-          <td class="px-2 py-2.5">${riskPill(p.risk || 0)}</td>
-          <td class="px-2 py-2.5">${evPill(p)}</td>
-          <td class="px-2 py-2.5 text-muted whitespace-nowrap" title="${esc(dt(p.first_seen))}">${esc(dform(p.first_seen))}</td>
-          <td class="pl-2 pr-4 py-2.5 text-muted whitespace-nowrap" title="${esc(dt(p.last_seen))}">${esc(rel(p.last_seen))}</td></tr>`).join("")
-          || `<tr><td colspan="9">${emptyRow(q ? "No service matches this filter." : "No open services recorded.", "plugs")}</td></tr>`}</tbody></table></div></div></div>`;
+    easmTable(el_, { key: "assetpage.services", data: svcRows(h), exportName: `services-${h.ip}`, searchPlaceholder: "Filter port, service, product…", maxHeight: "calc(100vh - 300px)",
+      empty: "No open services recorded.",
+      columns: [
+        { field: "port", title: "Port", filter: "number", width: 110, render: (p) => `<span class="font-mono font-semibold">${p.port}</span><span class="text-muted">/${esc(p.proto || "tcp")}</span>${p.baselined ? "" : ` <span class="text-[10px] font-semibold text-warn ml-1">NEW</span>`}` },
+        { field: "state", title: "State", width: 110, render: (p) => portStatePill(p.state) },
+        { field: "service", title: "Service", width: 140, value: svcName, render: (p) => `<span class="font-medium">${esc(svcName(p))}</span>` },
+        { field: "product", title: "Product", filter: "text", widthGrow: 2, minWidth: 180, value: (p) => [p.product, p.version].filter(Boolean).join(" "),
+          render: (p) => `<span class="text-fg2">${esc([p.product, p.version].filter(Boolean).join(" ") || "—")}${p.extrainfo ? ` <span class="text-muted">${esc(p.extrainfo)}</span>` : ""}</span>`,
+          tooltip: (p) => [p.product, p.version, p.extrainfo].filter(Boolean).join(" ") },
+        { field: "tls", title: "TLS", width: 140, value: (p) => { const c = certByPort[p.port], t = jparse(p.tls, null); return (c && c.grade) || (t && t.grade) || ""; }, render: tlsCell },
+        { field: "risk", title: "Risk", filter: "number", width: 100, render: (p) => riskPill(p.risk || 0) },
+        { field: "evidence", title: "Evidence", width: 130, value: evOf, render: (p) => evPill(p) },
+        { field: "first_seen", title: "First seen", filter: "date", width: 120, render: (p) => `<span class="text-muted" title="${esc(dt(p.first_seen))}">${esc(dform(p.first_seen))}</span>` },
+        { field: "last_seen", title: "Last seen", filter: "date", width: 110, render: (p) => `<span class="text-muted" title="${esc(dt(p.last_seen))}">${esc(rel(p.last_seen))}</span>` },
+      ] });
   }
 
+  const vulnRows = (h) => (h.vulns || []).filter((v) => (!ui.vStatus || v.status === ui.vStatus) && (!ui.vSev || v.severity === ui.vSev))
+    .sort((a, b) => (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0) || (b.kev || 0) - (a.kev || 0) || (b.cvss || 0) - (a.cvss || 0));
+  function mountVulns(el_, h, v) {
+    const stSel = (x) => `<select data-ap-st="${x.id}" aria-label="Status of ${esc(x.vuln_id || x.name)}" class="h-7 rounded-md border border-border bg-surface text-[12px] px-1.5 outline-none focus:border-accent ${x.status === "open" ? "text-crit" : x.status === "fixed" ? "text-good" : "text-fg2"}">${Object.entries(ST_LABEL).map(([k, l]) => `<option value="${k}" ${x.status === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+    const paintBulk = () => { const b = v.querySelector("[data-ap-bulk]"); if (!b) return; b.classList.toggle("hidden", !ui.vSel.size); const n = b.querySelector("[data-ap-bulkn]"); if (n) n.textContent = `${ui.vSel.size} selected`; };
+    easmTable(el_, { key: "assetpage.vulns", data: vulnRows(h), exportName: `findings-${h.ip}`, maxHeight: "calc(100vh - 320px)",
+      empty: ui.vStatus === "open" && !ui.vSev ? "No open findings on this address." : "No findings match these filters.",
+      selectable: { id: (x) => x.id, initial: [...ui.vSel], onChange: (ids) => { ui.vSel = new Set(ids.map(Number)); paintBulk(); } },
+      rowClick: (x) => openVuln(x),
+      columns: [
+        { field: "severity", title: "Severity", width: 105, sortValue: (x) => SEV_RANK[x.severity] || 0, render: (x) => sevPill(x.severity) },
+        { field: "name", title: "Finding", filter: "text", widthGrow: 3, minWidth: 260, value: (x) => x.name || x.vuln_id,
+          render: (x) => { const cve = /^CVE-/i.test(x.vuln_id || ""); return `${x.kev ? kev() : ""}<span class="font-medium">${esc(x.name || x.vuln_id)}</span> <span class="text-[11.5px] text-muted font-mono">${esc(cve ? x.vuln_id.toUpperCase() : shorten(x.vuln_id, 40))}</span>`; },
+          tooltip: (x) => `${x.name || ""} — ${x.vuln_id || ""}` },
+        { field: "vuln_id", title: "Identifier", filter: "text", width: 150, hidden: true },
+        { field: "cvss", title: "CVSS", filter: "number", width: 92, align: "right", render: (x) => x.cvss ? `<span class="tnum">${esc(String(x.cvss))}</span>` : '<span class="text-muted">—</span>' },
+        { field: "port", title: "Port", width: 80, render: (x) => x.port ? `<span class="font-mono">:${x.port}</span>` : `<span class="text-muted">—</span>` },
+        { field: "exploit", title: "Exploitability", width: 136, value: (x) => x.kev ? "Known exploited" : x.epss >= 0.5 ? "EPSS ≥ 50%" : x.epss >= 0.1 ? "EPSS ≥ 10%" : x.epss ? "EPSS < 10%" : "No data",
+          sortValue: (x) => (x.kev ? 2 : 0) + (x.epss || 0),
+          render: (x) => x.kev ? `<span class="text-crit font-medium">Known exploited</span>` : x.epss ? `<span class="${x.epss >= 0.5 ? "text-crit" : x.epss >= 0.1 ? "text-warn" : "text-muted"}">EPSS ${(x.epss * 100).toFixed(1)}%</span>` : `<span class="text-muted">—</span>` },
+        { field: "evidence", title: "Evidence", width: 112, value: evOf, render: (x) => evPill(x) },
+        { field: "first_seen", title: "First seen", filter: "date", width: 112, render: (x) => `<span class="text-muted" title="${esc(dt(x.first_seen))}">${esc(dform(x.first_seen))}</span>` },
+        { field: "last_seen", title: "Last seen", filter: "date", width: 104, render: (x) => `<span class="text-muted" title="${esc(dt(x.last_seen))}">${esc(rel(x.last_seen))}</span>` },
+        { field: "status", title: "Status", width: 132, labels: ST_LABEL, render: stSel, csv: (x) => ST_LABEL[x.status] || x.status },
+      ] });
+  }
+  function mountTables(v) {
+    const { h, d } = cache; if (!h) return;
+    const sv = v.querySelector('[data-ap-tbl="services"]'); if (sv) mountServices(sv, h, d);
+    const vt = v.querySelector('[data-ap-tbl="vulns"]'); if (vt) mountVulns(vt, h, v);
+  }
   function tabVulns(h) {
     const all = h.vulns || [];
     const stN = (s) => all.filter((v) => (s ? v.status === s : true)).length;
-    const list = all.filter((v) => (!ui.vStatus || v.status === ui.vStatus) && (!ui.vSev || v.severity === ui.vSev))
-      .sort((a, b) => (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0) || (b.kev || 0) - (a.kev || 0) || (b.cvss || 0) - (a.cvss || 0));
+    const list = vulnRows(h);
     [...ui.vSel].forEach((id) => { if (!list.some((v) => v.id === id)) ui.vSel.delete(id); });
     const sevN = (s) => all.filter((v) => v.severity === s && (!ui.vStatus || v.status === ui.vStatus)).length;
     const seg = (k, l, n) => `<button data-ap-vst="${k}" class="h-7 px-3 rounded-md text-[12px] font-medium inline-flex items-center gap-1.5 ${ui.vStatus === k ? "bg-surface text-fg shadow-sm border border-border" : "text-fg2 hover:text-fg"}">${l}<span class="tnum text-[11px] text-muted">${n}</span></button>`;
     const sevBtn = (s) => `<button data-ap-sev="${s}" class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full border text-[12px] ${ui.vSev === s ? "border-accent/50 bg-accent/10 text-accent" : "border-border bg-surface text-fg2 hover:border-borderStrong"}"><span class="size-2 rounded-full ${SEV_BG[s]}"></span><span class="capitalize">${s}</span><span class="tnum text-[11px] opacity-70">${sevN(s)}</span></button>`;
-    const stSel = (v) => `<select data-ap-st="${v.id}" aria-label="Status of ${esc(v.vuln_id || v.name)}" class="h-7 rounded-md border border-border bg-surface text-[12px] px-1.5 outline-none focus:border-accent ${v.status === "open" ? "text-crit" : v.status === "fixed" ? "text-good" : "text-fg2"}">${Object.entries(ST_LABEL).map(([k, l]) => `<option value="${k}" ${v.status === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
-    const allOn = list.length && list.every((v) => ui.vSel.has(v.id));
     return `<div class="space-y-3 anim">
       <div class="card px-4 py-2.5 flex flex-wrap items-center gap-3">
         <div class="inline-flex items-center gap-0.5 rounded-lg bg-surface2 p-0.5">${seg("open", "Open", stN("open"))}${seg("in-progress", "In progress", stN("in-progress"))}${seg("accepted", "Accepted", stN("accepted"))}${seg("fixed", "Fixed", stN("fixed"))}${seg("", "All", stN(""))}</div>
         <div class="flex flex-wrap items-center gap-1.5">${["critical", "high", "medium", "low", "info"].map(sevBtn).join("")}</div>
       </div>
       <div data-ap-bulk class="${ui.vSel.size ? "" : "hidden"} card px-4 py-2 flex flex-wrap items-center gap-2 border-accent/40 bg-accent/5">
-        <span class="text-[12.5px] font-medium tnum">${ui.vSel.size} selected</span><span class="text-[12px] text-muted">Set status:</span>
+        <span data-ap-bulkn class="text-[12.5px] font-medium tnum">${ui.vSel.size} selected</span><span class="text-[12px] text-muted">Set status:</span>
         ${Object.entries(ST_LABEL).map(([k, l]) => `<button data-ap-bulkst="${k}" class="btn btn-ghost h-7 px-2.5 text-[12px]">${l}</button>`).join("")}
         <input data-ap-remark placeholder="Remark (optional)" maxlength="500" class="h-7 flex-1 min-w-[160px] rounded-md border border-border bg-surface px-2 text-[12px] outline-none focus:border-accent"/>
         <button data-ap-bulkclear class="text-[12px] text-muted hover:text-fg">Clear</button></div>
-      <div class="card overflow-hidden"><div class="overflow-x-auto"><table class="w-full min-w-[1080px] text-[12.5px]">
-        <thead><tr class="border-b border-border text-left text-muted text-[11.5px]"><th class="pl-4 pr-1 py-2.5 w-8"><input type="checkbox" data-ap-selall ${allOn ? "checked" : ""} aria-label="Select all" class="size-4 accent-[#2f6bed]"/></th><th class="px-2 py-2.5 font-medium w-[92px]">Severity</th><th class="px-2 py-2.5 font-medium">Finding</th><th class="px-2 py-2.5 font-medium w-[70px]">Port</th><th class="px-2 py-2.5 font-medium w-[110px]">Exploitability</th><th class="px-2 py-2.5 font-medium w-[86px]">Evidence</th><th class="px-2 py-2.5 font-medium w-[90px]">First seen</th><th class="px-2 py-2.5 font-medium w-[90px]">Last seen</th><th class="pl-2 pr-4 py-2.5 font-medium w-[140px]">Status</th></tr></thead>
-        <tbody>${list.map((v) => { const cve = /^CVE-/i.test(v.vuln_id || ""); return `<tr data-ap-vrow="${v.id}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
-          <td class="pl-4 pr-1 py-2.5"><input type="checkbox" data-ap-sel="${v.id}" ${ui.vSel.has(v.id) ? "checked" : ""} aria-label="Select" class="size-4 accent-[#2f6bed]"/></td>
-          <td class="px-2 py-2.5">${sevPill(v.severity)}</td>
-          <td class="px-2 py-2.5 min-w-0"><div class="font-medium leading-snug">${v.kev ? kev() : ""}${esc(v.name || v.vuln_id)}</div>
-            <div class="text-[11.5px] text-muted mt-0.5 flex flex-wrap gap-x-2">${cve ? `<span class="font-mono">${esc(v.vuln_id.toUpperCase())}</span>` : `<span class="font-mono">${esc(shorten(v.vuln_id, 40))}</span>`}${v.cvss ? `<span>CVSS ${esc(String(v.cvss))}</span>` : ""}${v.category ? `<span>${esc(v.category)}</span>` : ""}</div></td>
-          <td class="px-2 py-2.5">${v.port ? `<span class="font-mono">:${v.port}</span>` : `<span class="text-muted">—</span>`}</td>
-          <td class="px-2 py-2.5 whitespace-nowrap">${v.kev ? `<span class="text-crit font-medium">Known exploited</span>` : v.epss ? `<span class="${v.epss >= 0.5 ? "text-crit" : v.epss >= 0.1 ? "text-warn" : "text-muted"}">EPSS ${(v.epss * 100).toFixed(1)}%</span>` : `<span class="text-muted">—</span>`}</td>
-          <td class="px-2 py-2.5">${evPill(v)}</td>
-          <td class="px-2 py-2.5 text-muted whitespace-nowrap" title="${esc(dt(v.first_seen))}">${esc(dform(v.first_seen))}</td>
-          <td class="px-2 py-2.5 text-muted whitespace-nowrap" title="${esc(dt(v.last_seen))}">${esc(rel(v.last_seen))}</td>
-          <td class="pl-2 pr-4 py-2.5" data-ap-stcell>${stSel(v)}</td></tr>`; }).join("")
-          || `<tr><td colspan="9">${emptyRow(ui.vStatus === "open" && !ui.vSev ? "No open findings on this address." : "No findings match these filters.")}</td></tr>`}</tbody></table></div></div>
+      <div class="card overflow-hidden"><div data-ap-tbl="vulns"></div></div>
       <div class="text-[11.5px] text-muted px-1">Risk accepted findings are never closed or reopened by a scan. Click a row for the full finding, evidence and remediation.</div></div>`;
   }
 
@@ -446,6 +466,7 @@
       ${tabBar(d, tab)}
       <div data-ap-body>${body(tab)}</div></div>`;
     wire(v);
+    mountTables(v);
     // on a narrow screen the tab strip scrolls: bring the open tab into view
     const strip = v.querySelector("[role=tablist]"), on = strip && strip.querySelector(".asset-tab.active");
     if (strip && on && strip.scrollWidth > strip.clientWidth) strip.scrollLeft = Math.max(0, on.offsetLeft - 24);
@@ -467,6 +488,7 @@
     const b = v.querySelector("[data-ap-body]"); if (!b) return;
     const tab = (state.routeQuery || {}).tab || "overview";
     b.innerHTML = body(tab);
+    mountTables(v);
   }
 
   function wire(v) {
