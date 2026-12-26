@@ -67,7 +67,7 @@
     if (typeof viewStale === "function" && viewStale(v)) return;
     const seeds = tg.rows || [];
     let counts = q.counts || {};
-    const pill = (c) => { const k = CONF[c.confidence] || CONF.low; return `<span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium tnum" style="background:${k[0]};color:${k[1]}">${c.score}<span class="capitalize">· ${esc(c.confidence)}</span></span>`; };
+    const pill = (c) => { const k = CONF[c.confidence] || CONF.low; return `<span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-px text-[12px] font-medium tnum" style="background:${k[0]};color:${k[1]}">${c.score}<span class="capitalize">· ${esc(c.confidence)}</span></span>`; };
     const reasonList = (c) => (c.reasons || []).map((r) => `<li class="flex items-start gap-2 py-1"><span class="text-muted mt-0.5">${ph(PIVOT_ICON[r.pivot] || "dot", "text-[13px]")}</span>
         <span class="min-w-0"><span class="font-medium text-[#17181c]">${esc(r.label)}</span> <span class="text-[11.5px] text-muted tnum">+${Math.round(r.weight * 100)}</span><br><span class="text-[12.5px] text-[#3c4048]">${esc(r.detail)}</span></span></li>`).join("");
     const actions = (c) => c.status === "pending"
@@ -92,7 +92,7 @@
       { field: "confidence", title: "Level", width: 110, hidden: true, labels: { high: "High", medium: "Medium", low: "Low" } },
       { field: "reasons", title: "Top reasons", widthGrow: 2, minWidth: 220, sortable: false, values: (c) => (c.reasons || []).map((r) => r.pivot),
         csv: (c) => (c.reasons || []).map((r) => r.label).join("; "), tooltip: (c) => (c.reasons || []).map((r) => r.label).join(" · "),
-        render: (c) => (c.reasons || []).slice(0, 3).map((r) => `<span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] bg-[#eef1f6] text-[#3c4048] mr-1">${esc(r.label)}</span>`).join("") || `<span class="text-muted">—</span>` },
+        render: (c) => (c.reasons || []).slice(0, 3).map((r) => `<span class="inline-flex items-center rounded-md px-1.5 py-px text-[11px] bg-[#eef1f6] text-[#3c4048] mr-1">${esc(r.label)}</span>`).join("") || `<span class="text-muted">—</span>` },
       { field: "status", title: "Status", width: 140, filterParam: "status", labels: STATUS_LABEL, render: (c) => esc(STATUS_LABEL[c.status] || c.status) },
       { field: "first_seen", title: "First proposed", filter: "date", width: 140, hidden: true, render: (c) => `<span class="whitespace-nowrap">${dshort(c.first_seen)}</span>` },
       { field: "last_seen", title: "Last proposed", filter: "date", width: 140, render: (c) => `<span class="whitespace-nowrap text-fg2">${dshort(c.last_seen)}</span>` },

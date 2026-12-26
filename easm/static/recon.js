@@ -32,14 +32,6 @@
     }
     return o.url || o.host || o.description || o.technology || o.name || o.tenant || o.profile_name || o.email || raw;
   }
-  function valueCell(r) {
-    const v = String(shown(r));
-    const raw = r.data == null ? "" : String(r.data);
-    const body = isUrl(v) ? `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${esc(v)}</a>` : esc(v);
-    // a shortened value must still be readable in full: the hover carries the whole event payload
-    const title = (raw.startsWith("{") && v !== raw) ? `${v} — ${raw}` : v;
-    return `<span class="inline-block max-w-[420px] truncate align-bottom" title="${esc(title)}">${body}</span>`;
-  }
   const evPill = (ev) => {
     const active = /active/.test(String(ev || ""));
     return `<span class="inline-flex items-center gap-1 text-[12px] ${active ? "text-good" : "text-muted"}" title="${active ? "Found by a BBOT module that contacted the target" : "Found in public sources — the target was not contacted"}">${ph(active ? "pulse" : "binoculars", "text-[13px]")}${active ? "Active" : "Passive"}</span>`;
@@ -62,7 +54,8 @@
     const COLS = [
       { field: "type", title: "Kind", width: 190, filterParam: "type", labels: tlabels,
         render: (r) => `<span class="inline-flex items-center gap-1.5 whitespace-nowrap">${ph(icon(r.type), "text-[14px] text-muted")}${esc(label(r.type))}</span>`, csv: (r) => label(r.type) },
-      { field: "data", title: "What was found", filter: "text", widthGrow: 3, minWidth: 260, render: valueCell, csv: (r) => shown(r),
+      { field: "data", title: "What was found", filter: "text", widthGrow: 3, minWidth: 260, csv: (r) => shown(r),
+        render: (r) => { const v = String(shown(r)); return isUrl(v) ? `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${esc(v)}</a>` : esc(v); },
         tooltip: (r) => { const v = String(shown(r)), raw = r.data == null ? "" : String(r.data); return raw.startsWith("{") && v !== raw ? `${v} — ${raw}` : v; } },
       { field: "host", title: "Host", width: 200, render: (r) => r.host ? `<span class="font-mono text-[12px] text-fg2">${esc(r.host)}</span>` : `<span class="text-muted">—</span>` },
       { field: "seed", title: "Seed", width: 160 },

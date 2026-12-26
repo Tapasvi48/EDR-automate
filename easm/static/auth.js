@@ -287,7 +287,7 @@ async function usersView(v) {
   const USER_COLS = [
     { field: "username", title: "User", filter: "text", widthGrow: 3, minWidth: 220, tooltip: (u) => `${u.username} — ${subOf(u)}`,
       render: (u) => `<span class="inline-flex items-center gap-2 min-w-0 max-w-full"><span class="size-6 rounded-full grid place-items-center text-[11px] font-semibold uppercase shrink-0" style="background:#eef3fb;color:#2f6bed">${esc(u.username.slice(0, 1))}</span>
-        <span class="font-medium text-fg truncate">${esc(u.username)}${isMe(u) ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</span><span class="text-[11.5px] text-muted truncate">${esc(subOf(u))}</span></span>` },
+        <span class="font-medium text-fg shrink-0">${esc(u.username)}${isMe(u) ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</span><span class="text-[11.5px] text-muted truncate min-w-0">${esc(subOf(u))}</span></span>` },
     { field: "role", title: "Role", width: 150, labels: Object.fromEntries(Object.entries(ROLE_INFO).map(([k, x]) => [k, x[0]])), csv: (u) => (ROLE_INFO[u.role] || [u.role])[0],
       render: (u) => isMe(u) ? rolePill(u.role) : `<select data-role="${u.id}" class="h-7 rounded-md border border-border bg-white px-2 text-[12.5px] outline-none focus:border-[#2f6bed] w-full max-w-[130px]" aria-label="Role of ${esc(u.username)}">${data.roles.map((r) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select>` },
     { field: "door", title: "Signs in with", width: 170, value: (u) => (u.sso_subject ? "directory" : "password"), labels: { directory: "Directory", password: "Password" },

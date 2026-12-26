@@ -300,7 +300,7 @@
           { field: "value", title: "Domain", filter: "text", widthGrow: 2, minWidth: 240, tooltip: (x) => `${x.value} — observed ${fmt(x.hosts || 0)}, ${fmt(x.subdomains || 0)} sub-domains`,
             render: (x) => `<button data-sufgo="${x.id}" class="font-mono text-[13px] hover:underline text-left" style="color:${INK}">${esc(x.value)}</button> <span class="text-[11.5px] font-medium" style="color:${INDIGO}">Obs: ${fmt(x.hosts || 0)}&ensp;Ins: ${fmt(x.subdomains || 0)}</span> ${certNote(x.cert_days)}` },
           { field: "tags", title: "Tags", width: 170, sortable: false, values: (x) => x.tags || [], csv: (x) => (x.tags || []).join("; "), render: (x) => tagsCell(x.tags) },
-          { field: "subdomains", title: "Sub Domain", filter: "number", width: 120, value: (x) => x.subdomains || 0, render: (x) => `<button data-sufsub="${x.id}" class="hover:underline tnum" style="color:${INDIGO}">${fmt(x.subdomains || 0)}</button>` },
+          { field: "subdomains", title: "Sub Domain", filter: "number", width: 140, value: (x) => x.subdomains || 0, render: (x) => `<button data-sufsub="${x.id}" class="hover:underline tnum" style="color:${INDIGO}">${fmt(x.subdomains || 0)}</button>` },
           { field: "cert_days", title: "Certificate days left", filter: "number", width: 150, hidden: true },
           { field: "expiry", title: "Domain Expiry", width: 160, value: (x) => (x._w && x._w.expiry) || "", render: (x) => wcell(x, "expiry") },
           { field: "registrar", title: "Registrant Details", width: 200, value: (x) => (x._w && x._w.registrar) || "", render: (x) => wcell(x, "registrar") },

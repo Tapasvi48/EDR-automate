@@ -198,6 +198,12 @@
     if (danger) danger.insertAdjacentHTML("beforebegin", ref); else root.querySelector(":scope > .space-y-5")?.insertAdjacentHTML("beforeend", ref);
     const refTable = root.querySelector("#st-ref-table") ? easmTable(root.querySelector("#st-ref-table"), {
       key: "settings.all", data: cat.settings, exportName: "settings", search: false, maxHeight: "560px", empty: "No setting matches.",
+      // a chip removed on the table (search or "Changed") clears the page's own search box / "Changed only" too
+      onChange: (st) => { const q_ = root.querySelector("#st-q"), o_ = root.querySelector("#st-only"); if (!q_ || !o_) return;
+        let moved = false;
+        if (!st.q && q_.value.trim()) { q_.value = ""; moved = true; }
+        if (o_.checked && !(st.filters.changed && st.filters.changed.values && st.filters.changed.values.length)) { o_.checked = false; moved = true; }
+        if (moved) q_.dispatchEvent(new Event("input")); },
       searchText: (r) => `${r.key} ${r.what || ""} ${r.group}`,
       columns: [
         { field: "group", title: "Group", width: 170 },

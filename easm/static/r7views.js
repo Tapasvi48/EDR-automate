@@ -120,7 +120,7 @@
       const sel = state.r7seedSel = state.r7seedSel instanceof Set ? state.r7seedSel : new Set();
       const repeatOf = (r) => r.schedule_minutes ? (r.schedule_minutes % 1440 === 0 ? `Every ${plural(r.schedule_minutes / 1440, "day")}` : `Every ${plural(Math.round(r.schedule_minutes / 60), "hour")}`) : "Manual";
       const COLS = [
-        { field: "value", title: "Seed", filter: "text", widthGrow: 2, minWidth: 200, tooltip: (r) => [r.value, r.label && r.label !== r.value ? r.label : "", fromAsn(r) ? r.note : ""].filter(Boolean).join(" — "),
+        { field: "value", title: "Seed", filter: "text", frozen: true, width: 200, tooltip: (r) => [r.value, r.label && r.label !== r.value ? r.label : "", fromAsn(r) ? r.note : ""].filter(Boolean).join(" — "),
           render: (r) => `<button data-seed-open="${r.id}" class="font-mono text-left text-accent hover:underline truncate max-w-full" title="Open seed details">${esc(r.value)}</button>${fromAsn(r) ? ` <span class="text-[11px] text-muted">${esc((r.note || "").replace(/^Expanded from (\S+).*/, "from $1"))}</span>` : ""}` },
         { field: "type", title: "Type", width: 140, value: typeOf },
         { field: "prefix", title: "Subnet size", width: 130, value: (r) => (prefixOf(r) == null ? "" : "/" + prefixOf(r)), sortValue: (r) => prefixOf(r) ?? 999, hidden: true },
