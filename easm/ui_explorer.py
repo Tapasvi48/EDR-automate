@@ -1187,6 +1187,16 @@ _WEB_CSV = [("IP", "ip"), ("Port", "port"), ("Scheme", "scheme"), ("URL", "url")
             ("TLS grade", "tls_grade"), ("First seen", "first_seen"), ("Last seen", "last_seen")]
 
 
+# console table columns of /explore/web (the Technologies page's service list)
+WEBX_COLS = {
+    "ip": tq.Col("w.ip", sort="h.ip_num", text="w.ip || ' ' || COALESCE(h.hostname,'')"),
+    "port": tq.Col("w.port"), "scheme": tq.Col("w.scheme"), "status": tq.Col("w.status"), "title": tq.Col("w.title"),
+    "server": tq.Col("w.server"), "techs": tq.Col("w.tech", sortable=False), "tls_grade": tq.Col("w.tls_grade"),
+    "hostname": tq.Col("h.hostname"), "asn": tq.Col("h.asn", label="h.asn_holder"),
+    "first_seen": tq.Col("w.first_seen"), "last_seen": tq.Col("w.last_seen"),
+}
+
+
 @router.get("/api/easm/explore/web")
 def explore_web(request: Request):
     """Web services, optionally only those running the picked technologies (?tech=a|b, match=any|all)."""
@@ -1207,12 +1217,16 @@ def explore_web(request: Request):
                 like = f"%{val}%"
                 sql, prm = "(w.ip LIKE ? OR w.title LIKE ? OR w.server LIKE ? OR w.tech LIKE ? OR w.url LIKE ? OR h.hostname LIKE ?)", [like] * 6
         w.add("q", sql, prm)
-    s, prm = w.sql()
+    tq.apply(w, WEBX_COLS, p)
     frm = "FROM web w LEFT JOIN hosts h ON h.ip=w.ip"
-    sort = {"ip": "h.ip_num", "port": "w.port", "title": "w.title", "server": "w.server", "last_seen": "w.last_seen"}.get(str(p.get("sort") or ""), "h.ip_num")
+    if p.get("values"):
+        return _values_or_400(WEBX_COLS, p, frm, w)
+    s, prm = w.sql()
+    sort = {"ip": "h.ip_num", "port": "w.port", "title": "w.title", "server": "w.server", "last_seen": "w.last_seen"}.get(str(p.get("sort") or ""))
     d = "DESC" if str(p.get("dir") or "").lower() == "desc" else "ASC"
+    order = f"{sort} {d}" if sort else (tq.order_by(WEBX_COLS, p) or "h.ip_num ASC")
     sel = f"""SELECT w.ip, w.port, w.scheme, w.url, w.status, w.title, w.server, w.tech, w.tls_grade, w.first_seen, w.last_seen,
-                    h.hostname, h.asn {frm} WHERE {s} ORDER BY {sort} {d}, w.ip, w.port"""
+                    h.hostname, h.asn {frm} WHERE {s} ORDER BY {order}, w.ip, w.port"""
 
     def techs_of(r):
         try:

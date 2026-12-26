@@ -1030,29 +1030,29 @@ async function openHost(ip) {
         const wireVt = () => { const b = $("[data-vt-refresh]", body); if (b) b.onclick = () => vtRefresh(b, (vt) => { h.intel = { ...(h.intel || {}), virustotal: vt }; if (!body.isConnected) return; $("#vt-slot", body).innerHTML = vtCard(ip, vt); wireVt(); }); };
         wireVt();
       } else if (t === "ports") {
-        const COLS = `<th class="pl-5 pr-2 py-3">State</th><th class="px-2 py-3">Port</th><th class="px-2 py-3">Service</th><th class="px-2 py-3">Product / version</th><th class="px-2 py-3">TLS</th><th class="px-2 py-3">Risk</th><th class="px-2 py-3">Observed by</th><th class="px-2 py-3">Seen</th>`;
-        const prows = (list) => list.map((p) => `<tr class="border-b border-border/50 last:border-0 asset-row ${p.state === "open" ? "" : "opacity-60"}">
-              <td class="pl-5 pr-2 py-3">${portStatePill(p.state || "closed")}</td>
-              <td class="px-2 py-3 font-semibold font-mono">${p.port}/${esc(p.proto)} ${p.baselined ? "" : '<span class="text-[10px] text-warn ml-1">NEW</span>'}</td>
-              <td class="px-2 py-3 text-fg2">${esc(p.service || "—")}</td>
-              <td class="px-2 py-3 text-fg2">${esc([p.product, p.version].filter(Boolean).join(" ") || "—")}</td>
-              <td class="px-2 py-3">${p.tls ? gradePill(jparse(p.tls, {}).grade) : '<span class="text-muted">—</span>'}</td>
-              <td class="px-2 py-3">${riskPill(p.risk)}</td>
-              <td class="px-2 py-3">${srcCell(p, "max-w-[180px]")}</td>
-              <td class="px-2 py-3 text-muted whitespace-nowrap">${rel(p.last_seen)}</td></tr>`).join("");
-        const shell = (title, note, list, tone) => `<div class="card overflow-hidden">
+        const PCOLS = [
+          { field: "state", title: "State", width: 110, value: (p) => p.state || "closed", render: (p) => portStatePill(p.state || "closed") },
+          { field: "port", title: "Port", filter: "number", width: 110, render: (p) => `<span class="font-semibold font-mono">${p.port}/${esc(p.proto)}</span>${p.baselined ? "" : ' <span class="text-[10px] text-warn">NEW</span>'}` },
+          { field: "service", title: "Service", width: 140, render: (p) => `<span class="text-fg2">${esc(p.service || "—")}</span>` },
+          { field: "product", title: "Product / version", filter: "text", widthGrow: 2, minWidth: 160, value: (p) => [p.product, p.version].filter(Boolean).join(" "), render: (p) => `<span class="text-fg2">${esc([p.product, p.version].filter(Boolean).join(" ") || "—")}</span>` },
+          { field: "tls", title: "TLS", width: 80, value: (p) => (p.tls ? jparse(p.tls, {}).grade || "" : ""), render: (p) => p.tls ? gradePill(jparse(p.tls, {}).grade) : '<span class="text-muted">—</span>' },
+          { field: "risk", title: "Risk", filter: "number", width: 90, render: (p) => riskPill(p.risk) },
+          { field: "source", title: "Observed by", width: 190, values: (p) => p.engines || [], render: (p) => `<span class="inline-flex items-center gap-1">${srcCell(p, "max-w-[180px]")}</span>` },
+          { field: "last_seen", title: "Seen", filter: "date", width: 100, render: (p) => `<span class="text-muted">${rel(p.last_seen)}</span>` },
+        ];
+        const shell = (id, title, note, list, tone) => `<div class="card overflow-hidden">
           <div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center gap-x-3 gap-y-1">
             <span class="text-[13.5px] font-medium">${title} <span class="text-muted font-normal">· ${list.length}</span></span>
-            <span class="text-[11.5px] ${tone}">${note}</span></div>
-          <div class="overflow-x-auto"><table class="text-[12.5px]"><thead><tr class="border-b border-border">${COLS}</tr></thead>
-            <tbody>${prows(list) || `<tr><td colspan="8" class="px-5 py-8 text-center text-muted">None recorded.</td></tr>`}</tbody></table></div></div>`;
+            <span class="text-[11.5px] ${tone}">${note}</span></div><div id="${id}"></div></div>`;
         // active engines measured this host; a passive database only claims it — shown apart, never blended in
         const confirmed = h.ports.filter((p) => (p.evidence || engClass(p.source)) === "active");
         const claimed = h.ports.filter((p) => (p.evidence || engClass(p.source)) === "passive");
         const rest = h.ports.filter((p) => (p.evidence || engClass(p.source)) === "unverified");
-        body.innerHTML = `<div class="space-y-4 anim">${shell("Confirmed by our own scan", "an active engine reached this port", confirmed, "text-good")}
-          ${claimed.length ? shell("Passive intelligence · not confirmed by us", "reported by a third-party database — no packet we sent proved it", claimed, "text-info") : ""}
-          ${rest.length ? shell("Unattributed", "recorded without an engine — re-run the scan to attribute it", rest, "text-muted") : ""}</div>`;
+        body.innerHTML = `<div class="space-y-4 anim">${shell("ap-pt-a", "Confirmed by our own scan", "an active engine reached this port", confirmed, "text-good")}
+          ${claimed.length ? shell("ap-pt-p", "Passive intelligence · not confirmed by us", "reported by a third-party database — no packet we sent proved it", claimed, "text-info") : ""}
+          ${rest.length ? shell("ap-pt-u", "Unattributed", "recorded without an engine — re-run the scan to attribute it", rest, "text-muted") : ""}</div>`;
+        [["ap-pt-a", confirmed], ["ap-pt-p", claimed], ["ap-pt-u", rest]].forEach(([id, list]) => { const host = $("#" + id, body); if (host) easmTable(host, {
+          key: "asset.ports", data: list, columns: PCOLS, search: list.length > 10, exportName: `ports-${ip}`, maxHeight: "520px", empty: "None recorded.", sort: { field: "port", dir: "asc" } }); });
       } else if (t === "web") {
         body.innerHTML = h.web.length ? `<div class="space-y-4 anim">${h.web.map((w) => { const tls = jparse(w.tls, null), mh = jparse(w.missing_headers, []) || []; return `<div class="card p-5"><div class="flex gap-4">
             ${w.screenshot ? shotThumb(ip, w) : `<div class="w-40 h-28 shrink-0 rounded-xl border border-border bg-surface2 grid place-items-center text-muted">${ph("image", "text-[22px]")}</div>`}
@@ -1092,23 +1092,26 @@ async function openHost(ip) {
           <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
               <span class="text-[13.5px] font-medium">${state.assetSev ? state.assetSev[0].toUpperCase() + state.assetSev.slice(1) + " findings" : "Open findings"} <span class="text-muted font-normal">· ${list.length} shown</span></span>
               ${state.assetEvidence === "active" && passiveN ? `<button data-aev="passive" class="text-[12px] font-medium text-info hover:underline">Review ${passiveN} passive claim${passiveN === 1 ? "" : "s"}</button>` : ""}</div>
-            <div class="overflow-x-auto"><table data-colkey="asset-vulns" class="w-full min-w-[1060px] table-fixed text-[12.5px]"><thead><tr class="border-b border-border text-left text-muted">
-              <th class="pl-5 pr-2 py-2.5 w-[96px]">Severity</th><th class="px-2 py-2.5 w-[125px]">CVE / Check</th><th class="px-2 py-2.5 w-[320px]">Finding</th><th class="px-2 py-2.5 w-[70px]">Port</th><th class="px-2 py-2.5 w-[85px]">Exploit?</th><th class="px-2 py-2.5 w-[150px]">Source</th><th class="px-2 py-2.5 w-[105px]">Status</th><th class="pl-2 pr-5 py-2.5 w-[40px]"></th></tr></thead>
-              <tbody>${list.map((v) => { const cve = /^CVE-/i.test(v.vuln_id || ""); const exploited = v.kev || (v.epss && v.epss >= 0.5);
-                return `<tr data-vuln-open="${v.id}" class="border-b border-border/50 last:border-0 hover:bg-surface2/40 cursor-pointer align-top">
-                  <td class="pl-5 pr-2 py-3">${badge(v.severity)}</td>
-                  <td class="px-2 py-3 whitespace-nowrap">${cve ? `<span class="font-mono text-[12px] font-medium">${esc(v.vuln_id.toUpperCase())}</span>${v.cvss ? `<div class="text-[11px] text-muted tnum mt-0.5">CVSS ${v.cvss}</div>` : ""}` : `<span class="text-muted">Configuration check</span>`}</td>
-                  <td class="px-2 py-3"><div class="flex items-start gap-1.5 min-w-0">${v.kev ? `<span class="shrink-0 mt-0.5">${kev()}</span>` : ""}<span class="text-[13px] font-medium leading-snug whitespace-normal break-words line-clamp-2" title="${esc(v.name)}">${esc(v.name)}</span></div>${v.remediation ? `<div class="text-[11.5px] text-muted mt-0.5 leading-snug whitespace-normal break-words line-clamp-1" title="${esc(v.remediation)}">${esc(v.remediation)}</div>` : ""}${String(v.name || "").length > 110 || String(v.remediation || "").length > 90 ? `<span class="text-[11.5px] font-medium text-accent">See more</span>` : ""}</td>
-                  <td class="px-2 py-3">${v.port ? chip(":" + v.port) : `<span class="text-muted">—</span>`}</td>
-                  <td class="px-2 py-3 whitespace-nowrap">${exploited ? `<span class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium" style="color:#b3261e;background:#fbe9e1">${ph("warning-octagon", "text-[11px]")}${v.kev ? "KEV" : "Likely"}</span>` : `<span class="text-muted">No</span>`}</td>
-                  <td class="px-2 py-3"><span class="inline-flex flex-wrap items-center gap-1">${srcCell(v)}</span></td>
-                  <td class="px-2 py-3"><span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium ${v.status === "open" ? "bg-good/10 text-good" : v.status === "fixed" ? "bg-surface2 text-muted" : "bg-warn/10 text-warn"}">${esc((v.status || "open").replace("-", " "))}</span></td>
-                  <td class="pl-2 pr-5 py-3 text-right text-muted">${ph("caret-right", "text-[13px]")}</td></tr>`; }).join("")
-                || `<tr><td colspan="8" class="px-5 py-10 text-center text-[13px] text-muted">No findings${state.assetSev ? " at this severity" : ""}${state.assetEvidence === "active" ? " confirmed by our scans" : ""}.</td></tr>`}</tbody></table></div></div>
+            <div id="ap-vtable"></div></div>
         </div>`;
+        const vtab = easmTable($("#ap-vtable", body), { key: "asset.vulns", data: list, search: list.length > 10, exportName: `findings-${ip}`, maxHeight: "560px",
+          empty: `No findings${state.assetSev ? " at this severity" : ""}${state.assetEvidence === "active" ? " confirmed by our scans" : ""}.`,
+          rowClick: (v) => openVuln(v),
+          columns: [
+            { field: "severity", title: "Severity", width: 105, sortValue: (v) => ({ critical: 5, high: 4, medium: 3, low: 2, info: 1 })[v.severity] || 0, render: (v) => badge(v.severity) },
+            { field: "vuln_id", title: "CVE / Check", filter: "text", width: 150, value: (v) => /^CVE-/i.test(v.vuln_id || "") ? v.vuln_id.toUpperCase() : "Configuration check",
+              render: (v) => /^CVE-/i.test(v.vuln_id || "") ? `<span class="font-mono text-[12px] font-medium">${esc(v.vuln_id.toUpperCase())}</span>` : `<span class="text-muted">Configuration check</span>` },
+            { field: "name", title: "Finding", filter: "text", widthGrow: 3, minWidth: 260, render: (v) => `${v.kev ? `${kev()} ` : ""}<span class="font-medium">${esc(v.name)}</span>${v.remediation ? ` <span class="text-[11.5px] text-muted">${esc(v.remediation)}</span>` : ""}`, tooltip: (v) => `${v.name}${v.remediation ? "\n" + v.remediation : ""}` },
+            { field: "cvss", title: "CVSS", filter: "number", width: 92, align: "right", render: (v) => v.cvss ? `<span class="tnum">${v.cvss}</span>` : '<span class="text-muted">—</span>' },
+            { field: "port", title: "Port", width: 80, render: (v) => v.port ? chip(":" + v.port) : `<span class="text-muted">—</span>` },
+            { field: "exploit", title: "Exploit?", width: 100, value: (v) => v.kev ? "KEV" : v.epss && v.epss >= 0.5 ? "Likely" : "No",
+              render: (v) => (v.kev || (v.epss && v.epss >= 0.5)) ? `<span class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium" style="color:#b3261e;background:#fbe9e1">${ph("warning-octagon", "text-[11px]")}${v.kev ? "KEV" : "Likely"}</span>` : `<span class="text-muted">No</span>` },
+            { field: "source", title: "Source", width: 170, values: (v) => v.engines || [], render: (v) => `<span class="inline-flex items-center gap-1">${srcCell(v)}</span>` },
+            { field: "status", title: "Status", width: 110, render: (v) => `<span class="inline-flex items-center rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium ${v.status === "open" ? "bg-good/10 text-good" : v.status === "fixed" ? "bg-surface2 text-muted" : "bg-warn/10 text-warn"}">${esc((v.status || "open").replace("-", " "))}</span>` },
+            { field: "last_seen", title: "Last seen", filter: "date", width: 110, hidden: true, render: (v) => rel(v.last_seen) },
+          ] });
         body.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => { state.assetSev = b.dataset.sev; draw(); });
         body.querySelectorAll("[data-aev]").forEach((b) => b.onclick = () => { state.assetEvidence = b.dataset.aev === state.assetEvidence ? "" : b.dataset.aev; draw(); });
-        body.querySelectorAll("[data-vuln-open]").forEach((tr) => tr.onclick = () => { const v = h.vulns.find((x) => String(x.id) === tr.dataset.vulnOpen); if (v) openVuln(v); });
       } else if (t === "triage") {
         body.innerHTML = `<div id="asset-triage" class="card p-6 text-muted flex items-center gap-2 anim">${ph("circle-notch", "spin text-accent text-[16px]")}Loading triage history…</div>`;
         const box = $("#asset-triage", body);
@@ -3826,42 +3829,45 @@ const VIEWS = {
         || `<div class="card p-10 text-center text-[13px] text-muted col-span-full">No technology matches this filter.</div>`;
       grid.querySelectorAll("[data-tech]").forEach((b) => b.onclick = () => { const k = b.dataset.tech.toLowerCase(); sel.has(k) ? sel.delete(k) : sel.add(k); page = 1; syncUrl(true); paintGrid(); paintAssets(); });
     };
-    let aSeq = 0;
-    const paintAssets = async () => {
+    let aT = null;
+    const paintAssets = () => {
       const picked = [...sel].map((k) => rows.find((r) => r.name.toLowerCase() === k) || { name: k, count: 0 });
-      if (!picked.length) { panel.classList.add("hidden"); return; }
-      const my = ++aSeq, size = 25;
-      const params = { tech: [...sel], match: picked.length > 1 ? match : "", q: aq };
+      if (!picked.length) { panel.classList.add("hidden"); if (aT) { aT.destroy(); aT = null; } return; }
+      const params = () => ({ tech: [...sel].join("|"), match: picked.length > 1 ? match : "" });
       panel.classList.remove("hidden");
       const head = `<div class="px-5 py-3 border-b border-border flex flex-wrap items-center gap-2">
           <div class="flex flex-wrap items-center gap-1 min-w-0">${picked.map((t) => `<span class="inline-flex items-center gap-1 h-7 pl-1.5 pr-1 rounded-full border border-border bg-white text-[12px]">${brandIcon(t.name, 14) || ""}${esc(t.name)}<button data-unsel="${esc(t.name)}" class="size-5 grid place-items-center rounded-full text-muted hover:text-fg" aria-label="Remove ${esc(t.name)}">${ph("x", "text-[11px]")}</button></span>`).join("")}</div>
           ${picked.length > 1 ? `<div class="inline-flex p-0.5 rounded-lg bg-[#f1f3f6] ml-1">${[["any", "Any of them"], ["all", "All of them"]].map(([k, l]) => `<button data-match="${k}" class="h-7 px-2.5 rounded-md text-[12px] font-medium ${match === k ? "bg-white shadow-sm ring-1 ring-[#e4e6eb] text-[#17181c]" : "text-[#6b7280]"}">${l}</button>`).join("")}</div>` : ""}
-          <div class="relative ml-1">${ph("magnifying-glass", "text-[13px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="tech-aq" value="${esc(aq)}" placeholder="Filter by IP, CIDR, port, title…" class="h-8 w-[220px] rounded-lg border border-border bg-surface pl-8 pr-2 text-[12.5px] outline-none focus:border-borderStrong"/></div>
           <span id="tech-an" class="ml-auto text-[12px] text-muted tnum"></span>
           <button id="tech-csv" class="btn btn-ghost h-8 px-2.5 inline-flex items-center gap-1.5 text-[12.5px]">${ph("download-simple", "text-[14px]")}Export CSV</button>
           <button id="tech-close" class="text-[12px] text-muted hover:text-fg">Close</button></div>
-        <div class="overflow-x-auto"><table data-native-filters="1" class="w-full text-[13px]"><thead><tr class="border-b border-border text-left text-fg2"><th class="pl-5 pr-2 py-2.5 font-medium">Asset</th><th class="px-2 py-2.5 font-medium">Port</th><th class="px-2 py-2.5 font-medium">Technologies</th><th class="px-2 py-2.5 font-medium">Page</th><th class="px-2 py-2.5 font-medium">Server</th></tr></thead>
-        <tbody id="tech-abody"><tr><td colspan="5" class="px-5 py-8 text-center text-muted"><span class="animate-pulse">Loading…</span></td></tr></tbody></table></div>
-        <div id="tech-apager" class="flex items-center justify-between gap-3 px-5 py-2.5 border-t border-border text-[12.5px] text-muted"></div>`;
-      if (!panel.querySelector("#tech-abody")) panel.innerHTML = head; else { const keepFocus = document.activeElement && document.activeElement.id === "tech-aq"; panel.innerHTML = head; if (keepFocus) { const i = $("#tech-aq", panel); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }
-      $("#tech-close", panel).onclick = () => { sel.clear(); page = 1; syncUrl(true); panel.classList.add("hidden"); paintGrid(); };
+        <div id="tech-atable"></div>`;
+      if (aT) aT.destroy();
+      panel.innerHTML = head;
+      $("#tech-close", panel).onclick = () => { sel.clear(); page = 1; syncUrl(true); panel.classList.add("hidden"); paintGrid(); if (aT) { aT.destroy(); aT = null; } };
       panel.querySelectorAll("[data-unsel]").forEach((b) => b.onclick = () => { sel.delete(b.dataset.unsel.toLowerCase()); page = 1; syncUrl(true); paintGrid(); paintAssets(); });
       panel.querySelectorAll("[data-match]").forEach((b) => b.onclick = () => { match = b.dataset.match; page = 1; syncUrl(true); paintAssets(); });
-      $("#tech-csv", panel).onclick = () => EX.download(`/explore/web?${EX.qs({ ...params, format: "csv" })}`, "the web services");
-      let tq; $("#tech-aq", panel).oninput = (e) => { clearTimeout(tq); tq = setTimeout(() => { aq = e.target.value.trim(); page = 1; syncUrl(false); paintAssets(); }, 250); };
-      let r;
-      try { r = await api(`/explore/web?${EX.qs({ ...params, page, size })}`); } catch (e) { if (my === aSeq) $("#tech-abody", panel).innerHTML = `<tr><td colspan="5" class="px-5 py-8 text-center text-crit">${esc(e.message)}</td></tr>`; return; }
-      if (my !== aSeq || viewStale(v)) return;
-      const pages = Math.max(1, Math.ceil(r.total / size)), from = r.total ? (page - 1) * size + 1 : 0, to = Math.min(r.total, page * size);
-      $("#tech-an", panel).textContent = `${fmt(r.total)} service${r.total === 1 ? "" : "s"}`;
-      $("#tech-abody", panel).innerHTML = (r.rows || []).map((a) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
-          <td class="pl-5 pr-2 py-2.5">${ipLink(a.ip)}${a.hostname ? `<div class="text-[11.5px] text-muted truncate max-w-[220px]">${esc(a.hostname)}</div>` : ""}</td><td class="px-2 py-2.5 font-mono tnum text-fg2">${a.port}<span class="text-muted text-[11px]"> · ${esc(a.scheme || "https")}</span></td>
-          <td class="px-2 py-2.5">${techLine(a.techs, 4)}</td>
-          <td class="px-2 py-2.5 text-fg2"><span class="block truncate max-w-[300px]" title="${esc(a.title || a.ip)}">${esc(a.title || "—")}</span></td>
-          <td class="px-2 py-2.5 text-fg2"><span class="block truncate max-w-[200px]">${esc(a.server || "—")}</span></td></tr>`).join("")
-        || `<tr><td colspan="5" class="px-5 py-8 text-center text-muted">${picked.length > 1 && match === "all" ? "No service runs all of the selected technologies." : "No service matches."}</td></tr>`;
-      $("#tech-apager", panel).innerHTML = `<span class="tnum">${fmt(from)}–${fmt(to)} of ${fmt(r.total)}</span><div class="flex items-center gap-2"><button data-tp="-1" ${page <= 1 ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Previous</button><span class="tnum px-1">Page ${fmt(page)} of ${fmt(pages)}</span><button data-tp="1" ${to >= r.total ? "disabled" : ""} class="btn btn-ghost h-8 px-3 disabled:opacity-40">Next</button></div>`;
-      panel.querySelectorAll("[data-tp]").forEach((b) => b.onclick = () => { page = Math.min(pages, Math.max(1, page + +b.dataset.tp)); syncUrl(true); paintAssets(); });
+      $("#tech-csv", panel).onclick = () => aT && aT.exportCsv();
+      aT = easmTable($("#tech-atable", panel), {
+        key: "tech-services", mode: "remote", url: "/api/easm/explore/web", params, initial: { q: aq, page },
+        searchPlaceholder: "Filter by IP, CIDR, port, title…", exportButton: false, maxHeight: "560px",
+        empty: picked.length > 1 && match === "all" ? "No service runs all of the selected technologies." : "No service matches.",
+        exportCsv: (p) => EX.download(`/explore/web?${EX.qs(p)}`, "the web services"),
+        rowClick: (a) => openHost(a.ip),
+        onLoad: (r) => { const n = $("#tech-an", panel); if (n) n.textContent = `${fmt(r.total)} service${r.total === 1 ? "" : "s"}`; },
+        onChange: (st_) => { if (viewStale(v)) return; const push = st_.page !== page; aq = st_.q || ""; page = st_.page; syncUrl(push); },
+        columns: [
+          { field: "ip", title: "Asset", filter: "text", width: 210, render: (a) => `${ipLink(a.ip)}${a.hostname ? ` <span class="text-[11.5px] text-muted">${esc(a.hostname)}</span>` : ""}` },
+          { field: "port", title: "Port", width: 100, render: (a) => `<span class="font-mono tnum text-fg2">${a.port}</span><span class="text-muted text-[11px]">/${esc(a.scheme || "")}</span>` },
+          { field: "techs", title: "Technologies", filter: "text", sortable: false, widthGrow: 2, minWidth: 220, value: (a) => (a.techs || []).join(", "), render: (a) => techLine(a.techs, 4) },
+          { field: "title", title: "Page", filter: "text", widthGrow: 2, minWidth: 180, render: (a) => `<span class="text-fg2">${esc(a.title || "—")}</span>` },
+          { field: "server", title: "Server", width: 170 },
+          { field: "status", title: "Status", width: 90, hidden: true },
+          { field: "tls_grade", title: "TLS", width: 80, hidden: true },
+          { field: "asn", title: "ASN", width: 110, hidden: true },
+          { field: "last_seen", title: "Last seen", filter: "date", width: 110, hidden: true, render: (a) => rel(a.last_seen) },
+        ],
+      });
     };
     v.querySelectorAll("[data-cat]").forEach((b) => b.onclick = () => { const c = b.dataset.cat; cats_.has(c) ? cats_.delete(c) : cats_.add(c); syncUrl(true); paintCats(); paintGrid(); });
     $("#tech-all", v).onclick = () => { shown().forEach((r) => sel.add(r.name.toLowerCase())); page = 1; syncUrl(true); paintGrid(); paintAssets(); };
