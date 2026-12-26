@@ -3302,23 +3302,26 @@ const VIEWS = {
           ${sTile(S.total || 0, "Open candidates", (S.total ? "text-warn" : "text-good"), "link-break")}
           ${sTile(S.confirmed || 0, "Confirmed", (S.confirmed ? "text-crit" : "text-good"), "seal-warning")}
           ${sTile(S.high || 0, "High severity", (S.high ? "text-crit" : ""), "warning-octagon")}</div>
-        <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Takeover candidates</span><span class="text-[12px] text-muted">${fmt(rows.length)} shown</span></div>
-          <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[920px] w-full"><thead><tr class="border-b border-border text-left text-muted">
-            <th class="pl-5 pr-2 py-3 font-medium">Sub-domain</th><th class="px-2 py-3 font-medium">Points at (CNAME)</th><th class="px-2 py-3 font-medium">Service</th><th class="px-2 py-3 font-medium">Severity</th><th class="px-2 py-3 font-medium">Confidence</th><th class="px-2 py-3 font-medium">Evidence</th><th class="px-2 py-3 font-medium">State</th><th class="pl-2 pr-5 py-3 font-medium text-right">Action</th></tr></thead>
-            <tbody>${rows.length ? rows.map((r) => `<tr class="border-b border-border/50 last:border-0 hover:bg-surface2/40">
-              <td class="pl-5 pr-2 py-3 font-mono text-[12px]"><span class="block truncate max-w-[240px]" title="${esc(r.host)}">${esc(r.host)}</span></td>
-              <td class="px-2 py-3 font-mono text-[11.5px] text-fg2"><span class="block truncate max-w-[220px]" title="${esc(r.cname)}">${esc(r.cname)}</span></td>
-              <td class="px-2 py-3 text-fg2 whitespace-nowrap">${esc(r.service)}</td>
-              <td class="px-2 py-3">${sevPill(r.severity)}</td>
-              <td class="px-2 py-3">${confPill(r.confidence)}</td>
-              <td class="px-2 py-3 text-muted"><span class="block truncate max-w-[280px]" title="${esc(r.evidence)}">${esc(r.evidence)}</span></td>
-              <td class="px-2 py-3">${statePill(r.state)}</td>
-              <td class="pl-2 pr-5 py-3 text-right"><div class="inline-flex items-center gap-1">
+        <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Takeover candidates</span><span class="text-[12px] text-muted">${fmt(rows.length)} found</span></div>
+          <div id="tk-table"></div></div></div>`;
+      easmTable($("#tk-table", v), { key: "takeovers", data: rows, exportName: "takeover-candidates", maxHeight: "calc(100vh - 330px)",
+        empty: "No takeover candidates — run a scan on a domain target with sub-domain discovery enabled.",
+        columns: [
+          { field: "host", title: "Sub-domain", filter: "text", widthGrow: 2, minWidth: 200, render: (r) => `<span class="font-mono text-[12px]">${esc(r.host)}</span>` },
+          { field: "cname", title: "Points at (CNAME)", filter: "text", widthGrow: 2, minWidth: 180, render: (r) => `<span class="font-mono text-[11.5px] text-fg2">${esc(r.cname)}</span>` },
+          { field: "service", title: "Service", width: 140 },
+          { field: "severity", title: "Severity", width: 110, sortValue: (r) => ({ high: 3, medium: 2, low: 1 })[r.severity] || 0, render: (r) => sevPill(r.severity) },
+          { field: "confidence", title: "Confidence", width: 130, render: (r) => confPill(r.confidence) },
+          { field: "evidence", title: "Evidence", filter: "text", widthGrow: 2, minWidth: 200, render: (r) => `<span class="text-muted">${esc(r.evidence)}</span>` },
+          { field: "state", title: "State", width: 130, render: (r) => statePill(r.state) },
+          { field: "last_seen", title: "Last seen", filter: "date", width: 110, hidden: true, render: (r) => rel(r.last_seen) },
+          { field: "_act", title: "Action", filter: false, sortable: false, csv: false, width: 200, render: (r) => `<span class="inline-flex items-center gap-1">
                 ${r.state !== "acknowledged" ? `<button data-tk="${r.id}" data-st="acknowledged" class="btn btn-ghost h-7 px-2 text-[11.5px]" title="Acknowledge">Ack</button>` : ""}
                 ${r.state !== "resolved" ? `<button data-tk="${r.id}" data-st="resolved" class="btn btn-ghost h-7 px-2 text-[11.5px] text-good" title="Mark resolved">Resolve</button>` : ""}
-                ${r.state !== "ignored" ? `<button data-tk="${r.id}" data-st="ignored" class="btn btn-ghost h-7 px-2 text-[11.5px] text-muted" title="Ignore (false positive)">Ignore</button>` : ""}
-              </div></td></tr>`).join("") : emptyRow(8, "No takeover candidates — run a scan on a domain target with sub-domain discovery enabled.", ["Add a domain", "#attacksurface?tab=seeds"])}</tbody></table></div></div></div>`;
-      v.querySelectorAll("[data-tk]").forEach((b) => b.onclick = async () => { b.disabled = true; try { await api(`/takeovers/${b.dataset.tk}`, { method: "POST", body: { state: b.dataset.st } }); toast(`Marked ${b.dataset.st}`); load(); } catch (e) { toast(e.message, true); b.disabled = false; } });
+                ${r.state !== "ignored" ? `<button data-tk="${r.id}" data-st="ignored" class="btn btn-ghost h-7 px-2 text-[11.5px] text-muted" title="Ignore (false positive)">Ignore</button>` : ""}</span>` },
+        ],
+        onRender: (root) => root.querySelectorAll("[data-tk]").forEach((b) => b.onclick = async () => { b.disabled = true; try { await api(`/takeovers/${b.dataset.tk}`, { method: "POST", body: { state: b.dataset.st } }); toast(`Marked ${b.dataset.st}`); load(); } catch (e) { toast(e.message, true); b.disabled = false; } }),
+      });
     };
     await load();
   },
@@ -3415,18 +3418,35 @@ const VIEWS = {
     v.innerHTML = `<div class="space-y-4 anim">
       <div class="card grid grid-cols-2 md:grid-cols-5 divide-x divide-border/70">${tile(T.hosts, "Live hosts")}${tile(T.ports, "Open ports")}${tile(T.web, "Web apps")}${tile(T.vulns, "Open findings", T.vulns ? "text-warn" : "text-good")}${tile(T.kev, "Known exploited", T.kev ? "text-crit" : "text-good", T.kev ? "Fix these first" : "None found")}</div>
       ${f.kev.length ? `<div class="card overflow-hidden border-l-2 border-l-crit"><div class="px-5 py-3.5 border-b border-border flex items-center gap-2 text-[13.5px] font-medium">${ph("shield-warning", "text-[17px] text-crit")}Known-exploited vulnerabilities<span class="text-muted font-normal">· attackers are using these now</span></div>
-        <table class="text-[13px]"><tbody>${f.kev.map((k) => `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-3">${badge(k.severity)}</td><td class="px-2 py-3 font-mono text-[12px] text-fg2 whitespace-nowrap">${esc(k.vuln_id)}</td>
-          <td class="px-2 py-3"><span class="block truncate max-w-[320px]" title="${esc(k.name)}">${esc(k.name)}</span></td><td class="px-2 py-3 text-muted tnum whitespace-nowrap">CVSS ${k.cvss} · EPSS ${Math.round((k.epss || 0) * 100)}%</td><td class="pl-2 pr-5 py-3 text-right tnum text-fg2 whitespace-nowrap">${k.hosts} host${k.hosts > 1 ? "s" : ""}</td></tr>`).join("")}</tbody></table></div>` : ""}
+        <div id="fd-kev"></div></div>` : ""}
       <div class="grid lg:grid-cols-5 gap-4">
         <div class="card overflow-hidden lg:col-span-3"><div class="px-5 py-3.5 border-b border-border text-[13.5px] font-medium">Findings by category</div>
           <div class="divide-y divide-border/60">${f.by_category.map((c) => `<div class="px-5 py-3"><div class="flex items-center justify-between gap-3"><span class="text-[13px] font-medium">${esc(c.category)}</span><span class="text-[12.5px] tnum text-fg2">${fmt(c.n)}</span></div>
             <div class="flex h-1.5 rounded-full overflow-hidden bg-surface2 mt-2" style="width:${Math.max(8, c.n / maxCat * 100)}%">${bar(c)}</div>
             <div class="flex gap-3 mt-1.5 text-[11.5px] tnum">${[["critical", "text-crit"], ["high", "text-serious"], ["medium", "text-warn"], ["low", "text-info"]].filter(([k]) => c[k]).map(([k, t]) => `<span class="${t}">${c[k]} ${k}</span>`).join("")}</div></div>`).join("") || `<div class="px-5 py-10 text-center text-muted text-[13px]">No findings yet.</div>`}</div></div>
         <div class="card overflow-hidden lg:col-span-2"><div class="px-5 py-3.5 border-b border-border text-[13.5px] font-medium">Exposed services <span class="text-muted font-normal">· risk 75+</span></div>
-          <table class="text-[12.5px]"><tbody>${f.exposed_services.map((p) => `<tr class="border-b border-border/50 last:border-0"><td class="pl-5 pr-2 py-2.5">${riskPill(p.risk)}</td><td class="px-2 py-2.5">${ipLink(p.ip)}</td><td class="px-2 py-2.5 font-medium tnum">${p.port}</td><td class="pl-2 pr-5 py-2.5 text-fg2"><span class="block truncate max-w-[130px]">${esc(p.service || "")}</span></td></tr>`).join("") || emptyRow(4, "Nothing high-risk is exposed.")}</tbody></table></div></div>
+          <div id="fd-exp"></div></div></div>
       <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border flex items-center justify-between"><span class="text-[13.5px] font-medium">Prioritised remediation <span class="text-muted font-normal">· critical and high</span></span><button id="copy-sum" class="btn btn-ghost h-8 px-3 flex items-center gap-1.5 text-[12px]">${ph("copy", "text-[14px]")}Copy summary</button></div>
         <ol class="divide-y divide-border/60">${f.remediation.map((r, i) => `<li class="flex items-start gap-4 px-5 py-3.5"><span class="size-6 rounded-lg bg-surface2 border border-border grid place-items-center text-[11.5px] text-muted tnum shrink-0">${i + 1}</span>
           <div class="min-w-0 flex-1"><div class="text-[13.5px]">${esc(r.remediation)}</div><div class="text-[11.5px] text-muted font-mono mt-1 truncate">${esc((r.ids || "").split(",").slice(0, 4).join(" · "))}</div></div>${badge(r.severity)}<span class="text-[12.5px] tnum text-fg2 w-16 text-right shrink-0">${r.hosts} host${r.hosts > 1 ? "s" : ""}</span></li>`).join("") || `<li class="px-5 py-12 text-center text-muted text-[13px]">${ph("check-circle", "text-[24px] text-good block mb-2")}No critical or high findings.</li>`}</ol></div></div>`;
+    if (f.kev.length) easmTable($("#fd-kev", v), { key: "findings.kev", data: f.kev, exportName: "known-exploited", search: f.kev.length > 10, maxHeight: "420px",
+      columns: [
+        { field: "severity", title: "Severity", width: 110, sortValue: (k) => ({ critical: 5, high: 4, medium: 3, low: 2 })[k.severity] || 1, render: (k) => badge(k.severity) },
+        { field: "vuln_id", title: "CVE", filter: "text", width: 150, render: (k) => `<span class="font-mono text-[12px] text-fg2">${esc(k.vuln_id)}</span>` },
+        { field: "name", title: "Name", filter: "text", widthGrow: 3, minWidth: 220 },
+        { field: "cvss", title: "CVSS", filter: "number", width: 90, align: "right" },
+        { field: "epss", title: "EPSS", filter: "number", width: 90, align: "right", render: (k) => `${Math.round((k.epss || 0) * 100)}%` },
+        { field: "hosts", title: "Hosts", filter: "number", width: 90, align: "right", tooltip: (k) => String(k.ips || "").split(",").join(", ") },
+      ],
+      rowClick: (k) => { location.hash = `#vulns?cve_id=${encodeURIComponent(k.vuln_id)}`; } });
+    easmTable($("#fd-exp", v), { key: "findings.exposed", data: f.exposed_services, exportName: "exposed-services", search: false, maxHeight: "460px",
+      empty: "Nothing high-risk is exposed.", rowClick: (p) => openHost(p.ip),
+      columns: [
+        { field: "risk", title: "Risk", filter: "number", width: 90, render: (p) => riskPill(p.risk) },
+        { field: "ip", title: "Host", filter: "text", width: 150, render: (p) => ipLink(p.ip) },
+        { field: "port", title: "Port", width: 80 },
+        { field: "service", title: "Service", widthGrow: 1, minWidth: 110 },
+      ] });
     $("#copy-sum")?.addEventListener("click", async () => {
       const t = `External attack surface — ${T.hosts} live hosts, ${T.ports} open ports, ${T.vulns} open findings (${T.kev} known exploited).\n` + f.remediation.map((r, i) => `${i + 1}. [${r.severity}] ${r.remediation} — ${r.hosts} host(s)`).join("\n");
       try { await navigator.clipboard.writeText(t); toast("Summary copied to the clipboard"); } catch { toast("The browser blocked clipboard access — allow it for this site and try again.", true); }
@@ -4389,11 +4409,18 @@ const VIEWS = {
           <div class="h-1 rounded-full bg-surface2 mt-3 overflow-hidden"><div class="h-full rounded-full" style="width:${Math.max(10, p.n / maxN * 100)}%;background:${p.critical ? SEVC.critical : SEVC.high}"></div></div>
           <div class="text-[11.5px] text-muted mt-2">${fmt(p.hosts)} host${p.hosts === 1 ? "" : "s"}${p.critical ? ` · ${p.critical} critical` : ""}</div></div>`).join("")}</div>` : ""}
       <div class="card overflow-hidden"><div class="px-5 py-3.5 border-b border-border text-[13.5px] font-medium">Exposed services</div>
-        <div class="overflow-x-auto"><table class="text-[12.5px] min-w-[860px]"><thead><tr class="border-b border-border"><th class="pl-5 pr-2 py-3">Severity</th><th class="px-2 py-3">Host</th><th class="px-2 py-3">Port</th><th class="px-2 py-3">Protocol</th><th class="px-2 py-3">Plane</th><th class="px-2 py-3">Element</th><th class="pl-2 pr-5 py-3">Why it matters</th></tr></thead>
-        <tbody>${d.rows.map((r) => `<tr class="border-b border-border/50 last:border-0 align-top"><td class="pl-5 pr-2 py-3">${badge(r.severity)}</td>
-          <td class="px-2 py-3">${ipLink(r.ip, r.asset ? ` <span class="text-[11.5px] text-muted">${esc(r.asset.name || "")}</span>` : "")}</td><td class="px-2 py-3 font-medium tnum">${r.port}</td>
-          <td class="px-2 py-3"><span class="font-mono text-[12px] text-accent">${esc((r.name || "").split(" exposed")[0])}</span></td><td class="px-2 py-3 text-fg2">${esc(r.plane || "")}</td><td class="px-2 py-3 text-fg2">${esc(r.element || "")}</td>
-          <td class="pl-2 pr-5 py-3 text-muted"><span class="block truncate max-w-[320px]" title="${esc(r.note || '')}">${esc(r.note || "")}</span></td></tr>`).join("") || emptyRow(7, "No telecom services are exposed on the internet.", ["Run a scan", "#dashboard"])}</tbody></table></div></div></div>`;
+        <div id="tc-table"></div></div></div>`;
+    easmTable($("#tc-table", v), { key: "telecom", data: d.rows, exportName: "telecom-exposure", maxHeight: "calc(100vh - 300px)",
+      empty: "No telecom services are exposed on the internet.", rowClick: (r) => openHost(r.ip),
+      columns: [
+        { field: "severity", title: "Severity", width: 110, sortValue: (r) => ({ critical: 5, high: 4, medium: 3, low: 2 })[r.severity] || 1, render: (r) => badge(r.severity) },
+        { field: "ip", title: "Host", filter: "text", width: 200, render: (r) => ipLink(r.ip, r.asset ? ` <span class="text-[11.5px] text-muted">${esc(r.asset.name || "")}</span>` : "") },
+        { field: "port", title: "Port", width: 90 },
+        { field: "protocol", title: "Protocol", width: 160, value: (r) => (r.name || "").split(" exposed")[0], render: (r) => `<span class="font-mono text-[12px] text-accent">${esc((r.name || "").split(" exposed")[0])}</span>` },
+        { field: "plane", title: "Plane", width: 150 },
+        { field: "element", title: "Element", width: 160 },
+        { field: "note", title: "Why it matters", filter: "text", widthGrow: 3, minWidth: 220, render: (r) => `<span class="text-muted">${esc(r.note || "")}</span>` },
+      ] });
   },
 
   async scanners(v) {
@@ -4485,19 +4512,7 @@ const VIEWS = {
           ${isAdmin ? `<button data-add class="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium hover:bg-accent/90">${ph("plus", "text-[14px]")}Add scanner</button>` : ""}</div></div>
       <div class="card overflow-hidden">
         <div class="px-5 py-3.5 border-b border-border flex items-center gap-2"><div class="text-[13.5px] font-medium">Scanner fleet</div><span class="text-[11.5px] text-muted">A worker polls every few seconds; scans are queued while it is offline.</span></div>
-        <div class="overflow-x-auto"><table class="w-full text-[12.5px] min-w-[860px]"><thead><tr class="border-b border-border text-left text-muted">
-          <th class="pl-5 pr-2 py-2.5 font-medium">Scanner</th><th class="px-2 py-2.5 font-medium">Status</th><th class="px-2 py-2.5 font-medium">Last seen</th><th class="px-2 py-2.5 font-medium">Version · tools</th><th class="px-2 py-2.5 font-medium">Jobs</th><th class="px-2 py-2.5 font-medium">Token</th><th class="pl-2 pr-5 py-2.5 font-medium text-right">Actions</th></tr></thead>
-          <tbody>${rows.length ? rows.map((n) => `<tr class="border-b border-border/50 last:border-0">
-            <td class="pl-5 pr-2 py-3"><div class="flex items-center gap-2.5"><span class="size-8 rounded-lg bg-surface2 border border-border grid place-items-center text-fg2">${ph("desktop-tower", "text-[16px]")}</span><div class="min-w-0"><div class="flex items-center gap-1.5"><span class="font-medium truncate max-w-[200px]">${esc(n.name)}</span>${defBadge(n)}</div><div class="text-[11px] text-muted">#${n.id}${n.last_ip ? ` · ${esc(n.last_ip)}` : ""}</div></div></div></td>
-            <td class="px-2 py-3"><span class="inline-flex items-center gap-1.5">${`<span class="size-2 rounded-full ${n.online ? "bg-good" : "bg-muted/40"}"></span>`}<span class="${n.online ? "text-good" : "text-muted"}">${n.online ? "Online" : "Offline"}</span></span></td>
-            <td class="px-2 py-3 text-muted whitespace-nowrap">${n.online ? "Now" : n.last_seen_at ? rel(n.last_seen_at) : "Never connected"}</td>
-            <td class="px-2 py-3"><div class="text-fg2 font-mono text-[11.5px]">${esc(n.version || "—")}${n.hostname ? ` <span class="text-muted">· ${esc(n.hostname)}</span>` : ""}</div>
-              ${(n.tools || []).length ? `<div class="flex flex-wrap gap-1 mt-1 max-w-[300px]" title="${esc(n.tools.join(", "))}">${n.tools.slice(0, 8).map((t) => `<span class="inline-flex items-center gap-1 rounded border border-border bg-surface2 px-1.5 py-px text-[10.5px] text-fg2">${engIcon(t, "11px")}${esc(t)}</span>`).join("")}${n.tools.length > 8 ? `<span class="text-[10.5px] text-muted">+${n.tools.length - 8}</span>` : ""}</div>` : `<div class="text-[10.5px] text-muted mt-0.5">${n.last_seen_at ? "no tools reported" : ""}</div>`}
-              ${n.online && (n.tools || []).length && !["nmap", "nuclei"].every((t) => n.tools.includes(t)) ? `<div class="text-[10.5px] text-warn mt-0.5">${ph("warning", "text-[11px] align-[-1px]")} missing ${["nmap", "nuclei"].filter((t) => !n.tools.includes(t)).join(" + ")}</div>` : ""}</td>
-            <td class="px-2 py-3 text-fg2 tnum whitespace-nowrap">${n.running ? `<span class="text-accent">${n.running} running</span>` : ""}${n.running && n.queued ? " · " : ""}${n.queued ? `${n.queued} queued` : ""}${!n.running && !n.queued ? `${fmt(n.finished || 0)} finished` : ""}</td>
-            <td class="px-2 py-3 text-muted font-mono text-[11.5px]">${esc(n.token_hint || "—")}</td>
-            <td class="pl-2 pr-5 py-3 text-right whitespace-nowrap">${isAdmin ? `<button data-default="${n.id}" class="inline-grid place-items-center size-8 rounded-md border border-border mr-1 ${String(n.id) === pinned ? "text-accent border-accent/40" : "text-muted hover:text-accent hover:border-accent/40"}" title="${String(n.id) === pinned ? "Default scanner — click to let scans go to the least busy one" : "Make this the default scanner"}">${ph(String(n.id) === pinned ? "star-fill" : "star", "text-[14px]")}</button><button data-rotate="${n.id}" class="inline-grid place-items-center size-8 rounded-md border border-border text-muted hover:text-accent hover:border-accent/40 mr-1" title="Rotate token (the old token stops working)">${ph("key", "text-[14px]")}</button><button data-del="${n.id}" class="inline-grid place-items-center size-8 rounded-md border border-border text-muted hover:text-crit hover:border-crit/40" title="Delete scanner">${ph("trash", "text-[14px]")}</button>` : `<span class="text-muted">—</span>`}</td></tr>`).join("")
-            : `<tr><td colspan="7" class="px-5 py-14 text-center"><div class="flex flex-col items-center gap-2.5"><span class="grid place-items-center size-10 rounded-xl bg-surface2 border border-border text-muted">${ph("hard-drives", "text-[20px]")}</span><div class="text-fg2 text-[13.5px]">No remote scanners yet.</div><div class="text-[12px] text-muted">Add one to run scans from another machine — the console keeps the inventory and alerts.</div>${isAdmin ? `<button data-add class="mt-1 inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium">${ph("plus", "text-[14px]")}Add scanner</button>` : ""}</div></td></tr>`}</tbody></table></div></div>
+        ${rows.length ? `<div id="nd-table"></div>` : `<div class="px-5 py-14 text-center"><div class="flex flex-col items-center gap-2.5"><span class="grid place-items-center size-10 rounded-xl bg-surface2 border border-border text-muted">${ph("hard-drives", "text-[20px]")}</span><div class="text-fg2 text-[13.5px]">No remote scanners yet.</div><div class="text-[12px] text-muted">Add one to run scans from another machine — the console keeps the inventory and alerts.</div>${isAdmin ? `<button data-add class="mt-1 inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-accent text-white text-[12.5px] font-medium">${ph("plus", "text-[14px]")}Add scanner</button>` : ""}</div></div>`}</div>
       <div class="card p-5"><div class="text-[13px] font-medium mb-1">How it works</div>
         <div class="grid md:grid-cols-3 gap-3 mt-3 text-[12px] text-fg2">
           <div class="rounded-xl border border-border bg-surface2/40 p-3"><div class="font-medium mb-1">1 · Deploy</div>Run the Docker command on a host that can reach your seeds. The worker keeps a local DB and never writes to this console's database.</div>
@@ -4505,23 +4520,38 @@ const VIEWS = {
           <div class="rounded-xl border border-border bg-surface2/40 p-3"><div class="font-medium mb-1">3 · Diff here</div>Results are applied to the central inventory. New ports, measured findings and offline hosts raise changes and alerts here, exactly like a local scan.</div></div></div></div>`;
     v.querySelectorAll("[data-add]").forEach((b) => b.onclick = addScanner);
     v.querySelector("[data-refresh]")?.addEventListener("click", () => render());
-    v.querySelectorAll("[data-default]").forEach((b) => b.onclick = async () => {
+    const bindNodes = (root) => {
+    root.querySelectorAll("[data-default]").forEach((b) => b.onclick = async () => {
       const next = b.dataset.default === pinned ? "" : b.dataset.default;
       try { await api("/settings", { method: "PUT", body: { default_scanner_id: next } }); toast(next ? "Default scanner set" : "Scans go to the least busy online scanner"); render(); }
       catch (e) { toast(e.message, true); }
     });
-    v.querySelectorAll("[data-rotate]").forEach((b) => b.onclick = async () => {
+    root.querySelectorAll("[data-rotate]").forEach((b) => b.onclick = async () => {
       const n = rows.find((x) => String(x.id) === b.dataset.rotate) || {};
       if (!(await askConfirm({ title: `Rotate the token of “${n.name || b.dataset.rotate}”?`, body: "A new token is issued and the current one stops working at once. The running worker will be rejected until you give it the new env file and restart it. Scan history is kept.", verb: "Rotate token", icon: "key" }))) return;
       try { const r = await api(`/nodes/${b.dataset.rotate}/rotate`, { method: "POST" }); showDeploy(r, true); render(); }
       catch (e) { toast(e.message, true); }
     });
-    v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+    root.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
       const n = rows.find((x) => String(x.id) === b.dataset.del) || {};
       if (!(await askConfirm({ title: `Delete scanner “${n.name || b.dataset.del}”?`, body: "The token stops working immediately. Its queued scans are cancelled; finished scan history stays.", danger: true, verb: "Delete scanner", icon: "trash" }))) return;
       try { await api(`/nodes/${b.dataset.del}`, { method: "DELETE" }); toast("Scanner deleted"); render(); }
       catch (e) { toast(e.message, true); }
     });
+    };
+    const tdTools = (n) => `<span class="font-mono text-[11.5px] text-fg2">${esc(n.version || "—")}${n.hostname ? ` <span class="text-muted">· ${esc(n.hostname)}</span>` : ""}</span>${(n.tools || []).length ? ` ${n.tools.slice(0, 6).map((t) => `<span class="inline-flex items-center gap-1 rounded border border-border bg-surface2 px-1.5 py-px text-[10.5px] text-fg2">${engIcon(t, "11px")}${esc(t)}</span>`).join(" ")}${n.tools.length > 6 ? ` <span class="text-[10.5px] text-muted">+${n.tools.length - 6}</span>` : ""}` : ""}${n.online && (n.tools || []).length && !["nmap", "nuclei"].every((t) => n.tools.includes(t)) ? ` <span class="text-[10.5px] text-warn">${ph("warning", "text-[11px] align-[-1px]")} missing ${["nmap", "nuclei"].filter((t) => !n.tools.includes(t)).join(" + ")}</span>` : ""}`;
+    if (rows.length) easmTable($("#nd-table", v), { key: "scanners", data: rows, exportName: "scanners", search: rows.length > 8, maxHeight: "calc(100vh - 380px)",
+      columns: [
+        { field: "name", title: "Scanner", filter: "text", widthGrow: 2, minWidth: 220, render: (n) => `<span class="inline-flex items-center gap-2"><span class="size-7 rounded-lg bg-surface2 border border-border grid place-items-center text-fg2">${ph("desktop-tower", "text-[14px]")}</span><span class="font-medium">${esc(n.name)}</span>${defBadge(n)}<span class="text-[11px] text-muted">#${n.id}${n.last_ip ? ` · ${esc(n.last_ip)}` : ""}</span></span>` },
+        { field: "online", title: "Status", width: 110, value: (n) => n.online ? "Online" : "Offline", render: (n) => `<span class="inline-flex items-center gap-1.5"><span class="size-2 rounded-full ${n.online ? "bg-good" : "bg-muted/40"}"></span><span class="${n.online ? "text-good" : "text-muted"}">${n.online ? "Online" : "Offline"}</span></span>` },
+        { field: "last_seen_at", title: "Last seen", filter: "date", width: 130, render: (n) => `<span class="text-muted">${n.online ? "Now" : n.last_seen_at ? rel(n.last_seen_at) : "Never connected"}</span>` },
+        { field: "version", title: "Version · tools", filter: "text", widthGrow: 3, minWidth: 260, render: tdTools, tooltip: (n) => `${n.version || "—"}${n.hostname ? " · " + n.hostname : ""}${(n.tools || []).length ? " — " + n.tools.join(", ") : ""}` },
+        { field: "jobs", title: "Jobs", filter: false, width: 150, sortValue: (n) => (n.running || 0) * 1e6 + (n.queued || 0) * 1e3 + (n.finished || 0),
+          render: (n) => `<span class="tnum text-fg2">${n.running ? `<span class="text-accent">${n.running} running</span>` : ""}${n.running && n.queued ? " · " : ""}${n.queued ? `${n.queued} queued` : ""}${!n.running && !n.queued ? `${fmt(n.finished || 0)} finished` : ""}</span>` },
+        { field: "token_hint", title: "Token", filter: false, width: 120, render: (n) => `<span class="text-muted font-mono text-[11.5px]">${esc(n.token_hint || "—")}</span>` },
+        { field: "_act", title: "Actions", filter: false, sortable: false, csv: false, width: 130, render: (n) => isAdmin ? `<button data-default="${n.id}" class="inline-grid place-items-center size-7 rounded-md border border-border mr-1 ${String(n.id) === pinned ? "text-accent border-accent/40" : "text-muted hover:text-accent hover:border-accent/40"}" title="${String(n.id) === pinned ? "Default scanner — click to let scans go to the least busy one" : "Make this the default scanner"}">${ph(String(n.id) === pinned ? "star-fill" : "star", "text-[13px]")}</button><button data-rotate="${n.id}" class="inline-grid place-items-center size-7 rounded-md border border-border text-muted hover:text-accent hover:border-accent/40 mr-1" title="Rotate token (the old token stops working)">${ph("key", "text-[13px]")}</button><button data-del="${n.id}" class="inline-grid place-items-center size-7 rounded-md border border-border text-muted hover:text-crit hover:border-crit/40" title="Delete scanner">${ph("trash", "text-[13px]")}</button>` : `<span class="text-muted">—</span>` },
+      ],
+      onRender: bindNodes });
   },
 
   async settings(v) {
