@@ -175,6 +175,8 @@ class ReconEventsTests(_Endpoint, unittest.TestCase):
         self.assertTrue(d["rows"])
         self.assertTrue(all(r["type"] == "SOCIAL" for r in d["rows"]))
         self.assertTrue(d["types"])                            # the tab counts are still there
+        both = self.get(type="SOCIAL|code_repository", size=500)     # several kinds, as the Kind column sends them
+        self.assertEqual(both["total"], db.one("SELECT COUNT(*) n FROM bbot_events WHERE type IN ('SOCIAL','CODE_REPOSITORY')")["n"])
 
     def test_total_text_and_dates(self):
         direct = db.one(f"SELECT COUNT(*) n FROM bbot_events WHERE {self.listed}")["n"]
@@ -264,6 +266,8 @@ class AttributionTests(_Endpoint, unittest.TestCase):
         d = self.get(status="owned", page=1, size=5)
         self.assertEqual(d["total"], n)
         self.assertEqual(len(d["rows"]), min(5, n))
+        both = self.get(status="owned|third-party", kind="ip|domain", page=1, size=5)
+        self.assertEqual(both["total"], db.one("SELECT COUNT(*) n FROM attribution_candidates WHERE status IN ('owned','third-party')")["n"])
         # the status column's value list ignores the tab
         self.assertGreater(len(self.get(status="owned", values="status")["values"]), 1)
         total = db.one("SELECT COUNT(*) n FROM attribution_candidates")["n"]

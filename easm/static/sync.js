@@ -16,13 +16,8 @@
     const on = cfg.enabled && st.configured;
     const pill = on ? ["On", "#1e7f4f", "#dcefe4"] : cfg.enabled ? ["Not set up yet", "#9a6200", "#fff3dc"] : ["Off", "#6b7280", "#eef0f3"];
     const tile = (label, value, sub, tone = "text-fg") => `<div class="rounded-lg bg-surface2 px-4 py-3 min-w-[150px]"><div class="text-[11.5px] text-muted">${label}</div><div class="text-[16px] font-semibold tnum ${tone}">${value}</div>${sub ? `<div class="text-[11.5px] text-muted">${sub}</div>` : ""}</div>`;
-    const recent = (st.recent || []).map((r) => `<tr class="border-b border-border/40 last:border-0">
-        <td class="pl-4 pr-2 py-2 tnum"><a href="#artifacts?scan=${r.scan_id}" class="text-accent hover:underline">#${r.scan_id}</a></td>
-        <td class="px-2 py-2 tnum">${r.remote_scan_id ? "#" + r.remote_scan_id : "—"}</td>
-        <td class="px-2 py-2"><span class="inline-flex rounded px-1.5 py-px text-[11px] font-medium" style="${r.status === "pushed" ? "color:#1e7f4f;background:#dcefe4" : r.status === "refused" ? "color:#6b7280;background:#eef0f3" : "color:#9a6200;background:#fff3dc"}">${esc(r.status === "pushed" ? "sent" : r.status === "refused" ? "not applied" : "will retry")}</span></td>
-        <td class="px-2 py-2 text-[12px] text-muted truncate max-w-[420px]" title="${esc(r.message || "")}">${esc(r.message || "")}</td>
-        <td class="pl-2 pr-4 py-2 text-[12px] text-muted whitespace-nowrap text-right">${r.updated_at ? rel(r.updated_at) : ""}</td></tr>`).join("");
-
+    const SENT = { pushed: ["sent", "color:#1e7f4f;background:#dcefe4"], refused: ["not applied", "color:#6b7280;background:#eef0f3"] };
+    const sentOf = (r) => SENT[r.status] || ["will retry", "color:#9a6200;background:#fff3dc"];
     v.innerHTML = `<div class="space-y-4 anim max-w-[1100px]">
       <section class="card p-5">
         <div class="flex flex-wrap items-start gap-3">
@@ -70,11 +65,21 @@
 
       <section class="card overflow-hidden">
         <div class="px-4 py-3 border-b border-border text-[13px] font-semibold">Recently sent</div>
-        <table data-native-filters="1" class="w-full text-[12.5px]"><thead><tr class="text-left text-[11.5px] text-muted bg-[#fafbfc] border-b border-border">
-          <th class="pl-4 pr-2 py-2 font-medium">Scan here</th><th class="px-2 py-2 font-medium">On the central console</th><th class="px-2 py-2 font-medium">Status</th><th class="px-2 py-2 font-medium">Detail</th><th class="pl-2 pr-4 py-2 font-medium text-right">When</th></tr></thead>
-          <tbody>${recent || `<tr><td colspan="5" class="px-4 py-8 text-center text-muted">Nothing sent yet.</td></tr>`}</tbody></table></section>
+        <div id="sy-recent"></div></section>
     </div>`;
 
+    easmTable($("#sy-recent", v), {
+      key: "sync.recent", data: st.recent || [], exportName: "central-sync", searchPlaceholder: "Search sent scans…",
+      empty: "Nothing sent yet.", maxHeight: "460px",
+      columns: [
+        { field: "scan_id", title: "Scan here", filter: "number", width: 120, render: (r) => `<a href="#artifacts?scan=${esc(r.scan_id)}" class="tnum text-accent hover:underline">#${esc(r.scan_id)}</a>` },
+        { field: "remote_scan_id", title: "On the central console", filter: "number", width: 190, render: (r) => `<span class="tnum">${r.remote_scan_id ? "#" + esc(r.remote_scan_id) : "—"}</span>` },
+        { field: "status", title: "Status", width: 130, labels: { pushed: "sent", refused: "not applied" }, value: (r) => r.status || "", csv: (r) => sentOf(r)[0],
+          render: (r) => `<span class="inline-flex rounded px-1.5 py-px text-[11px] font-medium" style="${sentOf(r)[1]}">${esc(sentOf(r)[0])}</span>` },
+        { field: "message", title: "Detail", filter: "text", widthGrow: 3, render: (r) => `<span class="text-[12px] text-muted">${esc(r.message || "")}</span>` },
+        { field: "updated_at", title: "When", filter: "date", width: 130, render: (r) => `<span class="text-[12px] text-muted">${r.updated_at ? rel(r.updated_at) : ""}</span>`, tooltip: (r) => r.updated_at || "" },
+      ],
+    });
     const msg = (text, tone) => { const m = $("#sy-msg", v); if (m) { m.textContent = text; m.style.color = tone === "bad" ? "#b3261e" : tone === "good" ? "#1e7f4f" : "#6b7280"; } };
     const body = () => {
       const b = { enabled: $("#sy-enabled", v).checked, url: $("#sy-url", v).value.trim(), node_id: $("#sy-node", v).value.trim(),

@@ -274,24 +274,32 @@ async function usersView(v) {
     ? pill(`${ph("identification-card", "text-[12.5px]")}Directory`, "#e8f1ff", "#1e50c9", "#c9dcff")
       + (u.has_password ? ` <span class="text-[11.5px] text-muted whitespace-nowrap">+ password</span>` : "")
     : pill(`${ph("key", "text-[12.5px]")}Password`, "#f1f4f9", "#3f4b5a", "#dfe4ec");
-  const iconBtn = (attr, icon, tip, extra = "") => `<button ${attr} title="${esc(tip)}" aria-label="${esc(tip)}" class="btn btn-ghost h-8 w-8 p-0 inline-grid place-items-center ${extra}">${ph(icon, "text-[14px]")}</button>`;
-  const row = (u) => { const me = u.username.toLowerCase() === String(meName).toLowerCase();
-    const sub = u.display_name || u.email ? `${esc(u.display_name || "")}${u.email ? ` · ${esc(u.email)}` : ""}`
-      : u.created_by === "sso" ? "Provisioned by the directory" : `Added ${dform(u.created_at)} by ${esc(u.created_by || "—")}`;
-    return `<tr data-usearch="${esc([u.username, u.display_name, u.email, u.role, u.sso_subject ? "directory" : "password", u.disabled ? "disabled" : "active"].filter(Boolean).join(" ").toLowerCase())}" class="border-b border-border/50 last:border-0 hover:bg-surface2/30 transition-colors">
-      <td class="pl-5 pr-3 py-3.5 min-w-0"><div class="flex items-center gap-3"><span class="size-9 rounded-full grid place-items-center text-[13px] font-semibold uppercase shrink-0" style="background:#eef3fb;color:#2f6bed">${esc(u.username.slice(0, 1))}</span>
-        <div class="min-w-0"><div class="font-medium text-fg truncate">${esc(u.username)}${me ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</div>
-          <div class="text-[11.5px] text-muted truncate" title="${sub}">${sub}</div></div></div></td>
-      <td class="px-2 py-3.5">${me ? rolePill(u.role) : `<select data-role="${u.id}" class="${sel} w-full max-w-[130px]" aria-label="Role of ${esc(u.username)}">${data.roles.map((r) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select>`}</td>
-      <td class="px-2 py-3.5">${door(u)}</td>
-      <td class="px-2 py-3.5">${status(u)}</td>
-      <td class="px-2 py-3.5 tnum text-fg2 text-center">${u.sessions || 0}</td>
-      <td class="px-2 py-3.5 text-fg2 truncate">${u.last_login_at ? `<span title="${esc(u.last_login_at)}">${rel(u.last_login_at)}</span>` : `<span class="text-muted">Never</span>`}</td>
-      <td class="pl-2 pr-5 py-3.5 text-right whitespace-nowrap">${me ? `<span class="text-[12px] text-muted">Top-bar menu</span>` : `<div class="inline-flex items-center gap-1">
+  const iconBtn = (attr, icon, tip, extra = "") => `<button ${attr} title="${esc(tip)}" aria-label="${esc(tip)}" class="btn btn-ghost h-7 w-7 p-0 inline-grid place-items-center ${extra}">${ph(icon, "text-[14px]")}</button>`;
+  const isMe = (u) => u.username.toLowerCase() === String(meName).toLowerCase();
+  const subOf = (u) => u.display_name || u.email ? `${u.display_name || ""}${u.email ? `${u.display_name ? " · " : ""}${u.email}` : ""}`
+    : u.created_by === "sso" ? "Provisioned by the directory" : `Added ${dform(u.created_at)} by ${u.created_by || "—"}`;
+  const stateOf = (u) => u.disabled ? "disabled" : u.must_change ? "must_change" : "active";
+  const actions = (u) => isMe(u) ? `<span class="text-[12px] text-muted">Top-bar menu</span>` : `<div class="inline-flex items-center gap-1">
         ${ssoOn ? iconBtn(`data-link="${u.id}"`, "identification-card", u.sso_subject ? "View directory identity" : "Link a directory identity") : ""}
         ${iconBtn(`data-reset="${u.id}"`, "key", u.sso_subject && !u.has_password ? "Set a local password" : "Reset password")}
         ${iconBtn(`data-toggle="${u.id}"`, u.disabled ? "check-circle" : "prohibit", u.disabled ? "Enable account" : "Disable account")}
-        ${iconBtn(`data-del="${u.id}"`, "trash", "Delete user", "text-crit hover:bg-crit/5")}</div>`}</td></tr>`; };
+        ${iconBtn(`data-del="${u.id}"`, "trash", "Delete user", "text-crit hover:bg-crit/5")}</div>`;
+  const USER_COLS = [
+    { field: "username", title: "User", filter: "text", widthGrow: 3, minWidth: 220, tooltip: (u) => `${u.username} — ${subOf(u)}`,
+      render: (u) => `<span class="inline-flex items-center gap-2 min-w-0 max-w-full"><span class="size-6 rounded-full grid place-items-center text-[11px] font-semibold uppercase shrink-0" style="background:#eef3fb;color:#2f6bed">${esc(u.username.slice(0, 1))}</span>
+        <span class="font-medium text-fg truncate">${esc(u.username)}${isMe(u) ? ` <span class="text-[11px] text-muted font-normal">(you)</span>` : ""}</span><span class="text-[11.5px] text-muted truncate">${esc(subOf(u))}</span></span>` },
+    { field: "role", title: "Role", width: 150, labels: Object.fromEntries(Object.entries(ROLE_INFO).map(([k, x]) => [k, x[0]])), csv: (u) => (ROLE_INFO[u.role] || [u.role])[0],
+      render: (u) => isMe(u) ? rolePill(u.role) : `<select data-role="${u.id}" class="h-7 rounded-md border border-border bg-white px-2 text-[12.5px] outline-none focus:border-[#2f6bed] w-full max-w-[130px]" aria-label="Role of ${esc(u.username)}">${data.roles.map((r) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${esc(ROLE_INFO[r][0])}</option>`).join("")}</select>` },
+    { field: "door", title: "Signs in with", width: 170, value: (u) => (u.sso_subject ? "directory" : "password"), labels: { directory: "Directory", password: "Password" },
+      csv: (u) => (u.sso_subject ? "Directory" + (u.has_password ? " + password" : "") : "Password"), render: door },
+    { field: "status", title: "Status", width: 190, value: stateOf, labels: { active: "Active", disabled: "Disabled", must_change: "Must change password" }, render: status },
+    { field: "sessions", title: "Sessions", filter: "number", width: 110, align: "center", value: (u) => u.sessions || 0, render: (u) => `<span class="tnum text-fg2">${u.sessions || 0}</span>` },
+    { field: "last_login_at", title: "Last sign-in", filter: "date", width: 140, tooltip: (u) => u.last_login_at || "Never",
+      render: (u) => u.last_login_at ? `<span class="text-fg2">${rel(u.last_login_at)}</span>` : `<span class="text-muted">Never</span>` },
+    { field: "created_at", title: "Added", filter: "date", width: 130, hidden: true, render: (u) => `<span class="text-fg2">${dform(u.created_at)}</span>` },
+    { field: "email", title: "E-mail", filter: "text", width: 200, hidden: true },
+    { field: "act", title: "Actions", filter: false, sortable: false, csv: false, width: 150, align: "right", render: actions },
+  ];
   v.innerHTML = `<div class="space-y-4 anim">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="text-[13px] text-fg2">Two roles: <b>Admin</b> runs and changes everything, <b>Viewer</b> reads only.</div>
@@ -313,23 +321,19 @@ async function usersView(v) {
     </form>
     <div class="card overflow-hidden">
       <div class="flex flex-wrap items-center gap-2 px-4 py-3 border-b border-border">
-        <div class="relative">${ph("magnifying-glass", "text-[14px] text-muted absolute left-2.5 top-1/2 -translate-y-1/2")}<input id="u-q" placeholder="Search users, e-mail or role" class="h-9 w-[280px] rounded-lg border border-border bg-white pl-8 pr-3 text-[13px] outline-none focus:border-[#2f6bed]"/></div>
-        <span class="text-[12px] text-muted" id="u-count"></span>
+        <span class="text-[13.5px] font-semibold">Users</span><span class="text-[12px] text-muted" id="u-count"></span>
         <span class="ml-auto inline-flex items-center gap-1.5 text-[12px] text-muted"><span class="size-2 rounded-full bg-good"></span>${data.rows.filter((u) => !u.disabled).length} active</span>
         <span class="inline-flex items-center gap-1.5 text-[12px] text-muted"><span class="size-2 rounded-full bg-[#a3aab5]"></span>${data.rows.filter((u) => u.disabled).length} disabled</span>
         ${ssoOn ? `<span class="inline-flex items-center gap-1.5 text-[12px] text-muted">${ph("identification-card", "text-[13px]")}${data.rows.filter((u) => u.sso_subject).length} directory-linked</span>` : ""}</div>
-      <div class="overflow-x-auto"><table class="w-full table-fixed text-[13px]"><colgroup><col style="width:auto"/><col style="width:136px"/><col style="width:156px"/><col style="width:150px"/><col style="width:74px"/><col style="width:112px"/><col style="width:168px"/></colgroup><thead><tr class="border-b border-border bg-surface2/30">
-      <th class="pl-5 pr-2 py-3 text-left">User</th><th class="px-2 py-3 text-left">Role</th><th class="px-2 py-3 text-left">Signs in with</th><th class="px-2 py-3 text-left">Status</th><th class="px-2 py-3 text-center">Sessions</th><th class="px-2 py-3 text-left">Last sign-in</th><th class="pl-2 pr-5 py-3 text-right">Actions</th></tr></thead>
-      <tbody id="u-body">${data.rows.map(row).join("")}</tbody></table></div></div></div>`;
-  const uq = $("#u-q", v), ub = $("#u-body", v), uc = $("#u-count", v);
-  const paintUsers = () => {
-    const t = (uq.value || "").trim().toLowerCase();
-    const rows = [...ub.querySelectorAll("tr[data-usearch]")];
-    let shown = 0;
-    rows.forEach((tr) => { const hit = !t || tr.dataset.usearch.includes(t); tr.hidden = !hit; if (hit) shown++; });
-    uc.textContent = t ? `${shown} of ${rows.length} shown` : `${rows.length} user${rows.length === 1 ? "" : "s"}`;
-  };
-  uq.oninput = paintUsers; paintUsers();
+      <div id="u-table"></div></div></div>`;
+  const uc = $("#u-count", v);
+  let ut = null;
+  ut = easmTable($("#u-table", v), {
+    key: "users", data: data.rows, columns: USER_COLS, exportName: "users", searchPlaceholder: "Search users, e-mail or role",
+    searchText: (u) => [u.username, u.display_name, u.email, u.role, (ROLE_INFO[u.role] || [""])[0], u.sso_subject ? "directory" : "password", u.disabled ? "disabled" : "active"].filter(Boolean).join(" "),
+    empty: "No users yet.", maxHeight: "calc(100vh - 280px)",
+    onRender: (root) => { bindRows(root); uc.textContent = ut && ut.total() !== data.rows.length ? `${ut.total()} of ${data.rows.length} shown` : `${data.rows.length} user${data.rows.length === 1 ? "" : "s"}`; },
+  });
   const find = (id) => data.rows.find((u) => String(u.id) === String(id));
   const f = $("#u-add", v);
   f.onsubmit = async (e) => {
@@ -340,12 +344,13 @@ async function usersView(v) {
     try { const r = await api("/auth/users", { method: "POST", body }); toast(`User ${r.username} added`); if (r.password) showOneTimePassword(r.username, r.password); usersView(v); }
     catch (x) { toast(x.message, true); }
   };
-  v.querySelectorAll("[data-role]").forEach((s) => s.onchange = async () => {
+  function bindRows(root) {
+  root.querySelectorAll("[data-role]").forEach((s) => s.onchange = async () => {
     const u = find(s.dataset.role);
     try { await api(`/auth/users/${u.id}`, { method: "PUT", body: { role: s.value } }); toast(`${u.username} is now ${ROLE_INFO[s.value][0].toLowerCase()}`); usersView(v); }
     catch (x) { toast(x.message, true); s.value = u.role; }
   });
-  v.querySelectorAll("[data-link]").forEach((b) => b.onclick = async () => {
+  root.querySelectorAll("[data-link]").forEach((b) => b.onclick = async () => {
     const u = find(b.dataset.link);
     const subject = await askText({ title: `${u.username} — directory identity`, icon: "identification-card",
       verb: u.sso_subject ? "Save" : "Link", required: false, value: u.sso_subject || "",
@@ -360,7 +365,7 @@ async function usersView(v) {
       usersView(v);
     } catch (x) { toast(x.message, true); }
   });
-  v.querySelectorAll("[data-reset]").forEach((b) => b.onclick = async () => {
+  root.querySelectorAll("[data-reset]").forEach((b) => b.onclick = async () => {
     const u = find(b.dataset.reset);
     const local = u.sso_subject && !u.has_password;
     if (!(await askConfirm({ title: `${local ? "Set" : "Reset"} ${u.username}'s password?`, icon: "key", verb: local ? "Set password" : "Reset password",
@@ -369,20 +374,21 @@ async function usersView(v) {
     try { const r = await api(`/auth/users/${u.id}`, { method: "PUT", body: { reset_password: true } }); showOneTimePassword(u.username, r.password); usersView(v); }
     catch (x) { toast(x.message, true); }
   });
-  v.querySelectorAll("[data-toggle]").forEach((b) => b.onclick = async () => {
+  root.querySelectorAll("[data-toggle]").forEach((b) => b.onclick = async () => {
     const u = find(b.dataset.toggle), dis = !u.disabled;
     if (dis && !(await askConfirm({ title: `Disable ${u.username}?`, icon: "prohibit", verb: "Disable", danger: true,
       body: "They are signed out now and cannot sign in until an admin enables the account again." }))) return;
     try { await api(`/auth/users/${u.id}`, { method: "PUT", body: { disabled: dis } }); toast(`${u.username} ${dis ? "disabled" : "enabled"}`); usersView(v); }
     catch (x) { toast(x.message, true); }
   });
-  v.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+  root.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
     const u = find(b.dataset.del);
     if (!(await askConfirm({ title: `Delete ${u.username}?`, danger: true, verb: "Delete user",
       body: "The account and its sessions are removed. Their past actions stay in the audit log." }))) return;
     try { await api(`/auth/users/${u.id}`, { method: "DELETE" }); toast(`${u.username} deleted`); usersView(v); }
     catch (x) { toast(x.message, true); }
   });
+  }
 }
 
 /* Single sign-on has its own admin page: pick the directory (Entra ID, AD FS, Okta, Keycloak, any OIDC), fill in only
@@ -604,13 +610,30 @@ async function auditView(v) {
   const result = (s) => s == null ? "—" : `<span class="inline-flex items-center gap-1.5 text-[12.5px] ${s < 400 ? "text-good" : s === 403 || s === 401 || s === 429 ? "text-crit" : "text-warn"}"><span class="size-2 rounded-full ${s < 400 ? "bg-good" : s === 403 || s === 401 || s === 429 ? "bg-crit" : "bg-warn"}"></span>${s < 400 ? "OK" : s === 403 ? "Refused" : s === 401 ? "Bad sign-in" : s === 429 ? "Locked out" : "Failed"} <span class="text-muted font-mono text-[11px]">${s}</span></span>`;
   const detail = (d) => { if (!d) return ""; const o = jparse(d, null); const t = o && typeof o === "object" ? Object.entries(o).map(([k, x]) => `${k}: ${typeof x === "object" ? JSON.stringify(x) : x}`).join(" · ") : d;
     return `<span class="text-[12px] text-muted inline-block max-w-[260px] truncate align-bottom" title="${esc(t)}">${esc(t)}</span>`; };
-  await tableView(v, "audit", "/audit", [
-    ["at", "When", (r) => when(r.at)],
-    ["actor", "Who", (r) => `<span class="font-medium text-fg">${esc(r.actor || "—")}</span>${r.role ? ` <span class="text-[11.5px] text-muted capitalize">${esc(r.role)}</span>` : ""}${DOOR[r.via] ? `<span class="text-[11px] text-muted"> · ${DOOR[r.via]}</span>` : ""}`],
-    ["action", "Action", (r) => `${methodPill(r.method)}<span class="font-mono text-[12px] text-fg2">${esc(String(r.action || "").replace(/^(GET|POST|PUT|PATCH|DELETE) /, ""))}</span>`],
-    ["target", "Target", (r) => r.target ? `<span class="font-mono text-[12px] inline-block max-w-[220px] truncate align-bottom" title="${esc(r.target)}">${esc(r.target)}</span>` : `<span class="text-muted">—</span>`],
-    ["status", "Result", (r) => result(r.status)],
-    ["ip", "IP", (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.ip || "—")}</span>`],
-    ["detail", "Detail", (r) => detail(r.detail)],
-  ], [], null, "No changes recorded yet.", null, {}, { param: "status", label: "Outcome", options: [["", "All"], ["ok", "Succeeded"], ["denied", "Refused or failed"]] });
+  const DOORS = { password: "Password", sso: "Single sign-on", token: "API token" };
+  const COLS = [
+    { field: "at", title: "When", filter: "date", width: 190, render: (r) => when(r.at), tooltip: (r) => r.at || "" },
+    { field: "actor", title: "Who", width: 200, render: (r) => `<span class="font-medium text-fg">${esc(r.actor || "—")}</span>${r.role ? ` <span class="text-[11.5px] text-muted capitalize">${esc(r.role)}</span>` : ""}${DOOR[r.via] ? `<span class="text-[11px] text-muted"> · ${DOOR[r.via]}</span>` : ""}` },
+    { field: "role", title: "Role", width: 110, hidden: true, labels: { admin: "Admin", viewer: "Viewer" } },
+    { field: "via", title: "Signed in with", width: 140, hidden: true, labels: DOORS, render: (r) => esc(DOORS[r.via] || r.via || "—") },
+    { field: "method", title: "Method", width: 110, render: (r) => methodPill(r.method) || `<span class="text-muted">—</span>` },
+    { field: "action", title: "Action", filter: "text", widthGrow: 2, minWidth: 220, value: (r) => String(r.action || "").replace(/^(GET|POST|PUT|PATCH|DELETE) /, ""),
+      render: (r) => `<span class="font-mono text-[12px] text-fg2">${esc(String(r.action || "").replace(/^(GET|POST|PUT|PATCH|DELETE) /, ""))}</span>` },
+    { field: "target", title: "Target", filter: "text", width: 200, render: (r) => r.target ? `<span class="font-mono text-[12px]">${esc(r.target)}</span>` : `<span class="text-muted">—</span>` },
+    { field: "outcome", title: "Result", width: 150, filterParam: "status", labels: { ok: "Succeeded", denied: "Refused or failed" },
+      value: (r) => (r.status == null ? "" : r.status < 400 ? "ok" : "denied"), render: (r) => result(r.status), csv: (r) => r.status },
+    { field: "status", title: "Status code", filter: "number", width: 120, hidden: true, render: (r) => `<span class="font-mono text-[12px]">${esc(r.status ?? "—")}</span>` },
+    { field: "ip", title: "IP", width: 140, render: (r) => `<span class="font-mono text-[12px] text-fg2">${esc(r.ip || "—")}</span>` },
+    { field: "detail", title: "Detail", filter: "text", widthGrow: 2, minWidth: 200, sortable: false, render: (r) => detail(r.detail), tooltip: (r) => { const o = jparse(r.detail, null); return o && typeof o === "object" ? Object.entries(o).map(([k, x]) => `${k}: ${typeof x === "object" ? JSON.stringify(x) : x}`).join(" · ") : (r.detail || ""); } },
+  ];
+  v.innerHTML = `<div class="anim"><div class="card overflow-hidden"><div id="audit-table"></div></div></div>`;
+  const rq = state.routeQuery || {};
+  const initial = easmTable.fromParams(rq, COLS);
+  if (rq.actor && !initial.filters.actor) initial.filters.actor = { values: [rq.actor] };   // an older link: #audit?actor=<name>
+  easmTable($("#audit-table", v), {
+    key: "audit", mode: "remote", url: "/api/easm/audit", columns: COLS, initial, exportButton: false,
+    title: "Audit log", searchPlaceholder: "Search who, action, target, IP or detail", empty: "No changes recorded yet.",
+    // the filters live in the URL, so a reload or a shared link shows the same rows
+    onChange: (_s, p) => { if (state.route !== "audit") return; const qs = new URLSearchParams(Object.entries(p).filter(([, x]) => x != null && x !== "")).toString(); history.replaceState(null, "", "#audit" + (qs ? "?" + qs : "")); },
+  });
 }

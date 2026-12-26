@@ -3029,8 +3029,9 @@ def recon_events(request: Request):
     skip = f"e.type NOT IN ({','.join('?' * len(mapped))})" if mapped else "1=1"
     w = tq.Where()
     w.add("_base", skip, mapped)
-    if p.get("type"):
-        w.add("type", "e.type=?", [str(p["type"]).upper()[:40]])
+    kinds = [x.upper()[:40] for x in tq.multi(p.get("type"))][:50]   # one kind (the old tab) or several (a=b|c)
+    if kinds:
+        w.add("type", f"e.type IN ({','.join('?' * len(kinds))})", kinds)
     if p.get("target"):
         w.add("target", "e.target_id=?", [_int_param(p.get("target"), 0, 0, 10**9)])
     if p.get("q"):

@@ -582,12 +582,14 @@ def table(p, status="pending", seed_id=None, kind=None, min_score=0):
     ensure()
     cols = table_cols()
     w = tq.Where()
-    if status and status != "all":
-        w.add("status", "a.status=?", [status])
+    sts = [x for x in tq.multi(status) if x != "all"]     # one status (the tabs) or several (a|b)
+    if sts:
+        w.add("status", f"a.status IN ({','.join('?' * len(sts))})", sts)
     if seed_id:
         w.add("seed_id", "a.seed_id=?", [int(seed_id)])
-    if kind:
-        w.add("kind", "a.kind=?", [kind])
+    kinds = tq.multi(kind)
+    if kinds:
+        w.add("kind", f"a.kind IN ({','.join('?' * len(kinds))})", kinds)
     if min_score:
         w.add("min_score", "a.score>=?", [int(min_score)])
     tq.apply(w, cols, p)
