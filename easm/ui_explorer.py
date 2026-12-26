@@ -29,10 +29,11 @@ import re
 import time
 from datetime import timedelta
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
 from . import db, evidence, vulnview
+from . import table_query as tq
 
 router = APIRouter()
 
@@ -76,25 +77,8 @@ def _ports_list(vals):
     return [int(x) for x in vals if x.isdigit() and 0 <= int(x) <= 65535]
 
 
-class Where:
-    """Named WHERE clauses, so a facet can be counted over every filter except its own."""
-
-    def __init__(self, *base):
-        self.parts = []          # (name, sql, params)
-        for sql in base:
-            self.add("_base", sql)
-
-    def add(self, name, sql, params=()):
-        if sql:
-            self.parts.append((name, sql, list(params)))
-
-    def sql(self, exclude=()):
-        ex = {exclude} if isinstance(exclude, str) else set(exclude)
-        keep = [x for x in self.parts if x[0] not in ex]
-        return (" AND ".join(f"({s})" for _, s, _ in keep) or "1=1"), [v for _, _, ps in keep for v in ps]
-
-    def has(self, name):
-        return any(n == name for n, _, _ in self.parts)
+# Named WHERE clauses live in table_query (shared with every console table); the name stays importable from here.
+Where = tq.Where
 
 
 # ------------------------------------------------------------------ search tokens
@@ -507,6 +491,142 @@ def _server():
     return server
 
 
+# ------------------------------------------------------------------ table columns (static/etable.js header filters)
+# Each list below answers the generic table parameters of easm/table_query.py on top of its own: f_<col>=a|b,
+# q_<col>=, min_/max_<col>, from_/to_<col>, sort=<col>, and values=<col>&vsearch=&vlimit= (distinct values with counts
+# over every other filter). The column names are the field names the console tables use.
+def _private_ip_sql(ip="h.ip", num="h.ip_num"):
+    """'False' for loopback / RFC1918 / link-local / CGNAT / documentation addresses (the console's isPublicIp)."""
+    nets = ["0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+            "100.64.0.0/10", "192.0.2.0/24", "198.18.0.0/16"]
+    v4 = " OR ".join(f"{num} BETWEEN {int(n.network_address)} AND {int(n.broadcast_address)}"
+                     for n in (ipaddress.ip_network(x) for x in nets))
+    return (f"(CASE WHEN instr({ip},':')>0 THEN (CASE WHEN LOWER({ip}) LIKE 'fe80%' OR LOWER({ip}) LIKE 'fc%' "
+            f"OR LOWER({ip}) LIKE 'fd%' OR {ip}='::1' THEN 'False' ELSE 'True' END) "
+            f"WHEN {num} IS NULL THEN 'True' WHEN {v4} THEN 'False' ELSE 'True' END)")
+
+
+def _cloud_sql(org):
+    """The console's cloudOf(): provider name read from the owner / AS holder, '' when none."""
+    o = f"(' ' || LOWER(COALESCE({org},'')) || ' ')"
+    word = lambda w: f"{o} GLOB '*[^a-z0-9]{w}[^a-z0-9]*'"
+    return (f"(CASE WHEN {o} LIKE '%amazon%' OR {word('aws')} THEN 'AWS' WHEN {o} LIKE '%google%' OR {word('gcp')} THEN 'Google Cloud' "
+            f"WHEN {o} LIKE '%azure%' OR {o} LIKE '%microsoft%' THEN 'Azure' WHEN {o} LIKE '%cloudflare%' THEN 'Cloudflare' "
+            f"WHEN {o} LIKE '%oracle%' THEN 'Oracle Cloud' ELSE '' END)")
+
+
+def _tags_filter(vals):
+    real = [v for v in vals if v != tq.EMPTY]
+    parts = [f"(',' || REPLACE(COALESCE(h.tags,''),', ',',') || ',') LIKE ?" for _ in real]
+    prm = [f"%,{x},%" for x in real]
+    if tq.EMPTY in vals:
+        parts.append("TRIM(COALESCE(h.tags,''))=''")
+    return " OR ".join(parts) or "1=1", prm
+
+
+def _tags_values(where, prm, vsearch, limit):
+    cnt, none = {}, 0
+    for r in db.rows(f"SELECT h.tags FROM hosts h WHERE {where}", prm):
+        tags = {x.strip() for x in str(r["tags"] or "").split(",") if x.strip()}
+        if not tags:
+            none += 1
+        for t in tags:
+            cnt[t] = cnt.get(t, 0) + 1
+    out = [{"value": k, "n": n} for k, n in sorted(cnt.items(), key=lambda x: (-x[1], x[0].lower()))
+           if not vsearch or vsearch.lower() in k.lower()]
+    if none and not vsearch:
+        out.append({"value": tq.EMPTY, "n": none})
+    return out[:limit]
+
+
+_OPEN_PORTS = {"exists": "EXISTS (SELECT 1 FROM ports px WHERE px.ip=h.ip AND px.state='open' AND {cond})",
+               "expr": "px.port", "join": "JOIN ports px ON px.ip=h.ip AND px.state='open'"}
+_VT = ("(SELECT CASE WHEN t.malicious>0 THEN 'malicious' WHEN t.suspicious>0 THEN 'suspicious' ELSE 'clean' END "
+       "FROM threat_intel t WHERE t.ip=h.ip AND t.source='virustotal')")
+
+
+def host_cols(vk="active"):
+    """Columns of the Assets and IP Addresses tables (one row per live host)."""
+    org = "COALESCE(NULLIF(h.org,''),h.asn_holder)"
+    return {
+        "ip": tq.Col("h.ip", sort="h.ip_num", text="h.ip || ' ' || COALESCE(h.hostname,'')", legacy=("ip", "ips")),
+        "hostname": tq.Col("h.hostname", legacy="domain"),
+        "ipver": tq.Col("(CASE WHEN instr(h.ip,':')>0 THEN 'IPv6' ELSE 'IPv4' END)"),
+        "netname": tq.Col("h.netname", legacy="netname"),
+        "asn": tq.Col("h.asn", label="h.asn_holder", legacy="asn"),
+        "public": tq.Col(_private_ip_sql()),
+        "cloud": tq.Col(_cloud_sql(org)),
+        "org": tq.Col(org, legacy="org"),
+        "country": tq.Col("h.country", legacy="country"),
+        "os": tq.Col("h.os_guess", legacy="os"),
+        "ports": tq.Col("h.open_ports", sort="h.open_ports", many=_OPEN_PORTS, legacy="port"),
+        "open_ports": tq.Col("h.open_ports"),
+        "findings": tq.Col(f"(SELECT COUNT(*) FROM vulns v WHERE v.ip=h.ip AND {vulnview.sql(vk, 'v')})"),
+        "risk": tq.Col("h.risk", legacy="risky"),
+        "first_seen": tq.Col("h.first_seen", legacy="new30"),
+        "last_seen": tq.Col("h.last_seen"),
+        "vt": tq.Col(_VT, legacy="vt"),
+        "attribution": tq.Col("LOWER(COALESCE(NULLIF(h.attribution,''),'unverified'))", legacy="attribution"),
+        "tags": tq.Col("h.tags", sortable=False, legacy="tag", filter_fn=_tags_filter, values_fn=_tags_values),
+        "seed": tq.Col("h.target_id", legacy="target"),
+        "watched": tq.Col("h.watched", legacy="watched"),
+    }
+
+
+SVC_COLS = {
+    "ip": tq.Col("p.ip", sort="h.ip_num", text="p.ip || ' ' || COALESCE(h.hostname,'')", legacy="ip"),
+    "asn": tq.Col("h.asn", label="h.asn_holder", legacy="asn"),
+    "port": tq.Col("p.port", legacy="port"),
+    "proto": tq.Col("LOWER(COALESCE(p.proto,'tcp'))", legacy="proto"),
+    "hostname": tq.Col("h.hostname"),
+    "service": tq.Col("LOWER(COALESCE(NULLIF(p.service,''),''))", sort="p.service", legacy="service"),
+    "product": tq.Col("TRIM(COALESCE(p.product,'') || ' ' || COALESCE(p.version,''))", sort="p.product", legacy="product"),
+    "response": tq.Col("p.http", sortable=False),
+    "state": tq.Col("p.state", legacy="state"),
+    "risk": tq.Col("p.risk", legacy="risky"),
+    "country": tq.Col("h.country", legacy="country"),
+    "first_seen": tq.Col("p.first_seen"),
+    "last_seen": tq.Col("p.last_seen"),
+}
+
+FIND_COLS = {
+    "severity": tq.Col("(CASE WHEN v.severity IN ('info','unknown') OR v.severity IS NULL OR v.severity='' THEN 'info' ELSE v.severity END)",
+                       sort=SEV_RANK.format(c="v.severity"), legacy="severity"),
+    "vuln_id": tq.Col("v.vuln_id", legacy=("cve", "cve_id")),
+    "cvss": tq.Col("v.cvss", legacy="cvss"),
+    "epss": tq.Col("v.epss"),
+    "name": tq.Col("v.name"),
+    "ip": tq.Col("v.ip", sort="h.ip_num", text="v.ip || ' ' || COALESCE(h.hostname,'') || ' ' || COALESCE(h.asn,'') || ' ' || COALESCE(h.asn_holder,'')",
+                 legacy=("ip", "asset")),
+    "port": tq.Col("v.port", legacy="port"),
+    "hostname": tq.Col("h.hostname"),
+    "exploit": tq.Col("(CASE WHEN v.kev=1 THEN 'kev' WHEN COALESCE(v.epss,0)>=0.5 THEN 'likely' ELSE 'no' END)",
+                      sort="(CASE WHEN v.kev=1 THEN 2 WHEN COALESCE(v.epss,0)>=0.5 THEN 1 ELSE 0 END)", legacy=("exploit", "kev")),
+    "category": tq.Col("v.category", legacy="category"),
+    "first_seen": tq.Col("v.first_seen", legacy="first_days"),
+    "last_seen": tq.Col("v.last_seen", legacy="last_days"),
+    "source": tq.Col("v.source", legacy="source"),
+    "status": tq.Col("(CASE WHEN v.status='accepted' THEN 'in-progress' ELSE v.status END)", sort="v.status", legacy="status"),
+    "asn": tq.Col("h.asn", label="h.asn_holder", legacy="asn"),
+    "country": tq.Col("h.country", legacy="country"),
+}
+
+
+def _values_or_400(cols, p, frm, w, key=None):
+    try:
+        return tq.values(cols, p, frm, w, key)
+    except tq.BadColumn as e:
+        raise HTTPException(400, str(e))
+
+
+def _order(legacy_sorts, cols, p, fallback):
+    """The endpoint's own sort keys first (old links), then any whitelisted table column; unknown names fall back."""
+    key = str(p.get("sort") or "")
+    if key in legacy_sorts:
+        return None
+    return tq.order_by(cols, p) or fallback
+
+
 # ------------------------------------------------------------------ hosts
 _HOST_SORTS = {"ip": "h.ip_num", "risk": "h.risk", "asn": "h.asn", "org": "COALESCE(NULLIF(h.org,''),h.asn_holder)",
                "country": "h.country", "hostname": "h.hostname", "ports": "h.open_ports", "last_seen": "h.last_seen",
@@ -613,11 +733,15 @@ def explore_hosts(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w = host_where(p)
-    s, prm = w.sql()
     vk = _vkind(p, "host")
+    cols = host_cols(vk)
+    tq.apply(w, cols, p)
+    if p.get("values"):
+        return _values_or_400(cols, p, "FROM hosts h", w, key="h.ip")
+    s, prm = w.sql()
     col = _HOST_SORTS.get(str(p.get("sort") or ""), "h.risk").replace("{vk}", vulnview.sql(vk, "v"))
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
-    order = f"{col} {d}, h.ip_num ASC"
+    order = (_order(_HOST_SORTS, cols, p, None) or f"{col} {d}") + ", h.ip_num ASC"
     if p.get("format") == "csv":
         ips = [r["ip"] for r in db.rows(f"SELECT h.ip FROM hosts h WHERE {s} ORDER BY {order} LIMIT {CSV_MAX}", prm)]
         return _csv("hosts", _HOST_CSV, _csv_host_rows(ips, vk))
@@ -801,11 +925,14 @@ def explore_services(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w = service_where(p)
+    tq.apply(w, SVC_COLS, p)
+    if p.get("values"):
+        return _values_or_400(SVC_COLS, p, _SVC_FROM, w)
     s, prm = w.sql()
     vk = _vkind(p, "service")
     col = _SVC_SORTS.get(str(p.get("sort") or ""), "p.risk")
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
-    order = f"{col} {d}, h.ip_num ASC, p.port ASC"
+    order = (_order(_SVC_SORTS, SVC_COLS, p, None) or f"{col} {d}") + ", h.ip_num ASC, p.port ASC, p.proto ASC"
     if p.get("format") == "csv":
         keys = [r["k"] for r in db.rows(f"SELECT p.rowid k {_SVC_FROM} WHERE {s} ORDER BY {order} LIMIT {CSV_MAX}", prm)]
         return _csv("services", _SVC_CSV, _svc_rows(keys, with_ctx=False, kind=vk))
@@ -901,6 +1028,8 @@ def finding_where(p):
         if k != "all":
             w.add("evidence", vulnview.evidence_sql(k, "v"))
     sevs = _multi(p, "severity")
+    if "info" in sevs and "unknown" not in sevs:
+        sevs.append("unknown")       # the console shows unknown as info
     if sevs:
         s, prm = _in("v.severity", sevs)
         w.add("severity", s, prm)
@@ -959,9 +1088,12 @@ def explore_findings(request: Request):
     t0 = time.perf_counter()
     p = dict(request.query_params)
     w, st = finding_where(p)
+    tq.apply(w, FIND_COLS, p)
+    if p.get("values"):
+        return _values_or_400(FIND_COLS, p, _FIND_FROM, w)
     s, prm = w.sql()
     d = "ASC" if str(p.get("dir") or "").lower() == "asc" else "DESC"
-    order = _FIND_SORTS.get(str(p.get("sort") or ""), _FIND_SORTS["severity"]).format(d=d) + ", v.id DESC"
+    order = (_order(_FIND_SORTS, FIND_COLS, p, None) or _FIND_SORTS.get(str(p.get("sort") or ""), _FIND_SORTS["severity"]).format(d=d)) + ", v.id DESC"
     sel = f"SELECT v.*, h.hostname, h.asn, h.asn_holder, h.country, h.org, h.target_id {_FIND_FROM} WHERE {s} ORDER BY {order}"
     if p.get("format") == "csv":
         rows = db.rows(f"{sel} LIMIT {CSV_MAX}", prm)
